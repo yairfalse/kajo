@@ -60,7 +60,7 @@ struct PluginPane: View {
                         Button("Refresh", systemImage: "arrow.clockwise", action: model.refreshPlugin)
                             .labelStyle(.iconOnly).help("Refresh this view").disabled(model.pluginTicket != nil)
                     }
-                    Button("Back to Terminal", systemImage: "xmark", action: model.closePlugin)
+                    Button("Back to Terminal", systemImage: "xmark", action: model.backToTerminal)
                         .labelStyle(.iconOnly).help("Back to Terminal (Esc)")
                 }.buttonStyle(.borderless)
                 if let graph = model.graph {
@@ -145,7 +145,7 @@ struct PluginPane: View {
             .task(id: model.graph?.watch) {
                 if let watch = model.graph?.watch { await model.followGraph(watch) }
             }
-            .onExitCommand(perform: model.closePlugin)
+            .onExitCommand(perform: model.backToTerminal)
     }
 
     private var projects: some View {
@@ -283,7 +283,7 @@ struct PluginPane: View {
             model.runPluginAction(action, row: row.label)
             return .handled
         }.onKeyPress(.escape) {
-            model.closePlugin()
+            model.backToTerminal()
             return .handled
         }
     }
@@ -429,11 +429,11 @@ private struct PluginGraphLane: View {
 }
 
 extension Workshop {
-    func loadPlugins() {
-        pluginLoadQueue.async { [weak self] in
+    func loadPlugins(tracking startup: DispatchGroup? = nil) {
+        pluginLoadQueue.async(group: startup) { [weak self] in
             let manifests = Result { try Plugins.load() }
             let bindings = Result { try Plugins.bindings() }
-            DispatchQueue.main.async {
+            DispatchQueue.main.async(group: startup) {
                 guard let self else { return }
                 var failures: [String] = []
                 do {
@@ -472,7 +472,7 @@ extension Workshop {
 
     /// A pinned command's button: show its view, or close it when it shows.
     func togglePinned(_ provider: PluginManifest, _ command: PluginCommand) {
-        if pinnedVisible(provider, command) { closePlugin() } else { openPlugin(provider, command: command) }
+        if pinnedVisible(provider, command) { backToTerminal() } else { openPlugin(provider, command: command) }
     }
 
     /// Show the open worktree view for another repository you are working in.
@@ -520,13 +520,11 @@ extension Workshop {
 
     func openPlugin(_ provider: PluginManifest, command: PluginCommand, at explicitPath: String? = nil) {
         if provider.graphCommand == command.id && !command.confirm {
-            discardPlugin()
+            // The graph follows you between panes, so closing it leaves you where you are.
+            guard draw({ try SideModel.openPlugin(from: nil) }) != nil else { return }
             graph = GraphPane(provider: provider, command: command, mode: .following)
-            pluginOrigin = terminals.active?.id
+            graphOrigin = terminals.active?.id
             pluginWantsFocus = false
-            pluginVisible = true
-            resultVisible = false
-            visible = false
             if let explicitPath { pickGraph(explicitPath, pinned: true) }
             return
         }
@@ -548,12 +546,7 @@ extension Workshop {
             guard let self else { return }
             guard !follows || self.terminals.active === session else { return }
             if command.confirm && !self.confirmPlugin(command.label, row: nil, path: path) { self.terminals.focus(); return }
-            self.discardPlugin()
-            self.pluginOrigin = session?.id
-            self.pluginPages = []
-            self.pluginVisible = true
-            self.resultVisible = false
-            self.visible = false
+            guard self.draw({ try SideModel.openPlugin(from: session?.paneID) }) != nil else { return }
             self.invokePlugin(provider, command: command, path: path, input: input, mode: .replace)
         }
         // A worktree view follows the focused shell: the folder its process is
@@ -582,20 +575,12 @@ extension Workshop {
         else { status = "Open a terminal in the commit’s Git worktree first." }
     }
 
-    func closePlugin() {
-        let origin = graph == nil ? terminals.sessions.first(where: { $0.id == pluginOrigin }) : nil
-        discardPlugin()
-        if let origin { terminals.activate(origin) }
-        showDeferredPublication()
-        terminals.focus()
-    }
-
+    /// Stop the plugin whose view closed and forget its pages.
     func discardPlugin() {
         stopPlugin()
-        pluginVisible = false
         pluginPages = []
         pluginError = nil
-        pluginOrigin = nil
+        graphOrigin = nil
         graph = nil
         graphProjects = nil
         graphProjectRequest = nil
@@ -805,7 +790,7 @@ extension Workshop {
                     directory = cwd
                     if changedRoot, let root {
                         if graph.mode != .following || graph.path != root {
-                            let focus = graph.focusOnOpen && active?.id == pluginOrigin
+                            let focus = graph.focusOnOpen && active?.id == graphOrigin
                             graph.focusOnOpen = false
                             graph.mode = .following
                             graph.path = root

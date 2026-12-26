@@ -70,6 +70,66 @@ fn require_success(output: Output, kind: &str) {
 }
 
 #[test]
+fn direct_marked_launch_refuses_before_gtk_registration_or_display_setup() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kajo-desktop"))
+        .env_clear()
+        .env("GDK_BACKEND", "x11")
+        .env("CLAUDECODE", "private-test-value")
+        .output()
+        .unwrap();
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{message}");
+    assert!(message.contains("CLAUDECODE is set"), "{message}");
+    assert!(!message.contains("private-test-value"));
+}
+
+#[test]
+fn marked_terminal_launch_with_a_display_exits_without_waiting_for_a_dialog() {
+    use std::io::IsTerminal;
+
+    // Keep the test display available: with no display GTK would decline
+    // to show the dialog even if terminal detection were broken.
+    let terminal = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/ptmx")
+        .unwrap();
+    assert!(terminal.is_terminal());
+    let root = std::env::temp_dir().join(format!("kajo-refusal-{}", std::process::id()));
+    DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let fixture = Fixture(root);
+    let log = fixture.0.join("error");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kajo-desktop"));
+    // Resolve the compositor socket before isolating Kajo's runtime.
+    // Relative display names are interpreted under XDG_RUNTIME_DIR.
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let display = std::env::var_os("WAYLAND_DISPLAY").unwrap_or_else(|| "wayland-0".into());
+        command.env("WAYLAND_DISPLAY", PathBuf::from(runtime).join(display));
+    }
+    let mut app = App(command
+        .env_remove("KAJO_DATA_DIR")
+        .env("CLAUDECODE", "kajo-fixture")
+        .env("XDG_DATA_HOME", &fixture.0)
+        .env("XDG_RUNTIME_DIR", &fixture.0)
+        .env("ZDOTDIR", &fixture.0)
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&log).unwrap())
+        .stdin(terminal)
+        .spawn()
+        .unwrap());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "Refusal waited for a dialog");
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(app.0.wait().unwrap().code(), Some(1));
+    assert!(fs::read_to_string(log)
+        .unwrap()
+        .contains("CLAUDECODE is set"));
+    assert!(!fixture.0.join("kajo").exists());
+}
+
+#[test]
 fn desktop_accepts_publications_then_restores_workspace() {
     let root = std::env::temp_dir().join(format!("kajo-desktop-test-{}", std::process::id()));
     DirBuilder::new().mode(0o700).create(&root).unwrap();
@@ -116,6 +176,7 @@ fn desktop_accepts_publications_then_restores_workspace() {
     fs::write(
         fixture.0.join(".zshrc"),
         r#"if [[ -t 0 && -t 1 ]]; then
+    [[ $CLAUDECODE == kajo-fixture ]] && print -r -- inherited > "$KAJO_DATA_DIR/agent-marker"
     print -r -- '{"source":"real-pty"}' | "$KAJO_TEST_CLI" view json &&
         (cd -- "$KAJO_TEST_REVIEW_TARGET" && "$KAJO_TEST_CLI" review 'Two checks passed' "$KAJO_TEST_REVIEW_REF") &&
         print -r -- "$PWD" > "$KAJO_DATA_DIR/return-ready"
@@ -125,12 +186,15 @@ fi
     .unwrap();
 
     for run in 1..=2 {
+        let marker = fixture.0.join("agent-marker");
         let ready = fixture.0.join("return-ready");
         if ready.exists() {
             fs::remove_file(&ready).unwrap();
         }
         let mut app = App(Command::new(env!("CARGO_BIN_EXE_kajo"))
             .env("KAJO_DATA_DIR", &fixture.0)
+            .env("XDG_DATA_HOME", "/dev/null")
+            .env("CLAUDECODE", "kajo-fixture")
             .env("SHELL", "/usr/bin/zsh")
             .env("ZDOTDIR", &fixture.0)
             .env("KAJO_TEST_CLI", env!("CARGO_BIN_EXE_kajo"))
@@ -216,6 +280,8 @@ fi
             );
             thread::sleep(Duration::from_millis(25));
         };
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "inherited\n");
+        fs::remove_file(marker).unwrap();
         let returned = context::snapshot(&fixture.0, &directory).unwrap();
         assert_eq!(
             returned.records.len(),

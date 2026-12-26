@@ -13,6 +13,7 @@ private struct CoreCall: Encodable {
     var transport: TransportAction? = nil
     var commands: CommandsAction? = nil
     var deck: DeckModel.Call? = nil
+    var side: SideModel.Call? = nil
     var path: String? = nil
     var workspace: Workspace? = nil
     var name: String? = nil
@@ -460,7 +461,7 @@ enum WorkspaceNavigation {
     }
 }
 
-enum Selection: String, Codable { case commit, path, json, attention, review, saved }
+enum Selection: String, Codable { case commit, path, json, log, attention, review, saved }
 
 struct AgentContext: Codable, Equatable {
     let worktree: String
@@ -509,7 +510,8 @@ enum DeckModel {
         struct Pane: Decodable, Equatable {
             struct Pending: Decodable, Equatable {
                 let reason: String
-                let receipt: String
+                /// None for a terminal bell, which is not saved in Return.
+                let receipt: String?
             }
             let id: UInt64
             let attention_token: String
@@ -602,6 +604,7 @@ enum DeckModel {
         var directories: [PaneDirectory]? = nil
         var entry: NavigationEntry? = nil
         var child_directory: String? = nil
+        var away: Bool? = nil
     }
 
     private static func send<Result: Decodable>(_ request: Call) throws -> Reply<Result> {
@@ -636,6 +639,12 @@ enum DeckModel {
         try (send(Call(action: "dismiss_attention", workspace: workspace, context_source: source))
              as Reply<Nothing?>).view
     }
+    static func bell(_ pane: UInt64) throws -> View {
+        try (send(Call(action: "bell", pane: pane)) as Reply<Bool>).view
+    }
+    static func setAway(_ away: Bool) throws -> View {
+        try (send(Call(action: "set_away", away: away)) as Reply<Nothing?>).view
+    }
     static func nextAttention() throws -> Reply<Next?> { try send(Call(action: "next_attention")) }
     static func workspacePane(_ root: String) throws -> UInt64? {
         try (send(Call(action: "workspace_pane", root: root)) as Reply<UInt64?>).result
@@ -655,6 +664,58 @@ enum DeckModel {
     static func inherit(childDirectory: String?) throws -> Inherited {
         try (send(Call(action: "inherit", child_directory: childDirectory)) as Reply<Inherited>).result
     }
+}
+
+/// What is open beside the terminals. The core decides it for both desktops;
+/// every reply carries what to draw. `result` is this app's number for a view.
+enum SideModel {
+    struct Open: Decodable, Equatable {
+        enum Kind: String, Decodable { case workshop, plugin, `return`, result }
+        let kind: Kind
+        let origin: UInt64?
+        /// The workspace a Return view is about.
+        let workspace: String?
+        let result: UInt64?
+    }
+
+    struct State: Decodable, Equatable {
+        let open: Open?
+        /// Changes with every view that opens, also from one to another of its kind.
+        let opening: UInt64
+        /// A published result that appears when nothing else is open.
+        let waiting: UInt64?
+        /// The pane to go back to after closing a view.
+        let back: UInt64?
+        let message: String?
+
+        static let closed = State(open: nil, opening: 0, waiting: nil, back: nil, message: nil)
+    }
+
+    fileprivate struct Call: Encodable {
+        var action: String
+        var result: UInt64? = nil
+        var title: String? = nil
+        var pane_token: String? = nil
+        var pane: UInt64? = nil
+    }
+
+    private static func send(_ request: Call) throws -> State {
+        try call(CoreCall(operation: "side", side: request))
+    }
+
+    /// A tool published a result, from the pane `paneToken` names.
+    static func publish(_ result: UInt64, title: String, paneToken: String?) throws -> State {
+        try send(Call(action: "publish", result: result, title: title, pane_token: paneToken))
+    }
+    /// The person asked for a result.
+    static func show(_ result: UInt64, title: String, from pane: UInt64?) throws -> State {
+        try send(Call(action: "show", result: result, title: title, pane: pane))
+    }
+    static func openWorkshop() throws -> State { try send(Call(action: "open_workshop")) }
+    static func openPlugin(from pane: UInt64?) throws -> State { try send(Call(action: "open_plugin", pane: pane)) }
+    static func openReturn() throws -> State { try send(Call(action: "open_return")) }
+    static func close() throws -> State { try send(Call(action: "close")) }
+    static func workspaceChanged() throws -> State { try send(Call(action: "workspace_changed")) }
 }
 
 struct Request: Codable {
@@ -692,6 +753,10 @@ enum LocalTransport {
                 self = .publication(ticket: ticket, request: Result { try fields.decode(Request.self, forKey: .request) })
             }
         }
+    }
+
+    static func checkDesktopLaunch() throws {
+        let _: Bool = try call(CoreCall(operation: "check_desktop_launch"))
     }
 
     static func directory() throws -> URL {

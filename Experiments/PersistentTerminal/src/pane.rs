@@ -2,6 +2,7 @@
 //! open through drop. Only decoded rows cross into the native view.
 use super::*;
 use crate::Direct;
+use crate::execution::FrameClock;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::ffi::{CStr, CString, c_char};
@@ -39,20 +40,44 @@ fn history_event(page: std::result::Result<HistoryPage, HistoryError>) -> Value 
 }
 
 enum Source {
-    Local(Direct),
+    Local(Box<Direct>),
     Remote(Box<Hosted>),
 }
 
 #[derive(Debug, PartialEq)]
 enum Drain {
     One,
+    Batch,
+    Burst,
     Full,
 }
 
 impl Drain {
-    fn read(self, direct: &mut Direct) -> Result<bool> {
+    fn read(self, direct: &mut Direct, frames: &mut Frames) -> Result<bool> {
+        frames.packed = false;
         match self {
-            Self::One => direct.pump(Duration::ZERO),
+            Self::One => {
+                let block = direct.pump_block(Duration::ZERO)?;
+                frames.packed = matches!(block, Some(1024..));
+                Ok(block.is_some())
+            }
+            Self::Batch => {
+                thread::sleep(Frames::BATCH);
+                direct.drain_desktop()
+            }
+            Self::Burst => {
+                // Line-at-a-time writers can produce thousands of tiny
+                // reads during fast start. Require a streak in one turn:
+                // a short header or tail alone says little about the rate.
+                let mut tiny = 0;
+                let changed = direct.drain_blocks::<2>(|n| {
+                    tiny = if (1..128).contains(&n) { tiny + 1 } else { 0 };
+                })?;
+                if tiny >= 8 {
+                    frames.batch_after = None;
+                }
+                Ok(changed)
+            }
             Self::Full => direct.drain_desktop(),
         }
     }
@@ -69,7 +94,7 @@ impl Source {
             .current_dir(config.directory)
             .env_clear()
             .envs(config.environment);
-        Direct::spawn(command).map(Self::Local)
+        Direct::spawn(command).map(Box::new).map(Self::Local)
     }
 
     fn wait(&mut self, wake: RawFd, pending: bool, frames: &Frames) -> Result<Drain> {
@@ -86,7 +111,7 @@ impl Source {
                     && !replies
                     && (0..libc::FD_SETSIZE as RawFd).contains(&wake)
                 {
-                    return wait_for_input(wake);
+                    return wait_for_input(wake, frames.stream_wait());
                 }
                 (
                     e.master.as_raw_fd(),
@@ -112,18 +137,13 @@ impl Source {
             if e.kind() != std::io::ErrorKind::Interrupted {
                 return Err(e);
             }
-        } else if let Self::Local(d) = self
-            && frames.can_batch(
+        } else if let Self::Local(d) = self {
+            return Ok(frames.after_poll(
                 Instant::now(),
                 fds[0].revents,
                 fds[1].revents,
                 pending || !d.desktop().term.pending_replies().is_empty(),
-            )
-        {
-            // Darwin can wake us for just a few bytes of a sustained
-            // stream. Let the writer fill more of the next read, but
-            // never start a timer for a quiet PTY or a lone frame.
-            thread::sleep(Frames::BATCH);
+            ));
         }
         Ok(Drain::Full)
     }
@@ -141,13 +161,7 @@ impl Source {
                 return Ok(true);
             }
             Action::Mouse(button, release, x, y) => match self {
-                Self::Local(d) => {
-                    // A queued pointer may outlive the TUI or its geometry.
-                    let screen = d.desktop().term.screen()?;
-                    if screen.tracking != 0 && x <= screen.cols && y <= screen.rows {
-                        *pending = d.desktop().mouse_bytes(button, release.into(), x, y)?;
-                    }
-                }
+                Self::Local(d) => *pending = d.pointer_bytes(button, release, x, y)?,
                 Self::Remote(h) => {
                     let mut b = vec![button, release.into()];
                     b.extend(x.to_le_bytes());
@@ -181,11 +195,11 @@ impl Source {
 
 // Darwin poll takes whole milliseconds. Watch the queue edge (or its
 // closure) without consuming the byte owned by PaneWorker.
-fn wait_for_input(wake: RawFd) -> Result<Drain> {
+fn wait_for_input(wake: RawFd, delay: Duration) -> Result<Drain> {
     assert!((0..libc::FD_SETSIZE as RawFd).contains(&wake));
     let mut timeout = libc::timeval {
         tv_sec: 0,
-        tv_usec: Frames::BATCH.subsec_micros() as _,
+        tv_usec: delay.subsec_micros() as _,
     };
     // SAFETY: the borrowed descriptor fits fd_set and remains open
     // on this worker. Both output buffers live until select returns.
@@ -230,8 +244,11 @@ enum Damage {
 // The engine retains damage until present(); never drop a decoded delta.
 #[derive(Default)]
 struct Frames {
+    packed: bool,
     output_turns: u8,
-    next: Option<Instant>,
+    last_output: Option<Instant>,
+    batch_after: Option<Instant>,
+    clock: FrameClock,
     damage: Damage,
     // Both early frames can be queued output. During a flood only,
     // pull one more projection forward, without waking a quiet PTY.
@@ -243,13 +260,47 @@ struct Frames {
 
 impl Frames {
     const BATCH: Duration = Duration::from_micros(50);
+    const FRAME: Duration = FrameClock::FRAME;
+
+    // Let a fresh burst drain at PTY speed for three frame intervals.
+    // Neither a projection nor a single empty read restarts the allowance.
+    // These are observations, not timers: a quiet pane still blocks in poll.
+    fn observe_output(&mut self, now: Instant) {
+        if self
+            .last_output
+            .is_none_or(|last| now.duration_since(last) >= Self::FRAME * 8)
+        {
+            self.batch_after = Some(now + Self::FRAME * 3);
+        }
+        self.last_output = Some(now);
+    }
+
+    fn has_slack(&self, now: Instant) -> bool {
+        self.clock.next.is_some_and(|next| now + Self::BATCH < next)
+    }
+
+    fn ordinary_output(&self) -> bool {
+        self.damage == Damage::Output && self.recheck.is_none() && self.late_check.is_none()
+    }
+
+    // Darwin often delivers a backlogged PTY in 1 KiB chunks. Use that
+    // as a hint for just the next timed read, not a capacity or EOF rule.
+    // Keep the full batch margin when deciding whether the wait fits.
+    fn stream_wait(&self) -> Duration {
+        if self.packed {
+            // A zero timeout can outrun the writer, forcing a dry read
+            // and another poll. Still give it a chance to refill.
+            Duration::from_micros(5)
+        } else {
+            Self::BATCH
+        }
+    }
 
     fn streaming(&self, now: Instant) -> bool {
         self.output_turns >= 4
-            && self.damage == Damage::Output
-            && self.recheck.is_none()
-            && self.late_check.is_none()
-            && self.next.is_some_and(|next| now + Self::BATCH < next)
+            && self.ordinary_output()
+            && self.has_slack(now)
+            && self.batch_after.is_none_or(|start| now >= start)
     }
 
     // A repeating partial repaint suggests the same stream is still
@@ -271,9 +322,9 @@ impl Frames {
         // before the deadline. Keep capping until due or activity changes.
         self.late_check = self.late_check.filter(|at| now < *at);
         if let Some(at) = self.late_check
-            && self.next.is_some_and(|next| at < next)
+            && self.clock.next.is_some_and(|next| at < next)
         {
-            self.next = Some(at);
+            self.clock.next = Some(at);
             return true;
         }
         false
@@ -283,22 +334,28 @@ impl Frames {
         matches!(self.damage, Damage::AwaitingRead { coalesce: true, .. })
     }
 
-    fn can_batch(&self, now: Instant, pty: i16, wake: i16, writing: bool) -> bool {
-        self.damage != Damage::Clean
-            && pty == libc::POLLIN
-            && wake == 0
-            && !writing
-            && self.next.is_some_and(|next| now + Self::BATCH < next)
+    fn after_poll(&self, now: Instant, pty: i16, wake: i16, writing: bool) -> Drain {
+        if pty != libc::POLLIN || wake != 0 || writing || !self.has_slack(now) {
+            return Drain::Full;
+        }
+        if self.batch_after.is_some_and(|start| now < start) {
+            // Only bridge brief gaps during the fast start. Keep the
+            // ordinary drain for echo checks, including late follow-ups.
+            if self.ordinary_output() {
+                Drain::Burst
+            } else {
+                Drain::Full
+            }
+        } else if self.damage != Damage::Clean {
+            Drain::Batch
+        } else {
+            Drain::Full
+        }
     }
 
     fn timeout(&self, now: Instant, normal: i32) -> i32 {
-        if self.damage != Damage::Clean
-            && let Some(next) = self.next
-        {
-            let ns = next.saturating_duration_since(now).as_nanos();
-            return normal.min(ns.div_ceil(1_000_000) as i32);
-        }
-        normal
+        self.clock
+            .timeout(now, self.damage != Damage::Clean, normal)
     }
 
     fn after_write(&mut self, now: Instant, output: bool) -> bool {
@@ -326,12 +383,12 @@ impl Frames {
                 until: soon,
                 coalesce: false,
             };
-            self.next = None;
+            self.clock.next = None;
             return false;
         }
         // A write and its PTY reads can straddle the deadline. Pending
         // damage still identifies a burst; an old idle deadline does not.
-        if let Some(next) = self.next
+        if let Some(next) = self.clock.next
             && (now < next || (output && self.damage != Damage::Clean))
         {
             if output && next <= soon {
@@ -346,7 +403,7 @@ impl Frames {
                     // first echo may be the only read, so draw it now.
                     coalesce: self.damage != Damage::Clean,
                 };
-                self.next = None;
+                self.clock.next = None;
                 return true;
             }
             self.damage = if output {
@@ -354,7 +411,7 @@ impl Frames {
             } else {
                 Damage::BeforeWrite
             };
-            self.next = Some(soon.min(next));
+            self.clock.next = Some(soon.min(next));
             return false;
         }
         self.ready(now, output, true)
@@ -363,6 +420,9 @@ impl Frames {
     fn ready(&mut self, now: Instant, output: bool, urgent: bool) -> bool {
         self.reserve_draw = false;
         if output {
+            if !urgent {
+                self.observe_output(now);
+            }
             self.output_turns = self.output_turns.saturating_add(1);
             self.damage = match self.damage {
                 Damage::AwaitingRead { until, .. } if now < until => Damage::AfterWrite,
@@ -375,7 +435,7 @@ impl Frames {
                 return false;
             }
         }
-        if !urgent && (self.damage == Damage::Clean || self.next.is_some_and(|next| now < next)) {
+        if !self.clock.ready(now, self.damage != Damage::Clean, urgent) {
             return false;
         }
         // A byte stream has no echo acknowledgement. Old damage cannot
@@ -383,19 +443,17 @@ impl Frames {
         // the latter case allow one fast follow-up, then pace normally.
         let damage = std::mem::take(&mut self.damage);
         self.output_turns = 0;
-        self.next = match damage {
-            Damage::AfterWrite if !urgent => Some(now + Self::BATCH),
-            Damage::Output if !urgent => Some(now + Duration::from_millis(8)),
-            _ => None,
-        };
+        if !urgent && damage != Damage::Output {
+            self.clock.next = (damage == Damage::AfterWrite).then(|| now + Self::BATCH);
+        }
         // Keep the absolute cap until it is reached, even if queued
         // writes cause intervening projections. Never defer an immediate
         // read or let even a short batch overrun the original check.
         self.recheck = self.recheck.filter(|at| now < *at);
-        if let (Some(next), Some(at)) = (self.next, self.recheck)
+        if let (Some(next), Some(at)) = (self.clock.next, self.recheck)
             && at <= next
         {
-            self.next = Some(at);
+            self.clock.next = Some(at);
             self.reserve_draw = true;
         }
         damage != Damage::Clean
@@ -546,7 +604,7 @@ impl Pane {
                         }
                     }
                 }
-                changed |= drain.read(d)?;
+                changed |= drain.read(d, &mut self.frames)?;
                 let ended = d.ended();
                 if changed {
                     self.history_sequence += 1;
@@ -747,7 +805,7 @@ mod tests {
 
     fn pane(d: Direct) -> Pane {
         Pane {
-            source: Ok(Source::Local(d)),
+            source: Ok(Source::Local(Box::new(d))),
             pending: Vec::new(),
             answer: CString::default(),
             serial: 0,
@@ -758,18 +816,121 @@ mod tests {
         }
     }
 
+    // A datagram pair preserves block boundaries without a timing race.
+    fn block_source() -> Result<(Direct, std::os::unix::net::UnixDatagram)> {
+        let mut d = shell("exit 0")?;
+        let (master, producer) = std::os::unix::net::UnixDatagram::pair()?;
+        master.set_nonblocking(true)?;
+        producer.set_nonblocking(true)?;
+        d.desktop().master = std::os::fd::OwnedFd::from(master).into();
+        Ok((d, producer))
+    }
+
+    #[test]
+    fn only_a_packed_timed_read_shortens_the_next_stream_wait() -> Result<()> {
+        let (mut d, producer) = block_source()?;
+        let mut frames = Frames::default();
+        assert_eq!(frames.stream_wait(), Frames::BATCH);
+        producer.send(&[b'a'; 1024])?;
+        assert!(Drain::One.read(&mut d, &mut frames)?);
+        assert!(!frames.stream_wait().is_zero());
+        assert!(frames.stream_wait() < Frames::BATCH);
+        producer.send(b"b")?;
+        assert!(Drain::One.read(&mut d, &mut frames)?);
+        assert_eq!(frames.stream_wait(), Frames::BATCH);
+        producer.send(&[b'c'; 1024])?;
+        assert!(Drain::One.read(&mut d, &mut frames)?);
+        assert!(!Drain::One.read(&mut d, &mut frames)?);
+        assert_eq!(frames.stream_wait(), Frames::BATCH);
+        Ok(())
+    }
+
+    #[test]
+    fn a_run_of_tiny_reads_ends_fast_start_but_one_short_tail_does_not() -> Result<()> {
+        let (mut d, producer) = block_source()?;
+        let now = Instant::now();
+        let mut frames = Frames::default();
+        frames.ready(now, true, false);
+        frames.ready(now, true, false);
+        let decision = |f: &Frames| f.after_poll(now, libc::POLLIN, 0, false);
+        producer.send(b"x")?;
+        assert!(Drain::Burst.read(&mut d, &mut frames)?);
+        assert_eq!(decision(&frames), Drain::Burst);
+        for _ in 0..8 {
+            producer.send(b"x")?;
+        }
+        assert!(Drain::Burst.read(&mut d, &mut frames)?);
+        assert_eq!(decision(&frames), Drain::Batch);
+        frames.ready(now + Duration::from_secs(1), true, false);
+        frames.ready(now + Duration::from_secs(1), true, false);
+        assert_eq!(
+            frames.after_poll(now + Duration::from_secs(1), libc::POLLIN, 0, false),
+            Drain::Burst
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_readable_burst_without_pending_work_can_retry_a_short_gap() -> Result<()> {
+        let mut d = shell("exit 0")?;
+        let (master, mut producer) = UnixStream::pair()?;
+        master.set_nonblocking(true)?;
+        d.desktop().master = std::os::fd::OwnedFd::from(master).into();
+        let mut source = Source::Local(Box::new(d));
+        let (reader, mut writer) = UnixStream::pair()?;
+        let wake = reader.as_raw_fd();
+        producer.write_all(b"output")?;
+        let later = Instant::now() + Duration::from_secs(5);
+        let mut frames = Frames {
+            clock: FrameClock { next: Some(later) },
+            batch_after: Some(later),
+            damage: Damage::Output,
+            ..Frames::default()
+        };
+        assert_eq!(source.wait(wake, true, &frames)?, Drain::Full);
+        frames.recheck = Some(later);
+        assert_eq!(source.wait(wake, false, &frames)?, Drain::Full);
+        frames.recheck = None;
+        frames.late_check = Some(later);
+        assert_eq!(source.wait(wake, false, &frames)?, Drain::Full);
+        frames.late_check = None;
+        let drain = source.wait(wake, false, &frames)?;
+        assert_eq!(drain, Drain::Burst);
+        writer.write_all(b"x")?;
+        assert_eq!(source.wait(wake, false, &frames)?, Drain::Full);
+        let Source::Local(mut direct) = source else {
+            unreachable!()
+        };
+        assert!(drain.read(&mut direct, &mut frames)?);
+        assert!(!Drain::Burst.read(&mut direct, &mut frames)?);
+        Ok(())
+    }
+
     #[test]
     fn only_a_streaming_timeout_limits_reads_and_leaves_the_queue_edge_alone() -> Result<()> {
+        for packed in [false, true] {
+            let frames = Frames {
+                packed,
+                ..Frames::default()
+            };
+            check_queue_edge(frames.stream_wait())?;
+        }
+        Ok(())
+    }
+
+    fn check_queue_edge(delay: Duration) -> Result<()> {
         let (mut reader, mut writer) = UnixStream::pair()?;
         reader.set_nonblocking(true)?;
-        assert_eq!(wait_for_input(reader.as_raw_fd())?, Drain::One);
+        assert_eq!(wait_for_input(reader.as_raw_fd(), delay)?, Drain::One);
         writer.write_all(b"x")?;
-        assert_eq!(wait_for_input(reader.as_raw_fd())?, Drain::Full);
+        assert_eq!(wait_for_input(reader.as_raw_fd(), delay)?, Drain::Full);
         let mut edge = [0];
         reader.read_exact(&mut edge)?;
         assert_eq!(&edge, b"x");
-        drop(writer);
-        assert_eq!(wait_for_input(reader.as_raw_fd())?, Drain::Full);
+        // A concurrent fork can hold a duplicate until exec. Signal EOF
+        // on the socket itself rather than depending on the last close.
+        writer.shutdown(std::net::Shutdown::Write)?;
+        assert_eq!(wait_for_input(reader.as_raw_fd(), delay)?, Drain::Full);
         assert_eq!(reader.read(&mut edge)?, 0);
         Ok(())
     }
@@ -787,7 +948,7 @@ mod tests {
         let (master, mut writer) = UnixStream::pair()?;
         master.set_nonblocking(true)?;
         writer.write_all(b"last")?;
-        drop(writer);
+        writer.shutdown(std::net::Shutdown::Write)?;
         direct.desktop().master = std::os::fd::OwnedFd::from(master).into();
         let mut p = pane(direct);
         let (reader, _writer) = UnixStream::pair()?;
@@ -795,7 +956,7 @@ mod tests {
         p.serial = 1;
         p.frames.damage = Damage::Output;
         p.frames.output_turns = 4;
-        p.frames.next = Some(Instant::now() + Duration::from_secs(3));
+        p.frames.clock.next = Some(Instant::now() + Duration::from_secs(3));
         assert!(p.step(reader.as_raw_fd(), None)?.is_none());
         let frame = p.step(reader.as_raw_fd(), None)?.unwrap();
         assert_eq!(frame["text"][0], "last");
@@ -810,7 +971,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(8);
         // Force one successful single-block turn without relying on the
         // scheduler to fit four preceding turns into an 8 ms frame.
-        while !Drain::One.read(&mut direct)? {
+        while !Drain::One.read(&mut direct, &mut Frames::default())? {
             assert!(Instant::now() < deadline, "missing first block");
             thread::sleep(Duration::from_millis(1));
         }
@@ -853,10 +1014,41 @@ mod tests {
     }
 
     #[test]
-    fn only_a_sustained_stream_can_batch_before_the_next_readable_edge() {
+    fn a_fresh_burst_drains_immediately_then_batches_until_quiet() {
         let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let mut frames = Frames::default();
+        let batch = |f: &Frames, now| f.after_poll(now, libc::POLLIN, 0, false) == Drain::Batch;
+        assert!(frames.ready(t, true, false));
+        for ms in 1..=4 {
+            assert!(!frames.ready(at(ms), true, false));
+        }
+        assert!(!batch(&frames, at(4)));
+        assert!(!frames.streaming(at(4)));
+
+        // Projecting frames must not keep granting another fast start.
+        for ms in 5..=28 {
+            frames.ready(at(ms), true, false);
+        }
+        assert!(batch(&frames, at(28)));
+        assert!(frames.streaming(at(28)));
+        // A single dry drain isn't an idle period.
+        assert!(!frames.ready(at(29), false, false));
+        assert!(!frames.ready(at(30), true, false));
+        assert!(batch(&frames, at(30)));
+
+        assert!(frames.ready(at(110), true, false));
+        assert!(!frames.ready(at(111), true, false));
+        assert!(!batch(&frames, at(111)));
+    }
+
+    #[test]
+    fn only_a_sustained_stream_can_batch_before_the_next_readable_edge() {
+        let start = Instant::now();
+        let t = start + Duration::from_millis(32);
         let at = |us| t + Duration::from_micros(us);
         let mut frames = Frames::default();
+        assert!(frames.ready(start, true, false));
         assert!(frames.ready(t, true, false));
         assert!(!frames.ready(at(50), true, false));
         assert!(!frames.streaming(at(50)));
@@ -882,10 +1074,12 @@ mod tests {
     }
 
     #[test]
-    fn short_bursts_only_wait_for_more_output_when_readable() {
-        let t = Instant::now();
+    fn after_fast_start_only_wait_for_more_output_when_readable() {
+        let start = Instant::now();
+        let t = start + Duration::from_millis(32);
         let mut frames = Frames::default();
-        let burst = |f: &Frames| f.can_batch(t, libc::POLLIN, 0, false);
+        assert!(frames.ready(start, true, false));
+        let burst = |f: &Frames| f.after_poll(t, libc::POLLIN, 0, false) == Drain::Batch;
         assert!(!burst(&frames));
         assert!(frames.ready(t, true, false));
         assert!(!burst(&frames));
@@ -898,9 +1092,12 @@ mod tests {
             (libc::POLLIN, libc::POLLHUP, false),
             (libc::POLLIN, 0, true),
         ] {
-            assert!(!frames.can_batch(t, pty, wake, writing));
+            assert_eq!(frames.after_poll(t, pty, wake, writing), Drain::Full);
         }
-        assert!(!frames.can_batch(t + Duration::from_micros(7999), libc::POLLIN, 0, false));
+        assert_eq!(
+            frames.after_poll(t + Duration::from_micros(7999), libc::POLLIN, 0, false),
+            Drain::Full
+        );
         assert!(frames.ready(t, false, true));
         assert!(!burst(&frames));
     }

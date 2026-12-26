@@ -1,7 +1,7 @@
 use kajo::{transport, Error, Locations, Request, Result, Selection, OUTPUT_LIMIT};
 use std::{
     env,
-    io::{self, Read},
+    io::{self, IsTerminal, Read},
     path::PathBuf,
     process::{Command, ExitCode},
 };
@@ -10,7 +10,7 @@ use std::{
 #[cfg(target_os = "macos")]
 const OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-const USAGE: &str = "Usage: kajo [open]  (open the desktop app)\n       kajo --version\n       kajo view json < file.json\n       kajo inspect commit HEX [DIRECTORY]\n       kajo inspect path PATH [DIRECTORY]\n       kajo plugin add ID LABEL [--worktree|--selection|--worktree-selection] [--confirm] -- EXECUTABLE [ARG ...]\n       kajo plugin import MANIFEST [--apply]\n       kajo plugin run MANIFEST|ID [COMMAND] [--worktree PATH] [--input JSON] [--confirm]\n       kajo plugin list\n       kajo plugin remove ID\n       kajo plugin disable|enable ID\n       kajo preferences export\n       kajo preferences import FILE [--apply]\nRun the Kajo desktop app before publishing. Inspection is local and read-only.";
+const USAGE: &str = "Usage: kajo [open]  (open the desktop app)\n       kajo --version\n       kajo view json < file.json\n       kajo view log < build.log  (show the last 20 lines when input ends)\n       kajo inspect commit HEX [DIRECTORY]\n       kajo inspect path PATH [DIRECTORY]\n       kajo plugin add ID LABEL [--worktree|--selection|--worktree-selection] [--confirm] -- EXECUTABLE [ARG ...]\n       kajo plugin import MANIFEST [--apply]\n       kajo plugin run MANIFEST|ID [COMMAND] [--worktree PATH] [--input JSON] [--confirm]\n       kajo plugin list\n       kajo plugin remove ID\n       kajo plugin disable|enable ID\n       kajo preferences export\n       kajo preferences import FILE [--apply]\nRun the Kajo desktop app before publishing. Inspection is local and read-only.";
 
 #[cfg(target_os = "macos")]
 fn open_desktop() -> Result<()> {
@@ -94,9 +94,11 @@ fn open_desktop() -> Result<()> {
 }
 
 fn publish(args: &[String]) -> Result<()> {
+    if args.is_empty() || args == ["open"] {
+        Locations::check_desktop_launch()?;
+        return open_desktop();
+    }
     let (mut request, name) = match args {
-        [] => return open_desktop(),
-        [open] if open == "open" => return open_desktop(),
         [terminal, operation, path] if terminal == "terminal" && operation == "context" => {
             let root = kajo::resolve_worktree(&PathBuf::from(path))?;
             let root = std::fs::canonicalize(root)?;
@@ -159,6 +161,16 @@ fn publish(args: &[String]) -> Result<()> {
             )?;
             println!("Requested review in Kajo.");
             return Ok(());
+        }
+        [view, log] if view == "view" && log == "log" => {
+            let input = io::stdin();
+            if input.is_terminal() {
+                return Err(Error::new(
+                    "Pipe output into Kajo: build 2>&1 | kajo view log",
+                ));
+            }
+            let value = kajo::workbench::log_tail(input.lock())?;
+            (Request::new(Selection::Log, value, None), "log")
         }
         [view, json] if view == "view" && json == "json" => {
             let mut data = Vec::new();

@@ -12,24 +12,36 @@ its socket, so a script can publish right after it; if the app is not listening
 within 10 seconds, it exits with an error. On Linux, `kajo open` runs the
 desktop app in the foreground.
 
-Send one UTF-8 newline-delimited JSON request per connection and read one reply. The only supported protocol version is `1`; unsupported versions fail. For inspection, `kind` is `commit`, `path` or `json`. `value` is a string, including when it contains JSON. Relative path and commit inspection need an explicit absolute local `directory`. A request never infers that a remote path maps to a local one.
+Send one UTF-8 newline-delimited JSON request per connection and read one reply. The only supported protocol version is `1`; unsupported versions fail. For inspection, `kind` is `commit`, `path`, `log` or `json`. `value` is a string, including when it contains JSON. Relative path and commit inspection need an explicit absolute local `directory`. A request never infers that a remote path maps to a local one.
+
+A `log` request takes a plain text `value`, an optional `pane` and no
+`directory`. The inspector removes terminal control characters other than
+tabs and newlines, strips ANSI CSI sequences and shows `[No output]` for
+empty text. It never runs the text. The usual publication and Return rules apply.
+
+`kajo view log` drains standard input and sends one request at EOF, not a
+stream of updates. It keeps up to 20 trailing lines within the last 128 KiB
+of input, normalizes CRLF and CR to LF, and replaces invalid UTF-8. It marks
+omitted output and prefixes a partial final line with an ellipsis. Use
+`2>&1` on the producer to include standard error.
 
 Inspection requests can include an optional `pane` hint. Kajo puts a
 pane-specific value in each local shell's `KAJO_PANE_TOKEN`; the CLI copies it
 to requests from that shell. Publishing does not change keyboard focus. When
 the user dismisses the inspector, Kajo returns to that pane if it is still
-open, or uses the pane that was active when it displayed the result. The
+open, or uses the pane that was active when the result arrived. The
 hint carries no permission and is not the agent attention token.
 
 ```json
 {"version":1,"kind":"json","value":"{\"runs\":[1,2]}"}
 ```
 
-A successful reply follows installation of the native inspector model. On
-macOS, while a plugin view such as Git, Workshop or Return is open in the
-sidebar, the view is
-queued instead and the reply still succeeds; it appears when that view
-closes:
+A successful reply follows installation of the native inspector model.
+While Workshop, a plugin view such as Git, or Return is open, the result
+waits instead and the reply still succeeds; it appears once that view is
+closed. Only a newer published result replaces one that waits. On Linux,
+plugin views and Return are windows of their own, so it waits until the last
+of them closes:
 
 ```json
 {"version":1}
@@ -41,7 +53,7 @@ A `saved` request opens a previously retained result in the native inspector.
 Its `value` is the reference printed by `kajo result save`; it takes neither
 `directory` nor `pane`. It reads only the current profile's saved snapshot,
 does not inspect the current file, and does not create another Return entry.
-On macOS it waits behind an open view, as an ordinary publication does.
+It waits behind an open view, as an ordinary publication does.
 An invalid or unavailable reference fails without changing the open view.
 The reference identifies local data; it is not a credential.
 
@@ -53,3 +65,5 @@ target and reference before marking the terminal. The review stays in the
 originating shell's Return; the worktree is a separate, explicit target.
 
 On macOS and Linux, a separate `attention` request may mark one open tab. Its `value` is a JSON string containing `token` and `reason`, with no `directory`. Each Kajo-launched shell or agent receives a random, ephemeral `KAJO_ATTENTION_TOKEN`; a tool or hook can pass it via `kajo attention REASON`. Peer UID alone does not authorize marking a tab. The token routes the request; it does not isolate processes that run as the same user or prove the identity of a tool. A reason is nonempty and single-line (up to 256 UTF-8 bytes). The token stops working when the originating pane closes. A request cannot move focus, run a command, or update the inspector. The user decides when to jump to the next live request or dismiss a retained request in Return.
+
+Except in the shells of the opt-in Ghostty build on macOS, the terminal bell (BEL) also marks its pane, if the pane's tab is not the one on screen or, on macOS, another app is in front or the window is minimized. It is terminal output, so it needs no token and proves nothing about its sender. It carries no text, is not recorded in Return, moves no focus, and neither replaces nor clears a tool's request. Next Attention goes to every outstanding request before any bell. The mark clears when you see the tab or its program ends. On macOS the Dock icon shows how many tabs are marked, by a bell or a request, and nothing else about them.

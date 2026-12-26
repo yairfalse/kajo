@@ -3,7 +3,7 @@
 //! attention; this file owns the widgets and the PTYs, tells the model what
 //! happened and draws what it says.
 
-use crate::terminal_settings;
+use crate::{screen, terminal_settings};
 use gtk::{gdk, gio, glib, prelude::*};
 use kajo::attention::{AttentionSignal, ATTENTION_TOKEN_ENV};
 use kajo::context::Source;
@@ -37,7 +37,7 @@ pub struct Deck {
 type Panes = Rc<RefCell<Vec<Pane>>>;
 /// A callback the window sets once.
 type Slot<F> = RefCell<Option<Box<F>>>;
-type FocusFn = dyn Fn(&vte::Terminal);
+type FocusFn = dyn Fn(&gtk::Widget);
 type ExitFn = dyn Fn(&str, Option<u8>);
 type AppearanceFn = dyn Fn(&Preferences);
 type PaneFocus = Rc<Slot<FocusFn>>;
@@ -48,7 +48,7 @@ pub type SourceRoute = (String, Source);
 /// What GTK holds for one pane; everything else is in the model.
 struct Pane {
     id: PaneId,
-    terminal: glib::WeakRef<vte::Terminal>,
+    terminal: glib::WeakRef<gtk::Widget>,
     /// The pane's title in its tab, beside its attention mark and close button.
     title: glib::WeakRef<gtk::Label>,
     mark: glib::WeakRef<gtk::Box>,
@@ -57,6 +57,35 @@ struct Pane {
     child_pid: Rc<Cell<Option<i32>>>,
     /// An agent's process and launch time, for matching Toimija's sessions.
     launcher: Rc<Cell<Option<(i32, u64)>>>,
+    /// Owns the shell; dropping it closes the terminal.
+    #[cfg(feature = "ghostty-pane")]
+    ghostty: Option<kajo_gtk_pane::Pane>,
+    /// The host's name for the shell in a lasting pane.
+    #[cfg(feature = "ghostty-pane")]
+    lasting: Option<String>,
+}
+
+/// What draws a new pane.
+enum Engine {
+    Vte,
+    #[cfg(feature = "ghostty-pane")]
+    Ghostty,
+    /// Ghostty drawing a shell that a host owns, by its handle.
+    #[cfg(feature = "ghostty-pane")]
+    Lasting(String),
+}
+
+/// What a new pane runs, and where its process is reported.
+struct Run {
+    id: PaneId,
+    cwd: String,
+    argv: Vec<String>,
+    tokens: [(&'static str, String); 2],
+    workspace: String,
+    is_agent: bool,
+    child_pid: Rc<Cell<Option<i32>>>,
+    launcher: Rc<Cell<Option<(i32, u64)>>>,
+    status: glib::WeakRef<gtk::Label>,
 }
 
 /// A saved workspace resolved off the GTK thread: the shared layout, and
@@ -97,12 +126,13 @@ impl WorkspaceLayout {
             workspace: Some(self.root.clone()),
             agent: None,
             split,
+            lasting: false,
         }
     }
 }
 
 pub struct SelectedCommit {
-    pub terminal: vte::Terminal,
+    pub terminal: gtk::Widget,
     pub worktree: String,
     pub hash: String,
 }
@@ -162,7 +192,7 @@ impl Deck {
                             })
                     {
                         let terminal = deck.page_pane(&page).unwrap_or(terminal);
-                        terminal.grab_focus();
+                        screen::focus_target(&terminal).grab_focus();
                     }
                 });
             }
@@ -194,7 +224,7 @@ impl Deck {
         }
     }
 
-    fn id_of(&self, terminal: &vte::Terminal) -> Option<PaneId> {
+    fn id_of(&self, terminal: &gtk::Widget) -> Option<PaneId> {
         self.panes
             .borrow()
             .iter()
@@ -202,7 +232,7 @@ impl Deck {
             .map(|pane| pane.id)
     }
 
-    fn terminal_of(&self, id: PaneId) -> Option<vte::Terminal> {
+    fn terminal_of(&self, id: PaneId) -> Option<gtk::Widget> {
         self.panes
             .borrow()
             .iter()
@@ -214,12 +244,12 @@ impl Deck {
     /// The tab's owner for a notebook page.
     fn page_owner(&self, page: &gtk::Widget) -> Option<PaneId> {
         let page = page.downcast_ref::<gtk::Paned>()?;
-        let owner = page.start_child().and_downcast::<vte::Terminal>()?;
+        let owner = page.start_child()?;
         self.id_of(&owner)
     }
 
     /// The pane to focus when `page` is shown.
-    fn page_pane(&self, page: &gtk::Widget) -> Option<vte::Terminal> {
+    fn page_pane(&self, page: &gtk::Widget) -> Option<gtk::Widget> {
         let owner = self.page_owner(page)?;
         let preferred = {
             let model = self.model.borrow();
@@ -258,7 +288,7 @@ impl Deck {
                 }
             }
             if let Some(mark) = pane.mark.upgrade() {
-                show_attention(&mark, state.attention().is_some() && !state.finished);
+                show_attention(&mark, state.attention().filter(|_| !state.finished));
             }
         }
         let mut split = false;
@@ -305,6 +335,18 @@ impl Deck {
             ..Open::default()
         };
         self.start(window, open, status, self.shell_args()?, None)
+    }
+
+    #[cfg(feature = "ghostty-pane")]
+    pub fn open_ghostty(&self, window: &gtk::ApplicationWindow, status: &gtk::Label) -> Result<()> {
+        self.start_in(
+            Engine::Ghostty,
+            window,
+            self.inherited(None)?,
+            status,
+            self.shell_args()?,
+            None,
+        )
     }
 
     pub fn open_here(&self, window: &gtk::ApplicationWindow, status: &gtk::Label) -> Result<()> {
@@ -443,6 +485,7 @@ impl Deck {
             workspace: None,
             agent: Some(tool.label().to_owned()),
             split: None,
+            lasting: false,
         };
         self.start(window, open, status, tool.launch_args(context, task)?, None)
     }
@@ -476,13 +519,26 @@ impl Deck {
             workspace: inherited.workspace,
             agent: None,
             split,
+            lasting: false,
         })
+    }
+
+    fn start(
+        &self,
+        window: &gtk::ApplicationWindow,
+        open: Open,
+        status: &gtk::Label,
+        argv: Vec<String>,
+        page: Option<gtk::Paned>,
+    ) -> Result<()> {
+        self.start_in(Engine::Vte, window, open, status, argv, page)
     }
 
     /// Start a shell for `open`. With `page`, it joins that tab: as its
     /// first pane when the page is empty, otherwise as the split.
-    fn start(
+    fn start_in(
         &self,
+        engine: Engine,
         window: &gtk::ApplicationWindow,
         open: Open,
         status: &gtk::Label,
@@ -517,6 +573,190 @@ impl Deck {
                 pane.workspace.clone(),
             )
         };
+        let run = Run {
+            id,
+            cwd,
+            argv,
+            tokens: [
+                (ATTENTION_TOKEN_ENV, attention_token),
+                (PANE_TOKEN_ENV, pane_token),
+            ],
+            workspace,
+            is_agent,
+            child_pid: Rc::default(),
+            launcher: Rc::default(),
+            status: status.downgrade(),
+        };
+        let (child_pid, launcher) = (run.child_pid.clone(), run.launcher.clone());
+        #[cfg(feature = "ghostty-pane")]
+        let lasting = match &engine {
+            Engine::Lasting(handle) => Some(handle.clone()),
+            _ => None,
+        };
+        #[cfg(feature = "ghostty-pane")]
+        let mut ghostty = None;
+        let (terminal, waiting): (gtk::Widget, _) = match engine {
+            Engine::Vte => (self.vte_screen().upcast(), Some(run)),
+            #[cfg(feature = "ghostty-pane")]
+            Engine::Ghostty | Engine::Lasting(_) => {
+                let opened = match engine {
+                    Engine::Lasting(handle) => self.lasting_pane(run, handle),
+                    _ => self.ghostty_pane(run),
+                };
+                let pane = match opened {
+                    Ok(pane) => pane,
+                    Err(error) => {
+                        self.model.borrow_mut().close(id);
+                        return Err(error);
+                    }
+                };
+                let screen = pane.widget().clone();
+                ghostty = Some(pane);
+                (screen, None)
+            }
+        };
+
+        let label = gtk::Label::new(None);
+        fit_tab_label(&label);
+        // A request shows a small square; the tab's description carries the words.
+        let mark = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        mark.add_css_class("kajo-attention");
+        mark.set_valign(gtk::Align::Center);
+        mark.set_visible(false);
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        row.append(&label);
+        row.append(&mark);
+        let close = gtk::Button::from_icon_name("window-close-symbolic");
+        close.set_tooltip_text(Some("Close terminal"));
+        close.add_css_class("flat");
+        row.append(&close);
+        let page = page.unwrap_or_else(|| {
+            let page = gtk::Paned::new(gtk::Orientation::Horizontal);
+            page.set_resize_start_child(true);
+            page.set_resize_end_child(true);
+            page
+        });
+        if page.start_child().is_none() {
+            page.set_start_child(Some(&terminal));
+        } else {
+            page.set_end_child(Some(&terminal));
+            let extent = if page.orientation() == gtk::Orientation::Horizontal {
+                page.width()
+            } else {
+                page.height()
+            };
+            if extent > 0 {
+                page.set_position(extent / 2);
+            }
+        }
+        self.panes.borrow_mut().push(Pane {
+            id,
+            terminal: terminal.downgrade(),
+            title: label.downgrade(),
+            mark: mark.downgrade(),
+            close: close.downgrade(),
+            child_pid: child_pid.clone(),
+            launcher: launcher.clone(),
+            #[cfg(feature = "ghostty-pane")]
+            ghostty,
+            #[cfg(feature = "ghostty-pane")]
+            lasting,
+        });
+        let index = if let Some(index) = self.widget.page_num(&page) {
+            if let Some(tabs) = self.widget.tab_label(&page).and_downcast::<gtk::Box>() {
+                if let Some(name) = tab_name(&self.widget, page.upcast_ref()) {
+                    bind_tab_title(&name, &label);
+                }
+                tabs.append(&row);
+            }
+            index
+        } else {
+            let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let name = gtk::Label::new(None);
+            fit_tab_label(&name);
+            name.set_visible(false);
+            bind_tab_title(&name, &label);
+            tabs.append(&name);
+            tabs.append(&row);
+            let index = self.widget.append_page(&page, Some(&tabs));
+            self.widget.set_tab_reorderable(&page, true);
+            index
+        };
+        if let Some(terminal) = terminal.downcast_ref::<vte::Terminal>() {
+            terminal.connect_has_focus_notify({
+                let deck = self.downgrade();
+                move |terminal| {
+                    if let Some(deck) = deck.upgrade().filter(|_| terminal.has_focus()) {
+                        deck.focused(id, terminal.upcast_ref());
+                    }
+                }
+            });
+        } else {
+            // The focused widget is inside the pane.
+            let focus = gtk::EventControllerFocus::new();
+            let deck = self.downgrade();
+            focus.connect_enter(move |focus| {
+                if let (Some(deck), Some(terminal)) = (deck.upgrade(), focus.widget()) {
+                    deck.focused(id, &terminal);
+                }
+            });
+            terminal.add_controller(focus);
+        }
+        self.widget.set_current_page(Some(index));
+        self.render();
+        if !palette_has_focus(window.upcast_ref()) {
+            gtk::prelude::GtkWindowExt::set_focus(window, Some(&screen::focus_target(&terminal)));
+            screen::focus_target(&terminal).grab_focus();
+        }
+        close.connect_clicked({
+            let deck = self.downgrade();
+            let window = window.downgrade();
+            move |button| {
+                let (Some(deck), Some(window)) = (deck.upgrade(), window.upgrade()) else {
+                    return;
+                };
+                let live = deck
+                    .model
+                    .borrow()
+                    .pane(id)
+                    .is_some_and(|pane| !pane.finished && !pane.lasting);
+                let button = button.clone();
+                button.set_sensitive(false);
+                glib::spawn_future_local(async move {
+                    let confirmed = if live {
+                        let dialog = gtk::MessageDialog::builder()
+                            .transient_for(&window)
+                            .modal(true)
+                            .title("Close Terminal")
+                            .text("Close this terminal and its local session?")
+                            .build();
+                        dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+                        dialog.add_button("_Close Terminal", gtk::ResponseType::Accept);
+                        dialog.set_default_response(gtk::ResponseType::Cancel);
+                        let confirmed = dialog.run_future().await == gtk::ResponseType::Accept;
+                        dialog.close();
+                        confirmed
+                    } else {
+                        true
+                    };
+                    if confirmed {
+                        deck.close_pane(id);
+                    } else {
+                        button.set_sensitive(true);
+                        if let Some(terminal) = deck.terminal_of(id) {
+                            screen::focus_target(&terminal).grab_focus();
+                        }
+                    }
+                });
+            }
+        });
+        if let (Some(run), Some(terminal)) = (waiting, terminal.downcast_ref::<vte::Terminal>()) {
+            self.run_vte(terminal, run);
+        }
+        Ok(())
+    }
+
+    fn vte_screen(&self) -> vte::Terminal {
         let terminal = vte::Terminal::new();
         terminal_settings::apply(&terminal, &self.preferences.borrow());
         terminal.add_css_class("kajo-screen");
@@ -547,185 +787,51 @@ impl Deck {
             glib::Propagation::Stop
         });
         terminal.add_controller(keys);
+        terminal
+    }
 
-        let label = gtk::Label::new(None);
-        fit_tab_label(&label);
-        // A request shows a small square; the tab's description carries the words.
-        let mark = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        mark.add_css_class("kajo-attention");
-        mark.set_valign(gtk::Align::Center);
-        mark.set_tooltip_text(Some("Needs attention"));
-        mark.set_visible(false);
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
-        row.append(&label);
-        row.append(&mark);
-        let close = gtk::Button::from_icon_name("window-close-symbolic");
-        close.set_tooltip_text(Some("Close terminal"));
-        close.add_css_class("flat");
-        row.append(&close);
-        let page = page.unwrap_or_else(|| {
-            let page = gtk::Paned::new(gtk::Orientation::Horizontal);
-            page.set_resize_start_child(true);
-            page.set_resize_end_child(true);
-            page
-        });
-        if page.start_child().is_none() {
-            page.set_start_child(Some(&terminal));
-        } else {
-            page.set_end_child(Some(&terminal));
-            let extent = if page.orientation() == gtk::Orientation::Horizontal {
-                page.width()
-            } else {
-                page.height()
-            };
-            if extent > 0 {
-                page.set_position(extent / 2);
-            }
-        }
-        let child_pid = Rc::new(Cell::new(None));
-        let launcher = Rc::new(Cell::new(None));
-        self.panes.borrow_mut().push(Pane {
+    fn run_vte(&self, terminal: &vte::Terminal, run: Run) {
+        let Run {
             id,
-            terminal: terminal.downgrade(),
-            title: label.downgrade(),
-            mark: mark.downgrade(),
-            close: close.downgrade(),
-            child_pid: child_pid.clone(),
-            launcher: launcher.clone(),
-        });
-        let index = if let Some(index) = self.widget.page_num(&page) {
-            if let Some(tabs) = self.widget.tab_label(&page).and_downcast::<gtk::Box>() {
-                if let Some(name) = tab_name(&self.widget, page.upcast_ref()) {
-                    bind_tab_title(&name, &label);
-                }
-                tabs.append(&row);
-            }
-            index
-        } else {
-            let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            let name = gtk::Label::new(None);
-            fit_tab_label(&name);
-            name.set_visible(false);
-            bind_tab_title(&name, &label);
-            tabs.append(&name);
-            tabs.append(&row);
-            let index = self.widget.append_page(&page, Some(&tabs));
-            self.widget.set_tab_reorderable(&page, true);
-            index
-        };
-        terminal.connect_has_focus_notify({
-            let deck = self.downgrade();
-            move |terminal| {
-                if !terminal.has_focus() {
-                    return;
-                }
-                let Some(deck) = deck.upgrade() else {
-                    return;
-                };
-                deck.model.borrow_mut().activate(id);
-                deck.render();
-                if let Some(callback) = deck.on_focus.borrow().as_ref() {
-                    callback(terminal);
-                };
-            }
-        });
-        self.widget.set_current_page(Some(index));
-        self.render();
-        if !palette_has_focus(window.upcast_ref()) {
-            gtk::prelude::GtkWindowExt::set_focus(window, Some(&terminal));
-            terminal.grab_focus();
-        }
+            cwd,
+            argv,
+            tokens,
+            workspace,
+            is_agent,
+            child_pid,
+            launcher,
+            status,
+        } = run;
         terminal.connect_window_title_changed({
             let deck = self.downgrade();
             move |terminal| {
-                let Some(deck) = deck.upgrade() else {
-                    return;
-                };
-                let title = terminal.window_title().unwrap_or_default();
-                let changed = {
-                    let mut model = deck.model.borrow_mut();
-                    model.pane(id).is_some_and(|pane| !pane.finished)
-                        && model.set_program_title(id, &title)
-                };
-                if changed {
-                    deck.render();
+                if let Some(deck) = deck.upgrade() {
+                    deck.titled(id, &terminal.window_title().unwrap_or_default());
+                }
+            }
+        });
+        terminal.connect_bell({
+            let deck = self.downgrade();
+            move |_| {
+                if let Some(deck) = deck.upgrade() {
+                    deck.rang(id);
                 }
             }
         });
         terminal.connect_child_exited({
             let deck = self.downgrade();
-            let (launcher, child_pid) = (launcher.clone(), child_pid.clone());
             move |terminal, status| {
-                let Some(deck) = deck.upgrade() else {
-                    return;
-                };
-                let observed = deck
-                    .model
-                    .borrow()
-                    .pane(id)
-                    .is_some_and(|pane| !pane.finished);
-                launcher.set(None);
-                child_pid.set(None);
-                terminal.set_input_enabled(false);
-                deck.model.borrow_mut().finished(id);
-                deck.render();
-                if observed {
-                    if let Some(report) = deck.on_exit.borrow().as_ref() {
-                        let code = libc::WIFEXITED(status)
-                            .then(|| libc::WEXITSTATUS(status))
-                            .and_then(|code| u8::try_from(code).ok());
-                        report(&workspace, code);
-                    }
+                if let Some(deck) = deck.upgrade() {
+                    terminal.set_input_enabled(false);
+                    let code = libc::WIFEXITED(status)
+                        .then(|| libc::WEXITSTATUS(status))
+                        .and_then(|code| u8::try_from(code).ok());
+                    deck.exited(id, &workspace, code);
                 }
             }
         });
-
-        close.connect_clicked({
-            let deck = self.downgrade();
-            let window = window.downgrade();
-            move |button| {
-                let (Some(deck), Some(window)) = (deck.upgrade(), window.upgrade()) else {
-                    return;
-                };
-                let live = deck
-                    .model
-                    .borrow()
-                    .pane(id)
-                    .is_some_and(|pane| !pane.finished);
-                let button = button.clone();
-                button.set_sensitive(false);
-                glib::spawn_future_local(async move {
-                    let confirmed = if live {
-                        let dialog = gtk::MessageDialog::builder()
-                            .transient_for(&window)
-                            .modal(true)
-                            .title("Close Terminal")
-                            .text("Close this terminal and its local session?")
-                            .build();
-                        dialog.add_button("Cancel", gtk::ResponseType::Cancel);
-                        dialog.add_button("_Close Terminal", gtk::ResponseType::Accept);
-                        dialog.set_default_response(gtk::ResponseType::Cancel);
-                        let confirmed = dialog.run_future().await == gtk::ResponseType::Accept;
-                        dialog.close();
-                        confirmed
-                    } else {
-                        true
-                    };
-                    if confirmed {
-                        deck.close_pane(id);
-                    } else {
-                        button.set_sensitive(true);
-                        if let Some(terminal) = deck.terminal_of(id) {
-                            terminal.grab_focus();
-                        }
-                    }
-                });
-            }
-        });
-        let status = status.downgrade();
         let program = argv[0].clone();
-        let token_assignment = format!("{ATTENTION_TOKEN_ENV}={attention_token}");
-        let pane_assignment = format!("{PANE_TOKEN_ENV}={pane_token}");
+        let assignments = tokens.map(|(name, value)| format!("{name}={value}"));
         let launched_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()
@@ -736,7 +842,7 @@ impl Deck {
             vte::PtyFlags::DEFAULT,
             Some(&cwd),
             &argv.iter().map(String::as_str).collect::<Vec<_>>(),
-            &[&token_assignment, &pane_assignment],
+            &assignments.each_ref().map(String::as_str),
             glib::SpawnFlags::SEARCH_PATH,
             || {},
             5_000,
@@ -771,7 +877,223 @@ impl Deck {
                 }
             },
         );
+    }
+
+    /// Start a shell drawn by Ghostty. It has no search, themes or font
+    /// settings yet.
+    #[cfg(feature = "ghostty-pane")]
+    fn ghostty_pane(&self, run: Run) -> Result<kajo_gtk_pane::Pane> {
+        use kajo_gtk_pane::{Event, Pane, Source};
+        let mut command = std::process::Command::new(&run.argv[0]);
+        command
+            .args(&run.argv[1..])
+            .current_dir(&run.cwd)
+            .env("PWD", &run.cwd)
+            .env("TERM", "xterm-256color")
+            .env("COLORTERM", "truecolor")
+            .env_remove("VTE_VERSION")
+            .envs(run.tokens);
+        let deck = self.downgrade();
+        let (id, program) = (run.id, run.argv[0].clone());
+        let pane = Pane::open(Source::Shell(command), move |event| {
+            let Some(deck) = deck.upgrade() else {
+                return;
+            };
+            match event {
+                Event::Started(pid) => run.child_pid.set(i32::try_from(pid).ok()),
+                Event::Title(title) => deck.titled(id, &title),
+                Event::Bell => deck.rang(id),
+                Event::Exited(code) => deck.exited(id, &run.workspace, code),
+                Event::Finished => {
+                    let started = run.child_pid.get().is_some();
+                    let live = deck
+                        .model
+                        .borrow()
+                        .pane(id)
+                        .is_some_and(|pane| !pane.finished);
+                    if live && started {
+                        deck.exited(id, &run.workspace, None);
+                    } else if live {
+                        deck.model.borrow_mut().failed(id);
+                        deck.render();
+                        if let Some(status) = run.status.upgrade() {
+                            status.set_text(&format!("Could not start {program}."));
+                        }
+                    }
+                }
+                // Only `lasting_pane` gets these.
+                Event::Hosted | Event::ReadOnly | Event::Ended | Event::Detach => (),
+            }
+        })
+        .map_err(|error| Error::new(format!("Could not open a Ghostty pane: {error}")))?;
+        pane.set_scrollback_lines(self.preferences.borrow().scrollback_lines);
+        pane.widget().add_css_class("kajo-screen");
+        Ok(pane)
+    }
+
+    /// Draw a shell that a host owns. Closing the pane only lets go of it.
+    #[cfg(feature = "ghostty-pane")]
+    fn lasting_pane(&self, run: Run, handle: String) -> Result<kajo_gtk_pane::Pane> {
+        use kajo_gtk_pane::{Event, Pane, Source};
+        let deck = self.downgrade();
+        let id = run.id;
+        let connected = Cell::new(false);
+        let source = Source::Attached(handle.clone());
+        let pane = Pane::open(source, move |event| {
+            let Some(deck) = deck.upgrade() else {
+                return;
+            };
+            let say = |text: &str| {
+                if let Some(status) = run.status.upgrade() {
+                    status.set_text(text);
+                }
+            };
+            match event {
+                Event::Hosted => connected.set(true),
+                Event::ReadOnly => {
+                    connected.set(true);
+                    say("This lasting shell is read-only now. Close the tab and open it again to type.");
+                }
+                Event::Ended => {
+                    connected.set(true);
+                    deck.exited(id, &run.workspace, None);
+                    // The tab keeps the last screen, so the host need not.
+                    let handle = handle.clone();
+                    std::thread::spawn(move || {
+                        let _ = kajo::lasting::host()
+                            .and_then(|host| kajo::lasting::forget(&host, &handle));
+                    });
+                }
+                Event::Detach => {
+                    // A pane must not be dropped inside its own callback.
+                    glib::idle_add_local_once(move || deck.close_pane(id));
+                }
+                Event::Finished => {
+                    let live = {
+                        let model = deck.model.borrow();
+                        model.pane(id).is_some_and(|pane| !pane.finished)
+                    };
+                    if live {
+                        deck.model.borrow_mut().failed(id);
+                        deck.render();
+                        say(if connected.get() {
+                            "Lost the lasting shell. It may still be running: try Open Lasting Shell."
+                        } else {
+                            "Could not open the lasting shell. It may be open in another window."
+                        });
+                    }
+                }
+                Event::Started(_) | Event::Title(_) | Event::Bell | Event::Exited(_) => (),
+            }
+        })
+        .map_err(|error| Error::new(format!("Could not open a lasting shell: {error}")))?;
+        pane.widget().add_css_class("kajo-screen");
+        Ok(pane)
+    }
+
+    /// Show the tab that already has this lasting shell, if one does.
+    #[cfg(feature = "ghostty-pane")]
+    pub fn show_lasting(&self, handle: &str) -> bool {
+        let terminal = self
+            .panes
+            .borrow()
+            .iter()
+            .filter(|pane| pane.lasting.as_deref() == Some(handle))
+            .find(|pane| {
+                let model = self.model.borrow();
+                model.pane(pane.id).is_some_and(|pane| !pane.finished)
+            })
+            .and_then(|pane| pane.terminal.upgrade());
+        if let Some(terminal) = &terminal {
+            self.activate(terminal);
+        }
+        terminal.is_some()
+    }
+
+    /// Where a new shell starts: as the active pane, or at home.
+    #[cfg(feature = "ghostty-pane")]
+    pub fn here(&self) -> Result<Open> {
+        self.inherited(None)
+    }
+
+    #[cfg(feature = "ghostty-pane")]
+    pub fn open_lasting(
+        &self,
+        window: &gtk::ApplicationWindow,
+        status: &gtk::Label,
+        (handle, name): (String, &str),
+        open: Open,
+    ) -> Result<()> {
+        let open = Open {
+            lasting: true,
+            ..open
+        };
+        let engine = Engine::Lasting(handle.clone());
+        self.start_in(engine, window, open, status, Vec::new(), None)?;
+        let id = self
+            .panes
+            .borrow()
+            .iter()
+            .find(|pane| pane.lasting.as_deref() == Some(&*handle))
+            .map(|pane| pane.id);
+        if let Some(id) = id {
+            self.titled(id, name);
+        }
         Ok(())
+    }
+
+    fn focused(&self, id: PaneId, terminal: &gtk::Widget) {
+        self.model.borrow_mut().activate(id);
+        self.render();
+        if let Some(callback) = self.on_focus.borrow().as_ref() {
+            callback(terminal);
+        };
+    }
+
+    fn titled(&self, id: PaneId, title: &str) {
+        let changed = {
+            let mut model = self.model.borrow_mut();
+            model.pane(id).is_some_and(|pane| !pane.finished) && model.set_program_title(id, title)
+        };
+        if changed {
+            self.render();
+        }
+    }
+
+    /// The terminal bell rang. The model decides whether that marks the tab.
+    fn rang(&self, id: PaneId) {
+        let marked = self.model.borrow_mut().bell(id);
+        if marked {
+            self.render();
+        }
+    }
+
+    fn exited(&self, id: PaneId, workspace: &str, code: Option<u8>) {
+        let observed = self
+            .model
+            .borrow()
+            .pane(id)
+            .is_some_and(|pane| !pane.finished);
+        if let Some(pane) = self.panes.borrow().iter().find(|pane| pane.id == id) {
+            pane.launcher.set(None);
+            pane.child_pid.set(None);
+        }
+        self.model.borrow_mut().finished(id);
+        self.render();
+        if observed {
+            if let Some(report) = self.on_exit.borrow().as_ref() {
+                report(workspace, code);
+            }
+        }
+    }
+
+    fn close_button(&self, id: PaneId) -> Option<gtk::Button> {
+        self.panes
+            .borrow()
+            .iter()
+            .find(|pane| pane.id == id)?
+            .close
+            .upgrade()
     }
 
     /// Remove a pane: the model decides which pane takes focus, and the
@@ -780,12 +1102,7 @@ impl Deck {
         let Some(terminal) = self.terminal_of(id) else {
             return;
         };
-        let close = self
-            .panes
-            .borrow()
-            .iter()
-            .find(|pane| pane.id == id)
-            .and_then(|pane| pane.close.upgrade());
+        let close = self.close_button(id);
         let next = self.model.borrow_mut().close(id);
         self.panes.borrow_mut().retain(|pane| pane.id != id);
         if let Some(page) = terminal.parent().and_downcast::<gtk::Paned>() {
@@ -797,7 +1114,7 @@ impl Deck {
                     tabs.remove(&row);
                 }
             }
-            if page.start_child().as_ref() == Some(terminal.upcast_ref()) {
+            if page.start_child().as_ref() == Some(&terminal) {
                 page.set_start_child(gtk::Widget::NONE);
                 if let Some(peer) = page.end_child() {
                     page.set_end_child(gtk::Widget::NONE);
@@ -808,6 +1125,10 @@ impl Deck {
             }
             if page.start_child().is_none() {
                 self.widget.remove_page(self.widget.page_num(&page));
+            } else if next.is_none() && self.widget.page_num(&page) == self.widget.current_page() {
+                // Closing the inactive half keeps the model's active pane,
+                // but clicking × took GTK focus away from its terminal.
+                self.focus();
             }
         }
         if let Some(next) = next.and_then(|next| self.terminal_of(next)) {
@@ -816,19 +1137,26 @@ impl Deck {
         self.render();
     }
 
-    pub fn active(&self) -> Option<vte::Terminal> {
+    fn pane_around(&self, focus: &gtk::Widget) -> Option<gtk::Widget> {
+        self.panes
+            .borrow()
+            .iter()
+            .filter_map(|pane| pane.terminal.upgrade())
+            .find(|terminal| terminal == focus || focus.is_ancestor(terminal))
+    }
+
+    pub fn active(&self) -> Option<gtk::Widget> {
         let page = self.widget.nth_page(self.widget.current_page())?;
-        if let Some(terminal) = self
+        let focus = self
             .widget
             .root()
             .and_downcast::<gtk::Window>()
-            .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window))
-            .and_downcast::<vte::Terminal>()
+            .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window));
+        // A pane can hold the focused widget rather than be it.
+        focus
+            .and_then(|focus| self.pane_around(&focus))
             .filter(|terminal| terminal.parent().as_ref() == Some(&page))
-        {
-            return Some(terminal);
-        }
-        self.page_pane(&page)
+            .or_else(|| self.page_pane(&page))
     }
 
     fn active_id(&self) -> Option<PaneId> {
@@ -895,7 +1223,7 @@ impl Deck {
         });
     }
 
-    pub fn on_pane_focus(&self, callback: impl Fn(&vte::Terminal) + 'static) {
+    pub fn on_pane_focus(&self, callback: impl Fn(&gtk::Widget) + 'static) {
         self.on_focus.replace(Some(Box::new(callback)));
     }
 
@@ -904,17 +1232,29 @@ impl Deck {
     }
 
     /// The terminal a publication's pane token names.
-    pub fn pane(&self, token: &str) -> Option<vte::Terminal> {
+    pub fn pane(&self, token: &str) -> Option<gtk::Widget> {
         let id = self.model.borrow().pane_by_token(token)?.id;
         self.terminal_of(id)
     }
 
-    pub fn pane_token(&self) -> Option<String> {
-        let id = self.active_id()?;
-        Some(self.model.borrow().pane(id)?.pane_token.clone())
+    /// The pane `terminal` is, while it is open.
+    pub fn pane_id(&self, terminal: &gtk::Widget) -> Option<PaneId> {
+        self.id_of(terminal)
     }
 
-    pub fn activate(&self, terminal: &vte::Terminal) -> bool {
+    /// Ask the shared model a question that may depend on which pane has focus.
+    pub fn ask<T>(&self, question: impl FnOnce(&model::Deck) -> T) -> T {
+        self.sync_focus();
+        question(&self.model.borrow())
+    }
+
+    /// Go to a pane by its ID. `false` when it has closed.
+    pub fn activate_pane(&self, id: PaneId) -> bool {
+        self.terminal_of(id)
+            .is_some_and(|terminal| self.activate(&terminal))
+    }
+
+    pub fn activate(&self, terminal: &gtk::Widget) -> bool {
         let Some(id) = self.id_of(terminal) else {
             return false;
         };
@@ -927,9 +1267,9 @@ impl Deck {
         self.model.borrow_mut().activate(id);
         self.widget.set_current_page(Some(index));
         if let Some(window) = self.widget.root().and_downcast::<gtk::Window>() {
-            gtk::prelude::GtkWindowExt::set_focus(&window, Some(terminal));
+            gtk::prelude::GtkWindowExt::set_focus(&window, Some(&screen::focus_target(terminal)));
         }
-        terminal.grab_focus();
+        screen::focus_target(terminal).grab_focus();
         self.render();
         true
     }
@@ -965,18 +1305,12 @@ impl Deck {
         let Some(id) = self.active_id() else {
             return;
         };
-        let button = self
-            .panes
-            .borrow()
-            .iter()
-            .find(|pane| pane.id == id)
-            .and_then(|pane| pane.close.upgrade());
-        if let Some(button) = button {
+        if let Some(button) = self.close_button(id) {
             button.emit_clicked();
         }
     }
 
-    pub fn is_active(&self, terminal: &vte::Terminal) -> bool {
+    pub fn is_active(&self, terminal: &gtk::Widget) -> bool {
         self.active().as_ref() == Some(terminal)
     }
 
@@ -990,7 +1324,7 @@ impl Deck {
             return;
         }
         if let Some(terminal) = self.active() {
-            terminal.grab_focus();
+            screen::focus_target(&terminal).grab_focus();
         }
     }
 
@@ -1041,11 +1375,7 @@ impl Deck {
 
     pub fn zoom(&self, step: Option<i32>) {
         if let Some(terminal) = self.active() {
-            let size = self.preferences.borrow().font_size;
-            let scale = step.map_or(1.0, |step| {
-                (terminal.font_scale() * size + f64::from(step)).clamp(8.0, 48.0) / size
-            });
-            terminal.set_font_scale(scale);
+            screen::zoom(&terminal, self.preferences.borrow().font_size, step);
         }
     }
 
@@ -1056,7 +1386,11 @@ impl Deck {
     pub fn set_preferences(&self, preferences: Preferences) {
         for pane in self.panes.borrow().iter() {
             if let Some(terminal) = pane.terminal.upgrade() {
-                terminal_settings::apply(&terminal, &preferences);
+                screen::apply(&terminal, &preferences);
+            }
+            #[cfg(feature = "ghostty-pane")]
+            if let Some(ghostty) = &pane.ghostty {
+                ghostty.set_scrollback_lines(preferences.scrollback_lines);
             }
         }
         if let Some(callback) = self.on_appearance.borrow().as_ref() {
@@ -1102,7 +1436,7 @@ impl Deck {
             .collect()
     }
 
-    pub fn session_tab(&self, row: &WorkSession) -> Option<vte::Terminal> {
+    pub fn session_tab(&self, row: &WorkSession) -> Option<gtk::Widget> {
         if row.pid <= 0 || row.liveness != "active" || row.pid_check != "alive" {
             return None;
         }
@@ -1123,7 +1457,7 @@ impl Deck {
             .is_some_and(|terminal| self.activate(&terminal))
     }
 
-    pub fn active_worktree(&self) -> Result<(vte::Terminal, String)> {
+    pub fn active_worktree(&self) -> Result<(gtk::Widget, String)> {
         let terminal = self
             .active()
             .ok_or_else(|| Error::new("Open a terminal in a registered worktree."))?;
@@ -1143,16 +1477,14 @@ impl Deck {
         self.source_route(&terminal)
     }
 
-    fn source_route(&self, terminal: &vte::Terminal) -> Option<SourceRoute> {
+    fn source_route(&self, terminal: &gtk::Widget) -> Option<SourceRoute> {
         // A child can publish using its pane token before VTE delivers the
         // spawn callback. Require an attached, accepting pane here; only
         // live navigation needs the PID reported by that callback.
-        if !terminal.is_input_enabled() || terminal.parent().is_none() {
-            return None;
-        }
+        terminal.parent()?;
         let id = self.id_of(terminal)?;
         let model = self.model.borrow();
-        let pane = model.pane(id)?;
+        let pane = model.pane(id).filter(|pane| !pane.finished)?;
         Some((
             pane.workspace.clone(),
             Source {
@@ -1164,7 +1496,7 @@ impl Deck {
 
     /// The live shells of `workspace`, most recently focused first, with
     /// their source IDs and the titles Return shows.
-    pub fn live_workspace_panes(&self, workspace: &str) -> Vec<(vte::Terminal, String, String)> {
+    pub fn live_workspace_panes(&self, workspace: &str) -> Vec<(gtk::Widget, String, String)> {
         let model = self.model.borrow();
         model
             .live_panes()
@@ -1185,12 +1517,12 @@ impl Deck {
             .collect()
     }
 
-    pub fn focus_live_workspace_pane(&self, terminal: &vte::Terminal, workspace: &str) -> bool {
+    pub fn focus_live_workspace_pane(&self, terminal: &gtk::Widget, workspace: &str) -> bool {
         self.workspace_for(terminal, true).as_deref() == Some(workspace) && self.activate(terminal)
     }
 
     /// The workspace of `terminal`; with `live`, only once its shell has started.
-    fn workspace_for(&self, terminal: &vte::Terminal, live: bool) -> Option<String> {
+    fn workspace_for(&self, terminal: &gtk::Widget, live: bool) -> Option<String> {
         let started = self.panes.borrow().iter().find_map(|pane| {
             (pane.terminal.upgrade().as_ref() == Some(terminal))
                 .then(|| (pane.id, pane.child_pid.get().is_some()))
@@ -1225,7 +1557,7 @@ impl Deck {
             .collect()
     }
 
-    pub fn child_directory(&self, terminal: &vte::Terminal) -> Option<PathBuf> {
+    pub fn child_directory(&self, terminal: &gtk::Widget) -> Option<PathBuf> {
         let pid = self.panes.borrow().iter().find_map(|pane| {
             (pane.terminal.upgrade().as_ref() == Some(terminal))
                 .then(|| pane.child_pid.get())
@@ -1250,8 +1582,7 @@ impl Deck {
 
     pub fn selected_commit(&self) -> Result<SelectedCommit> {
         let (terminal, worktree) = self.active_worktree()?;
-        let selection = terminal
-            .text_selected(vte::Format::Text)
+        let selection = screen::selected_text(&terminal)
             .ok_or_else(|| Error::new("Select a Git commit ID in the terminal first."))?;
         let hash = selection.trim();
         if !(7..=64).contains(&hash.len()) || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -1294,12 +1625,15 @@ impl WeakDeck {
 }
 
 /// Show or clear a tab's attention square. Colour is never the only cue:
-/// the square is a shape, and the tab carries the words for assistive tools.
-fn show_attention(mark: &gtk::Box, pending: bool) {
-    mark.set_visible(pending);
+/// the square is a shape, its tooltip says what asked, and the tab carries the
+/// same words for assistive tools.
+fn show_attention(mark: &gtk::Box, reason: Option<&str>) {
+    mark.set_visible(reason.is_some());
+    mark.set_tooltip_text(reason);
     if let Some(tab) = mark.parent() {
-        if pending {
-            tab.update_property(&[gtk::accessible::Property::Description("Needs attention")]);
+        if let Some(reason) = reason {
+            let words = format!("Needs attention: {reason}");
+            tab.update_property(&[gtk::accessible::Property::Description(&words)]);
         } else {
             tab.reset_property(gtk::AccessibleProperty::Description);
         }
@@ -1374,6 +1708,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     /// GTK command dispatch to verified widget state, not key-to-pixel time.
+    fn vte(screen: &gtk::Widget) -> &vte::Terminal {
+        screen.downcast_ref().expect("a VTE pane")
+    }
+
     #[test]
     #[ignore = "benchmark: run alone on a private display with --nocapture"]
     fn measure_workbench() {
@@ -1418,7 +1756,7 @@ mod tests {
             )
             .unwrap();
             let left = deck.active().unwrap();
-            wait(&|| !left.is_input_enabled());
+            wait(&|| !vte(&left).is_input_enabled());
             println!("history_pane_to_exit_us,{}", start.elapsed().as_micros());
             let page = left.parent().and_downcast::<gtk::Paned>().unwrap();
             let start = Instant::now();
@@ -1432,7 +1770,7 @@ mod tests {
             .unwrap();
             let right = deck.active().unwrap();
             assert_ne!(left, right);
-            wait(&|| right.cursor_position().1 > 100);
+            wait(&|| vte(&right).cursor_position().1 > 100);
             println!("split_to_100_rows_us,{}", start.elapsed().as_micros());
             let slow = text_manifest(
                 "slow",
@@ -1462,8 +1800,8 @@ mod tests {
             let pid = sleeper().expect("slow plugin stopped before sampling");
             println!("sample,palette_focus_us,pane_switch_us,history_search_us");
             for i in 0..20 {
-                let row = right.cursor_position().1;
-                wait(&|| right.cursor_position().1 > row);
+                let row = vte(&right).cursor_position().1;
+                wait(&|| vte(&right).cursor_position().1 > row);
                 let entries = (0..32)
                     .map(|n| Entry::new(&format!("Command {n}"), "", || {}))
                     .collect();
@@ -1477,12 +1815,12 @@ mod tests {
                 deck.focus_other();
                 assert_eq!(GtkWindowExt::focus(&window), Some(left.clone().upcast()));
                 let switch = start.elapsed();
-                find.open(left.clone());
+                find.open(&left);
                 let query = (110 + i).to_string();
                 let start = Instant::now();
                 find.probe_search(&query);
                 assert_eq!(
-                    left.text_selected(vte::Format::Text).as_deref(),
+                    screen::selected_text(&left).as_deref(),
                     Some(query.as_str())
                 );
                 let search = start.elapsed();
@@ -1540,7 +1878,7 @@ mod tests {
             assert!(focus
                 .as_ref()
                 .is_some_and(|widget| widget.is::<vte::Terminal>()));
-            assert_eq!(focus, deck.active().map(|terminal| terminal.upcast()));
+            assert_eq!(focus, deck.active());
             window.close();
         });
     }
@@ -1592,7 +1930,7 @@ mod tests {
 
             let context = glib::MainContext::default();
             let deadline = Instant::now() + Duration::from_secs(3);
-            while terminal.is_input_enabled() {
+            while vte(&terminal).is_input_enabled() {
                 assert!(Instant::now() < deadline, "The fixture PTY did not exit");
                 while context.pending() {
                     context.iteration(false);
@@ -1601,6 +1939,83 @@ mod tests {
             }
             assert!(deck.source_route(&terminal).is_none());
             window.close();
+        });
+    }
+
+    #[test]
+    fn a_bell_marks_a_tab_out_of_sight_until_it_is_shown() {
+        gtk::test_synced(|| {
+            let deck = Deck::new(&gtk::Label::new(None), Preferences::default());
+            let window = gtk::ApplicationWindow::builder()
+                .child(&deck.widget)
+                .build();
+            window.present();
+            let fixture = std::env::temp_dir().join(format!("kajo-bell-{}", std::process::id()));
+            std::fs::create_dir(&fixture).unwrap();
+            let context = glib::MainContext::default();
+            let wait = |what: &str, done: &dyn Fn() -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !done() {
+                    assert!(Instant::now() < deadline, "Timed out: {what}");
+                    while context.pending() {
+                        context.iteration(false);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            // Each shell sets a title, which ends in a BEL that must not ring.
+            // It rings once a file named after it appears.
+            let start = |engine: Engine, name: &str| {
+                let script = format!(
+                    "printf '\\033]0;ready {name}\\007'; until [ -e {name} ]; do sleep .02; done; \
+                     printf '\\a\\033]0;rang {name}\\007'; sleep 20"
+                );
+                let open = Open {
+                    directory: fixture.to_str().unwrap().into(),
+                    ..Open::default()
+                };
+                let argv = vec!["/bin/sh".into(), "-c".into(), script];
+                deck.start_in(engine, &window, open, &gtk::Label::new(None), argv, None)
+                    .unwrap();
+                deck.model.borrow().active_id().unwrap()
+            };
+            let titled = |id: PaneId, title: &str| {
+                let model = deck.model.borrow();
+                model.pane(id).unwrap().status_title().contains(title)
+            };
+            let mark = |id: PaneId| {
+                let panes = deck.panes.borrow();
+                let mark = panes.iter().find(|pane| pane.id == id).unwrap();
+                let mark = mark.mark.upgrade().unwrap();
+                (mark.property::<bool>("visible"), mark.tooltip_text())
+            };
+            let rung = (true, Some(kajo::deck::BELL.into()));
+
+            let mut tabs = vec![("vte", start(Engine::Vte, "vte"))];
+            #[cfg(feature = "ghostty-pane")]
+            tabs.push(("ghostty", start(Engine::Ghostty, "ghostty")));
+            let here = start(Engine::Vte, "here");
+            for (name, id) in &tabs {
+                wait("the title", &|| titled(*id, &format!("ready {name}")));
+                assert_eq!(mark(*id), (false, None), "a title rang in {name}");
+                std::fs::write(fixture.join(name), "").unwrap();
+                wait("the bell", &|| mark(*id) == rung);
+                assert_eq!(deck.model.borrow().active_id(), Some(here));
+            }
+            // The tab in sight stays unmarked.
+            std::fs::write(fixture.join("here"), "").unwrap();
+            wait("the end of the ring", &|| titled(here, "rang here"));
+            assert_eq!(mark(here), (false, None));
+
+            // Going there answers it, by Next Attention or by choosing the tab.
+            assert_eq!(deck.next_attention().as_deref(), Some(kajo::deck::BELL));
+            wait("the first mark to clear", &|| !mark(tabs[0].1).0);
+            if let Some((_, id)) = tabs.get(1) {
+                deck.widget.set_current_page(Some(1));
+                wait("the second mark to clear", &|| !mark(*id).0);
+            }
+            window.close();
+            std::fs::remove_dir_all(&fixture).unwrap();
         });
     }
 
@@ -1664,15 +2079,25 @@ mod tests {
             deck.start(&window, split, &status, shell(), Some(page.clone()))
                 .unwrap();
             let d = deck.panes.borrow().last().unwrap().id;
+            let survivor = deck.terminal_of(d).unwrap();
+            // Clicking the other pane's × takes focus before confirmation.
+            let close = deck.close_button(b).unwrap();
+            assert!(close.grab_focus());
+            close.set_sensitive(false);
             deck.close_pane(b);
             assert_eq!(model_order(), [c, d, a]);
             assert_eq!(notebook_order(), model_order());
             assert_eq!(
-                page.start_child().and_downcast::<vte::Terminal>(),
+                page.start_child(),
                 deck.terminal_of(d),
                 "the split moved to the owner's side of the page"
             );
             assert!(page.end_child().is_none());
+            assert_eq!(
+                gtk::prelude::GtkWindowExt::focus(&window).as_ref(),
+                Some(survivor.upcast_ref()),
+                "closing the other pane must leave the shell ready to type"
+            );
             window.close();
         });
     }

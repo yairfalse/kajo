@@ -2,9 +2,9 @@
 mod client;
 mod engine;
 mod execution;
-#[cfg(target_os = "linux")]
 pub use client::{Hosted, PaneFrame};
 use execution::Execution;
+pub use execution::ROW;
 #[cfg(test)]
 use execution::resize_requires_retirement;
 pub use execution::{Direct, Presentation};

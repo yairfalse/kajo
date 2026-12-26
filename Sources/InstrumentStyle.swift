@@ -16,7 +16,7 @@ enum InstrumentStyle {
     static var detail: NSColor { NSColor(rgb: chrome.detail) }
     /// The active tab and active pane mark (Sun on dark grounds).
     static var focus: NSColor { NSColor(rgb: chrome.focus) }
-    /// A tool asked for attention (Signal). Always paired with words.
+    /// A tool asked for attention or a terminal rang (Signal). Always paired with words.
     static var attention: NSColor { NSColor(rgb: chrome.attention) }
     /// Machine blue: selection in instruments and their primary action (a data path).
     static let machine = NSColor(rgb: 0x17469E)

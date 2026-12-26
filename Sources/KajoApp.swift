@@ -11,10 +11,15 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var gitReviewProbe: Bool { probeMode == .gitReview }
     private var shortcutMonitor: Any?
     private var paletteObserver: AnyCancellable?
+    private var waitingObserver: AnyCancellable?
+    /// Whether Kajo is the app in front, as macOS last said. The self-tests never are,
+    /// and run as if they were.
+    private var inFront = true
     /// When `main` began, for `--launch-probe`.
     static var mainStarted: Date?
     /// The launch probe's temporary data folder, removed when it exits.
     static var launchProbeData: URL?
+    static let launchProbeUsers = DispatchGroup()
     private var launchBegan: Date?
     private var appKitFinished: Date?
 
@@ -38,7 +43,12 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         // The publication listener starts first: the first shell starts before the
         // window exists, and a `kajo` command in its startup files must find the socket.
-        if usualLaunch || probeMode == .gitReview { model.start() }
+        if usualLaunch || probeMode == .gitReview {
+            model.start(tracking: probeMode == .launch ? Self.launchProbeUsers : nil)
+            // An early shell exit must not queue a Return write that can
+            // recreate the disposable profile after the probe removes it.
+            if probeMode == .launch { model.terminals.onNaturalExit = nil }
+        }
         // With KAJO_PROBE_OWN_SHELL=1 the launch probe starts your own shell, as a launch does.
         let ownShell = probeMode == .launch && ProcessInfo.processInfo.environment["KAJO_PROBE_OWN_SHELL"] == "1"
         do { try model.terminals.openShell(probe: probeMode != nil && !ownShell) }
@@ -61,6 +71,9 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             window?.appearance = NSAppearance(named: palette.chrome.dark ? .darkAqua : .aqua)
             window?.backgroundColor = NSColor(rgb: palette.chrome.ground)
         }
+        // How many tabs wait for you, for when another app is in front.
+        waitingObserver = model.terminals.$view.map { $0.tabs.filter(\.attention).count }.removeDuplicates()
+            .sink { NSApplication.shared.dockTile.badgeLabel = $0 == 0 ? nil : String($0) }
         let probing = probeMode != nil
         model.introVisible = !probing && !UserDefaults.standard.bool(forKey: Workshop.introDismissedKey)
         window.contentView = NSHostingView(rootView: KajoView(model: model, deck: model.terminals))
@@ -85,6 +98,7 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .repository: runRepositoryProbe(window)
         case .shortcut: runShortcutProbe(window)
         case .deck: runDeckProbe(window)
+        case .tabs: runTabsProbe(window)
         case .views: runViewsProbe(window)
         case .workspace: runWorkspaceProbe(window)
         case .gitReview:
@@ -94,7 +108,21 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .terminal: runProbe(window)
         case nil:
             NSApplication.shared.activate(ignoringOtherApps: true)
+            readPresence()
         }
+    }
+
+    /// macOS may open Kajo behind another app, and then no notification follows.
+    func readPresence() { notePresence(inFront: NSApplication.shared.isActive) }
+    func applicationDidBecomeActive(_ notification: Notification) { notePresence(inFront: true) }
+    func applicationDidResignActive(_ notification: Notification) { notePresence(inFront: false) }
+    func windowDidMiniaturize(_ notification: Notification) { notePresence(inFront: inFront) }
+    func windowDidDeminiaturize(_ notification: Notification) { notePresence(inFront: inFront) }
+
+    /// You see the open tab while Kajo is in front and its window is not minimized.
+    private func notePresence(inFront: Bool) {
+        self.inFront = inFront
+        model.terminals.setAway(!inFront || window?.isMiniaturized == true)
     }
 
     /// Every registry command in the menu bar runs through here.
@@ -152,6 +180,26 @@ func runKajo() {
     let usual = Probe.current == nil || Probe.current == .launch
 #endif
     _ = app.setActivationPolicy(usual ? .regular : .accessory)
+    // The delegate starts the first shell before the window exists. Check
+    // direct app launches too, not just the CLI that may have opened us.
+    if Probe.current == nil {
+        do {
+            try LocalTransport.checkDesktopLaunch()
+        } catch {
+            fputs("kajo: \(error.localizedDescription)\n", stderr)
+            // A terminal launch already has somewhere to show the error.
+            if [STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO].contains(where: { isatty($0) == 1 }) {
+                exit(1)
+            }
+            let alert = NSAlert()
+            alert.messageText = "Kajo couldn’t start a shared desktop"
+            alert.informativeText = error.localizedDescription
+            alert.addButton(withTitle: "Quit")
+            app.activate(ignoringOtherApps: true)
+            alert.runModal()
+            exit(1)
+        }
+    }
     let delegate = KajoApp()
     app.mainMenu = mainMenu(delegate: delegate)
     app.delegate = delegate

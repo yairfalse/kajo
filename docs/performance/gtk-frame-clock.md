@@ -1,6 +1,6 @@
 # Why a ready GTK pane waits for a frame
 
-Keep the experimental [GTK pane](../../Experiments/PersistentTerminal/gtk-pane/src/main.rs)
+Keep the experimental [GTK pane](../../Experiments/PersistentTerminal/gtk-pane/src/lib.rs)
 event-driven. On this display, asking GTK to start work at keypress did
 not improve median key-to-pixel latency. Only the unchanged build was
 traced, so we cannot tell which frame each variant used. Waiting for the

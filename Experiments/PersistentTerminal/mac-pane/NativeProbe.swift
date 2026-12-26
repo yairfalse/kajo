@@ -569,6 +569,71 @@ extension KajoApp {
         }
     }
 
+    // Draw through AppKit, independently of the timed launch. The same cut
+    // can be exposed twice, with only the second draw covering the prompt.
+    private func checkLaunchFrames(_ session: TerminalSession) throws {
+        let view = GhostPane(session: session, attach: nil, probingLaunch: true)
+        view.session = nil
+        view.rebuild()
+        let backing = NSWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        backing.contentView = view
+        defer { backing.contentView = nil }
+        guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds),
+              let context = NSGraphicsContext(bitmapImageRep: bitmap) else {
+            throw KajoError("No launch probe bitmap")
+        }
+        func accept(_ id: Int, _ run: [Any], _ text: String) throws {
+            let event: [String: Any] = ["frame": id, "columns": 20, "rows": 1, "cursor": [0, 0],
+                                        "pid": getpid(), "status": "live", "runs": [run], "text": [text]]
+            guard let frame = ScreenFrame(event, over: nil) else { throw KajoError("Invalid launch fixture") }
+            view.accept(frame, event: event)
+        }
+        try accept(1, [2], "")
+        view.displayIgnoringOpacity(view.bounds, in: context)
+        guard view.drawn == 1, view.launchFirstFrame != nil else { throw KajoError("No initial launch draw") }
+        guard view.launchOutputFrame == nil else { throw KajoError("Blank grid counted as shell output") }
+        try accept(2, [6, 8, "x", 0, 32, -1, -1], "        x")
+        view.displayIgnoringOpacity(view.bounds, in: context)
+        guard view.drawn == 2, view.launchOutputFrame == nil else { throw KajoError("Counted concealed text") }
+        try accept(3, [2, 8, "$"], "        $")
+        // AppKit may repaint the entire backing layer before copying a
+        // requested region. Supply the exact clip to the drawing callback.
+        let edge = NSRect(x: 0, y: 0, width: 3, height: view.bounds.height)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        context.cgContext.saveGState()
+        context.cgContext.clip(to: edge)
+        view.draw(edge)
+        context.cgContext.restoreGState()
+        NSGraphicsContext.restoreGraphicsState()
+        guard view.drawn == 3 else { throw KajoError("Missing partial draw") }
+        guard view.launchOutputFrame == nil else { throw KajoError("Counted unrelated damage") }
+        view.displayIgnoringOpacity(view.bounds, in: context)
+        guard view.launchOutputFrame != nil else { throw KajoError("Missed the prompt on re-exposure") }
+        print("PASS launch timing waits for a draw covering visible shell text")
+    }
+
+    // Hold AppKit through initial publication. A direct shell must be able
+    // to read and publish the next output without waiting for the first draw.
+    private func checkStartupHandoff(_ session: TerminalSession) async throws {
+        let view = GhostPane(session: session, attach: nil)
+        view.session = nil
+        view.rebuild()
+        defer { view.worker.close() }
+        view.start("/bin/sh", ["-c", "read x; echo ready-42; read y"], "/private/tmp", [:])
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while view.worker.probeStats.handoffs == 0 && ContinuousClock.now < deadline { usleep(1000) }
+        guard view.worker.probeStats.handoffs > 0, view.worker.enqueue(["input": "go\r"]) else {
+            throw KajoError("Initial direct frame blocked the PTY worker behind AppKit")
+        }
+        while view.worker.probeStats.replaced == 0 && ContinuousClock.now < deadline { usleep(1000) }
+        guard view.worker.probeStats.replaced > 0, view.cut == nil else {
+            throw KajoError("Startup output did not replace the waiting initial frame")
+        }
+        try await wait("initial shell output") { view.content.contains("ready-42") }
+        print("PASS direct worker read startup output while AppKit was busy")
+    }
+
     private func verifyNative(_ window: NSWindow) async throws {
         let deck = model.terminals
         guard let origin = deck.active, let pane = origin.native else { throw KajoError("No native pane") }
@@ -694,15 +759,16 @@ extension KajoApp {
         print("PASS SGR left and right buttons keep their owner across Shift changes")
 
         let initialColumns = pane.cut?.screen.columns
-        model.inspector = try Inspector.inspect(Request(kind: .json, value: "{\"native\":true}"))
-        model.resultVisible = true
+        model.kind = .json
+        model.selection = "{\"native\":true}"
+        model.inspect()
         try await wait("live inspector and PTY resize") {
             pane.presented && pane.cut?.screen.columns != initialColumns && window.firstResponder === pane
         }
         guard let screen = pane.cut?.screen else { throw KajoError("No resized grid") }
         pane.text("stty size\r")
         try await wait("kernel PTY size") { pane.content.contains("\(screen.rows) \(screen.columns)") }
-        model.resultVisible = false
+        model.backToTerminal()
         try await wait("inspector dismissed") { pane.cut?.screen.columns == initialColumns }
         try deck.openShell(probe: true, split: true)
         guard let split = deck.active, let peer = split.native else { throw KajoError("No split") }
@@ -761,8 +827,10 @@ extension KajoApp {
         guard pane.traceCount == draws else { throw KajoError("No marked text, but unmark repainted the pane") }
         print("PASS clearing absent marked text did not trigger a draw")
         try checkRowRedraw()
+        try checkLaunchFrames(origin)
         print("PASS no new frames during one idle second")
         try await checkHandoff(pane)
+        try await checkStartupHandoff(origin)
         pane.text("printf 'exit-%d\\n' 42; exit 7\r")
         try await wait("last rows and direct child cleanup") {
             pane.worker.finished && origin.finished && pane.content.contains("exit-42")

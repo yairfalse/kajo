@@ -1,6 +1,6 @@
 [package]
 name = "kajo"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 # Distribution builds use their packaged Rust; this is the oldest Kajo is built with.
 rust-version = "1.97"
@@ -52,6 +52,8 @@ required-features = ["linux-desktop"]
 
 [features]
 linux-desktop = ["dep:gtk", "dep:vte"]
+# Adds a Ghostty shell beside the VTE ones. Needs KAJO_VT_LIB_DIR; not shipped.
+ghostty-pane = ["linux-desktop", "dep:kajo-gtk-pane"]
 
 [dependencies]
 libc = "0.2"
@@ -61,6 +63,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = { package = "gtk4", version = "0.9", optional = true }
 vte = { package = "vte4", version = "0.8", optional = true, features = ["v0_76"] }
+kajo-gtk-pane = { path = "Experiments/PersistentTerminal/gtk-pane", optional = true }
 
 # Keep host-side procedural macros loadable by macOS dyld; the shipped
 # executables are still built with the normal optimized release profile.

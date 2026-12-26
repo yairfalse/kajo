@@ -183,10 +183,20 @@ extension KajoApp {
         }
         deck.activate(other)
         model.toggleReturn()
+        let alternateReturn = model.returnTarget
+        model.previousWorkspace()
+        guard alternateReturn?.workspace == alternate, model.returnTarget == nil else {
+            throw KajoError("Return stayed open on a workspace that is no longer in front.")
+        }
+        deck.activate(other)
+        model.toggleReturn()
         guard model.returnTarget?.workspace == alternate else {
             throw KajoError("Return did not follow the newly chosen workspace.")
         }
-        model.closeReturn()
+        model.toggleReturn()
+        guard model.returnTarget == nil else { throw KajoError("Return did not close from its own command.") }
+        model.toggleReturn()
+        model.backToTerminal()
         guard deck.active === other else {
             throw KajoError("Closing Return switched back to the previous workspace.")
         }
