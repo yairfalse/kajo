@@ -870,14 +870,16 @@ mod tests {
     #[test]
     fn a_packed_stream_wakes_for_output_but_gives_the_queue_priority() -> Result<()> {
         let (direct, producer) = block_source()?;
-        let mut source = Source::Local(direct);
+        let mut source = Source::Local(Box::new(direct));
         let (mut reader, mut writer) = UnixStream::pair()?;
         reader.set_nonblocking(true)?;
         let wake = reader.as_raw_fd();
         let mut frames = Frames {
             output_turns: 4,
             damage: Damage::Output,
-            next: Some(Instant::now() + Duration::from_secs(5)),
+            clock: FrameClock {
+                next: Some(Instant::now() + Duration::from_secs(5)),
+            },
             ..Frames::default()
         };
         assert_eq!(source.wait(wake, false, &frames)?, Drain::One);
