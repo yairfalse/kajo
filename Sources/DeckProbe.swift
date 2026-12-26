@@ -9,8 +9,8 @@ import SwiftTerm
 /// exits stays ended; a saved layout leaves ended panes out and keeps a live
 /// split; Return names each pane's place in a split; the workspace picker
 /// lists live workspaces most recent first; a hidden tab gives back its
-/// drawing buffers; the Dock icon counts the tabs that wait. Never activates
-/// Kajo: it posts the notifications AppKit sends when you leave and return.
+/// drawing buffers; the Dock icon counts the tabs that wait; a large window
+/// gives its shell the whole grid. Never activates Kajo: it posts the notifications AppKit sends when you leave and return.
 extension KajoApp {
     @MainActor
     func runDeckProbe(_ window: NSWindow) {
@@ -397,5 +397,24 @@ extension KajoApp {
         }
         print("PASS Kajo.app: a tab that stays hidden gives back its drawing buffers, keeps running, and draws again when shown.")
 #endif
+        // A small font in a large window: the shell gets every row and column the pane shows.
+        // The command keeps running, because zsh clears the rows below a new prompt.
+        try deck.openShell(worktree: try folder("large"), probe: true)
+        guard let large = deck.active else { throw KajoError("The shell for the large grid did not open.") }
+        try await started(large)
+        window.setContentSize(NSSize(width: 1700, height: 1000))
+        for _ in 0..<30 { model.run("builtin.decrease-text-size") }
+        try await waitFor("a pane of more than 60 rows") { large.probeRows > 60 }
+        large.probeType("clear; printf '\\033[999;999H\\033[3D'; echo -n EDGE; printf '\\033[2;1Hsize '; stty size; sleep 9\r")
+        let columns = large.probeColumns
+        guard columns > 160 else { throw KajoError("A large window shows only \(columns) columns.") }
+        // The size is on the second row and the marker ends in the last cell of the last one.
+        try await waitFor("\(large.probeRows) rows and \(columns) columns, and text in the last cell") {
+            let rows = output(large).split(separator: "\n", omittingEmptySubsequences: false)
+            guard let size = rows.lastIndex(where: { $0.hasPrefix("size \(large.probeRows) \(columns)") }),
+                  let edge = rows.lastIndex(where: { $0.hasSuffix("EDGE") }) else { return false }
+            return edge - size == large.probeRows - 2 && rows[edge].count == columns
+        }
+        print("PASS Kajo.app: a large window gives its shell all \(columns) × \(large.probeRows) cells, down to the last one.")
     }
 }
