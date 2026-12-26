@@ -11,7 +11,7 @@ separately. This replaces the page of 19 December for
 
 | Target | Proposal | What has to happen before that changes |
 |---|---|---|
-| macOS arm64 | Ghostty stays an opt-in build, SwiftTerm the default | Slower intake of output explained or fixed; an input method and VoiceOver tried by a person; agent panes on the same engine; an install on a Mac without developer tools |
+| macOS arm64 | Ghostty stays an opt-in build, SwiftTerm the default | Memory after output explained; an input method and VoiceOver tried by a person; agent panes on the same engine; an install on a Mac without developer tools |
 | Linux arm64 and x86_64 | Ghostty tabs stay experimental, VTE the default | The gaps in the next table; timings on a real screen, Wayland included; a package that contains the pane |
 | Intel Mac | SwiftTerm only | An engine qualified for it. The build refuses the Apple silicon library |
 | iPhone | Experimental | A real iPhone and an independently powered host ([#103](https://github.com/yairfalse/kajo/issues/103), [#105](https://github.com/yairfalse/kajo/issues/105)). Everything so far ran in the simulator |
@@ -43,17 +43,23 @@ protocols that programs can switch on.
 ### Measured against today's engine
 
 The [limits](performance/README.md#rules-for-the-next-comparison) were set before the
-runs. Medians and 95th percentiles, in ms:
+runs. Both Mac apps come from commit `6d0ab32`, an M4 Pro with visible windows that
+someone was also using. Medians, and 95th percentiles where there are two numbers:
 
 | | Today | Ghostty | Limit | |
 |---|---:|---:|---|---|
-| Mac, start to first output, two rounds ([#151](https://github.com/yairfalse/kajo/pull/151)) | 143.3 · 149.7, 141.7 · 149.2 | 140.8 · 148.5, 136.7 · 141.7 | 10 ms more | Passes |
-| Mac, taking in 1,040 KiB, two orders (#151, medians only) | 12.8, 4.1 | 76.5, 72.4 | None set | **Slower** |
-| Linux, echo of a key, X11 without a GPU, two runs ([#94](persistent-v0/validation.md#a-ghostty-tab-beside-a-vte-tab-on-linux-94)) | 18.4 · 26.8, 19.5 · 27.9 | 6.3 · 10.3, 6.3 · 10.5 | 2 ms more | Passes |
+| Mac, start to first output, two rounds of 20 ([launches](performance/mac-engines-launch.raw)) | 170.8 · 207.1, 175.8 · 199.1 ms | 168.7 · 206.3, 171.9 · 195.0 ms | 10 ms more | Passes |
+| Mac, taking in 1,040 KiB, five launches in each order ([summary](performance/mac-engines-work.raw)) | 5.9, 5.3 ms | 12.6, 6.0 ms | None set | Slower in one order; ranges overlap |
+| Mac, app memory when idle, same runs | 156, 156 MiB | 48, 48 MiB | None set | A third |
+| Mac, app memory after that output | 166, 166 MiB | 181, 187 MiB | None set | **A bit more** |
+| Linux, echo of a key, X11 without a GPU, two runs ([#94](persistent-v0/validation.md#a-ghostty-tab-beside-a-vte-tab-on-linux-94)) | 18.4 · 26.8, 19.5 · 27.9 ms | 6.3 · 10.3, 6.3 · 10.5 ms | 2 ms more | Passes |
 
-Not compared under these limits: Linux during a flood and on Wayland, memory and idle
-CPU of the two engines, and anything on x86_64. None of the times reach the screen or
-start at a physical key.
+On 18 December the Ghostty build still took 72 to 77 ms to take in that output
+([#151](https://github.com/yairfalse/kajo/pull/151)). Why its memory grows by about 135 MiB
+is not known.
+
+Not compared: Linux during a flood and on Wayland, memory on Linux, and anything on
+x86_64. None of the times reach the screen or start at a physical key.
 
 ### The three journeys of #89
 

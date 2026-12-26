@@ -1,0 +1,10 @@
+Kajo baseline: 5 fresh launches; PTY ready 77.3 ms median (69.6–108.9); 1040 KiB write/drain 5.9 ms median (4.1–17.4); grids 32x110
+Kajo baseline: median idle CPU 0.01% of one core; physical footprint 156.2 MiB idle, 165.7 MiB after output
+Kajo candidate: 5 fresh launches; PTY ready 86.5 ms median (61.9–111.1); 1040 KiB write/drain 12.6 ms median (5.7–20.4); grids 34x110
+Kajo candidate: median idle CPU 0.03% of one core; physical footprint 48.3 MiB idle, 180.6 MiB after output
+PTY timings from isolated launches; footprint covers the app process, not its children or peak memory.
+Kajo baseline: 5 fresh launches; PTY ready 73.2 ms median (65.3–78.5); 1040 KiB write/drain 6.0 ms median (4.4–13.2); grids 34x110
+Kajo baseline: median idle CPU 0.00% of one core; physical footprint 48.1 MiB idle, 186.9 MiB after output
+Kajo candidate: 5 fresh launches; PTY ready 69.7 ms median (66.0–102.5); 1040 KiB write/drain 5.3 ms median (4.4–11.9); grids 32x110
+Kajo candidate: median idle CPU 0.00% of one core; physical footprint 156.3 MiB idle, 166.0 MiB after output
+PTY timings from isolated launches; footprint covers the app process, not its children or peak memory.
