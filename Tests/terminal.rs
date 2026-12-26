@@ -104,6 +104,35 @@ fn keys(args: &[&str]) {
     );
 }
 
+/// A Russian keyboard, with a U.S. one set up behind it, until this is dropped.
+/// Press its keys by number: xdotool changes the layout to find a letter.
+struct RussianKeyboard;
+
+impl RussianKeyboard {
+    fn new() -> Self {
+        layout("ru,us");
+        Self
+    }
+}
+
+impl Drop for RussianKeyboard {
+    fn drop(&mut self) {
+        layout("us");
+    }
+}
+
+fn layout(name: &str) {
+    let run = |args: &[&str]| Command::new("setxkbmap").args(args).output();
+    run(&["-layout", name]).expect("install setxkbmap");
+    // An X server without other clients forgets it at once, and says nothing.
+    let now = String::from_utf8(run(&["-query"]).unwrap().stdout).unwrap();
+    assert!(
+        now.lines()
+            .any(|line| line.split_whitespace().eq(["layout:", name])),
+        "the test display did not take the {name} keyboard: {now}"
+    );
+}
+
 /// Type text and press Return. Not `--clearmodifiers`: it restores the
 /// modifiers it saw held, and right after a chord such as Ctrl+Shift+K it
 /// can still see the chord's own keys and press them again, turning Return
@@ -922,7 +951,10 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     ));
     assert_eq!(observed(&fixture.0, "paste-ready"), "ready");
     clipboard.set_text(sample);
-    keys(&["key", "ctrl+shift+v"]);
+    // The V key of a Russian keyboard types no Latin letter, with Shift either.
+    let russian = RussianKeyboard::new();
+    keys(&["key", "ctrl+shift+55"]);
+    drop(russian);
     let pasted = wait_for("clipboard reached the PTY", || {
         while gtk::glib::MainContext::default().iteration(false) {}
         fs::read(fixture.0.join("pasted"))
@@ -1619,6 +1651,18 @@ fn a_ghostty_shell_takes_keys_beside_vte_tabs_and_reports_its_directory_title_an
     send("New Ghostty Shell");
     assert_eq!(opened(2), place.to_str().unwrap());
     assert_eq!(engine("second"), "ghostty truecolor 32");
+    // Ctrl+C from a key without a Latin letter.
+    send(
+        r#"stty raw -echo; print on > "$KAJO_TERMINAL_TEST_STATE/raw"; head -c 1 > "$KAJO_TERMINAL_TEST_STATE/byte"; stty sane"#,
+    );
+    observed(&fixture.0, "raw");
+    let russian = RussianKeyboard::new();
+    keys(&["key", "ctrl+54"]);
+    wait_for("Ctrl+C from a Russian keyboard", || {
+        (fs::read(fixture.0.join("byte")).ok()? == [3]).then_some(())
+    });
+    drop(russian);
+    await_answer(&fixture.0, "ctrl+g");
     send(
         r#"printf '\033]2;Ghostty title\007'; read answer; print -r -- "$answer" > "$KAJO_TERMINAL_TEST_STATE/answer""#,
     );
@@ -1785,6 +1829,25 @@ fn commands_are_described_rebound_and_reset_by_keyboard_and_other_ctrl_keys_reac
     wait_for("the first keys", || bindings().is_empty().then_some(()));
     new_shell_key();
     println!("PASS a key moved to a plugin command ran it, and Use Default gave it back");
+
+    // The Y key of a Russian keyboard is recorded as Y, and runs the command.
+    let record = choose("Probe Echo", "alt+s");
+    let russian = RussianKeyboard::new();
+    keys(&["key", "ctrl+shift+29"]);
+    closed(&record);
+    wait_for("the recorded key", || {
+        (bindings().get("probe-echo.run")? == "primary+shift+y").then_some(())
+    });
+    drop(russian);
+    keys(&["windowfocus", "--sync", &window]);
+    await_prompt(&fixture.0);
+    let russian = RussianKeyboard::new();
+    keys(&["key", "ctrl+shift+29"]);
+    wait_for("the plugin's view", || {
+        visible_window("^Kajo Workbench — Probe Echo$")
+    });
+    drop(russian);
+    println!("PASS a shortcut was recorded and used on a Russian keyboard");
 }
 
 #[test]
