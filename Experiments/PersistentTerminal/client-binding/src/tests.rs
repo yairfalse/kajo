@@ -335,9 +335,11 @@ fn session() -> (u64, UnixStream) {
 }
 /// The next request of this kind; renewals, sent every 2 s while in control, are skipped.
 fn expect(relay: &mut UnixStream, kind: u8) -> Vec<u8> {
+    let until = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         let (k, _, p) = protocol::read(relay).unwrap();
         if k == RENEW && kind != RENEW {
+            assert!(std::time::Instant::now() < until, "no request {kind}");
             continue;
         }
         assert_eq!(k, kind, "{}", String::from_utf8_lossy(&p));

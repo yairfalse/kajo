@@ -441,8 +441,8 @@ extension KajoApp {
         model.terminals.activate(origin)
         model.terminals.focus()
         model.run("probe-rows.run")
-        guard try await waitFor({ model.pluginPages.last?.provider.id == "probe-rows" && window.firstResponder !== origin.surface }) else {
-            throw KajoError("A plugin's rows did not take the keyboard from the pane that opened them: \(model.pluginError ?? "no error").")
+        guard try await waitFor({ model.pluginPages.last?.provider.id == "probe-rows" && window.firstResponder is NSTableView }) else {
+            throw KajoError("A plugin's rows did not take the keyboard from the pane that opened them: it is with \(window.firstResponder.map { String(describing: type(of: $0)) } ?? "nothing"), \(model.pluginError ?? "no error").")
         }
         model.backToTerminal()
         // Short markers: a split beside the plugin view is narrow, and a long word wraps.
