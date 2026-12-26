@@ -205,8 +205,8 @@ Shell**, and runs it with its own profile under `.build/ghostty-linux`. Set
 `install` and `package` leave the pane out.
 
 A Ghostty tab follows its shell's directory, title and exit, and the app's
-shortcuts work from it. It does not have search, themes, font settings,
-text zoom or commands that act on selected text yet. Splitting it adds a VTE
+shortcuts work from it. It does not have themes, font settings, text
+zoom or commands that act on selected text yet. Splitting it adds a VTE
 pane, and a saved workspace reopens it as a VTE shell. Grids stop at 160 × 60
 cells.
 
@@ -220,6 +220,13 @@ In a program that follows the mouse, such as `vim` with `mouse=a`, clicks,
 drags and the wheel go to the program. Hold Shift to select text or scroll
 instead. In a full-screen program that does not, such as `less`, the wheel
 sends arrow keys. A lasting tab does not do either yet.
+
+**Find in Terminal** searches the screen and all earlier output, from the newest
+match, and says which one shows and how many it found. It takes the text as it
+is; only ASCII letters match in either case. A match can cross a soft wrap. The
+highlight stays on its words while you scroll. A plus after the number means
+there may be older matches that it has not looked for yet. Lasting tabs cannot
+be searched yet.
 
 ### Lasting shells in the Linux app
 

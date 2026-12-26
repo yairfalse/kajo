@@ -2,6 +2,7 @@
 //! A pane is one widget. Its caller owns the window, the main loop and what a finish means.
 use gtk::{gdk, glib, pango, prelude::*};
 use kajo_client_core::view::PaintedRow;
+pub use kajo_host::Matches;
 use kajo_host::{Direct, Hosted, PaneFrame as Frame, ROW};
 #[cfg(feature = "wayland-preview")]
 mod preview;
@@ -62,6 +63,8 @@ pub enum Event {
     Finished,
 }
 
+type FoundFn = RefCell<Option<Box<dyn Fn(Matches)>>>;
+
 /// One terminal, with its worker thread. Dropping it stops the worker without
 /// waiting. Never drop it inside its own event callback.
 pub struct Pane {
@@ -73,6 +76,8 @@ pub struct Pane {
     visible: Rc<RefCell<Viewport>>,
     tx: Rc<Viewer>,
     closed: Rc<Cell<bool>>,
+    hosted: bool,
+    found: Rc<FoundFn>,
     watch: Option<Watch>,
     owner: Option<std::thread::JoinHandle<Result<()>>>,
 }
@@ -100,6 +105,26 @@ impl Pane {
     /// until this is called. A host decides for its own shells.
     pub fn set_scrollback_lines(&self, lines: u32) {
         self.tx.offer(Input::Keep(lines));
+    }
+
+    /// Go to the next match of `text`, up or down, from the newest one. ASCII
+    /// letters match in either case. `found` hears where the search stands. False if this pane cannot
+    /// search: a host keeps the earlier output of its shells.
+    pub fn find(&self, text: &str, up: bool, found: impl Fn(Matches) + 'static) -> bool {
+        let running = (self.watch.as_ref()).is_some_and(|watch| !watch.finished.get());
+        if self.hosted || !running || text.is_empty() {
+            return false;
+        }
+        self.found.replace(Some(Box::new(found)));
+        self.tx.glide.set(Glide::default());
+        self.tx.offer(Input::Find(text.to_owned(), up))
+    }
+
+    /// End the search and drop its highlight.
+    pub fn stop_find(&self) {
+        if self.found.take().is_some() {
+            self.tx.offer(Input::Find(String::new(), true));
+        }
     }
 
     /// Call once the pane is on screen.
@@ -152,6 +177,8 @@ enum Input {
     Wheel(i32),
     /// Parts of a `ROW` to move the view, up when negative.
     Scroll(i32),
+    /// What to search for, and whether to go up. Empty ends the search.
+    Find(String, bool),
     /// How many rows to keep above the screen.
     Keep(u32),
 }
@@ -188,6 +215,8 @@ struct Report {
     title: Option<String>,
     bell: bool,
     exited: Option<Option<u8>>,
+    /// Where a search stands.
+    found: Option<Matches>,
     /// `Hosted`, `ReadOnly` or `Ended`, for an attached pane.
     attached: Option<Event>,
 }
@@ -198,6 +227,7 @@ impl Report {
             && self.title.is_none()
             && !self.bell
             && self.exited.is_none()
+            && self.found.is_none()
             && self.attached.is_none()
     }
 
@@ -223,12 +253,15 @@ struct Inbox {
     /// Sends nothing to the program, so it need not wait behind keys.
     scroll: Option<i32>,
     keep: Option<u32>,
+    /// Only the last one counts.
+    find: Option<(String, bool)>,
     report: Report,
 }
 
 impl Inbox {
     fn ready(&self) -> bool {
         self.keep.is_some()
+            || self.find.is_some()
             || self.scroll.is_some()
             || self.pending.front().is_some_and(|event| !event.waiting())
     }
@@ -284,6 +317,10 @@ impl Inbox {
     fn offer(&mut self, input: Input) -> bool {
         if let Input::Keep(rows) = input {
             self.keep = Some(rows);
+            return true;
+        }
+        if let Input::Find(text, up) = input {
+            self.find = Some((text, up));
             return true;
         }
         if let Input::Scroll(rows) = input {
@@ -428,6 +465,8 @@ impl Inbox {
         }
         let next = if let Some(rows) = self.keep.take() {
             Input::Keep(rows)
+        } else if let Some((text, up)) = self.find.take() {
+            Input::Find(text, up)
         } else if let Some(rows) = self.scroll.take() {
             Input::Scroll(rows)
         } else {
@@ -494,7 +533,7 @@ fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStrea
                 // The host keeps the scrollback. Its view cannot move yet.
                 Some(Input::Scroll(_) | Input::Keep(_)) | None => (),
                 // The pane does not offer these for a host yet.
-                Some(Input::Mouse(_) | Input::Wheel(_)) => (),
+                Some(Input::Mouse(_) | Input::Wheel(_) | Input::Find(..)) => (),
             }
         }
     }
@@ -578,13 +617,23 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
         let rows = match next {
             Some(Input::Scroll(rows)) => rows,
             Some(Input::Text(_) | Input::Paste(_) | Input::Key(_)) => i32::MAX,
-            Some(Input::Resize(..) | Input::Keep(_) | Input::Mouse(_) | Input::Wheel(_)) | None => {
-                0
-            }
+            _ => 0,
         };
         if let Some(Input::Keep(rows)) = next {
             direct.keep_rows(rows as usize)?;
             dirty = true;
+        }
+        if let Some(Input::Find(text, up)) = &next {
+            direct.find(text, *up)?;
+            // The end of a search takes its highlight away.
+            dirty = true;
+            interactive = true;
+        }
+        if let Some(count) = direct.find_step()? {
+            frame.finds = frame.finds.wrapping_add(1);
+            dirty = true;
+            interactive = true;
+            report |= rx.lock().unwrap().tell(|r| r.found = Some(count));
         }
         if rows != 0 && direct.scroll(rows)? {
             dirty = true;
@@ -619,7 +668,7 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                             suffix = text;
                             offset = 0;
                         }
-                        Some(Input::Scroll(_) | Input::Keep(_)) | None => (),
+                        Some(Input::Scroll(_) | Input::Keep(_) | Input::Find(..)) | None => (),
                     }
                 }
                 if offset < suffix.len() {
@@ -652,7 +701,7 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                     frame.rows[y] = row;
                 }
             }
-            (frame.scrolled, frame.part) = (cut.scrolled, cut.part);
+            (frame.scrolled, frame.part, frame.found) = (cut.scrolled, cut.part, cut.found);
             if let Some(below) = cut.below {
                 if below.meta[5] == 1 {
                     (frame.meta[3], frame.meta[5]) = (frame.meta[1], 1);
@@ -1064,6 +1113,9 @@ struct Viewport {
 impl Viewport {
     fn accept(&mut self, next: Frame) {
         let prior = &self.frame;
+        let range = |frame: &Frame| frame.found.map(|[from, to]| (from, to));
+        // The match is the selection, until the user makes another.
+        let follow = prior.finds != next.finds || self.selection == range(prior);
         if let Some((start, end)) = self.selection.or_else(|| self.anchor.map(|p| (p, p)))
             && (prior.meta[..2] != next.meta[..2]
                 || prior.meta[4] != next.meta[4]
@@ -1077,6 +1129,9 @@ impl Viewport {
         {
             self.anchor = None;
             self.selection = None;
+        }
+        if follow && (prior.found.is_some() || next.found.is_some()) {
+            self.selection = range(&next);
         }
         self.frame = next;
     }
@@ -1987,6 +2042,7 @@ fn gtk_draws_the_final_cut_or_times_out_if_the_window_cannot_draw() {
             &area,
             &Rc::new(viewer),
             latest,
+            Rc::default(),
             move |area, cr, cut, _| {
                 if let Some(frame) = cut {
                     seen.set(frame.rows.iter().any(|row| row.text.contains("FINAL")));
@@ -2326,6 +2382,7 @@ fn watch_frames(
     area: &gtk::DrawingArea,
     tx: &Rc<Viewer>,
     latest: Latest,
+    found: Rc<FoundFn>,
     paint: impl Fn(&gtk::DrawingArea, &gtk::cairo::Context, Option<Frame>, bool) + 'static,
 ) -> Watch {
     // Do not empty the slot in the fd callback. While GTK waits for its
@@ -2364,6 +2421,9 @@ fn watch_frames(
     let reporter = tx.clone();
     let report = move || {
         let news = std::mem::take(&mut reporter.input.lock().unwrap().report);
+        if let (Some(matches), Some(tell)) = (news.found, &*found.borrow()) {
+            tell(matches);
+        }
         news.events().for_each(|event| tell(event));
     };
     let source = glib::source::unix_fd_add_local(
@@ -3118,6 +3178,56 @@ fn a_place_on_the_pane_becomes_the_nearest_cell() {
 }
 
 #[test]
+fn a_found_match_is_selected_until_the_user_or_a_new_search_changes_that() {
+    let mut grid = kajo_client_core::wire::View::default();
+    let meta = [1, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+    let cell = vec![0, 0, 0, 1, 0, b'x', 0, 0];
+    grid.apply_rows(meta, vec![(0, cell)]).unwrap();
+    let row = Arc::new(PaintedRow::at(&grid, 0).unwrap());
+    let frame = |found, finds| Frame {
+        rows: vec![row.clone(); 3],
+        meta: [10, 3, 0, 0, 0, 1, 0, 0, 0, 0],
+        found,
+        finds,
+        ..Frame::default()
+    };
+    let (first, second) = ([(1, 2), (1, 4)], [(0, 2), (0, 4)]);
+    let mut view = Viewport::default();
+    view.accept(frame(None, 0));
+    view.accept(frame(Some(first), 1));
+    assert_eq!(view.selection, Some((first[0], first[1])));
+    // It moves with the text, and is still there after leaving the view.
+    view.accept(frame(Some(second), 1));
+    assert_eq!(view.selection, Some((second[0], second[1])));
+    view.accept(frame(None, 1));
+    assert_eq!(view.selection, None);
+    view.accept(frame(Some(first), 1));
+    // The user's own selection wins over it.
+    view.selection = Some(((2, 0), (2, 1)));
+    view.accept(frame(Some(second), 1));
+    assert_eq!(view.selection, Some(((2, 0), (2, 1))));
+    view.accept(frame(Some(second), 2));
+    assert_eq!(view.selection, Some((second[0], second[1])));
+    view.accept(frame(None, 2));
+    assert_eq!(view.selection, None);
+}
+
+#[test]
+fn a_search_overtakes_keys_and_only_the_last_one_counts() {
+    let (viewer, mut worker) = Viewer::pair().unwrap();
+    worker.set_nonblocking(true).unwrap();
+    assert!(viewer.offer(Input::Text(b"x".to_vec())));
+    viewer.input.lock().unwrap().paused = true;
+    for text in ["a", "ab"] {
+        assert!(viewer.offer(Input::Find(text.into(), true)));
+    }
+    let mut pop = || viewer.input.lock().unwrap().pop(&mut worker).unwrap();
+    assert!(matches!(pop(), Some(Input::Find(text, true)) if text == "ab"));
+    assert!(matches!(pop(), Some(Input::Text(_))));
+    assert!(pop().is_none());
+}
+
+#[test]
 fn a_scrolled_view_keeps_its_place_and_colours_until_something_is_typed() {
     let mut cmd = Command::new("/bin/sh");
     cmd.args([
@@ -3608,12 +3718,14 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
     let screen = visible.clone();
     let context = im.clone();
     let input = tx.input.clone();
+    let found = Rc::<FoundFn>::default();
     let watch = watch_frames(
         notify.clone(),
         finish,
         &area,
         &tx,
         latest,
+        found.clone(),
         move |area, cr, cut, painted| {
             if let Some(cut) = cut {
                 if hosted {
@@ -3646,6 +3758,8 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
         visible: screen,
         tx,
         closed,
+        hosted,
+        found,
         watch: Some(watch),
         owner: Some(owner),
     })
