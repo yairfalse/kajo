@@ -3352,9 +3352,19 @@ fn a_search_still_running_does_not_scroll_away_from_what_is_typed() {
     };
     last("READY");
     assert!(viewer.offer(Input::Find("needle".into(), true)));
-    // It has begun, and needs many turns to get to the oldest row.
-    std::thread::sleep(Duration::from_millis(10));
-    assert!(viewer.input.lock().unwrap().report.found.is_none());
+    // The worker has taken it, and needs many turns to get to the oldest row.
+    loop {
+        let inbox = viewer.input.lock().unwrap();
+        if inbox.find.is_empty() {
+            assert!(
+                inbox.seeking,
+                "the search was over before anything was typed"
+            );
+            break;
+        }
+        drop(inbox);
+        std::thread::yield_now();
+    }
     assert!(viewer.offer(Input::Text(b"\n".to_vec())));
     last("DONE");
     std::thread::sleep(Duration::from_secs(1));
