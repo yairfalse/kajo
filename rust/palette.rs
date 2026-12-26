@@ -550,6 +550,23 @@ fn matching(entries: &[Entry], query: &str) -> Vec<Entry> {
         .cloned()
         .collect()
 }
+/// The key a Ctrl chord means. On a Russian or Hebrew layout the C key has no
+/// Latin letter, so look for one in the other layouts set up, as VTE does.
+pub fn latin(key: gdk::Key, code: u32, state: gdk::ModifierType) -> gdk::Key {
+    let ascii = |key: &gdk::Key| key.to_unicode().map(|letter| letter.is_ascii());
+    let Some(display) = gdk::Display::default() else {
+        return key;
+    };
+    if ascii(&key) != Some(false) || !state.contains(gdk::ModifierType::CONTROL_MASK) {
+        return key;
+    }
+    (0..4)
+        .filter_map(|layout| display.translate_key(code, state, layout))
+        .map(|(key, ..)| key)
+        .find(|key| ascii(key) == Some(true))
+        .unwrap_or(key)
+}
+
 pub fn chord(key: gdk::Key, mods: gdk::ModifierType) -> Option<String> {
     let mods = mods & gtk::accelerator_get_default_mod_mask();
     if !mods.contains(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK) {
@@ -601,8 +618,9 @@ pub async fn record(window: &gtk::ApplicationWindow, title: &str) -> Option<Opti
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed({
         let (dialog, captured) = (dialog.downgrade(), captured.clone());
-        move |_, key, _, mods| {
-            if let (Some(value), Some(dialog)) = (chord(key, mods), dialog.upgrade()) {
+        move |_, key, code, mods| {
+            let chord = chord(latin(key, code, mods), mods);
+            if let (Some(value), Some(dialog)) = (chord, dialog.upgrade()) {
                 captured.replace(Some(value));
                 dialog.response(gtk::ResponseType::Accept);
                 glib::Propagation::Stop

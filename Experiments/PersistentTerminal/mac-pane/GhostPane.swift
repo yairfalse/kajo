@@ -622,6 +622,9 @@ final class GhostPane: NSView, NSTextInputClient {
             if flags.contains(.control), let char = event.charactersIgnoringModifiers?.uppercased().utf8.first,
                (64...95).contains(char) || char == 32 {
                 type((flags.contains(.option) ? "\u{1b}" : "") + String(UnicodeScalar(char & 31)))
+            } else if flags.contains(.control), let made = event.characters, made.utf8.count == 1, made.utf8.first! < 32 {
+                // A Hebrew or Russian key has no Latin letter; macOS says which control character it makes.
+                type((flags.contains(.option) ? "\u{1b}" : "") + made)
             } else {
                 interpretKeyEvents([event])
             }

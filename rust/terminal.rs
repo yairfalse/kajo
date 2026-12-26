@@ -766,7 +766,7 @@ impl Deck {
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let native_terminal = terminal.downgrade();
-        keys.connect_key_pressed(move |_, key, _, modifiers| {
+        keys.connect_key_pressed(move |_, key, code, modifiers| {
             use gdk::ModifierType as Mods;
             let relevant = Mods::CONTROL_MASK
                 | Mods::SHIFT_MASK
@@ -779,7 +779,7 @@ impl Deck {
             let Some(terminal) = native_terminal.upgrade() else {
                 return glib::Propagation::Proceed;
             };
-            match key {
+            match crate::palette::latin(key, code, modifiers) {
                 gdk::Key::c | gdk::Key::C => terminal.copy_clipboard_format(vte::Format::Text),
                 gdk::Key::v | gdk::Key::V => terminal.paste_clipboard(),
                 _ => return glib::Propagation::Proceed,

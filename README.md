@@ -315,7 +315,7 @@ make probe-views  # Check the bundled overview views and save demo images
 ```
 
 Use `make test-terminal` on macOS. On Linux, use
-`xvfb-run -a make test-terminal` with Xvfb, xdotool, zsh, and Vim.
+`xvfb-run -a make test-terminal` with Xvfb, xdotool, setxkbmap, zsh, and Vim.
 The Linux probe exercises X11, not Wayland. See the
 [contributor guide](AGENTS.md), [terminal notes](docs/terminal.md), and
 [visual design guide](DESIGN.md).

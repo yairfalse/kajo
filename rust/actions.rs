@@ -411,6 +411,38 @@ pub(crate) fn wire_plugins(
     });
 }
 
+/// GTK looks for a shortcut in the keyboard layout in use only. Run it also
+/// where that layout has no Latin letter: Ctrl+Shift+T on a Russian keyboard.
+pub(crate) fn run_shortcuts_on_every_layout(
+    app: &gtk::Application,
+    window: &gtk::ApplicationWindow,
+) {
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed({
+        let (app, window) = (app.downgrade(), window.downgrade());
+        move |_, key, code, state| {
+            let latin = palette::latin(key, code, state);
+            let (Some(app), Some(window)) = (app.upgrade(), window.upgrade()) else {
+                return glib::Propagation::Proceed;
+            };
+            if latin == key {
+                return glib::Propagation::Proceed;
+            }
+            let state = state & gtk::accelerator_get_default_mod_mask();
+            let actions = app.actions_for_accel(&gtk::accelerator_name(latin.to_lower(), state));
+            match actions
+                .first()
+                .map(|action| WidgetExt::activate_action(&window, action, None))
+            {
+                Some(Ok(())) => glib::Propagation::Stop,
+                _ => glib::Propagation::Proceed,
+            }
+        }
+    });
+    window.add_controller(keys);
+}
+
 /// Give every command the registry lists a window action named by its
 /// ID (`win.builtin.new-shell`, or `win.<plugin>.<command>`) with the keys the
 /// registry assigns, drop the actions of commands that are gone, and

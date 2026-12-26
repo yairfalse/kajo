@@ -486,7 +486,27 @@ extension KajoApp {
                 throw KajoError("The half-written line did not survive \(id).")
             }
         }
+        // Find or the palette, opened in the same pane meanwhile, keeps the keyboard too.
+        for place in ["Find", "Find again", "the palette"] {
+            model.terminals.activate(origin)
+            if place == "Find again" { model.terminals.showFind() } else { model.terminals.dismissFind() }
+            model.terminals.focus()
+            model.run("probe-slow.run")
+            if place == "the palette" { model.paletteVisible = true } else { model.terminals.showFind() }
+            guard try await waitFor({ window.firstResponder is NSTextView }), model.pluginTicket != nil else {
+                throw KajoError("\(place) did not take the keyboard while a plugin ran.")
+            }
+            guard try await waitFor({ model.pluginTicket == nil }), model.pluginPages.last?.provider.id == "probe-slow" else {
+                throw KajoError("The slow plugin did not answer beside \(place): \(model.pluginError ?? "no error").")
+            }
+            try await Task.sleep(for: .milliseconds(250))
+            guard place == "the palette" ? model.paletteVisible : model.terminals.findVisible, window.firstResponder is NSTextView else {
+                throw KajoError("The late answer took the keyboard from \(place): it is with \(window.firstResponder.map { String(describing: type(of: $0)) } ?? "nothing").")
+            }
+            model.paletteVisible = false
+            model.backToTerminal()
+        }
         if let before { model.terminals.activate(before) }
-        print("PASS Kajo.app: shells answered beside a slow and a failing plugin; the late answer left the keyboard, the drafts and both shells alone.")
+        print("PASS Kajo.app: shells answered beside a slow and a failing plugin; the late answer left the keyboard, Find, the palette, the drafts and both shells alone.")
     }
 }
