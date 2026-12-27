@@ -2085,4 +2085,41 @@ fn a_commit_is_inspected_in_its_own_worktree_and_slow_or_failing_plugins_leave_a
     println!(
         "PASS published JSON left a half-written line and the keyboard alone, and Escape went back"
     );
+
+    // A Ghostty tab, in the worktree of the tab it was opened from.
+    #[cfg(feature = "ghostty-pane")]
+    {
+        let commit = git(&repo, &["rev-parse", "HEAD"]);
+        let shells = || {
+            let ready = fs::read_to_string(fixture.0.join("ready")).unwrap();
+            ready.lines().count()
+        };
+        let before = shells();
+        palette("New Ghostty Shell");
+        wait_for("a Ghostty shell", || (shells() > before).then_some(()));
+        await_answer(&fixture.0, "ctrl+g");
+        send(&format!("clear; repeat 12 print {commit}"));
+        await_answer(&fixture.0, "ctrl+g");
+        let full = width(&repo).unwrap();
+        begin("two-ghostty");
+        palette("Inspect Commit");
+        thread::sleep(Duration::from_millis(250));
+        assert!(dialog(&app, &window).is_none(), "nothing is selected yet");
+        keys(&["windowfocus", "--sync", &window]);
+        keys(&["mousemove", "--window", &window, "90", "180"]);
+        keys(&["click", "--repeat", "2", "--delay", "60", "1"]);
+        palette("Inspect Commit");
+        let question = wait_for("the question from a Ghostty tab", || dialog(&app, &window));
+        keys(&["windowfocus", "--sync", &question]);
+        keys(&["key", "Tab", "Return"]);
+        wait_for("the commit beside the Ghostty shell", || {
+            width(&repo).filter(|now| *now < full)
+        });
+        palette("Back to Terminal");
+        wait_for("the result closes beside Ghostty", || {
+            width(&repo).filter(|now| *now == full)
+        });
+        finish("two-ghostty");
+        println!("PASS a commit selected in a Ghostty tab opened beside its half-written line");
+    }
 }

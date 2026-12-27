@@ -73,7 +73,6 @@ pub struct Pane {
     area: gtk::DrawingArea,
     im: gtk::IMMulticontext,
     cell: (i32, i32),
-    #[cfg(feature = "wayland-preview")]
     visible: Rc<RefCell<Viewport>>,
     tx: Rc<Viewer>,
     closed: Rc<Cell<bool>>,
@@ -100,6 +99,11 @@ impl Pane {
 
     pub fn grab_focus(&self) {
         self.area.grab_focus();
+    }
+
+    /// The text a copy would take now, if any is selected.
+    pub fn selected_text(&self) -> Option<String> {
+        self.visible.borrow().text()
     }
 
     /// Keep about this many rows of earlier output in a local shell, 512 KiB
@@ -4032,7 +4036,6 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
             tell(Event::Finished);
         }
     });
-    #[cfg(feature = "wayland-preview")]
     let screen = visible.clone();
     let context = im.clone();
     let input = tx.input.clone();
@@ -4072,7 +4075,6 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
         area,
         im: context,
         cell: (w, h),
-        #[cfg(feature = "wayland-preview")]
         visible: screen,
         tx,
         closed,
