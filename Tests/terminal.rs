@@ -1690,9 +1690,30 @@ fn a_ghostty_shell_takes_keys_beside_vte_tabs_and_reports_its_directory_title_an
     keys(&["key", "ctrl+shift+t"]);
     assert_eq!(opened(3), "/");
     assert_ne!(engine("third"), "ghostty truecolor 32");
+    let grid = |marker: &str| {
+        send(&format!(
+            r#"stty size > "$KAJO_TERMINAL_TEST_STATE/{marker}""#
+        ));
+        let size = observed(&fixture.0, marker);
+        let (rows, cols) = size.split_once(' ').unwrap();
+        (rows.parse::<u32>().unwrap(), cols.parse::<u32>().unwrap())
+    };
+    let vte = grid("vte-grid");
     keys(&["key", "ctrl+shift+Page_Up"]);
     await_answer(&fixture.0, "ctrl+g");
     assert_eq!(engine("back"), "ghostty truecolor 32");
+
+    // Zoom changes the grid its shell sees, and Ctrl+0 brings it back.
+    let before = grid("grid");
+    assert_eq!(before, vte, "the same settings give the same grid");
+    keys(&["key", "ctrl+equal", "ctrl+equal", "ctrl+equal"]);
+    let zoomed = grid("grid-zoomed");
+    assert!(
+        zoomed.0 < before.0 && zoomed.1 < before.1,
+        "{before:?} {zoomed:?}"
+    );
+    keys(&["key", "ctrl+0"]);
+    assert_eq!(grid("grid-reset"), before);
 
     // Its exit is recorded, and closing it then needs no confirmation.
     send("exit 7");

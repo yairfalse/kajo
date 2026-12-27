@@ -72,8 +72,8 @@ pub struct Pane {
     content: gtk::Box,
     area: gtk::DrawingArea,
     im: gtk::IMMulticontext,
-    cell: (i32, i32),
-    #[cfg(feature = "wayland-preview")]
+    cell: Size,
+    limit: [u16; 2],
     visible: Rc<RefCell<Viewport>>,
     tx: Rc<Viewer>,
     closed: Rc<Cell<bool>>,
@@ -95,7 +95,31 @@ impl Pane {
 
     /// One cell's width and height, in pixels.
     pub fn cell(&self) -> (i32, i32) {
-        self.cell
+        let (w, h) = self.cell.get();
+        (w as i32, h as i32)
+    }
+
+    /// Draw with this font, its rows `spacing` times as high as the font's
+    /// own. The shell hears of the new grid.
+    pub fn set_font(&self, font: &pango::FontDescription, spacing: f64) {
+        let mut face = Face {
+            font: font.clone(),
+            height: 0.,
+        };
+        let (w, h) = face.measure(&self.area, spacing);
+        if self.visible.borrow().face == face && self.cell.get() == (w, h) {
+            return;
+        }
+        self.visible.borrow_mut().face = face;
+        self.cell.set((w, h));
+        // Its layer was made for the old cells. GTK draws without it.
+        #[cfg(feature = "wayland-preview")]
+        self.tx.preview.borrow_mut().take();
+        let (width, height) = (self.area.width(), self.area.height());
+        if width > 0 && height > 0 {
+            self.tx.fit((width, height), (w, h), self.limit);
+        }
+        self.area.queue_draw();
     }
 
     pub fn grab_focus(&self) {
@@ -131,8 +155,8 @@ impl Pane {
     /// Call once the pane is on screen.
     #[cfg(feature = "wayland-preview")]
     pub fn start_preview(&self) {
-        let (w, h) = self.cell;
-        let layer = preview::Layer::new(&self.area, self.visible.clone(), w.into(), h.into());
+        let (w, h) = self.cell.get();
+        let layer = preview::Layer::new(&self.area, self.visible.clone(), w, h);
         *self.tx.preview.borrow_mut() = layer;
         let sender = self.tx.clone();
         self.area.connect_unmap(move |_| {
@@ -451,6 +475,8 @@ struct Viewer {
     glide: Cell<Glide>,
     /// Where the pointer is on the pane. Events of the wheel do not say.
     over: Cell<(f64, f64)>,
+    /// The columns and rows the shell was last told of.
+    grid: Cell<(u16, u16)>,
     #[cfg(feature = "wayland-preview")]
     preview: RefCell<Option<preview::Layer>>,
 }
@@ -465,11 +491,26 @@ impl Viewer {
                 socket,
                 glide: Cell::default(),
                 over: Cell::default(),
+                grid: Cell::default(),
                 #[cfg(feature = "wayland-preview")]
                 preview: RefCell::default(),
             },
             worker,
         ))
+    }
+
+    /// Tell the shell how many cells the pane has room for, if that changed.
+    fn fit(&self, (width, height): (i32, i32), (w, h): (f64, f64), limit: [u16; 2]) {
+        let count = |length: i32, cell: f64, least: f64, most: u16| {
+            (f64::from(length) / cell).floor().clamp(least, most.into()) as u16
+        };
+        let next = (
+            count(width, w, 10., limit[0]),
+            count(height, h, 2., limit[1]),
+        );
+        if self.grid.replace(next) != next {
+            self.offer(Input::Resize(next.0, next.1));
+        }
     }
 
     fn offer(&self, input: Input) -> bool {
@@ -1191,9 +1232,43 @@ type Hit = (usize, usize);
 /// paths, options and links. VTE keeps the same marks.
 const WORD: &str = "-#%&+,./=?@\\_~\u{b7}";
 
+/// One cell's width and height in whole pixels, for everything that draws or
+/// points at cells. A new font changes it.
+type Size = Rc<Cell<(f64, f64)>>;
+
+#[derive(Clone, PartialEq)]
+struct Face {
+    font: pango::FontDescription,
+    /// The font's own row height, or 0 to take the cell's.
+    height: f64,
+}
+
+impl Default for Face {
+    fn default() -> Self {
+        Self {
+            font: pango::FontDescription::from_string("Monospace 12"),
+            height: 0.,
+        }
+    }
+}
+
+impl Face {
+    /// Learn the font's height, and return the cell it needs.
+    fn measure(&mut self, area: &gtk::DrawingArea, spacing: f64) -> (f64, f64) {
+        let layout = area.create_pango_layout(Some("M"));
+        layout.set_font_description(Some(&self.font));
+        // The nearest pixel, as VTE does. Rounding up would spread the letters.
+        let px = |units: i32| (f64::from(units) / f64::from(pango::SCALE)).round().max(1.);
+        let (w, h) = layout.size();
+        self.height = px(h);
+        (px(w), (self.height * spacing).round())
+    }
+}
+
 #[derive(Default)]
 struct Viewport {
     frame: Frame,
+    face: Face,
     anchor: Option<Hit>,
     selection: Option<(Hit, Hit)>,
     /// Outline the cursor: keys typed now would not reach this terminal.
@@ -1599,6 +1674,10 @@ struct Pen<'a> {
     shaped: [RefCell<HashMap<Box<str>, Shaped>>; 4],
     line: RefCell<Line>,
     cell: (f64, f64),
+    /// The font's own row height. Lines and blocks stretch over the rest.
+    height: f64,
+    /// Empty pixels above the letters when rows are spaced out.
+    lead: f64,
     baseline: i32,
     /// Top edges of the underline and strikethrough, and their thickness.
     under: f64,
@@ -1607,8 +1686,19 @@ struct Pen<'a> {
 }
 
 impl<'a> Pen<'a> {
-    fn new(area: &gtk::DrawingArea, cr: &'a gtk::cairo::Context, cell: (f64, f64)) -> Self {
-        let mut font = pango::FontDescription::from_string("Monospace 12");
+    fn new(
+        area: &gtk::DrawingArea,
+        cr: &'a gtk::cairo::Context,
+        face: &Face,
+        cell: (f64, f64),
+    ) -> Self {
+        let height = if face.height > 0. {
+            face.height
+        } else {
+            cell.1
+        };
+        let lead = ((cell.1 - height) / 2.).floor().max(0.);
+        let mut font = face.font.clone();
         let metrics = area.pango_context().metrics(Some(&font), None);
         let layouts = [0, BOLD, ITALIC, BOLD | ITALIC].map(|style| {
             font.set_weight(if style & BOLD != 0 {
@@ -1627,7 +1717,7 @@ impl<'a> Pen<'a> {
             layout
         });
         layouts[0].set_text("M");
-        let baseline = layouts[0].baseline();
+        let baseline = layouts[0].baseline() + lead as i32 * pango::SCALE;
         let px = |units: i32| f64::from(units) / f64::from(pango::SCALE);
         let thin = px(metrics.underline_thickness()).round().max(1.);
         let line = |position: i32| px(baseline - position).round().clamp(0., cell.1 - thin);
@@ -1637,6 +1727,8 @@ impl<'a> Pen<'a> {
             shaped: Default::default(),
             line: Default::default(),
             cell,
+            height,
+            lead,
             baseline,
             under: line(metrics.underline_position()),
             strike: line(metrics.strikethrough_position()),
@@ -1683,7 +1775,11 @@ impl<'a> Pen<'a> {
         }
         let unit = &shaped[text];
         let (x, y, w, h) = self.rect(&columns, y);
+        // Lines and blocks must meet the next row, so they fill spaced rows.
+        let stretch =
+            h > self.height && text.starts_with(|c| ('\u{2500}'..='\u{259f}').contains(&c));
         if let Some((font, glyph)) = &unit.single
+            && !stretch
             && unit.ink[0] >= 0.
             && unit.ink[1] >= 0.
             && unit.ink[2] <= w
@@ -1711,7 +1807,13 @@ impl<'a> Pen<'a> {
         self.cr.rectangle(x, y, w, h);
         self.cr.clip();
         self.color(fg);
-        self.cr.move_to(x, y + unit.shift);
+        if stretch {
+            self.cr.translate(x, y);
+            self.cr.scale(1., h / self.height);
+            self.cr.move_to(0., unit.shift - self.lead);
+        } else {
+            self.cr.move_to(x, y + unit.shift);
+        }
         // SAFETY: GTK owns the context for this draw and the layout
         // stays live on the same thread for this synchronous call.
         unsafe { pango_cairo_show_layout(self.cr.to_raw_none(), unit.layout.to_glib_none().0) };
@@ -1884,7 +1986,7 @@ fn draw_while(
     ready: impl Fn() -> bool,
     mut defer: impl FnMut(&kajo_client_core::view::Run, usize, usize, &str) -> bool,
 ) -> bool {
-    let pen = Pen::new(area, cr, (w, h));
+    let pen = Pen::new(area, cr, &view.face, (w, h));
     pen.color(GROUND);
     let _ = cr.paint();
     if view.frame.part > 0 {
@@ -2064,6 +2166,25 @@ fn check_styles(area: &gtk::DrawingArea) {
     assert_eq!(hollow[0][W + 1], GROUND, "the outline is not filled");
     assert!(has(&hollow[0], TEXT), "the letter keeps its colour");
 
+    // Spaced rows centre the letters, and lines still meet the next row.
+    let mut face = Face::default();
+    face.measure(area, 1.);
+    let lead = ((H as f64 - face.height) / 2.).floor() as usize;
+    assert!(lead > 0, "the font leaves no room to test with");
+    let spaced = |text: &str| {
+        let runs = || vec![run(0, text, None, 0)];
+        let tall = paint(runs(), None, &|view| view.face = face.clone());
+        (tall[0].clone(), paint(runs(), None, &plain)[0].clone())
+    };
+    let (tall, normal) = spaced("H");
+    assert_eq!(tall[lead * W..], normal[..(H - lead) * W]);
+    assert_eq!(ink(&tall[..lead * W]), 0);
+    let (tall, normal) = spaced("│");
+    // Some fonts leave a pixel above the line themselves.
+    assert!(first(&tall) <= first(&normal) + 1);
+    let last = (H - 1) * W;
+    assert!(ink(&tall[last..]) > 0 && ink(&normal[last..]) == 0);
+
     // Neighbours are drawn together. Each must look as it does alone, also
     // across gaps, colours and glyphs that leave their cell.
     for style in [0, BOLD, ITALIC, BOLD | ITALIC] {
@@ -2203,6 +2324,28 @@ fn check_two_panes_in_one_window() {
     pump("panes never appeared", &|| {
         short.area.is_mapped() && long.area.is_mapped()
     });
+    pump("no first grid", &|| long.tx.grid.get() != (0, 0));
+
+    // A new font changes the cells and the grid, and the old one brings both back.
+    let (old, grid) = (long.cell(), long.tx.grid.get());
+    let big = pango::FontDescription::from_string("Monospace 24");
+    long.set_font(&big, 1.);
+    let new = long.cell();
+    assert!(new.0 > old.0 && new.1 > old.1, "{old:?} {new:?}");
+    let (width, height) = (long.area.width(), long.area.height());
+    let expected = (
+        (width / new.0).max(10) as u16,
+        (height / new.1).max(2) as u16,
+    );
+    assert_eq!(long.tx.grid.get(), expected);
+    assert!(expected != grid);
+    long.set_font(&big, 1.5);
+    assert_eq!(
+        long.cell(),
+        (new.0, (f64::from(new.1) * 1.5).round() as i32)
+    );
+    long.set_font(&pango::FontDescription::from_string("Monospace 12"), 1.);
+    assert_eq!((long.cell(), long.tx.grid.get()), (old, grid));
 
     // One shell's exit finishes its own pane, once, and leaves the other running.
     assert!(short.tx.offer(Input::Text(vec![b'\n'])));
@@ -2347,7 +2490,8 @@ fn check_clipboard_controls(
     worker.set_nonblocking(true).unwrap();
     let viewer = Rc::new(viewer);
     area.set_focusable(true);
-    let (_, im) = clipboard_controls(&area, &visible, &viewer, &gtk::Button::new(), 20., 30.);
+    let size = Rc::new(Cell::new((20., 30.)));
+    let (_, im) = clipboard_controls(&area, &visible, &viewer, &gtk::Button::new(), &size);
     let committed = Rc::new(RefCell::new(String::new()));
     let received = committed.clone();
     im.connect_commit(move |_, s| received.borrow_mut().push_str(s));
@@ -2641,8 +2785,7 @@ fn clipboard_controls(
     visible: &Rc<RefCell<Viewport>>,
     tx: &Rc<Viewer>,
     resume: &gtk::Button,
-    w: f64,
-    h: f64,
+    size: &Size,
 ) -> (gtk::EventControllerKey, gtk::IMMulticontext) {
     let middle = gtk::GestureClick::new();
     middle.set_button(2);
@@ -2699,13 +2842,14 @@ fn clipboard_controls(
     area.add_controller(keys.clone());
     let click = gtk::GestureClick::new();
     click.set_button(1);
-    let view = visible.clone();
+    let (view, size_now) = (visible.clone(), size.clone());
     click.connect_pressed(move |gesture, presses, x, y| {
         let Some(widget) = gesture.widget() else {
             return;
         };
         widget.grab_focus();
         let mut view = view.borrow_mut();
+        let (w, h) = size_now.get();
         let hit = view.hit(x, y, w, h);
         view.anchor = None;
         view.selection = None;
@@ -2719,12 +2863,13 @@ fn clipboard_controls(
     area.add_controller(click.clone());
     let drag = gtk::GestureDrag::new();
     drag.set_button(1);
-    let view = visible.clone();
+    let (view, size_now) = (visible.clone(), size.clone());
     drag.connect_drag_update(move |gesture, dx, dy| {
         let Some((x, y)) = gesture.start_point() else {
             return;
         };
         let mut view = view.borrow_mut();
+        let (w, h) = size_now.get();
         if let (Some(a), Some(b)) = (view.anchor, view.hit(x + dx, y + dy, w, h)) {
             view.selection = Some((a.min(b), a.max(b)));
             if let Some(widget) = gesture.widget() {
@@ -2888,11 +3033,11 @@ fn modifiers(state: gdk::ModifierType) -> u8 {
 fn pointer(
     tx: &Rc<Viewer>,
     visible: &Rc<RefCell<Viewport>>,
-    (w, h): (f64, f64),
+    size: &Size,
 ) -> gtk::EventControllerLegacy {
     let events = gtk::EventControllerLegacy::new();
     events.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let (sender, view) = (tx.clone(), visible.clone());
+    let (sender, view, size) = (tx.clone(), visible.clone(), size.clone());
     let held = Cell::new(None);
     let last = Cell::new((0, 0));
     events.connect_event(move |events, event| {
@@ -2915,7 +3060,7 @@ fn pointer(
         let ((x, y), follows, level) = {
             let view = view.borrow();
             (
-                view.cell_under(place, (w, h)),
+                view.cell_under(place, size.get()),
                 view.program(state) == Some(Program::Mouse),
                 view.frame.meta[9],
             )
@@ -2974,7 +3119,7 @@ fn pointer(
 fn wheel(
     tx: &Rc<Viewer>,
     visible: &Rc<RefCell<Viewport>>,
-    (w, h): (f64, f64),
+    size: &Size,
 ) -> gtk::EventControllerScroll {
     use gtk::EventControllerScrollFlags as Flags;
     let scroll = gtk::EventControllerScroll::new(Flags::VERTICAL | Flags::KINETIC);
@@ -2984,8 +3129,9 @@ fn wheel(
     // A touchpad moves by less than a part of a row at a time.
     let rest = Cell::new(0.);
     let owed = Cell::new(0.);
-    let view = visible.clone();
+    let (view, size) = (visible.clone(), size.clone());
     scroll.connect_scroll(move |scroll, _, dy| {
+        let h = size.get().1;
         let wheel = scroll.unit() != gdk::ScrollUnit::Surface;
         let state = scroll.current_event_state();
         let program = view.borrow().program(state);
@@ -3008,7 +3154,7 @@ fn wheel(
                     sender.offer(Input::Wheel(turns));
                 }
             } else {
-                let (x, y) = view.borrow().cell_under(sender.over.get(), (w, h));
+                let (x, y) = view.borrow().cell_under(sender.over.get(), size.get());
                 let button = if turns < 0 { 64 } else { 65 } | modifiers(state);
                 for _ in 0..turns.unsigned_abs().min(8) {
                     let up = false;
@@ -3916,9 +4062,9 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
     resume.set_focusable(false);
     content.append(&resume);
     content.append(&area);
-    let metrics = area.create_pango_layout(Some("M"));
-    metrics.set_font_description(Some(&pango::FontDescription::from_string("Monospace 12")));
-    let (w, h) = metrics.pixel_size();
+    let mut view = Viewport::default();
+    let cell: Size = Rc::new(Cell::new(view.face.measure(&area, 1.)));
+    let visible = Rc::new(RefCell::new(view));
     let latest = Latest::default();
     let output = latest.clone();
     let (viewer, socket) = Viewer::pair()?;
@@ -3930,18 +4076,11 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
     let owner = std::thread::spawn(move || run(source, rx, output, socket));
     let sender = tx.clone();
     let limit = if hosted { HOSTED_LIMIT } else { LOCAL_LIMIT };
-    let size = Cell::new((0, 0));
+    let size = cell.clone();
     area.connect_resize(move |_, width, height| {
-        let next = (
-            (width / w).clamp(10, limit[0].into()) as u16,
-            (height / h).clamp(2, limit[1].into()) as u16,
-        );
-        if size.replace(next) != next {
-            sender.offer(Input::Resize(next.0, next.1));
-        }
+        sender.fit((width, height), size.get(), limit);
     });
-    let visible = Rc::new(RefCell::new(Viewport::default()));
-    let (keys, im) = clipboard_controls(&area, &visible, &tx, &resume, w.into(), h.into());
+    let (keys, im) = clipboard_controls(&area, &visible, &tx, &resume, &cell);
     let view = visible.clone();
     let input = tx.input.clone();
     area.connect_has_focus_notify(move |area| {
@@ -3950,9 +4089,8 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
         area.queue_draw();
     });
     if !hosted {
-        let size = (w.into(), h.into());
-        area.add_controller(wheel(&tx, &visible, size));
-        area.add_controller(pointer(&tx, &visible, size));
+        area.add_controller(wheel(&tx, &visible, &cell));
+        area.add_controller(pointer(&tx, &visible, &cell));
     }
     let sender = tx.clone();
     resume.connect_clicked(move |button| {
@@ -4032,8 +4170,8 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
             tell(Event::Finished);
         }
     });
-    #[cfg(feature = "wayland-preview")]
     let screen = visible.clone();
+    let size = cell.clone();
     let context = im.clone();
     let input = tx.input.clone();
     let found = Rc::<FoundFn>::default();
@@ -4045,6 +4183,7 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
         latest,
         found.clone(),
         move |area, cr, cut, painted| {
+            let (w, h) = size.get();
             if let Some(cut) = cut {
                 if hosted {
                     let mut queue = input.lock().unwrap();
@@ -4053,17 +4192,17 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
                     }
                 }
                 im.set_cursor_location(&gdk::Rectangle::new(
-                    i32::from(cut.meta[2]) * w,
-                    i32::from(cut.meta[3]) * h,
-                    w,
-                    h,
+                    i32::from(cut.meta[2]) * w as i32,
+                    i32::from(cut.meta[3]) * h as i32,
+                    w as i32,
+                    h as i32,
                 ));
                 visible.borrow_mut().accept(cut);
             }
             if !painted {
                 let writable = input.lock().unwrap().access == Access::Writable;
                 visible.borrow_mut().hollow = !(writable && area.has_focus());
-                draw(area, cr, &visible.borrow(), w.into(), h.into());
+                draw(area, cr, &visible.borrow(), w, h);
             }
         },
     );
@@ -4071,8 +4210,8 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
         content,
         area,
         im: context,
-        cell: (w, h),
-        #[cfg(feature = "wayland-preview")]
+        cell,
+        limit,
         visible: screen,
         tx,
         closed,
