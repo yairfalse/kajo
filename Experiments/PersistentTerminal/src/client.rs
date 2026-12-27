@@ -196,6 +196,8 @@ pub struct PaneFrame {
     pub part: u16,
     /// The match a search stands on, if it is in view.
     pub found: Option<crate::Found>,
+    /// The cursor a program asked for. Hosts do not pass it on yet.
+    pub shape: Option<crate::Shape>,
     /// Counts the searches that ended, so the same match can show again.
     pub finds: u32,
     pub ended: bool,
@@ -237,6 +239,7 @@ impl Hosted {
             part: 0,
             found: None,
             finds: 0,
+            shape: None,
             read_only: !self.controls(),
             notice,
         }))

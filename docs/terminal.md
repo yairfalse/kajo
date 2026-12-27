@@ -7,7 +7,10 @@ Kajo embeds SwiftTerm on macOS and VTE GTK 4 on Linux. Both terminal hosts own t
 **Proposal: no default switch on any platform.** The owner decides, for each platform
 separately. This replaces the page of 19 December for
 [#107](https://github.com/yairfalse/kajo/issues/107) and describes the default branch at
-`6480dbc`. It releases nothing.
+`6480dbc`, with the Linux font, color and cursor work since then
+([#211](https://github.com/yairfalse/kajo/pull/211),
+[#213](https://github.com/yairfalse/kajo/pull/213),
+[#217](https://github.com/yairfalse/kajo/pull/217)). It releases nothing.
 
 | Target | Proposal | What has to happen before that changes |
 |---|---|---|
@@ -27,8 +30,8 @@ separately. This replaces the page of 19 December for
 | Earlier output | Yes | Yes | Yes | Yes | — |
 | Find | Yes | Yes | Yes | Yes | — |
 | Mouse in programs | Yes | Yes | Yes | Yes | — |
-| Font, theme, text zoom | Yes | Yes | Yes | — | — |
-| Cursor shape, from the settings and from programs | Yes | — | Yes | — | — |
+| Font, theme, text zoom | Yes | Yes | Yes | Yes | Yes |
+| Cursor shape, from the settings and from programs | Yes | — | Yes | Yes | From the settings |
 | Commands on selected text | Yes | Yes, but not in a hosted shell | Yes | Yes | Not tested |
 | Splits of the same kind | Yes | Yes | Yes | —, adds a VTE pane | —, adds a VTE pane |
 | Reopened with a saved workspace | Yes | Yes | Yes | As a VTE shell | As a VTE shell |
@@ -417,13 +420,15 @@ and reopening after exit showed **Ended**.
 
 The pane draws bold, italic, faint, inverse, concealed, struck and
 overlined text, and single, double, curly, dotted and dashed underlines.
-Colors are Kajo Ink. Every glyph stays in its host cell, so an italic that
+Every glyph stays in its host cell, so an italic that
 leans past the edge is clipped. Blinking text is steady and an underline
 uses the text color.
 
-The cursor is a solid block when typing reaches the shell. It becomes an
-outline when the pane is unfocused, connecting, read-only or ended. The
-engine boundary does not pass on the cursor shape a program asks for.
+The cursor is a solid block when typing reaches the shell, and an outline
+when the pane is unfocused, connecting, read-only or ended. A bar or an
+underline looks the same in all of these. A program
+in a direct shell can ask for a bar, an underline or a block (DECSCUSR), and
+give the choice back to the settings. A host does not pass that on yet.
 
 ### Full-screen painting (#101)
 
