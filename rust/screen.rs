@@ -20,14 +20,24 @@ pub fn apply(screen: &gtk::Widget, preferences: &Preferences) {
     }
 }
 
-/// Grow or shrink the text from the saved `size`, or return to it.
+/// The next zoom: `step` points up or down from the saved `size`, or back to it.
+pub fn zoomed(scale: f64, size: f64, step: Option<i32>) -> f64 {
+    step.map_or(1.0, |step| {
+        (scale * size + f64::from(step)).clamp(8.0, 48.0) / size
+    })
+}
+
 pub fn zoom(screen: &gtk::Widget, size: f64, step: Option<i32>) {
     if let Some(terminal) = vte(screen) {
-        let scale = step.map_or(1.0, |step| {
-            (terminal.font_scale() * size + f64::from(step)).clamp(8.0, 48.0) / size
-        });
-        terminal.set_font_scale(scale);
+        terminal.set_font_scale(zoomed(terminal.font_scale(), size, step));
     }
+}
+
+#[cfg(feature = "ghostty-pane")]
+pub fn dress(pane: &kajo_gtk_pane::Pane, preferences: &Preferences, scale: f64) {
+    let font = terminal_settings::font(preferences, scale);
+    pane.set_font(&font, preferences.line_spacing);
+    pane.set_look(terminal_settings::look(preferences));
 }
 
 /// The widget that takes typing: the pane, or one it holds.
