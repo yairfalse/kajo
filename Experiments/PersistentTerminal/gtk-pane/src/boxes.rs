@@ -251,6 +251,22 @@ mod tests {
     const CELLS: [(usize, usize); 5] = [(7, 13), (10, 22), (11, 22), (12, 36), (24, 47)];
 
     #[test]
+    fn the_table_has_each_combination_once_and_in_its_place() {
+        let mut all: Vec<_> = ARMS.into_iter().filter(|arms| *arms > 0).collect();
+        assert_eq!(all.len(), 109);
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), 109);
+        for (c, arms) in "│━┌┓└┛├┥┯╀╋═║╔╝╠╪╫╬╴╹╼╽╿".chars().zip([
+            0x1010, 0x0202, 0x0110, 0x0022, 0x1100, 0x2002, 0x1110, 0x1012, 0x0212, 0x2111, 0x2222,
+            0x0303, 0x3030, 0x0330, 0x3003, 0x3330, 0x1313, 0x3131, 0x3333, 0x0001, 0x2000, 0x0201,
+            0x1020, 0x2010,
+        ]) {
+            assert_eq!(ARMS[c as usize - 0x2500], arms, "{c}");
+        }
+    }
+
+    #[test]
     fn every_line_meets_the_same_line_in_the_next_cell() {
         for (w, h) in CELLS {
             let mut edges = std::collections::HashMap::new();
