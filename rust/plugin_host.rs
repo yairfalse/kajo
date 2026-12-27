@@ -1,8 +1,8 @@
 //! Running plugin commands, and the repository chooser of worktree views.
 
+use crate::palette;
 use crate::plugin_ui;
 use crate::terminal::Deck;
-use crate::{palette, screen};
 use gtk::{gio, glib, prelude::*};
 use kajo::plugin::{Manifest, PluginCommand};
 use kajo::repositories::{self, Repository, Source as RepositorySource};
@@ -118,8 +118,8 @@ pub(crate) fn open_plugin_at(
         return;
     }
     let input = if command.context.needs_selection() {
-        match origin.as_ref().and_then(screen::selected_text) {
-            Some(text) if !text.trim().is_empty() => serde_json::Value::String(text.into()),
+        match origin.as_ref().and_then(|pane| deck.selected_text(pane)) {
+            Some(text) if !text.trim().is_empty() => serde_json::Value::String(text),
             _ => {
                 status.set_text("Select text in the active terminal first.");
                 deck.focus();

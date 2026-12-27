@@ -825,24 +825,86 @@ fn direct_program_reads_the_terminal_reply_before_mode_encoded_input() -> R<()> 
     Ok(())
 }
 
+/// Reads a viewer's screen until it can type and `done` holds.
+fn hosted_frame(
+    p: &mut Peer,
+    v: &mut kajo_client_core::wire::View,
+    controls: &mut bool,
+    done: impl Fn(&[String]) -> bool,
+) -> R<()> {
+    while !*controls || !done(&kajo_client_core::view::text(v)) {
+        match p.get()? {
+            (12, rows) => v.apply(&rows)?,
+            (10, role) if role == b"controller" => *controls = true,
+            (10, role) if role == b"observer" => return Err("may only watch".into()),
+            (0, why) => return Err(String::from_utf8_lossy(&why).into_owned().into()),
+            _ => (),
+        }
+    }
+    Ok(())
+}
+
+/// Direct and lasting shells take turns, so a machine that slows down does so for both.
 #[test]
-#[ignore = "release measurement: shell start and input to decoded local rows, not display latency"]
-fn local_execution_metrics() -> R<()> {
-    let l = lab("directtime")?;
+#[ignore = "release measurement: shell start and input to decoded rows, not display latency"]
+fn direct_and_lasting_shell_metrics() -> R<()> {
+    let l = lab("shelltime")?;
+    let relay = match cfg!(target_os = "linux") {
+        true => "pane-rpc",
+        false => "rpc",
+    };
+    let prompt = |rows: &[String]| rows.iter().any(|row| !row.trim().is_empty());
+    let echoed = |rows: &[String]| rows.iter().any(|row| row.trim_end().ends_with("hello"));
+    let us = |since: Instant| since.elapsed().as_micros();
     println!("metric,sample,us");
-    for n in 0..21 {
+    for n in 0..31 {
+        // The same shell, arguments and environment as the host gives its own.
         let start = Instant::now();
-        let mut d = local_shell(&l)?;
-        local_frame(&mut d, "local>")?;
-        let first = start.elapsed();
-        let echo = Instant::now();
-        send_local(&mut d, b"hello")?;
-        local_frame(&mut d, "local> hello")?;
-        println!(
-            "first_rows,{n},{}\necho_rows,{n},{}",
-            first.as_micros(),
-            echo.elapsed().as_micros()
-        );
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-i")
+            .current_dir(&l.d)
+            .env_clear()
+            .env("HOME", &l.d)
+            .env("SHELL", "/bin/sh")
+            .env("TERM", "xterm-256color")
+            .env("PATH", "/usr/bin:/bin")
+            .env("LANG", "C.UTF-8");
+        let mut d = kajo_host::Direct::spawn(cmd)?;
+        let mut until = |done: &dyn Fn(&[String]) -> bool, input: &[u8]| -> R<u128> {
+            let start = Instant::now();
+            send_local(&mut d, input)?;
+            while !done(&kajo_client_core::view::text(&d.snapshot()?)) {
+                assert!(!d.ended() && start.elapsed() < Duration::from_secs(5));
+                d.pump(Duration::from_millis(100))?;
+            }
+            Ok(start.elapsed().as_micros())
+        };
+        until(&prompt, b"")?;
+        println!("direct_first_rows,{n},{}", us(start));
+        println!("direct_echo_rows,{n},{}", until(&echoed, b"hello")?);
+
+        let start = Instant::now();
+        let id = l.cli(&["create", "timed", l.d.to_str().unwrap()])?;
+        let _cleanup = Cleanup(&l, &id);
+        println!("lasting_created,{n},{}", us(start));
+        let mut p = l.relay(&id, "control", relay)?;
+        let (mut v, mut controls) = (kajo_client_core::wire::View::default(), false);
+        hosted_frame(&mut p, &mut v, &mut controls, prompt)?;
+        println!("lasting_first_rows,{n},{}", us(start));
+        let start = Instant::now();
+        p.send(5, b"hello")?;
+        hosted_frame(&mut p, &mut v, &mut controls, echoed)?;
+        println!("lasting_echo_rows,{n},{}", us(start));
+
+        // Let go of it as a closed window does, then come back.
+        p.send(17, &[])?;
+        p.until(10)?;
+        drop(p);
+        let start = Instant::now();
+        let mut p = l.relay(&id, "control", relay)?;
+        let (mut v, mut controls) = (kajo_client_core::wire::View::default(), false);
+        hosted_frame(&mut p, &mut v, &mut controls, echoed)?;
+        println!("lasting_return_rows,{n},{}", us(start));
     }
     Ok(())
 }
