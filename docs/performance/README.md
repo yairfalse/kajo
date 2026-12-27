@@ -167,6 +167,24 @@ command discovery, plugin scheduling or painted frames.
 | [Wayland 1](wayland-work-1.raw) | 20308 | 2262 / 2607 | 45 / 51 | 215 / 248 |
 | [Wayland 2](wayland-work-2.raw) | 21796 | 2358 / 2637 | 46 / 50 | 220 / 239 |
 
+**The X11 palette and the X server** (27 December 2026, the same kind of VM
+with 6 vCPU). GTK asks the X server where the pointer is whenever a visible widget gets a
+tooltip, four questions each time. The palette set two for every row and the tab strip set
+one for every tab, so opening the palette waited about 257 times for the server (9 now).
+The buttons of a row are now made when it is selected, and a tab's tooltip is set only when
+it changes. So many waits make the time depend on how fast the VM wakes the server, which
+fits the difference between the two X11 runs above, but those runs were not traced. The
+lowest and highest of four runs each, taking turns ([samples](x11-palette.raw)), in
+microseconds:
+
+| | Palette p50 | Palette p95 | Switch p50 | Switch p95 | Search p50 |
+|---|---:|---:|---:|---:|---:|
+| `8e38476` | 9813 to 11033 | 10201 to 11781 | 494 to 518 | 524 to 645 | 282 to 320 |
+| With the change | 1096 to 1289 | 1181 to 1505 | 16 to 19 | 22 to 24 | 280 to 334 |
+
+Each key typed in the palette rebuilds its rows, so it saves the same questions; that was
+not timed. Not measured on a real PC or on Wayland, where there is no X server to ask.
+
 Only measurement rows retained. Warnings included unavailable accessibility
 bus and DRI3/EGL acceleration, Mesa Zink failure, missing XWayland,
 wlroots X11 op 18 code 5, and display disconnects at teardown.
@@ -232,9 +250,9 @@ including waiting on the sleeping plugin. Do not pass incomplete data:
   X11** or **3 ms nested Wayland**, per load. Same-app p50 and p95
   drift was under 1 ms; tails were noisier (Wayland quiet p99 reached
   58.5 ms). For GTK commands block a repeated increase over **1 ms**
-  per command and display, except the X11 palette: the same app varied
-  by 5.4 ms at p95, so investigate that variance before using it as a
-  gate. These are manual comparison limits. Split needs more samples.
+  per command and display. The X11 palette counts too: the same app once
+  varied by 5.4 ms at p95, but now stays within 0.4 ms (see above).
+  These are manual comparison limits. Split needs more samples.
 
 Pending: physical iPhone attach and draw (device untouched), physical
 key-to-display and controlled cold launches. No Mac busy-pane command
