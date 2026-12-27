@@ -1525,6 +1525,10 @@ fn a_program_that_asks_hears_which_key_was_pressed() -> Result<()> {
     // What Codex asks for: also releases and repeats.
     term.feed(b"\x1b[<u\x1b[>7u");
     assert_eq!(term.key(&release(c, 99))?, b"\x1b[99;1:3u");
+    assert_eq!(term.key(&press(c, 2, "", 99))?, b"\x1b[99;5u");
+    let mut up_with_ctrl = release(c, 99);
+    up_with_ctrl.mods = 2;
+    assert_eq!(term.key(&up_with_ctrl)?, b"\x1b[99;5:3u");
     assert_eq!(term.key(&press(up, 0, "", 0))?, b"\x1b[1;1:1A");
     assert_eq!(term.key(&release(up, 0))?, b"\x1b[1;1:3A");
     let mut held = press(up, 0, "", 0);

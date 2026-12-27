@@ -206,7 +206,7 @@ extension KajoApp {
                                    try key(.keyDown, 126, up), try key(.keyUp, 126, up),
                                    try key(.keyDown, 8, "\u{3}", plain: "ב", .control),
                                    try key(.keyUp, 8, "\u{3}", plain: "ב", .control)] },
-             "\u{1b}[1;1:1A\u{1b}[1;1:3A\u{1b}[99;5:1u\u{1b}[99;5:3u"),
+             "\u{1b}[1;1:1A\u{1b}[1;1:3A\u{1b}[99;5u\u{1b}[99;5:3u"),
         ]
         for (index, round) in rounds.enumerated() {
             let ask = round.flags == 0 ? "" : "\\033[>\(round.flags)u"
