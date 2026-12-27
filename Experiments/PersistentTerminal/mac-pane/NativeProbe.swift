@@ -180,6 +180,48 @@ extension KajoApp {
         try await idleCPU()
     }
 
+    /// Keys for a program that asks for the Kitty keyboard protocol, as agents do, and
+    /// the bytes every other program gets.
+    private func checkProgramKeys(_ pane: GhostPane, _ window: NSWindow) async throws {
+        func key(_ type: NSEvent.EventType, _ code: UInt16, _ characters: String, plain: String? = nil,
+                 _ flags: NSEvent.ModifierFlags = []) throws -> NSEvent {
+            guard let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                characters: characters, charactersIgnoringModifiers: plain ?? characters, isARepeat: false,
+                keyCode: code) else { throw KajoError("No key event") }
+            return event
+        }
+        let shiftReturn = { try key(.keyDown, 36, "\r", .shift) }
+        let up = "\u{F700}"
+        let rounds: [(name: String, flags: Int, press: () throws -> [NSEvent], sent: String)] = [
+            ("a plain program", 0, { [try shiftReturn(), try key(.keyDown, 96, "\u{F708}"),
+                                      try key(.keyDown, 122, "\u{F704}", .shift)] },
+             "\r\u{1b}[15~\u{1b}[1;2P"),
+            // Ctrl-C from a Hebrew key is Ctrl-C to it too.
+            ("Claude Code's mode", 5, { [try shiftReturn(), try key(.keyDown, 36, "\r"),
+                                         try key(.keyDown, 8, "\u{3}", plain: "ב", .control)] },
+             "\u{1b}[13;2u\r\u{1b}[99;5u"),
+            ("Codex's mode", 7, { [try key(.keyDown, 126, up), try key(.keyUp, 126, up)] },
+             "\u{1b}[1;1:1A\u{1b}[1;1:3A"),
+        ]
+        for (index, round) in rounds.enumerated() {
+            let ask = round.flags == 0 ? "" : "\\033[>\(round.flags)u"
+            pane.text("stty raw -echo; printf '\(ask)KEYS\(index)%d' $((40+2)); head -c \(round.sent.utf8.count) | od -An -v -tx1; printf '\\033[<u'; stty sane\r")
+            try await wait("\(round.name) to read keys") {
+                pane.keyboard == round.flags && pane.content.contains("KEYS\(index)42")
+            }
+            for event in try round.press() { event.type == .keyUp ? pane.keyUp(with: event) : pane.keyDown(with: event) }
+            let expected = round.sent.utf8.map { String(format: "%02x", $0) }.joined(separator: " ")
+            do {
+                try await wait("the keys of \(round.name)") {
+                    pane.content.split(whereSeparator: \.isWhitespace).joined(separator: " ").contains(expected)
+                }
+            } catch { throw KajoError("\(error.localizedDescription) Expected \(expected), the pane shows \(pane.content.suffix(300))") }
+            try await wait("\(round.name) to give the keyboard back") { pane.keyboard == 0 }
+        }
+        print("PASS a program that asks for them gets Shift+Return, Ctrl-C from a Hebrew key and releases; any other gets the same bytes as before, and F1 to F12")
+    }
+
     private func checkWraps(_ pane: GhostPane, _ board: NSPasteboard) async throws {
         guard let columns = pane.cut?.screen.columns else { throw KajoError("No grid") }
         let expected = String(repeating: "0", count: columns)
@@ -757,6 +799,7 @@ extension KajoApp {
         try await checkWraps(pane, board)
         guard paired else { throw KajoError("Shift changed mouse gesture owner") }
         print("PASS SGR left and right buttons keep their owner across Shift changes")
+        try await checkProgramKeys(pane, window)
 
         let initialColumns = pane.cut?.screen.columns
         model.kind = .json

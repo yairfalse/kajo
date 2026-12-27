@@ -1474,3 +1474,69 @@ fn a_program_chooses_its_cursor_and_gives_the_choice_back() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_program_that_asks_hears_which_key_was_pressed() -> Result<()> {
+    use super::engine::Key;
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.resize(20, 5)?;
+    let term = &mut d.inner.as_mut().unwrap().term;
+    let mac = cfg!(target_os = "macos");
+    let (enter, c, escape, up) = if mac {
+        (0x24, 8, 0x35, 0x7e)
+    } else {
+        (0x24, 0x36, 9, 0x6f)
+    };
+    let press = |code, mods, text, plain| Key {
+        code,
+        mods,
+        consumed: 0,
+        text,
+        plain,
+        action: 1,
+    };
+    let release = |code, plain| Key {
+        action: 0,
+        ..press(code, 0, "", plain)
+    };
+    assert_eq!(term.keyboard()?, 0);
+
+    // What Claude Code asks for.
+    term.feed(b"\x1b[>5u");
+    assert_eq!(term.keyboard()?, 5);
+    assert_eq!(term.key(&press(enter, 0, "", 13))?, b"\r");
+    assert_eq!(term.key(&press(enter, 1, "", 13))?, b"\x1b[13;2u");
+    assert_eq!(term.key(&press(c, 0, "c", 99))?, b"c");
+    assert_eq!(term.key(&press(c, 2, "", 99))?, b"\x1b[99;5u");
+    assert_eq!(term.key(&press(escape, 0, "", 27))?, b"\x1b[27u");
+    assert_eq!(term.key(&press(up, 1, "", 0))?, b"\x1b[1;2A");
+    assert_eq!(
+        term.key(&release(c, 99))?,
+        b"",
+        "it did not ask for releases"
+    );
+    // Shift and Option that went into the text are not modifiers of it.
+    for (mods, text) in [(1, "C"), (4, "\u{e7}")] {
+        let mut typed = press(c, mods, text, 99);
+        typed.consumed = mods;
+        assert_eq!(term.key(&typed)?, text.as_bytes());
+    }
+
+    // What Codex asks for: also releases and repeats.
+    term.feed(b"\x1b[<u\x1b[>7u");
+    assert_eq!(term.key(&release(c, 99))?, b"\x1b[99;1:3u");
+    assert_eq!(term.key(&press(up, 0, "", 0))?, b"\x1b[1;1:1A");
+    assert_eq!(term.key(&release(up, 0))?, b"\x1b[1;1:3A");
+    let mut held = press(up, 0, "", 0);
+    held.action = 2;
+    assert_eq!(term.key(&held)?, b"\x1b[1;1:2A");
+
+    // Every key as a code, with its text: the longest answer still fits.
+    term.feed(b"\x1b[<u\x1b[>31u");
+    let long = "\u{10ffff}".repeat(200);
+    assert!(term.key(&press(c, 0, &long, 99))?.len() > 1400);
+
+    term.feed(b"\x1b[<u");
+    assert_eq!(term.keyboard()?, 0, "and gives the keyboard back");
+    Ok(())
+}
