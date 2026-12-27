@@ -167,21 +167,21 @@ command discovery, plugin scheduling or painted frames.
 | [Wayland 1](wayland-work-1.raw) | 20308 | 2262 / 2607 | 45 / 51 | 215 / 248 |
 | [Wayland 2](wayland-work-2.raw) | 21796 | 2358 / 2637 | 46 / 50 | 220 / 239 |
 
-**Why the X11 palette varied** (27 December 2026, default branch at `8e38476`, the same
-kind of VM with 6 vCPU, [eight runs](x11-palette.raw), taking turns). Kajo and the X server
-wait for each other many times while the palette opens. On separate virtual CPUs, one of
-them has often gone to sleep and must be woken first. The lowest and highest of four runs,
-in microseconds:
+**Why the X11 palette varied, and what changed** (27 December 2026, the same kind of VM
+with 6 vCPU). GTK asks the X server where the pointer is whenever a visible widget gets a
+tooltip, four questions each time. The palette set two for every row and the tab strip set
+one for every tab, so opening the palette waited about 257 times for the server (9 now) and
+depended on how fast the VM woke it up. The buttons of a row are now made when it is
+selected, and a tab's tooltip is set only when it changes. The lowest and highest of four
+runs each, taking turns ([samples](x11-palette.raw)), in microseconds:
 
-| | Palette p50 | Palette p95 | Switch p50 | Search p50 |
-|---|---:|---:|---:|---:|
-| Every CPU, as above | 9889 to 9982 | 10123 to 10325 | 495 to 510 | 278 to 315 |
-| One CPU, `taskset -c 2` | 3360 to 3466 | 3467 to 3578 | 116 to 119 | 179 to 189 |
+| | Palette p50 | Palette p95 | Switch p50 | Switch p95 | Search p50 |
+|---|---:|---:|---:|---:|---:|
+| `8e38476` | 9813 to 11033 | 10201 to 11781 | 494 to 518 | 524 to 645 | 282 to 320 |
+| With the change | 1096 to 1289 | 1181 to 1505 | 16 to 19 | 22 to 24 | 280 to 334 |
 
-In a test copy, a fixed calculation before each palette took 3.9 to 4.5 ms both ways, so the
-CPU's speed is not the cause. Keeping every CPU awake with idle loops also brought the
-palette down, to between 3.3 and 7.5 ms (neither is in the raw file). So most of the 10 ms
-belongs to the VM. How long the palette takes on a real PC was not measured here.
+Each key typed in the palette rebuilds its rows, so it saves the same questions; that was
+not timed. Not measured on a real PC or on Wayland, where there is no X server to ask.
 
 Only measurement rows retained. Warnings included unavailable accessibility
 bus and DRI3/EGL acceleration, Mesa Zink failure, missing XWayland,
@@ -248,9 +248,8 @@ including waiting on the sleeping plugin. Do not pass incomplete data:
   X11** or **3 ms nested Wayland**, per load. Same-app p50 and p95
   drift was under 1 ms; tails were noisier (Wayland quiet p99 reached
   58.5 ms). For GTK commands block a repeated increase over **1 ms**
-  per command and display. On X11 in a VM, run both sides on one CPU
-  (`taskset -c 2 dbus-run-session -- …`): the same app then stayed
-  within 0.2 ms at p95, and without it the palette once varied by 5.4 ms.
+  per command and display. The X11 palette counts too: the same app once
+  varied by 5.4 ms at p95, but now stays within 0.4 ms (see above).
   These are manual comparison limits. Split needs more samples.
 
 Pending: physical iPhone attach and draw (device untouched), physical
