@@ -7,7 +7,10 @@ Kajo embeds SwiftTerm on macOS and VTE GTK 4 on Linux. Both terminal hosts own t
 **Proposal: no default switch on any platform.** The owner decides, for each platform
 separately. This replaces the page of 19 December for
 [#107](https://github.com/yairfalse/kajo/issues/107) and describes the default branch at
-`6480dbc`. It releases nothing.
+`6480dbc`, with the Linux font, color and cursor work since then
+([#211](https://github.com/yairfalse/kajo/pull/211),
+[#213](https://github.com/yairfalse/kajo/pull/213),
+[#217](https://github.com/yairfalse/kajo/pull/217)). It releases nothing.
 
 | Target | Proposal | What has to happen before that changes |
 |---|---|---|
