@@ -7,12 +7,12 @@ Kajo embeds SwiftTerm on macOS and VTE GTK 4 on Linux. Both terminal hosts own t
 **Proposal: no default switch on any platform.** The owner decides, for each platform
 separately. This replaces the page of 19 December for
 [#107](https://github.com/yairfalse/kajo/issues/107) and describes the default branch at
-`b5d4e5e`. It releases nothing.
+`6480dbc`. It releases nothing.
 
 | Target | Proposal | What has to happen before that changes |
 |---|---|---|
 | macOS arm64 | Ghostty stays an opt-in build, SwiftTerm the default | Memory after output explained; an input method and VoiceOver tried by a person; agent panes on the same engine; an install on a Mac without developer tools |
-| Linux arm64 and x86_64 | Ghostty tabs stay experimental, VTE the default | The gaps in the next table; key echo within the limit on x86_64; timings on a real screen, Wayland included; a package that contains the pane |
+| Linux arm64 and x86_64 | Ghostty tabs stay experimental, VTE the default | The gaps in the next table; key echo on x86_64 timed again under X11, after #207; timings on a real screen; a package that contains the pane |
 | Intel Mac | SwiftTerm only | An engine qualified for it. The build refuses the Apple silicon library |
 | iPhone | Experimental | A real iPhone and an independently powered host ([#103](https://github.com/yairfalse/kajo/issues/103), [#105](https://github.com/yairfalse/kajo/issues/105)). Everything so far ran in the simulator |
 
@@ -29,7 +29,7 @@ separately. This replaces the page of 19 December for
 | Mouse in programs | Yes | Yes | Yes | Yes | — |
 | Font, theme, text zoom | Yes | Yes | Yes | — | — |
 | Cursor shape, from the settings and from programs | Yes | — | Yes | — | — |
-| Commands on selected text | Yes | Yes | Yes | — | — |
+| Commands on selected text | Yes | Yes | Yes | Yes | Not tested |
 | Splits of the same kind | Yes | Yes | Yes | —, adds a VTE pane | —, adds a VTE pane |
 | Reopened with a saved workspace | Yes | Yes | Yes | As a VTE shell | As a VTE shell |
 | Follows directory and title | Yes | Yes | Yes | Yes | — |
@@ -43,7 +43,7 @@ protocols that programs can switch on.
 ### Measured against today's engine
 
 The [limits](performance/README.md#rules-for-the-next-comparison) were set before the
-runs. The Mac apps come from commit `6d0ab32`, and from `5318a18` with the new probe for
+runs. Linux was timed at `6480dbc` in the VM. The Mac apps come from commit `6d0ab32`, and from `5318a18` with the new probe for
 tabs and splits, on an M4 Pro with visible windows that someone was also using. Medians, and 95th percentiles where there are two numbers:
 
 | | Today | Ghostty | Limit | |
@@ -54,8 +54,9 @@ tabs and splits, on an M4 Pro with visible windows that someone was also using. 
 | Mac, app memory after that output | 166, 166 MiB | 181, 187 MiB | None set | **A bit more** |
 | Mac, another tab, p50 in four runs ([tabs and splits](performance/README.md#tabs-and-splits-in-both-engines)) | 11.9 to 13.4 ms | 8.3 to 8.7 ms | None set | Sooner, but see below |
 | Mac, a new split's first output, same runs | 25.3 to 26.6 ms | 36.8 to 38.7 ms | None set | **Later**, but see below |
-| Linux arm64 VM, echo of a key, X11 without a GPU, two runs ([#94](persistent-v0/validation.md#a-ghostty-tab-beside-a-vte-tab-on-linux-94)) | 18.4 · 26.8, 19.5 · 27.9 ms | 6.3 · 10.3, 6.3 · 10.5 ms | 2 ms more | Passes |
-| Linux x86_64 PC, the same, GTK's own renderer, three runs (#203) | 19.3 · 23.4, 19.1 · 23.1, 19.0 · 22.7 ms | 21.0 · 30.3, 20.4 · 24.5, 20.4 · 24.7 ms | 2 ms more | **Does not pass**: the 95th percentile is 6.9 and 2.1 ms more in two of three runs |
+| Linux arm64 VM, echo of a key, X11 without a GPU, two runs ([#94](persistent-v0/validation.md#a-ghostty-tab-beside-a-vte-tab-on-linux-94)) | 18.4 · 24.1, 18.4 · 26.0 ms | 4.1 · 7.1, 5.5 · 11.0 ms | 2 ms more | Passes |
+| Linux x86_64 PC, the same, GTK's own renderer, three runs, **before #207** (#203) | 19.3 · 23.4, 19.1 · 23.1, 19.0 · 22.7 ms | 21.0 · 30.3, 20.4 · 24.5, 20.4 · 24.7 ms | 2 ms more | **Does not pass**: the 95th percentile is 6.9 and 2.1 ms more in two of three runs. Not timed since |
+| Linux x86_64 PC, one typed letter, GNOME's compositor without a screen, two runs (#207) | 18.3 · 24.9, 17.3 · 25.7 ms | 3.7 · 4.3, 3.8 · 4.4 ms | 3 ms more | Passes |
 
 On the Mac, the clocks of the start, the tab and the split stop at different moments.
 SwiftTerm's stops at the first finished frame after the shell's first output, which may
@@ -66,21 +67,27 @@ On 18 December the Ghostty build still took 72 to 77 ms to take in that output
 ([#151](https://github.com/yairfalse/kajo/pull/151)). Why its memory grows by about 135 MiB
 is not known.
 
-On that PC Ghostty has no lead, so the one in the VM is not the engine's alone. Why is
-not known. With GTK's Cairo renderer, two runs there were level and within the limit.
+On that PC Ghostty had no lead at first: the shell's answer came just after GTK had drawn,
+and waited for the next frame. Since #207 a tab waits up to 3 ms for it. In the VM that
+changed the median little: 4.6 and 5.5 ms without it, in runs that took turns.
 
-Not compared: Linux during a flood and on Wayland, and memory on Linux.
+A lasting shell takes longer to open than a direct one, about 44 ms on the Mac and 14 ms in
+the VM, and 2 to 3 ms longer to echo
+([timings](performance/README.md#direct-and-lasting-shells-on-the-mac-and-in-a-linux-vm)).
+
+Not compared: Linux during a flood, Wayland on arm64, and memory on Linux.
 None of the times reach the screen or start at a physical key.
 
 ### The three journeys of #89
 
 1. **Local shell and commands: shown on both desktops, by probes.** Describe, bind,
    rebind and reset a command, a refused collision, Git Graph after changing worktrees,
-   Escape back to the shell, and inspecting a selected commit (#190, #196). No person has
+   Escape back to the shell, and inspecting a selected commit (#190, #196), also from a
+   Linux Ghostty tab (#209). No person has
    walked through it in one go.
 2. **Native instruments: shown on both.** JSON, Return and Git Graph open
    beside a live shell and keep its focus. A slow and a failing plugin leave a
-   half-written line alone (#190, #196). So does published JSON, tested on Linux (#198).
+   half-written line alone (#190, #196). So does published JSON (#198, #208).
    On the Mac they also leave the keyboard in Find (#199).
 3. **Leaving the desk: not accepted.** A shell keeps its process and private state across
    detaching and reattaching, on both desktops. In separate runs, four quiet hosts ran for
