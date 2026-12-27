@@ -379,14 +379,15 @@ final class StatusLine: UIView {
             heightAnchor.constraint(greaterThanOrEqualToConstant: 26),
             plate.leadingAnchor.constraint(equalTo: leadingAnchor), plate.topAnchor.constraint(equalTo: topAnchor),
             plate.bottomAnchor.constraint(equalTo: bottomAnchor),
-            mode.leadingAnchor.constraint(equalTo: plate.leadingAnchor, constant: 10),
+            // The grounds run to the edges; the words keep clear of a camera cutout.
+            mode.leadingAnchor.constraint(equalTo: safeAreaLayoutGuide.leadingAnchor, constant: 10),
             mode.trailingAnchor.constraint(equalTo: plate.trailingAnchor, constant: -10),
             mode.topAnchor.constraint(equalTo: topAnchor, constant: 6),
             mode.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6),
             block.leadingAnchor.constraint(equalTo: plate.trailingAnchor, constant: 10),
             block.centerYAnchor.constraint(equalTo: centerYAnchor),
             rest.centerYAnchor.constraint(equalTo: centerYAnchor),
-            rest.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -10),
+            rest.trailingAnchor.constraint(lessThanOrEqualTo: safeAreaLayoutGuide.trailingAnchor, constant: -10),
         ])
         beside = rest.leadingAnchor.constraint(equalTo: block.trailingAnchor, constant: 8)
         alone = rest.leadingAnchor.constraint(equalTo: plate.trailingAnchor, constant: 10)
@@ -437,16 +438,16 @@ final class StatusLine: UIView {
         rest.attributedText = text
     }
 
-    /// What the line shows after the mode, and whether that is cut.
-    var shown: (text: String, whole: Bool) {
+    /// The mode, what the line shows after it, whether that is whole, and where both are.
+    var shown: (mode: String, text: String, whole: Bool, area: CGRect) {
         layoutIfNeeded()
         let text = rest.attributedText?.string ?? ""
-        return (text, fits(text))
+        return (mode.attributedText?.string ?? "", text, fits(text), mode.frame.union(rest.frame))
     }
 
     private func fits(_ text: String) -> Bool {
         let wide = NSAttributedString(string: text, attributes: [.font: Look.mono(11), .kern: 0.4]).size().width
-        return ceil(wide) <= bounds.width - rest.frame.minX - 10
+        return ceil(wide) <= safeAreaLayoutGuide.layoutFrame.maxX - rest.frame.minX - 10
     }
 }
 

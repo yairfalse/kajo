@@ -716,7 +716,7 @@ private final class Shared: @unchecked Sendable {
 ///
 /// "Write a follow-up" opens a command line over the keyboard, with the terminal still
 /// above it and the extra keys in two rows between. Writing is a local draft in
-/// a native editor, so the keyboard's dictation works as anywhere, and Speak puts what
+/// a native editor, so the keyboard's dictation works as anywhere, and Mic puts what
 /// is heard there too; Return in the editor, leaving or locking never sends. "Send text"
 /// writes the draft to the terminal's input and "Return" is a tap of its own: never both
 /// in one, so a draft with line breaks is not sent until they are taken out. Each is one
@@ -1203,15 +1203,20 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         mic.text = dictation.isListening ? "Stop" : "Mic"
         mic.said = dictation.isListening ? "Stop listening" : "Speak into the draft"
 
-        // The bar stays above the keyboard while the page scrolls under it, so
-        // over a draft it names the terminal the text goes to.
-        let control = " · \(composing.controller ? "you have control" : "read only")"
+        // The bar stays above the keyboard while the page scrolls under it, so over
+        // a draft it names the terminal the text goes to. Its mode, which is never
+        // shortened, says who has control.
         if composing.needsDeliveryReview {
             bar.set("Check", firstOf: writing
                 ? Self.targets(called, on: machine.address, warning: "Uncertain · ") : ["Delivery uncertain"], attention: true)
         } else if live {
-            bar.set(composing.controller ? "Write" : "Live", firstOf: writing
-                ? Self.targets(called, on: machine.address, role: control) : [size + control])
+            if writing {
+                bar.set(composing.controller ? "Write" : "Read only", firstOf: Self.targets(
+                    called, on: machine.address, role: composing.controller ? " · you have control" : ""))
+            } else {
+                bar.set(composing.controller ? "Write" : "Live",
+                        size + (composing.controller ? " · you have control" : " · read only"))
+            }
         } else if composing.ended {
             bar.set("Ended", "Final screen · read only")
         } else if old {
@@ -1231,7 +1236,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         let both = "To \(short(name, 24)) on \(short(address, 28))"
         var found = [warning + both + role, warning + both]
         found.append("\(warning)To \(short(name, 14)) on \(short(address, 18))")
-        found += [14, 10, 7].map { "\(warning)To \(short(name, $0))" }
+        found += [14, 10, 7, 4, 2].map { "\(warning)To \(short(name, $0))" }
         return found
     }
 
@@ -1542,9 +1547,13 @@ extension WatchController {
                 return hidden ? count == 0 : (control ? count == area : count > 0 && count < area / 2)
             }
             let role = control ? "you have control" : "read only"
-            guard !bar.isHidden, bar.accessibilityLabel?.hasSuffix(" · \(role)") == true,
+            guard !bar.isHidden, bar.accessibilityLabel?.lowercased().contains(role) == true,
                   composing.controller == control, composing.free else {
                 throw Failure(why: "\(expected): \(composing.status)")
+            }
+            // The mode is never shortened, so over a draft it says who has control.
+            guard bar.shown.mode == (control ? "WRITE" : "READ ONLY") else {
+                throw Failure(why: "Over a draft, \(role), the status bar says \(bar.shown)")
             }
         }
         try await wait("first screen") { composing.connected }
@@ -1583,6 +1592,15 @@ extension WatchController {
               bar.convert(bar.bounds, to: view).maxY <= view.keyboardLayoutGuide.layoutFrame.minY + 1 else {
             throw Failure(why: "The draft does not say where it goes: \(bar.shown)")
         }
+        // As on a phone with a camera cutout: the words keep clear of it.
+        additionalSafeAreaInsets = UIEdgeInsets(top: 0, left: 59, bottom: 0, right: 59)
+        view.layoutIfNeeded()
+        let clear = bar.bounds.insetBy(dx: 59, dy: 0)
+        guard bar.shown.area.minX >= clear.minX, bar.shown.area.maxX <= clear.maxX, bar.shown.whole else {
+            throw Failure(why: "The status bar runs under the cutout: \(bar.shown), clear \(clear)")
+        }
+        additionalSafeAreaInsets = .zero
+        view.layoutIfNeeded()
         scroll.setContentOffset(.zero, animated: false)
         stoppedListening(Dictation.Refusal(why: "The microphone is off for Kajo. Turn it on in Settings."))
         try outcomeInView("Dictation refusal")
@@ -1592,18 +1610,21 @@ extension WatchController {
         try await wait("busy writer") { composing.outcome.contains("Another device has control") }
         try outcomeInView("Control refusal")
         try await rotate(landscape: false)
-        let (name, address) = (String(repeating: "w", count: 60), String(repeating: "m", count: 60))
-        for (mode, warning) in [("Live", ""), ("Check", "Uncertain · ")] {
+        let address = String(repeating: "m", count: 60)
+        for (letter, mode, warning) in [("w", "Read only", ""), ("w", "Check", "Uncertain · "),
+                                        ("名", "Read only", ""), ("名", "Check", "Uncertain · ")] {
+            let name = String(repeating: letter, count: 60)
             // As when the phone is turned: only the width changes after the words are set.
             let line = StatusLine()
             line.frame = CGRect(x: 0, y: 0, width: 900, height: 40)
             line.layoutIfNeeded()
-            line.set(mode, firstOf: Self.targets(name, on: address, warning: warning, role: " · read only"),
+            line.set(mode, firstOf: Self.targets(name, on: address, warning: warning),
                      attention: !warning.isEmpty)
             guard line.shown.text.contains(" on m") else { throw Failure(why: "A wide status bar hides the machine") }
-            for width in [667, 375] {
+            // 320 is an iPhone SE with Display Zoom.
+            for width in [667, 375, 320] {
                 line.frame = CGRect(x: 0, y: 0, width: width, height: 40)
-                guard line.shown.whole, line.shown.text.hasPrefix("\(warning)To www") else {
+                guard line.shown.whole, line.shown.text.hasPrefix("\(warning)To \(letter)") else {
                     throw Failure(why: "The status bar cuts long names at \(width) points: \(line.shown)")
                 }
             }
