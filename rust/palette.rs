@@ -259,10 +259,14 @@ impl Palette {
             move |_, row| {
                 if let Some(palette) = weak.upgrade() {
                     let selected = row.map(|row| row.index() as usize);
-                    for (index, button) in palette.state.borrow().set_buttons.iter().enumerate() {
-                        if let Some(button) = button {
-                            button.set_visible(Some(index) == selected);
+                    let state = palette.state.borrow();
+                    for (index, buttons) in state.set_buttons.iter().enumerate() {
+                        let Some(buttons) = buttons else { continue };
+                        let chosen = Some(index) == selected;
+                        if chosen && buttons.first_child().is_none() {
+                            palette.fill_buttons(buttons, &state.shown[index]);
                         }
+                        buttons.set_visible(chosen);
                     }
                 }
             }
@@ -458,34 +462,11 @@ impl Palette {
             text.append(&detail);
         }
         line.append(&text);
-        // "Describe" and "Set Shortcut" appear only on the selected row;
-        // Alt+D and Alt+S press them.
+        // Filled when the row is first selected.
         let buttons = entry.bindable.then(|| {
             let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             buttons.set_valign(gtk::Align::Center);
             buttons.set_visible(false);
-            for (mnemonic, action, verb) in [
-                ("_Describe", RowAction::Describe, "Describe"),
-                ("_Set Shortcut", RowAction::SetShortcut, "Set shortcut for"),
-            ] {
-                let button = gtk::Button::with_mnemonic(mnemonic);
-                button.set_focus_on_click(false);
-                let label = format!("{verb} {}", entry.title);
-                button.update_property(&[gtk::accessible::Property::Label(&label)]);
-                button.set_tooltip_text(Some(&label));
-                let (palette, entry) = (self.me.clone(), entry.clone());
-                button.connect_clicked(move |_| {
-                    let Some(palette) = palette.upgrade() else {
-                        return;
-                    };
-                    let handler = palette.state.borrow().set_shortcut.clone();
-                    if let Some(handler) = handler {
-                        palette.dismiss();
-                        handler(entry.clone(), action);
-                    }
-                });
-                buttons.append(&button);
-            }
             line.append(&buttons);
             buttons
         });
@@ -498,6 +479,34 @@ impl Palette {
         let row = gtk::ListBoxRow::new();
         row.set_child(Some(&line));
         (row, buttons)
+    }
+
+    /// "Describe" and "Set Shortcut" appear only on the selected row; Alt+D and
+    /// Alt+S press them. Rows are rebuilt on every key, and on X11 GTK asks the
+    /// server four questions for each tooltip, so no other row gets these.
+    fn fill_buttons(&self, buttons: &gtk::Box, entry: &Entry) {
+        for (mnemonic, action, verb) in [
+            ("_Describe", RowAction::Describe, "Describe"),
+            ("_Set Shortcut", RowAction::SetShortcut, "Set shortcut for"),
+        ] {
+            let button = gtk::Button::with_mnemonic(mnemonic);
+            button.set_focus_on_click(false);
+            let label = format!("{verb} {}", entry.title);
+            button.update_property(&[gtk::accessible::Property::Label(&label)]);
+            button.set_tooltip_text(Some(&label));
+            let (palette, entry) = (self.me.clone(), entry.clone());
+            button.connect_clicked(move |_| {
+                let Some(palette) = palette.upgrade() else {
+                    return;
+                };
+                let handler = palette.state.borrow().set_shortcut.clone();
+                if let Some(handler) = handler {
+                    palette.dismiss();
+                    handler(entry.clone(), action);
+                }
+            });
+            buttons.append(&button);
+        }
     }
 
     fn step(&self, direction: i32) {
@@ -743,8 +752,17 @@ mod tests {
             assert_eq!(visible(0), Some(true));
             assert_eq!(visible(1), Some(false));
             assert_eq!(visible(2), None, "a choice has no buttons");
+            let filled = |index: usize| {
+                palette.state.borrow().set_buttons[index]
+                    .as_ref()
+                    .map_or(0, |buttons| buttons.observe_children().n_items())
+            };
+            assert_eq!((filled(0), filled(1)), (2, 0), "only when selected");
             palette.step(1);
             assert_eq!((visible(0), visible(1)), (Some(false), Some(true)));
+            palette.step(-1);
+            palette.step(1);
+            assert_eq!((filled(0), filled(1)), (2, 2), "and only once");
             let buttons = palette.state.borrow().set_buttons[1].clone().unwrap();
             let describe = buttons
                 .first_child()
