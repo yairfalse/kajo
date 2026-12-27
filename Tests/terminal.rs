@@ -2099,8 +2099,9 @@ fn a_commit_is_inspected_in_its_own_worktree_and_slow_or_failing_plugins_leave_a
     });
     // Nothing gave the keyboard back, so this only arrives if it never left.
     keys(&["type", "--delay", "7", "json"]);
-    // Go into the result and leave it by keyboard.
-    keys(&["mousemove", "--window", &window, "750", "300", "click", "1"]);
+    // Go into the result and leave it by keyboard. The click must hit the list:
+    // above it, the gaps between the buttons move with the font.
+    keys(&["mousemove", "--window", &window, "720", "470", "click", "1"]);
     keys(&["key", "Escape"]);
     wait_for("Escape closes the JSON", || {
         width(&repo).filter(|now| *now == full)
