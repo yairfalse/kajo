@@ -2,7 +2,7 @@
 
 Kajo embeds SwiftTerm on macOS and VTE GTK 4 on Linux. Both terminal hosts own the PTY, terminal state, and rendering. Kajo supplies the explicit shell or agent command and starting directory; workspace loading and Git inspection are separate from terminal I/O. SwiftTerm is pinned in `Package.swift` and `Package.resolved` and builds with the macOS Command Line Tools. For now it comes from the `kajo-2` branch of the fork yairfalse/SwiftTerm: upstream's main at 00ff034 plus the curly underline fix proposed upstream as migueldeicaza/SwiftTerm#899, and nothing else; it is the head of #899 at the time. The fork's `kajo` branch holds what Kajo pinned before (upstream b3066961 plus the same fix). These branches are the only thing that keeps the pinned commits fetchable, so they are never rewritten or deleted, even if #899 changes. Once #899 is merged, Kajo goes back to upstream. Upstream's newer SwiftTerm lets a program in the terminal set the mouse pointer over it (OSC 22), as Ghostty 1.4.0 does, and Kajo takes that (the owner's choice, 2026-12-14). A shape stays until the program sets another, leaves the alternate screen, the terminal is reset, or the pane's shell exits. Kajo refuses one shape, `none`, which would hide the pointer: SwiftTerm hides it over the whole terminal view, Kajo's find bar and palette included, which sit on top of it, and Ghostty has no such shape either. `--terminal-probe` checks that a program can set the pointer and put it back, but not hide it.
 
-## Where Salomoniko stands — 26 December 2026
+## Where Salomoniko stands — 27 December 2026
 
 **Proposal: no default switch on any platform.** The owner decides, for each platform
 separately. This replaces the page of 19 December for
@@ -43,8 +43,8 @@ protocols that programs can switch on.
 ### Measured against today's engine
 
 The [limits](performance/README.md#rules-for-the-next-comparison) were set before the
-runs. Both Mac apps come from commit `6d0ab32`, an M4 Pro with visible windows that
-someone was also using. Medians, and 95th percentiles where there are two numbers:
+runs. The Mac apps come from commit `6d0ab32`, and from `5318a18` with the new probe for
+tabs and splits, on an M4 Pro with visible windows that someone was also using. Medians, and 95th percentiles where there are two numbers:
 
 | | Today | Ghostty | Limit | |
 |---|---:|---:|---|---|
@@ -52,14 +52,15 @@ someone was also using. Medians, and 95th percentiles where there are two number
 | Mac, taking in 1,040 KiB, two runs of five launches, taking turns ([summary](performance/mac-engines-work.raw)) | 5.9, 5.3 ms | 12.6, 6.0 ms | None set | Slower in both runs; ranges overlap |
 | Mac, app memory when idle, same runs | 156, 156 MiB | 48, 48 MiB | None set | A third |
 | Mac, app memory after that output | 166, 166 MiB | 181, 187 MiB | None set | **A bit more** |
-| Mac, another tab, p50 in four runs ([tabs and splits](performance/README.md#tabs-and-splits-in-both-engines)) | 11.9 to 13.4 ms | 8.3 to 8.7 ms | None set | Sooner |
-| Mac, a new split's first output, same runs | 25.3 to 26.6 ms | 36.8 to 38.7 ms | None set | **Later** |
+| Mac, another tab, p50 in four runs ([tabs and splits](performance/README.md#tabs-and-splits-in-both-engines)) | 11.9 to 13.4 ms | 8.3 to 8.7 ms | None set | Sooner, but see below |
+| Mac, a new split's first output, same runs | 25.3 to 26.6 ms | 36.8 to 38.7 ms | None set | **Later**, but see below |
 | Linux arm64 VM, echo of a key, X11 without a GPU, two runs ([#94](persistent-v0/validation.md#a-ghostty-tab-beside-a-vte-tab-on-linux-94)) | 18.4 · 26.8, 19.5 · 27.9 ms | 6.3 · 10.3, 6.3 · 10.5 ms | 2 ms more | Passes |
 | Linux x86_64 PC, the same, GTK's own renderer, three runs (#203) | 19.3 · 23.4, 19.1 · 23.1, 19.0 · 22.7 ms | 21.0 · 30.3, 20.4 · 24.5, 20.4 · 24.7 ms | 2 ms more | **Does not pass**: the 95th percentile is 6.9 and 2.1 ms more in two of three runs |
 
-On the Mac, the two clocks stop at different moments, for the start and for the split. SwiftTerm's stops at the first finished frame
-after output, which may still be blank; Ghostty's only at a frame with text. So the
-comparison is harder on Ghostty.
+On the Mac, the clocks of the start, the tab and the split stop at different moments.
+SwiftTerm's stops at the first finished frame, which may still be blank or, in a split,
+be the other pane's; Ghostty's only at a frame with text. So the comparison is harder on
+Ghostty.
 
 On 18 December the Ghostty build still took 72 to 77 ms to take in that output
 ([#151](https://github.com/yairfalse/kajo/pull/151)). Why its memory grows by about 135 MiB
