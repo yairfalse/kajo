@@ -167,13 +167,15 @@ command discovery, plugin scheduling or painted frames.
 | [Wayland 1](wayland-work-1.raw) | 20308 | 2262 / 2607 | 45 / 51 | 215 / 248 |
 | [Wayland 2](wayland-work-2.raw) | 21796 | 2358 / 2637 | 46 / 50 | 220 / 239 |
 
-**Why the X11 palette varied, and what changed** (27 December 2026, the same kind of VM
+**The X11 palette and the X server** (27 December 2026, the same kind of VM
 with 6 vCPU). GTK asks the X server where the pointer is whenever a visible widget gets a
 tooltip, four questions each time. The palette set two for every row and the tab strip set
-one for every tab, so opening the palette waited about 257 times for the server (9 now) and
-depended on how fast the VM woke it up. The buttons of a row are now made when it is
-selected, and a tab's tooltip is set only when it changes. The lowest and highest of four
-runs each, taking turns ([samples](x11-palette.raw)), in microseconds:
+one for every tab, so opening the palette waited about 257 times for the server (9 now).
+The buttons of a row are now made when it is selected, and a tab's tooltip is set only when
+it changes. So many waits make the time depend on how fast the VM wakes the server, which
+fits the difference between the two X11 runs above, but those runs were not traced. The
+lowest and highest of four runs each, taking turns ([samples](x11-palette.raw)), in
+microseconds:
 
 | | Palette p50 | Palette p95 | Switch p50 | Switch p95 | Search p50 |
 |---|---:|---:|---:|---:|---:|
