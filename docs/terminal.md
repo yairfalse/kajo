@@ -419,8 +419,9 @@ Every glyph stays in its host cell, so an italic that
 leans past the edge is clipped. Blinking text is steady and an underline
 uses the text color.
 
-The cursor is a solid block when typing reaches the shell. It becomes an
-outline when the pane is unfocused, connecting, read-only or ended. A program
+The cursor is a solid block when typing reaches the shell, and an outline
+when the pane is unfocused, connecting, read-only or ended. A bar or an
+underline looks the same in all of these. A program
 in a direct shell can ask for a bar, an underline or a block (DECSCUSR), and
 give the choice back to the settings. A host does not pass that on yet.
 
