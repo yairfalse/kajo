@@ -86,8 +86,12 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, event.window === self.window, self.window?.attachedSheet == nil,
                   !self.model.recordingShortcut, !self.model.paletteVisible,
-                  NSApplication.shared.modalWindow == nil, let key = CommandRegistry.Key(event),
-                  let id = self.model.monitoredKeys[key] else { return event }
+                  NSApplication.shared.modalWindow == nil else { return event }
+            if self.leavesSideView(event) {
+                if !event.isARepeat { self.model.backToTerminal() }
+                return nil
+            }
+            guard let key = CommandRegistry.Key(event), let id = self.model.monitoredKeys[key] else { return event }
             if !event.isARepeat { self.model.run(id) }
             return nil
         }
@@ -111,6 +115,17 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSApplication.shared.activate(ignoringOtherApps: true)
             readPresence()
         }
+    }
+
+    /// Escape in the text of a result, a plugin's answer or Return closes it. In a build made
+    /// with a newer SDK, macOS's selectable text keeps the key and `onExitCommand` never runs.
+    /// Terminals, rows and fields you type in have their own Escape.
+    private func leavesSideView(_ event: NSEvent) -> Bool {
+        guard event.keyCode == 53, event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+              model.resultVisible || model.pluginVisible || model.returnTarget != nil,
+              let focus = window?.firstResponder as? NSView, !(focus is NSTableView),
+              (focus as? NSText)?.isEditable != true else { return false }
+        return !model.terminals.visiblePanes.contains { focus.isDescendant(of: $0.surface) }
     }
 
     /// macOS may open Kajo behind another app, and then no notification follows.
