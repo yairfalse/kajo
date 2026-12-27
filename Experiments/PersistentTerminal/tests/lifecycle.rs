@@ -835,7 +835,8 @@ fn hosted_frame(
     while !*controls || !done(&kajo_client_core::view::text(v)) {
         match p.get()? {
             (12, rows) => v.apply(&rows)?,
-            (10, _) => *controls = true,
+            (10, role) if role == b"controller" => *controls = true,
+            (10, role) if role == b"observer" => return Err("may only watch".into()),
             (0, why) => return Err(String::from_utf8_lossy(&why).into_owned().into()),
             _ => (),
         }
