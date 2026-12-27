@@ -178,10 +178,10 @@ in microseconds:
 | Every CPU, as above | 9889 to 9982 | 10123 to 10325 | 495 to 510 | 278 to 315 |
 | One CPU, `taskset -c 2` | 3360 to 3466 | 3467 to 3578 | 116 to 119 | 179 to 189 |
 
-A fixed calculation before each palette took the same time whether the palette took 10 or
-3.4 ms, so the CPU's speed is not the cause. Keeping every CPU awake with idle loops also
-brought the palette down, to 3.3 to 7.5 ms. So most of the 10 ms belongs to the VM. How
-long the palette takes on a real PC was not measured here.
+In a test copy, a fixed calculation before each palette took 3.9 to 4.5 ms both ways, so the
+CPU's speed is not the cause. Keeping every CPU awake with idle loops also brought the
+palette down, to between 3.3 and 7.5 ms (neither is in the raw file). So most of the 10 ms
+belongs to the VM. How long the palette takes on a real PC was not measured here.
 
 Only measurement rows retained. Warnings included unavailable accessibility
 bus and DRI3/EGL acceleration, Mesa Zink failure, missing XWayland,
