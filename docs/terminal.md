@@ -40,8 +40,11 @@ separately. This replaces the page of 19 December for
 | Agent panes | Yes | SwiftTerm in them | Yes | VTE in them | VTE in them |
 | In a package | Yes | Its own archive | Yes | — | — |
 
-Kajo turned Ghostty's images off, and the Ghostty panes do not support the keyboard
-protocols that programs can switch on.
+Kajo turned Ghostty's images off. On the Mac a direct Ghostty pane supports the
+[Kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) for a
+program that switches it on, as Claude Code and Codex do: Shift+Return is a key of its
+own, and releases and repeats are told. The Linux tabs do not support it yet, and
+neither do hosted shells.
 
 ### Measured against today's engine
 
@@ -208,8 +211,13 @@ hosted profile caps the grid at 160 × 60; a direct shell may use up to
 provides OSC 22 shapes (unmapped shapes use a visible I-beam); the hosted
 profile does not carry pointer shape or focus reporting. A hosted pane
 has no local child PID or child directory. This slice does not provide
-remote path mapping, rich keyboard protocols
+remote path mapping, rich keyboard protocols in a hosted pane
 or a renderer cutover. Agent panes keep SwiftTerm.
+
+A program that switches on the Kitty keyboard protocol gets each key as the engine
+encodes it when it is written. Not covered: modifier keys pressed alone, and xterm's older
+`modifyOtherKeys`. Any other program gets xterm's bytes, with Return for Shift+Return, and
+F1 to F12. Ctrl with a letter that is not Latin counts as the Latin letter on that key.
 
 Run `make test-mac-pane` with the window visible, zsh, Vim, less and fzf on
 PATH. It runs the SwiftTerm reference and native probes separately, without

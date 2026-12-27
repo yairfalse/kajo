@@ -616,7 +616,9 @@ final class GhostPane: NSView, NSTextInputClient {
             | (flags.contains(.option) ? 4 : 0) | (flags.contains(.capsLock) ? 16 : 0)
         let control = input.unicodeScalars.contains { $0.value < 32 || $0.value == 127 }
         let text = control ? "" : input
-        var plain = event.characters(byApplyingModifiers: [])?.unicodeScalars.first?.value ?? 0
+        // Without modifiers. Only Shift is in the characters that ignore them.
+        let bare = flags.contains(.shift) ? event.characters(byApplyingModifiers: []) : event.charactersIgnoringModifiers
+        var plain = bare?.unicodeScalars.first?.value ?? 0
         // Ctrl with a Hebrew or Russian letter: programs know it by the Latin one.
         if flags.contains(.control), plain > 127, let made = input.unicodeScalars.last?.value,
            (1...26).contains(made) { plain = made + 96 }
