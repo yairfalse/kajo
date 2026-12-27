@@ -25,6 +25,29 @@ pub fn font(preferences: &Preferences, scale: f64) -> pango::FontDescription {
     font
 }
 
+#[cfg(feature = "ghostty-pane")]
+pub fn look(preferences: &Preferences) -> kajo_gtk_pane::Look {
+    use kajo_gtk_pane::{Look, Shape};
+    let rgb = |color: u32| {
+        let [_, r, g, b] = color.to_be_bytes();
+        [r, g, b]
+    };
+    let palette = Palette::resolve(preferences);
+    Look {
+        ground: rgb(palette.background),
+        text: rgb(palette.foreground),
+        cursor: rgb(palette.cursor),
+        cursor_text: rgb(palette.cursor_text),
+        selected: rgb(palette.selection),
+        ansi: palette.ansi.map(rgb),
+        shape: match preferences.cursor {
+            Cursor::System | Cursor::Block => Shape::Block,
+            Cursor::Bar => Shape::Bar,
+            Cursor::Underline => Shape::Underline,
+        },
+    }
+}
+
 pub fn apply(terminal: &vte::Terminal, preferences: &Preferences) {
     fn color(rgb: u32) -> gdk::RGBA {
         let channel = |shift| ((rgb >> shift) & 255u32) as f32 / 255.0;
@@ -361,6 +384,27 @@ pub fn open(window: &gtk::ApplicationWindow, deck: Deck, data: PathBuf) -> gtk::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "ghostty-pane")]
+    #[test]
+    fn a_ghostty_pane_takes_its_colours_from_the_shared_theme() {
+        use kajo_gtk_pane::{Look, Shape};
+        assert_eq!(look(&Preferences::default()), Look::default());
+        let paper = Preferences {
+            theme: Theme::Light,
+            cursor: Cursor::Bar,
+            ..Preferences::default()
+        };
+        let (palette, look) = (Palette::resolve(&paper), look(&paper));
+        let number = |[r, g, b]: [u8; 3]| u32::from_be_bytes([0, r, g, b]);
+        assert_eq!(number(look.ground), palette.background);
+        assert_eq!(number(look.text), palette.foreground);
+        assert_eq!(number(look.cursor), palette.cursor);
+        assert_eq!(number(look.cursor_text), palette.cursor_text);
+        assert_eq!(number(look.selected), palette.selection);
+        assert_eq!(look.ansi.map(number), palette.ansi);
+        assert_eq!(look.shape, Shape::Bar);
+    }
 
     #[test]
     fn choosing_an_installed_font_updates_only_the_settings_draft() {

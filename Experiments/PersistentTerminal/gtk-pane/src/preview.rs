@@ -276,7 +276,7 @@ fn paint_cells(
                 return false;
             }
             let offset = y * h * stride + x * w * 4;
-            let colors = super::colors(run);
+            let colors = view.look.colors(run);
             let slot = &mut first[(c - b'!') as usize];
             if let Some((ink, source)) = *slot
                 && ink == colors

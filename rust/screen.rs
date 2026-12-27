@@ -34,9 +34,10 @@ pub fn zoom(screen: &gtk::Widget, size: f64, step: Option<i32>) {
 }
 
 #[cfg(feature = "ghostty-pane")]
-pub fn set_font(pane: &kajo_gtk_pane::Pane, preferences: &Preferences, scale: f64) {
+pub fn dress(pane: &kajo_gtk_pane::Pane, preferences: &Preferences, scale: f64) {
     let font = terminal_settings::font(preferences, scale);
     pane.set_font(&font, preferences.line_spacing);
+    pane.set_look(terminal_settings::look(preferences));
 }
 
 /// The widget that takes typing: the pane, or one it holds.
