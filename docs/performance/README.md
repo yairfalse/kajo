@@ -167,6 +167,22 @@ command discovery, plugin scheduling or painted frames.
 | [Wayland 1](wayland-work-1.raw) | 20308 | 2262 / 2607 | 45 / 51 | 215 / 248 |
 | [Wayland 2](wayland-work-2.raw) | 21796 | 2358 / 2637 | 46 / 50 | 220 / 239 |
 
+**Why the X11 palette varied** (27 December 2026, default branch at `8e38476`, the same
+kind of VM with 6 vCPU, [eight runs](x11-palette.raw), taking turns). Kajo and the X server
+wait for each other many times while the palette opens. On separate virtual CPUs, one of
+them has often gone to sleep and must be woken first. The lowest and highest of four runs,
+in microseconds:
+
+| | Palette p50 | Palette p95 | Switch p50 | Search p50 |
+|---|---:|---:|---:|---:|
+| Every CPU, as above | 9889 to 9982 | 10123 to 10325 | 495 to 510 | 278 to 315 |
+| One CPU, `taskset -c 2` | 3360 to 3466 | 3467 to 3578 | 116 to 119 | 179 to 189 |
+
+A fixed calculation before each palette took the same time whether the palette took 10 or
+3.4 ms, so the CPU's speed is not the cause. Keeping every CPU awake with idle loops also
+brought the palette down, to 3.3 to 7.5 ms. So most of the 10 ms belongs to the VM. How
+long the palette takes on a real PC was not measured here.
+
 Only measurement rows retained. Warnings included unavailable accessibility
 bus and DRI3/EGL acceleration, Mesa Zink failure, missing XWayland,
 wlroots X11 op 18 code 5, and display disconnects at teardown.
@@ -232,9 +248,10 @@ including waiting on the sleeping plugin. Do not pass incomplete data:
   X11** or **3 ms nested Wayland**, per load. Same-app p50 and p95
   drift was under 1 ms; tails were noisier (Wayland quiet p99 reached
   58.5 ms). For GTK commands block a repeated increase over **1 ms**
-  per command and display, except the X11 palette: the same app varied
-  by 5.4 ms at p95, so investigate that variance before using it as a
-  gate. These are manual comparison limits. Split needs more samples.
+  per command and display. On X11 in a VM, run both sides on one CPU
+  (`taskset -c 2 dbus-run-session -- …`): the same app then stayed
+  within 0.2 ms at p95, and without it the palette once varied by 5.4 ms.
+  These are manual comparison limits. Split needs more samples.
 
 Pending: physical iPhone attach and draw (device untouched), physical
 key-to-display and controlled cold launches. No Mac busy-pane command
