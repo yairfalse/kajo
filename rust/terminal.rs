@@ -287,7 +287,7 @@ impl Deck {
                     label.set_text(&title);
                 }
                 if let Some(row) = label.parent() {
-                    row.set_tooltip_text(Some(&format!("{title}\n{}", state.directory)));
+                    set_tooltip(&row, Some(&format!("{title}\n{}", state.directory)));
                 }
             }
             if let Some(mark) = pane.mark.upgrade() {
@@ -305,7 +305,7 @@ impl Deck {
                 if name.text() != text {
                     name.set_text(&text);
                 }
-                name.set_tooltip_text(tab.name.as_deref());
+                set_tooltip(&name, tab.name.as_deref());
                 name.set_visible(tab.name.is_some());
             }
         }
@@ -1694,12 +1694,20 @@ impl WeakDeck {
     }
 }
 
+/// Set a tooltip only if it changes. On X11 GTK asks the server four questions
+/// for each one it sets, and the tab strip is brought up to date at every prompt.
+fn set_tooltip(widget: &impl IsA<gtk::Widget>, text: Option<&str>) {
+    if widget.tooltip_text().as_deref() != text {
+        widget.set_tooltip_text(text);
+    }
+}
+
 /// Show or clear a tab's attention square. Colour is never the only cue:
 /// the square is a shape, its tooltip says what asked, and the tab carries the
 /// same words for assistive tools.
 fn show_attention(mark: &gtk::Box, reason: Option<&str>) {
     mark.set_visible(reason.is_some());
-    mark.set_tooltip_text(reason);
+    set_tooltip(mark, reason);
     if let Some(tab) = mark.parent() {
         if let Some(reason) = reason {
             let words = format!("Needs attention: {reason}");
@@ -2078,6 +2086,22 @@ mod tests {
             std::fs::write(fixture.join("here"), "").unwrap();
             wait("the end of the ring", &|| titled(here, "rang here"));
             assert_eq!(mark(here), (false, None));
+
+            // Bringing the strip up to date sets no tooltip that stays the same.
+            let row = {
+                let panes = deck.panes.borrow();
+                let pane = panes.iter().find(|pane| pane.id == here).unwrap();
+                pane.title.upgrade().unwrap().parent().unwrap()
+            };
+            let tip = row.tooltip_text().unwrap();
+            assert!(tip.contains("rang here"), "{tip}");
+            let set = Rc::new(Cell::new(0));
+            row.connect_tooltip_text_notify({
+                let set = set.clone();
+                move |_| set.set(set.get() + 1)
+            });
+            deck.render();
+            assert_eq!(set.get(), 0, "the same tooltip was set again");
 
             // Going there answers it, by Next Attention or by choosing the tab.
             assert_eq!(deck.next_attention().as_deref(), Some(kajo::deck::BELL));
