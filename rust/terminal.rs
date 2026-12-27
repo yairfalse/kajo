@@ -929,7 +929,7 @@ impl Deck {
         None
     }
 
-    /// Start a shell drawn by Ghostty. It has no themes yet.
+    /// Start a shell drawn by Ghostty.
     #[cfg(feature = "ghostty-pane")]
     fn ghostty_pane(&self, run: Run) -> Result<kajo_gtk_pane::Pane> {
         use kajo_gtk_pane::{Event, Pane, Source};
@@ -976,7 +976,7 @@ impl Deck {
         })
         .map_err(|error| Error::new(format!("Could not open a Ghostty pane: {error}")))?;
         pane.set_scrollback_lines(self.preferences.borrow().scrollback_lines);
-        screen::set_font(&pane, &self.preferences.borrow(), 1.0);
+        screen::dress(&pane, &self.preferences.borrow(), 1.0);
         pane.widget().add_css_class("kajo-screen");
         Ok(pane)
     }
@@ -1037,7 +1037,7 @@ impl Deck {
             }
         })
         .map_err(|error| Error::new(format!("Could not open a lasting shell: {error}")))?;
-        screen::set_font(&pane, &self.preferences.borrow(), 1.0);
+        screen::dress(&pane, &self.preferences.borrow(), 1.0);
         pane.widget().add_css_class("kajo-screen");
         Ok(pane)
     }
@@ -1438,7 +1438,7 @@ impl Deck {
             {
                 let scale = screen::zoomed(pane.scale.get(), preferences.font_size, step);
                 pane.scale.set(scale);
-                screen::set_font(ghostty, &preferences, scale);
+                screen::dress(ghostty, &preferences, scale);
                 return;
             }
         }
@@ -1459,7 +1459,7 @@ impl Deck {
                 ghostty.set_scrollback_lines(preferences.scrollback_lines);
                 let scale = screen::zoomed(pane.scale.get(), preferences.font_size, Some(0));
                 pane.scale.set(scale);
-                screen::set_font(ghostty, &preferences, scale);
+                screen::dress(ghostty, &preferences, scale);
             }
         }
         if let Some(callback) = self.on_appearance.borrow().as_ref() {

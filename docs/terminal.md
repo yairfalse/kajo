@@ -269,8 +269,8 @@ Shell**, and runs it with its own profile under `.build/ghostty-linux`. Set
 
 A Ghostty tab follows its shell's directory, title and exit, and the app's
 shortcuts work from it, as do commands that act on selected text. It uses
-the font, size and line spacing from Terminal Settings, and text zoom works as
-in other tabs. It does not have themes or cursor settings yet. Splitting it adds a VTE
+the font, spacing, colors and cursor shape from Terminal Settings, and text zoom
+works as in other tabs. Its cursor does not blink. Splitting it adds a VTE
 pane, and a saved workspace reopens it as a VTE shell. Grids can grow to
 512 × 256 cells.
 
