@@ -1,4 +1,4 @@
-use crate::terminal::Deck;
+use crate::{screen, terminal::Deck};
 use gtk::{gdk, gio, glib, pango, prelude::*};
 use kajo::{
     preferences::{Cursor, Preferences, Theme, FILE},
@@ -11,6 +11,19 @@ use std::{
     rc::Rc,
 };
 use vte::prelude::*;
+
+/// The saved font, `scale` times its saved size.
+pub fn font(preferences: &Preferences, scale: f64) -> pango::FontDescription {
+    let mut font = pango::FontDescription::new();
+    font.set_family(
+        preferences
+            .font_family
+            .as_deref()
+            .unwrap_or("JetBrains Mono, monospace"),
+    );
+    font.set_size((preferences.font_size * scale * f64::from(pango::SCALE)).round() as i32);
+    font
+}
 
 pub fn apply(terminal: &vte::Terminal, preferences: &Preferences) {
     fn color(rgb: u32) -> gdk::RGBA {
@@ -35,20 +48,14 @@ pub fn apply(terminal: &vte::Terminal, preferences: &Preferences) {
     });
     // The preference picks a shape; the desktop decides whether it blinks.
     terminal.set_cursor_blink_mode(vte::CursorBlinkMode::System);
-    let mut font = pango::FontDescription::new();
-    font.set_family(
-        preferences
-            .font_family
-            .as_deref()
-            .unwrap_or("JetBrains Mono, monospace"),
-    );
-    font.set_size((preferences.font_size * f64::from(pango::SCALE)).round() as i32);
-    terminal.set_font(Some(&font));
+    terminal.set_font(Some(&font(preferences, 1.0)));
     terminal.set_cell_height_scale(preferences.line_spacing);
     terminal.set_scrollback_lines(preferences.scrollback_lines as _);
-    terminal.set_font_scale(
-        (terminal.font_scale() * preferences.font_size).clamp(8.0, 48.0) / preferences.font_size,
-    );
+    terminal.set_font_scale(screen::zoomed(
+        terminal.font_scale(),
+        preferences.font_size,
+        Some(0),
+    ));
 }
 
 fn setting(grid: &gtk::Grid, row: i32, text: &str, field: &impl IsA<gtk::Widget>) -> gtk::Label {
