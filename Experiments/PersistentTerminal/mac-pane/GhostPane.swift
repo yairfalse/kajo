@@ -268,8 +268,9 @@ final class GhostPane: NSView, NSTextInputClient {
     private(set) var keyboard = 0
     /// The key now going down, while AppKit makes its text.
     private var pressing: NSEvent?
-    /// The keys that went down here, by code.
-    private var held: Set<UInt16> = []
+    /// What was sent for each key that is down, by code. A key that started a
+    /// composition sent nothing, so its release does not either.
+    private var held: [UInt16: [String: Any]] = [:]
     private(set) var scrollback = 0
     private(set) var historyAvailable = false
     private var revision: UInt64?
@@ -591,6 +592,7 @@ final class GhostPane: NSView, NSTextInputClient {
         return true
     }
     override func resignFirstResponder() -> Bool {
+        held = [:]
         updateFocus(false)
         return true
     }
@@ -601,7 +603,7 @@ final class GhostPane: NSView, NSTextInputClient {
             $0.properties.generalCategory != .control || "\n\r\t".unicodeScalars.contains($0)
         }) else { NSSound.beep(); return }
         let queued = if !paste, let pressing {
-            send("press", press(pressing, input: text))
+            press(pressing, input: text)
         } else {
             send(paste ? "paste" : "input", text)
         }
@@ -610,10 +612,10 @@ final class GhostPane: NSView, NSTextInputClient {
 
     /// A key for a program that asked for more than its bytes. `input` or `cursor` is
     /// what every other program gets.
-    private func press(_ event: NSEvent, input: String = "", cursor: String? = nil) -> [String: Any] {
+    @discardableResult
+    private func press(_ event: NSEvent, input: String = "", cursor: String? = nil) -> Bool {
         let flags = event.modifierFlags
-        let mods = (flags.contains(.shift) ? 1 : 0) | (flags.contains(.control) ? 2 : 0)
-            | (flags.contains(.option) ? 4 : 0) | (flags.contains(.capsLock) ? 16 : 0)
+        let mods = modifiers(flags)
         let control = input.unicodeScalars.contains { $0.value < 32 || $0.value == 127 }
         let text = control ? "" : input
         // Without modifiers. Only Shift is in the characters that ignore them.
@@ -624,15 +626,25 @@ final class GhostPane: NSView, NSTextInputClient {
            (1...26).contains(made) { plain = made + 96 }
         var key: [String: Any] = ["code": event.keyCode, "mods": mods, "consumed": text.isEmpty ? 0 : mods & 5,
                                   "text": text, "plain": plain, "input": input,
-                                  "action": event.type == .keyUp ? 0 : event.isARepeat ? 2 : 1]
+                                  "action": event.isARepeat ? 2 : 1]
         key["cursor"] = cursor
-        return key
+        guard send("press", key) else { return false }
+        held[event.keyCode] = key
+        return true
+    }
+
+    private func modifiers(_ flags: NSEvent.ModifierFlags) -> Int {
+        (flags.contains(.shift) ? 1 : 0) | (flags.contains(.control) ? 2 : 0)
+            | (flags.contains(.option) ? 4 : 0) | (flags.contains(.capsLock) ? 16 : 0)
     }
 
     override func keyUp(with event: NSEvent) {
         // Flag 2: the program wants to know when a key goes up.
-        guard held.remove(event.keyCode) != nil, keyboard & 2 != 0, session?.finished == false else { return }
-        send("press", press(event))
+        guard var key = held.removeValue(forKey: event.keyCode), keyboard & 2 != 0,
+              session?.finished == false else { return }
+        key.merge(["action": 0, "mods": modifiers(event.modifierFlags), "consumed": 0, "text": "", "input": ""]) { $1 }
+        key["cursor"] = nil
+        send("press", key)
     }
 
     override func keyDown(with event: NSEvent) {
@@ -644,12 +656,11 @@ final class GhostPane: NSView, NSTextInputClient {
             return
         }
         pressing = event
-        held.insert(event.keyCode)
         defer { pressing = nil }
         let modifier = 1 + (flags.contains(.shift) ? 1 : 0) + (flags.contains(.option) ? 2 : 0)
             + (flags.contains(.control) ? 4 : 0)
         if let key = [126:"A",125:"B",124:"C",123:"D",115:"H",119:"F"][Int(event.keyCode)] {
-            if modifier == 1 { send("press", press(event, cursor: key)) } else { type("\u{1b}[1;\(modifier)\(key)") }
+            if modifier == 1 { press(event, cursor: key) } else { type("\u{1b}[1;\(modifier)\(key)") }
             return
         }
         if let key = [116:5,121:6,117:3,114:2][Int(event.keyCode)] {
