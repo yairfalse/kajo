@@ -58,8 +58,8 @@ tabs and splits, on an M4 Pro with visible windows that someone was also using. 
 | Linux x86_64 PC, the same, GTK's own renderer, three runs (#203) | 19.3 · 23.4, 19.1 · 23.1, 19.0 · 22.7 ms | 21.0 · 30.3, 20.4 · 24.5, 20.4 · 24.7 ms | 2 ms more | **Does not pass**: the 95th percentile is 6.9 and 2.1 ms more in two of three runs |
 
 On the Mac, the clocks of the start, the tab and the split stop at different moments.
-SwiftTerm's stops at the first finished frame, which may still be blank or, in a split,
-be the other pane's; Ghostty's only at a frame with text. So the comparison is harder on
+SwiftTerm's stops at the first finished frame after the shell's first output, which may
+still be blank or, in a split, be the other pane's; Ghostty's only at a frame with text. So the comparison is harder on
 Ghostty.
 
 On 18 December the Ghostty build still took 72 to 77 ms to take in that output
