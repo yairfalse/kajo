@@ -283,8 +283,9 @@ and inspector requests. The CLI uses an [authenticated Unix socket](docs/protoco
 to publish to the running app. Plugins run as separate processes.
 
 On Apple silicon the [Ghostty desktop build](docs/terminal.md#ghostty-desktop-on-macos)
-uses the same Kajo workbench, CLI and native instruments with a
-libghostty-vt shell. It is a separate build, not a change to the installed app.
+is the default when you build from source. It has the same workbench, CLI and
+native instruments, with every pane on libghostty-vt. The next release follows it;
+0.2.1 still has SwiftTerm.
 
 Kajo has no account, network listener, daemon, or terminal recording.
 It owns the local PTYs it opens. Closing the app does not detach those
@@ -292,7 +293,8 @@ shells, and restoring a workspace does not restart commands.
 
 For an opt-in alternative, see [Persistent Terminal v0](docs/persistent-v0/README.md):
 a separate experimental host keeps a named shell alive while Kajo is closed.
-It is not part of a normal build or installation. Read the [research index](research/README.md) or the [mobile companion design](docs/mobile-companion.md) for the evidence and proposed phone experience.
+A build from source on Apple silicon includes that host, `kajo-host`, but nothing
+starts it until you ask; the released app does not have it. Read the [research index](research/README.md) or the [mobile companion design](docs/mobile-companion.md) for the evidence and proposed phone experience.
 
 ## Contributing
 

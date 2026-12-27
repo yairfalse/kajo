@@ -83,7 +83,8 @@ that prefix's `bin` directory on `PATH` for the menu entry to appear.
 `packaging/` builds the distribution packages from the source archive:
 `rpm/kajo.spec` for Fedora, `debian/` for Ubuntu (with `rustc-1.97` and
 `cargo-1.97` from noble-updates), and `homebrew/kajo.rb` for the tap, whose
-checksum `packaging/cask.sh` fills in.
+checksum `packaging/cask.sh` fills in. The first release with
+the Ghostty engine also needs `binary "kajo-host"` there; 0.2.1 has no such file.
 
 ## Ghostty desktop build
 
@@ -132,8 +133,8 @@ Quit Kajo first. Remove only the installed files if you no longer need them:
 
 - macOS with Homebrew: `brew uninstall --cask kajo`.
 - Ubuntu package: `sudo apt remove kajo`.
-- macOS by hand: `~/Applications/Kajo.app`, and `~/.local/bin/kajo`, `kajo-git` and
-  `kajo-workflow`. Unpin the icon from the Dock if you pinned it.
+- macOS by hand: `~/Applications/Kajo.app`, and `~/.local/bin/kajo`, `kajo-git`,
+  `kajo-workflow` and, with a Ghostty build, `kajo-host`. Unpin the icon from the Dock if you pinned it.
 - Linux: `bin/kajo`, `bin/kajo-desktop`, `bin/kajo-git`, `bin/kajo-workflow`,
   `share/applications/app.kajo.instrument.desktop`, `share/doc/kajo/LICENSE`,
   and the `app.kajo.instrument.png` icons in the installed
