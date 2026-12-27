@@ -1,8 +1,9 @@
 //! Matched macOS launch probes. Keep all raw timings on stdout, summaries on stderr.
 use std::{
-    env,
+    env, fs,
     io::{self, BufRead, BufReader},
-    process::{Command, Stdio},
+    path::{Path, PathBuf},
+    process::{self, Command, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -50,6 +51,42 @@ fn sample(app: &str, expected: Option<&str>) -> io::Result<(String, f64)> {
     Ok((line, ms))
 }
 
+/// A copy of the app that has never been started. The clone's files are new to macOS, so
+/// nothing of them is in memory and their signature has not been checked yet. Libraries of
+/// the system stay warm: this is a first start after installing, not one after a restart.
+struct Fresh(PathBuf);
+
+impl Fresh {
+    fn new(app: &str) -> io::Result<(Self, String)> {
+        let executable = Path::new(app).canonicalize()?;
+        let bundle = executable
+            .ancestors()
+            .nth(3)
+            .filter(|path| path.extension().is_some_and(|e| e == "app"))
+            .ok_or_else(|| io::Error::other("--fresh needs Name.app/Contents/MacOS/name"))?;
+        let folder = env::temp_dir().join(format!("kajo-fresh-{}", process::id()));
+        fs::create_dir(&folder)?;
+        let fresh = Self(folder);
+        let copy = fresh.0.join("Kajo.app");
+        let status = Command::new("/bin/cp")
+            .arg("-cR")
+            .args([bundle, &copy])
+            .status()?;
+        if !status.success() {
+            return Err(io::Error::other(format!("cp exited {status}")));
+        }
+        let inside = executable.strip_prefix(bundle).map_err(io::Error::other)?;
+        let path = copy.join(inside).to_string_lossy().into_owned();
+        Ok((fresh, path))
+    }
+}
+
+impl Drop for Fresh {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 fn output_ms(line: &str, expected: Option<&str>) -> io::Result<f64> {
     let (details, timing) = line
         .trim_end()
@@ -82,7 +119,11 @@ fn strict_comparison_rejects_unlabelled_and_swapped_samples() {
 }
 
 fn main() -> io::Result<()> {
-    let args: Vec<_> = env::args().skip(1).collect();
+    let mut args: Vec<_> = env::args().skip(1).collect();
+    let fresh = args.last().is_some_and(|arg| arg == "--fresh");
+    if fresh {
+        args.pop();
+    }
     let (paths, renderers) = match args.as_slice() {
         [_, _, _] => (&args[..], [None, None]),
         [_, _, _, mode] if mode == "--ghostty" => {
@@ -90,7 +131,7 @@ fn main() -> io::Result<()> {
         }
         _ => {
             return Err(io::Error::other(
-                "usage: launch BASE CANDIDATE MARGIN_MS [--ghostty]",
+                "usage: launch BASE CANDIDATE MARGIN_MS [--ghostty] [--fresh]",
             ));
         }
     };
@@ -104,7 +145,12 @@ fn main() -> io::Result<()> {
         let mut times = [[0.0; N]; 2];
         for i in 0..=N {
             for side in [i % 2, 1 - i % 2] {
-                let (line, ms) = sample(&paths[side], renderers[side])?;
+                let (line, ms) = if fresh {
+                    let (_copy, path) = Fresh::new(&paths[side])?;
+                    sample(&path, renderers[side])?
+                } else {
+                    sample(&paths[side], renderers[side])?
+                };
                 println!("{round},{i},{side},{}", line.trim_end());
                 if i > 0 {
                     times[side][i - 1] = ms;
