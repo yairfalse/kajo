@@ -157,6 +157,7 @@ extension KajoApp {
         print("PASS Kajo.app: Git History opened; Review Changes replaced it without changing tabs.")
         try await verifyReturn(origin: origin, linked: linked, directory: directory, window: window)
         try await verifyWorkshop(origin: origin, directory: directory, window: window)
+        try await verifySlowPlugin(root, window: window)
         if let reference = ProcessInfo.processInfo.environment["KAJO_GIT_PROBE_RESULT"] {
             let workspace = origin.workspaceKey
             let worktree = try Workspace.resolveWorktree(URL(fileURLWithPath: workspace))
@@ -393,5 +394,191 @@ extension KajoApp {
             throw KajoError("Back to Terminal did not close Workshop.")
         }
         print("PASS Kajo.app: a publication waited behind Workshop, survived Review Changes and appeared; Back to Terminal closed Workshop.")
+    }
+
+    /// A plugin takes two seconds, and another fails, while you work in the shells beside it.
+    private func verifySlowPlugin(_ root: String, window: NSWindow) async throws {
+        func waitFor(_ condition: () -> Bool, _ seconds: Double = 6) async throws -> Bool {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(seconds))
+            while !condition() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+            return condition()
+        }
+        // Rows take the keyboard when a view opens, as the bundled ones do. A text answer has none.
+        let answer = #"{"version":1,"view":{"title":"Slow","rows":[{"label":"late"}]}}"#
+        let folder = try LocalTransport.directory().appendingPathComponent("plugins", isDirectory: true)
+        // This adds plugins, so never to a folder someone uses.
+        guard ProcessInfo.processInfo.environment["KAJO_DATA_DIR"] != nil,
+              !FileManager.default.fileExists(atPath: folder.path) else {
+            throw KajoError("Set KAJO_DATA_DIR to a new folder: this check adds plugins.")
+        }
+        // Only its own three plugins, and the folder if nothing else is in it.
+        defer {
+            for id in ["probe-rows", "probe-slow", "probe-fail"] {
+                try? FileManager.default.removeItem(at: folder.appendingPathComponent("\(id).json"))
+            }
+            rmdir(folder.path)
+        }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for (id, script) in [("probe-rows", "echo '\(answer)'"), ("probe-slow", "sleep 2; echo '\(answer)'"),
+                             ("probe-fail", "sleep 1; echo broken >&2; exit 3")] {
+            let command: [String: Any] = ["id": "run", "label": id, "context": "none", "arguments": ["-c", script]]
+            let manifest: [String: Any] = ["version": 1, "id": id, "label": id, "executable": "/bin/sh", "commands": [command]]
+            try JSONSerialization.data(withJSONObject: manifest).write(to: folder.appendingPathComponent("\(id).json"))
+        }
+        model.loadPlugins()
+        guard try await waitFor({ ["probe-rows.run", "probe-slow.run", "probe-fail.run"].allSatisfy { model.pluginActions[$0] != nil } }) else {
+            throw KajoError("The slow and failing plugins did not load.")
+        }
+        let before = model.terminals.active
+        try model.terminals.openShell(worktree: root, probe: true)
+        guard let origin = model.terminals.active else { throw KajoError("The first shell did not open.") }
+        try model.terminals.openShell(worktree: root, probe: true, split: true)
+        guard let peer = model.terminals.active, peer !== origin,
+              try await waitFor({ origin.hasOutput && peer.hasOutput }) else {
+            throw KajoError("The shells for the slow plugin did not start.")
+        }
+        // Stay where you are, and the rows you asked for take the keyboard.
+        model.terminals.activate(origin)
+        model.terminals.focus()
+        model.run("probe-rows.run")
+        guard try await waitFor({ model.pluginPages.last?.provider.id == "probe-rows" && window.firstResponder is NSTableView }) else {
+            throw KajoError("A plugin's rows did not take the keyboard from the pane that opened them: it is with \(window.firstResponder.map { String(describing: type(of: $0)) } ?? "nothing"), \(model.pluginError ?? "no error").")
+        }
+        model.backToTerminal()
+        // Short markers: a split beside the plugin view is narrow, and a long word wraps.
+        for (id, mark) in [("probe-slow", "S"), ("probe-fail", "F")] {
+            model.terminals.activate(origin)
+            model.terminals.focus()
+            origin.probeType("echo D\(mark)")
+            guard try await waitFor({ origin.probeOutput.contains("echo D\(mark)") }) else {
+                throw KajoError("The first pane did not take a half-written line.")
+            }
+            model.run("\(id).run")
+            guard model.pluginVisible, model.pluginTicket != nil else { throw KajoError("\(id) did not start.") }
+            // Work in the other pane while it runs.
+            model.terminals.activate(peer)
+            model.terminals.focus()
+            let asked = ContinuousClock.now
+            peer.probeType("echo B\(mark)$((6*7))\r")
+            guard try await waitFor({ peer.probeOutput.contains("B\(mark)42") }), model.pluginTicket != nil,
+                  asked.duration(to: .now) < .seconds(1) else {
+                throw KajoError("A shell did not answer within a second beside \(id), still running: \(model.pluginTicket != nil), after \(asked.duration(to: .now)), shell ended: \(peer.finished), it shows: \(peer.probeOutput.suffix(160).debugDescription)")
+            }
+            guard try await waitFor({ model.pluginTicket == nil }),
+                  id == "probe-fail" ? model.pluginError?.contains("broken") == true
+                      : model.pluginPages.last?.provider.id == id else {
+                throw KajoError("\(id) did not end as expected: \(model.pluginError ?? "no error").")
+            }
+            // Its answer is drawn now. The keyboard stays where you moved it.
+            try await Task.sleep(for: .milliseconds(250))
+            guard model.pluginVisible, model.terminals.active === peer, window.firstResponder === peer.surface else {
+                throw KajoError("The late answer of \(id) took the keyboard from the pane you moved to: it is with \(window.firstResponder.map { String(describing: type(of: $0)) } ?? "nothing"), in the second pane: \(model.terminals.active === peer), asked for: \(model.pluginWantsFocus), view open: \(model.pluginVisible).")
+            }
+            guard !origin.finished, !peer.finished, origin.probeOutput.contains("echo D\(mark)") else {
+                throw KajoError("\(id) ended a shell or lost its half-written line.")
+            }
+            model.backToTerminal()
+            guard model.terminals.active === origin, window.firstResponder === origin.surface else {
+                throw KajoError("Closing \(id) did not return to the pane it was opened from.")
+            }
+            origin.probeType("$((40+2))\r")
+            guard try await waitFor({ origin.probeOutput.contains("D\(mark)42") }) else {
+                throw KajoError("The half-written line did not survive \(id).")
+            }
+        }
+        // JSON published while you type opens beside the line, and Escape in it comes back.
+        func press(_ key: String, code: UInt16) throws {
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                               timestamp: ProcessInfo.processInfo.systemUptime,
+                                               windowNumber: window.windowNumber, context: nil, characters: key,
+                                               charactersIgnoringModifiers: key, isARepeat: false, keyCode: code) else {
+                throw KajoError("Could not create a key event.")
+            }
+            NSApp.postEvent(event, atStart: false)
+        }
+        model.terminals.activate(origin)
+        model.terminals.focus()
+        origin.probeType("echo DJ")
+        guard try await waitFor({ origin.probeOutput.contains("echo DJ") }) else {
+            throw KajoError("The first pane did not take a line to publish beside.")
+        }
+        let directory = try LocalTransport.directory()
+        let request = Request(kind: .json, value: "{\"beside\":\"a draft\"}", directory: nil, pane: origin.paneToken)
+        try await Task.detached { try LocalTransport.publish(request, directory: directory) }.value
+        guard try await waitFor({ model.resultVisible && model.inspector?.title == "JSON" }) else {
+            throw KajoError("JSON published beside a half-written line did not open.")
+        }
+        try await Task.sleep(for: .milliseconds(250))
+        guard window.firstResponder === origin.surface else {
+            throw KajoError("Published JSON took the keyboard from the shell.")
+        }
+        // Escape in the shell is the shell's. Two, so zsh does not take the next key with it.
+        for _ in 0..<2 { try press("\u{1b}", code: 53) }
+        try await Task.sleep(for: .milliseconds(100))
+        guard model.resultVisible, window.firstResponder === origin.surface else {
+            throw KajoError("Escape in the shell closed the published JSON.")
+        }
+        // Click text. In a build made with a newer SDK, macOS's text does not take the
+        // keyboard in a window that is not the active one, as here: then hand it over.
+        func enterText(at spot: NSPoint) async throws -> Bool {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                guard let click = NSEvent.mouseEvent(with: type, location: spot, modifierFlags: [],
+                                                     timestamp: ProcessInfo.processInfo.systemUptime,
+                                                     windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                                     clickCount: 1, pressure: 1) else { throw KajoError("Could not create a click.") }
+                NSApp.postEvent(click, atStart: false)
+            }
+            if try await !waitFor({ window.firstResponder !== origin.surface }, 0.5),
+               let text = window.contentView?.hitTest(spot), text.acceptsFirstResponder {
+                window.makeFirstResponder(text)
+            }
+            guard let text = window.firstResponder as? NSView else { return false }
+            return text === window.contentView?.hitTest(spot) && !(text is NSControl)
+        }
+        // Escape in the status line below the panes has nothing to do with the JSON.
+        model.status = "A message long enough to click"
+        try await Task.sleep(for: .milliseconds(100))
+        let shells = peer.surface.convert(peer.surface.bounds, to: nil)
+        guard try await enterText(at: NSPoint(x: 40, y: shells.minY / 2)) else {
+            throw KajoError("The status line's text did not take the keyboard.")
+        }
+        try press("\u{1b}", code: 53)
+        try await Task.sleep(for: .milliseconds(100))
+        guard model.resultVisible else { throw KajoError("Escape in the status line closed the published JSON.") }
+        model.terminals.focus()
+        guard try await enterText(at: NSPoint(x: shells.maxX + 58, y: shells.maxY - 58)), model.resultVisible else {
+            throw KajoError("The published JSON's text did not take the keyboard.")
+        }
+        try press("\u{1b}", code: 53)
+        guard try await waitFor({ !model.resultVisible && window.firstResponder === origin.surface }) else {
+            throw KajoError("Escape in the published JSON did not return to the shell: open \(model.resultVisible).")
+        }
+        origin.probeType("$((40+2))")
+        try press("\r", code: 36)
+        guard try await waitFor({ origin.probeOutput.contains("DJ42") }), !origin.finished else {
+            throw KajoError("The half-written line did not survive the published JSON.")
+        }
+        // Find or the palette, opened in the same pane meanwhile, keeps the keyboard too.
+        for place in ["Find", "Find again", "the palette"] {
+            model.terminals.activate(origin)
+            if place == "Find again" { model.terminals.showFind() } else { model.terminals.dismissFind() }
+            model.terminals.focus()
+            model.run("probe-slow.run")
+            if place == "the palette" { model.paletteVisible = true } else { model.terminals.showFind() }
+            guard try await waitFor({ window.firstResponder is NSTextView }), model.pluginTicket != nil else {
+                throw KajoError("\(place) did not take the keyboard while a plugin ran.")
+            }
+            guard try await waitFor({ model.pluginTicket == nil }), model.pluginPages.last?.provider.id == "probe-slow" else {
+                throw KajoError("The slow plugin did not answer beside \(place): \(model.pluginError ?? "no error").")
+            }
+            try await Task.sleep(for: .milliseconds(250))
+            guard place == "the palette" ? model.paletteVisible : model.terminals.findVisible, window.firstResponder is NSTextView else {
+                throw KajoError("The late answer took the keyboard from \(place): it is with \(window.firstResponder.map { String(describing: type(of: $0)) } ?? "nothing").")
+            }
+            model.paletteVisible = false
+            model.backToTerminal()
+        }
+        if let before { model.terminals.activate(before) }
+        print("PASS Kajo.app: shells answered beside a slow and a failing plugin; the late answer left the keyboard, Find, the palette, the drafts and both shells alone. So did JSON published while typing; Escape in it came back, and Escape in the shell left it open.")
     }
 }

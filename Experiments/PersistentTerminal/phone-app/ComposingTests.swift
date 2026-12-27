@@ -453,6 +453,63 @@ enum PhoneLogicTests {
             compare(.controller, 1)
             compare(.controller, 0)
         }
+        test("the same session painted by changed rows and in full gives the same pixels") {
+            let font = CTFontCreateWithName("Menlo" as CFString, 13, nil)
+            let painter = Painter(font: font, scale: 2)
+            let reference = Painter(font: font, scale: 2)
+            func canvas(_ size: CGSize) -> CGContext? {
+                let ctx = painter.bitmap(size)
+                ctx?.translateBy(x: 0, y: size.height)
+                ctx?.scaleBy(x: 1, y: -1)
+                return ctx
+            }
+            // The app keeps one canvas for as long as the grid keeps its size.
+            var kept: CGContext?
+            var painted: Screen?
+            var frame: ScreenFrame?
+            var number = 0
+            /// One event as the binding sends it: every row, or only the changed ones.
+            func step(_ name: String, _ columns: Int, _ rows: Int, cursor: [Int],
+                      changed: [Int]? = nil, _ runs: [[Any]], placed: Int) {
+                number += 1
+                var event: [String: Any] = [
+                    "frame": number, "columns": columns, "rows": rows, "cursor": cursor,
+                    "cursor_visible": true, "status": "live", "runs": runs.map { $0 as NSArray },
+                    "text": runs.map { row in row.compactMap { $0 as? String }.joined() },
+                ]
+                if let changed { event["changed"] = changed }
+                guard let next = ScreenFrame(event, over: frame) else { return check(false, "\(name): refused") }
+                let size = painter.size(of: next.screen)
+                if painted?.columns != columns || painted?.rows != rows { (kept, painted) = (canvas(size), nil) }
+                guard let kept, let fresh = canvas(size) else { return check(false, "canvas") }
+                check(painter.paint(next.screen, role: .controller, in: kept, over: painted), name)
+                check(painter.placed == placed, "\(name): placed \(painter.placed) rows, expected \(placed)")
+                reference.forget()
+                check(reference.paint(next.screen, role: .controller, in: fresh), "\(name): in full")
+                check(kept.height == Int(size.height * 2) && kept.width == Int(size.width * 2), "\(name): canvas")
+                let differing = (0..<kept.height).filter {
+                    memcmp(kept.data! + $0 * kept.bytesPerRow, fresh.data! + $0 * fresh.bytesPerRow, kept.width * 4) != 0
+                }
+                check(differing.isEmpty, "\(name): pixel rows \(differing) differ from a full paint")
+                painted = next.screen
+                frame = next
+            }
+            let blank: [Any] = [2]
+            step("first screen", 6, 4, cursor: [0, 0], [[2, 0, "shell$"], blank, blank, blank], placed: 4)
+            step("cursor only", 6, 4, cursor: [3, 2], changed: [], [], placed: 2)
+            step("wide characters", 6, 4, cursor: [4, 1], changed: [1], [[6, 0, "界", 2, 0, -1, -1, 2, "ab", 0, 0, -1, -1]], placed: 2)
+            step("the cursor on a wide character", 6, 4, cursor: [0, 1], changed: [], [], placed: 1)
+            // A full-screen program takes every row, then changes one and leaves.
+            step("alternate screen", 6, 4, cursor: [0, 0], changed: [0, 1, 2, 3],
+                 [[2, 0, "~vim~~"], [2, 0, "~"], [2, 0, "~"], [2, 0, ":w"]], placed: 4)
+            step("inside it", 6, 4, cursor: [2, 3], changed: [3], [[2, 0, ":q"]], placed: 2)
+            step("back to the shell", 6, 4, cursor: [0, 2], changed: [0, 1, 2, 3],
+                 [[2, 0, "shell$"], [6, 0, "界", 2, 0, -1, -1, 2, "ab", 0, 0, -1, -1], blank, blank], placed: 4)
+            step("larger", 8, 5, cursor: [7, 4],
+                 [[2, 0, "shell$"], [6, 0, "界", 2, 0, -1, -1, 2, "ab", 0, 0, -1, -1], blank, blank, [2, 0, "12345678"]], placed: 5)
+            step("smaller", 4, 3, cursor: [3, 2], [[2, 0, "shel"], [2, 0, "l$"], [6, 0, "界", 2, 0, -1, -1]], placed: 3)
+            step("cursor only, after a resize", 4, 3, cursor: [0, 0], changed: [], [], placed: 2)
+        }
         test("scrolling reuses matching rows without carrying cursor pixels or stale styles") {
             let font = CTFontCreateWithName("Menlo" as CFString, 13, nil)
             let painter = Painter(font: font, scale: 2)

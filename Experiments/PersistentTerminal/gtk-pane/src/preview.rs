@@ -127,7 +127,7 @@ struct Raster {
 enum Preview {
     Shown(Raster),
     // GTK may still use the pixels, but input must target the old viewport.
-    Late(Raster, Viewport),
+    Late(Raster, Box<Viewport>),
 }
 
 struct Child {
@@ -173,6 +173,7 @@ fn current(latest: &Latest, preview: &Viewport) -> bool {
 fn same_frame(frame: &Frame, preview: &Frame) -> bool {
     // Changed rows get a fresh Arc, even when the cursor hasn't moved.
     frame.meta == preview.meta
+        && frame.shape == preview.shape
         && frame.rows.len() == preview.rows.len()
         && frame
             .rows
@@ -276,7 +277,7 @@ fn paint_cells(
                 return false;
             }
             let offset = y * h * stride + x * w * 4;
-            let colors = super::colors(run);
+            let colors = view.look.colors(run);
             let slot = &mut first[(c - b'!') as usize];
             if let Some((ink, source)) = *slot
                 && ink == colors
@@ -421,7 +422,7 @@ impl Layer {
                     parent.force_next_commit();
                     (raster, &*visible)
                 }
-                Preview::Late(raster, view) => (raster, view),
+                Preview::Late(raster, view) => (raster, &**view),
             };
             if rect == Some(child.bounds)
                 && raster.context == area.pango_context()
@@ -527,7 +528,7 @@ impl Layer {
         };
         paint_cells(area, &mut raster.image, &view, self.cell, fresh)?;
         if !fresh() {
-            child.preview = Some(Preview::Late(raster, view));
+            child.preview = Some(Preview::Late(raster, view.into()));
             return None;
         }
         if !current(latest, &view) {
@@ -542,7 +543,7 @@ impl Layer {
             .write_all_at(&raster.image.data().ok()?, 0)
             .ok()?;
         if !fresh() {
-            child.preview = Some(Preview::Late(raster, view));
+            child.preview = Some(Preview::Late(raster, view.into()));
             return None;
         }
         let mut visible = self.visible.try_borrow_mut().ok()?;

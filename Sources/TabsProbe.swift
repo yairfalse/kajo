@@ -152,11 +152,253 @@ extension KajoApp {
                      echo[echo.count / 2], echo.last ?? 0))
     }
 
+    /// `kajo --switch-probe`: how soon another tab, and a new split's first output, are drawn
+    /// in the engine this build uses. Measurements only, about ten seconds, in a window that
+    /// floats without taking the keyboard. The engines stop the clock differently, as in the
+    /// launch probe: SwiftTerm at its first finished frame, Ghostty at a draw that covers text.
+    @MainActor
+    func runSwitchProbe(_ window: NSWindow) { floatAndMeasure(window) { try await self.measureSwitches() } }
+
+    /// `kajo --busy-probe`: the command palette, a pane switch and a search, while the split
+    /// beside them is quiet and while it prints without end, in turns. Each is asked for from
+    /// outside the main thread, so waiting for a busy one counts. The palette ends when its
+    /// field has the keyboard, the switch when the other pane has it, and the search when its
+    /// match is selected. Nothing here waits for a drawn frame. Measurements only, about half
+    /// a minute, in a window that floats without taking the keyboard from other apps.
+    @MainActor
+    func runBusyProbe(_ window: NSWindow) { floatAndMeasure(window) { try await self.measureBusy(window) } }
+
+    @MainActor
+    private func measureBusy(_ window: NSWindow) async throws {
+        let deck = model.terminals
+        func waitFor(_ what: String, _ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+            while !condition() {
+                guard ContinuousClock.now < deadline else {
+                    let visible = window.occlusionState.contains(.visible)
+                    throw KajoError("Timed out waiting for \(what).\(visible ? "" : " The window is off screen.")")
+                }
+                try await Task.sleep(for: .milliseconds(1))
+            }
+        }
+        /// Milliseconds from the request until `done`, and how much of that was the wait to begin.
+        func time(_ what: String, _ command: @escaping @MainActor () -> Void,
+                  until done: () -> Bool) async throws -> (whole: Double, queue: Double) {
+            var began: UInt64?
+            var asked: UInt64 = 0
+            await withCheckedContinuation { (go: CheckedContinuation<Void, Never>) in
+                DispatchQueue.global(qos: .userInteractive).async {
+                    let now = DispatchTime.now().uptimeNanoseconds
+                    DispatchQueue.main.async {
+                        asked = now
+                        began = DispatchTime.now().uptimeNanoseconds
+                        command()
+                        go.resume()
+                    }
+                }
+            }
+            try await waitFor(what, done)
+            let end = DispatchTime.now().uptimeNanoseconds
+            return (Double(end - asked) / 1e6, Double((began ?? asked) - asked) / 1e6)
+        }
+        guard let left = deck.active else { throw KajoError("The probe shell did not open.") }
+        try await waitFor("the first shell") { left.hasOutput }
+        left.probeType("seq 1 1000\r")
+        try await waitFor("a thousand lines") { left.probeOutput.contains("\n1000") }
+        try deck.openShell(probe: true, split: true)
+        guard let right = deck.active, right !== left else { throw KajoError("The tab did not split.") }
+        try await waitFor("the split's shell") { right.hasOutput }
+        // Without the last row, which may hold the beginning of a number.
+        func lastNumber() -> Int {
+            right.probeOutput.split(whereSeparator: \.isNewline).dropLast().reversed().lazy.compactMap { Int($0) }.first ?? 0
+        }
+        func matched(_ query: String) -> Bool {
+#if KAJO_NATIVE
+            // Lines that have left the screen are searched in a sheet of their own.
+            return left.native?.history?.text.selectedRange().length == query.utf16.count
+#else
+            return left.terminal.getSelection() == query
+#endif
+        }
+        var times: [String: [Double]] = [:], printed = 0
+        for block in 0..<8 {
+            let busy = block % 2 == 1, load = busy ? "busy" : "quiet"
+            if busy {
+                right.probeType("seq -f %.0f 1 1000000000\r")
+                try await waitFor("the flood") { lastNumber() > 1000 }
+            }
+            for index in 0..<11 {
+                try await Task.sleep(for: .milliseconds(30))
+                let before = busy ? lastNumber() : 0
+                deck.activate(right)
+                deck.focus()
+                try await waitFor("the split's keyboard") { window.firstResponder === right.surface }
+                let palette = try await time("the palette", { self.model.showCommands() },
+                                             until: { window.firstResponder is NSTextView })
+                model.paletteVisible = false
+                try await waitFor("the shell after the palette") { window.firstResponder === right.surface }
+                let pane = try await time("the other pane", { deck.focusOtherPane() },
+                                          until: { window.firstResponder === left.surface })
+                deck.showFind()
+                try await waitFor("the search field") { window.firstResponder is NSTextView }
+                // In the history, which keeps the last 500 of the lines, and not on the screen.
+                let query = "\(600 + block * 11 + index)"
+                deck.findQuery = query
+                let search: (whole: Double, queue: Double)
+                do {
+                    search = try await time("the match for \(query)", { deck.find(forward: true) },
+                                            until: { matched(query) })
+                } catch {
+#if KAJO_NATIVE
+                    let says = left.native?.history?.status.stringValue ?? "no sheet"
+#else
+                    let says = deck.findStatus
+#endif
+                    throw KajoError("\(error.localizedDescription) With the split \(load), it says: \(says)")
+                }
+#if KAJO_NATIVE
+                left.native?.history?.done()
+                try await waitFor("the end of the search") { left.native?.history == nil }
+#else
+                deck.dismissFind()
+#endif
+                if busy {
+                    // A flood that stopped would make this a second quiet run.
+                    let after = lastNumber()
+                    guard after > before else { throw KajoError("The flood stopped at \(after).") }
+                    printed += after - before
+                }
+                guard index > 0 else { continue }
+                for (name, value) in [("palette", palette.whole), ("pane switch", pane.whole), ("search", search.whole),
+                                      ("wait to begin", max(palette.queue, pane.queue, search.queue))] {
+                    times["\(load) \(name)", default: []].append(value)
+                }
+            }
+            if busy {
+                // The shell answers only once the flood has ended.
+                right.probeType("\u{3}")
+                right.probeType("echo ENDED\(block)_$((6*7))\r")
+                try await waitFor("the end of the flood") { right.probeOutput.contains("ENDED\(block)_42") }
+            }
+        }
+#if KAJO_NATIVE
+        let engine = "Ghostty"
+#else
+        let engine = "SwiftTerm"
+#endif
+        for name in ["palette", "pane switch", "search", "wait to begin"] {
+            for load in ["quiet", "busy"] {
+                print("\(engine), \(load) split, \(name): \(Self.summary(times["\(load) \(name)"] ?? []))")
+            }
+        }
+        print("\(engine): the flood printed \(printed) lines between the first and last command of each sample.")
+    }
+
+    @MainActor
+    private func floatAndMeasure(_ window: NSWindow, _ measure: @escaping @MainActor () async throws -> Void) {
+        window.level = .floating
+        window.setContentSize(NSSize(width: 1500, height: 700))
+        window.center()
+        window.orderFrontRegardless()
+        Task { @MainActor in
+            var status: Int32 = 0
+            do { try await measure() } catch {
+                fputs("FAIL: \(error.localizedDescription)\n", stderr)
+                status = 1
+            }
+            model.terminals.stopAll()
+            exitDesktopProbe(status)
+        }
+    }
+
+    @MainActor
+    private func measureSwitches() async throws {
+        let deck = model.terminals
+#if KAJO_NATIVE
+        let engine = "Ghostty"
+        func arm(_ session: TerminalSession) { session.native?.probeNextDraw() }
+        func drawn(_ session: TerminalSession) -> Date? { session.native?.launchOutputFrame }
+#else
+        let engine = "SwiftTerm"
+        let frames = OSAllocatedUnfairLock(initialState: [Date]())
+        TerminalView.onFramePresented = {
+            let now = Date()
+            frames.withLock { $0.append(now) }
+        }
+        defer { TerminalView.onFramePresented = nil }
+        func arm(_ session: TerminalSession) { frames.withLock { $0 = [] } }
+        func drawn(_ session: TerminalSession) -> Date? {
+            guard let output = session.firstOutputAt else { return nil }
+            return frames.withLock { $0.first { $0 > output } }
+        }
+#endif
+        func wait(_ session: TerminalSession, _ what: String) async throws -> Date {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+            while ContinuousClock.now < deadline {
+                if let at = drawn(session) { return at }
+                try await Task.sleep(for: .milliseconds(1))
+            }
+            let visible = window?.occlusionState.contains(.visible) == true
+            throw KajoError("\(what) was not drawn.\(visible ? "" : " The window is off screen.")")
+        }
+        guard let first = deck.active else { throw KajoError("The probe shell did not open.") }
+        _ = try await wait(first, "The first shell")
+        while deck.tabs.count < 3 {
+            try deck.openShell(probe: true)
+            guard let tab = deck.active else { throw KajoError("A tab did not open.") }
+            _ = try await wait(tab, "A new tab")
+        }
+        // A steady cursor, set by the shell's output: a blink would count as a frame.
+        for tab in deck.tabs { tab.probeType("print -n '\\e[2 q'\r") }
+        var switches: [Double] = [], splits: [Double] = []
+        for index in 0..<33 {
+            // Quiet shells: the next frame can only be the new tab's.
+            try await Task.sleep(for: .milliseconds(120))
+            let tabs = deck.tabs
+            let next = tabs[(index + 1) % tabs.count]
+            guard deck.active !== next else { continue }
+            arm(next)
+            let start = Date()
+            deck.activate(next)
+            let at = try await wait(next, "Tab switch \(index + 1)")
+            if index >= 3 { switches.append(at.timeIntervalSince(start) * 1000) }
+        }
+        for index in 0..<21 {
+            guard let left = deck.active else { throw KajoError("No tab to split.") }
+            try await Task.sleep(for: .milliseconds(200))
+            arm(left)
+            let start = Date()
+            try deck.openShell(probe: true, split: true)
+            guard let right = deck.active, right !== left else { throw KajoError("The tab did not split.") }
+            let at = try await wait(right, "Split \(index + 1)")
+            if index >= 1 { splits.append(at.timeIntervalSince(start) * 1000) }
+            deck.close(right)
+        }
+        // Many switches with no pause: the last tab must still be drawn.
+        let start = Date()
+        for _ in 0..<99 {
+            deck.cycle(1)
+            await Task.yield()
+        }
+        let tabs = deck.tabs
+        guard let shown = deck.active, let index = tabs.firstIndex(where: { $0 === shown }) else {
+            throw KajoError("No tab is shown after 99 switches.")
+        }
+        let last = tabs[(index + 1) % tabs.count]
+        arm(last)
+        deck.activate(last)
+        let settled = try await wait(last, "The tab after 100 switches")
+        print("\(engine): another tab \(Self.summary(switches)); a new split's first output \(Self.summary(splits)); "
+              + String(format: "100 switches without a pause %.0f ms", settled.timeIntervalSince(start) * 1000))
+    }
+
     private static func summary(_ samples: [Double]) -> String {
         guard !samples.isEmpty else { return "not drawn" }
         let sorted = samples.sorted()
+        // Nearest rank, as in docs/performance.
+        func rank(_ percent: Int) -> Double { sorted[(sorted.count * percent + 99) / 100 - 1] }
         return String(format: "median %.2f ms, p95 %.2f ms, max %.2f ms (%d samples)",
-                      sorted[sorted.count / 2], sorted[sorted.count * 95 / 100], sorted[sorted.count - 1], sorted.count)
+                      rank(50), rank(95), rank(100), sorted.count)
     }
 
     private static func usage() throws -> (footprint: UInt64, cpu: UInt64, at: UInt64) {

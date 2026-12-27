@@ -3,11 +3,12 @@ mod client;
 mod engine;
 mod execution;
 pub use client::{Hosted, PaneFrame};
+pub use engine::Shape;
 use execution::Execution;
-pub use execution::ROW;
 #[cfg(test)]
 use execution::resize_requires_retirement;
-pub use execution::{Direct, Presentation};
+pub use execution::{Direct, Matches, Presentation};
+pub use execution::{Found, ROW};
 mod io;
 mod registry;
 use engine::Engine;
@@ -287,7 +288,7 @@ fn finish_retirement(
 
 /// Kajo Ink's sixteen ANSI colours: the `KAJO` preset of rust/theme.rs, which a test
 /// keeps this copy equal to.
-const KAJO_ANSI: [u32; 16] = [
+pub const KAJO_ANSI: [u32; 16] = [
     0x2A2825, 0xEE5232, 0x9DB868, 0xF4C300, 0x6F95E0, 0xC68AB8, 0x6FB5B0, 0xD8CFBE, 0x7A756B,
     0xFF6E4A, 0xB5CF7F, 0xFFD83D, 0x93B1F0, 0xDDA6CF, 0x8FD0CA, 0xFFF8EA,
 ];

@@ -60,6 +60,9 @@ struct Pane {
     /// Owns the shell; dropping it closes the terminal.
     #[cfg(feature = "ghostty-pane")]
     ghostty: Option<kajo_gtk_pane::Pane>,
+    /// How far the text of a Ghostty pane is zoomed. VTE keeps its own.
+    #[cfg(feature = "ghostty-pane")]
+    scale: Cell<f64>,
     /// The host's name for the shell in a lasting pane.
     #[cfg(feature = "ghostty-pane")]
     lasting: Option<String>,
@@ -284,7 +287,7 @@ impl Deck {
                     label.set_text(&title);
                 }
                 if let Some(row) = label.parent() {
-                    row.set_tooltip_text(Some(&format!("{title}\n{}", state.directory)));
+                    set_tooltip(&row, Some(&format!("{title}\n{}", state.directory)));
                 }
             }
             if let Some(mark) = pane.mark.upgrade() {
@@ -302,7 +305,7 @@ impl Deck {
                 if name.text() != text {
                     name.set_text(&text);
                 }
-                name.set_tooltip_text(tab.name.as_deref());
+                set_tooltip(&name, tab.name.as_deref());
                 name.set_visible(tab.name.is_some());
             }
         }
@@ -660,6 +663,8 @@ impl Deck {
             #[cfg(feature = "ghostty-pane")]
             ghostty,
             #[cfg(feature = "ghostty-pane")]
+            scale: Cell::new(1.0),
+            #[cfg(feature = "ghostty-pane")]
             lasting,
         });
         let index = if let Some(index) = self.widget.page_num(&page) {
@@ -766,7 +771,7 @@ impl Deck {
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let native_terminal = terminal.downgrade();
-        keys.connect_key_pressed(move |_, key, _, modifiers| {
+        keys.connect_key_pressed(move |_, key, code, modifiers| {
             use gdk::ModifierType as Mods;
             let relevant = Mods::CONTROL_MASK
                 | Mods::SHIFT_MASK
@@ -779,7 +784,7 @@ impl Deck {
             let Some(terminal) = native_terminal.upgrade() else {
                 return glib::Propagation::Proceed;
             };
-            match key {
+            match crate::palette::latin(key, code, modifiers) {
                 gdk::Key::c | gdk::Key::C => terminal.copy_clipboard_format(vte::Format::Text),
                 gdk::Key::v | gdk::Key::V => terminal.paste_clipboard(),
                 _ => return glib::Propagation::Proceed,
@@ -879,8 +884,52 @@ impl Deck {
         );
     }
 
-    /// Start a shell drawn by Ghostty. It has no search, themes or font
-    /// settings yet.
+    pub fn selected_text(&self, terminal: &gtk::Widget) -> Option<String> {
+        #[cfg(feature = "ghostty-pane")]
+        if let Some(id) = self.id_of(terminal) {
+            let panes = self.panes.borrow();
+            let pane = panes.iter().find(|pane| pane.id == id);
+            if let Some(ghostty) = pane.and_then(|pane| pane.ghostty.as_ref()) {
+                return ghostty.selected_text();
+            }
+        }
+        screen::selected_text(terminal).map(Into::into)
+    }
+
+    /// Searches a pane that VTE does not draw.
+    pub fn searcher(&self, terminal: &gtk::Widget) -> Option<Box<crate::terminal_find::Search>> {
+        #[cfg(feature = "ghostty-pane")]
+        if !terminal.is::<vte::Terminal>() {
+            let (deck, id) = (self.downgrade(), self.id_of(terminal)?);
+            return Some(Box::new(move |query, found| {
+                let Some(deck) = deck.upgrade() else {
+                    return false;
+                };
+                let panes = deck.panes.borrow();
+                let pane = panes.iter().find(|pane| pane.id == id);
+                let Some(pane) = pane.and_then(|pane| pane.ghostty.as_ref()) else {
+                    return false;
+                };
+                match query {
+                    Some((text, up)) => pane.find(text, up, move |matches| {
+                        found(&match (matches.at, matches.total) {
+                            (_, 0) => "No matches".into(),
+                            (at, total) if matches.more => format!("{at} of {total}+"),
+                            (at, total) => format!("{at} of {total}"),
+                        })
+                    }),
+                    None => {
+                        pane.stop_find();
+                        true
+                    }
+                }
+            }));
+        }
+        let _ = terminal;
+        None
+    }
+
+    /// Start a shell drawn by Ghostty.
     #[cfg(feature = "ghostty-pane")]
     fn ghostty_pane(&self, run: Run) -> Result<kajo_gtk_pane::Pane> {
         use kajo_gtk_pane::{Event, Pane, Source};
@@ -927,6 +976,7 @@ impl Deck {
         })
         .map_err(|error| Error::new(format!("Could not open a Ghostty pane: {error}")))?;
         pane.set_scrollback_lines(self.preferences.borrow().scrollback_lines);
+        screen::dress(&pane, &self.preferences.borrow(), 1.0);
         pane.widget().add_css_class("kajo-screen");
         Ok(pane)
     }
@@ -987,6 +1037,7 @@ impl Deck {
             }
         })
         .map_err(|error| Error::new(format!("Could not open a lasting shell: {error}")))?;
+        screen::dress(&pane, &self.preferences.borrow(), 1.0);
         pane.widget().add_css_class("kajo-screen");
         Ok(pane)
     }
@@ -1374,9 +1425,24 @@ impl Deck {
     }
 
     pub fn zoom(&self, step: Option<i32>) {
-        if let Some(terminal) = self.active() {
-            screen::zoom(&terminal, self.preferences.borrow().font_size, step);
+        let Some(terminal) = self.active() else {
+            return;
+        };
+        let preferences = self.preferences.borrow();
+        #[cfg(feature = "ghostty-pane")]
+        if let Some(id) = self.id_of(&terminal) {
+            let panes = self.panes.borrow();
+            let pane = panes.iter().find(|pane| pane.id == id);
+            if let Some((pane, ghostty)) =
+                pane.and_then(|pane| Some((pane, pane.ghostty.as_ref()?)))
+            {
+                let scale = screen::zoomed(pane.scale.get(), preferences.font_size, step);
+                pane.scale.set(scale);
+                screen::dress(ghostty, &preferences, scale);
+                return;
+            }
         }
+        screen::zoom(&terminal, preferences.font_size, step);
     }
 
     pub fn preferences(&self) -> Preferences {
@@ -1391,6 +1457,9 @@ impl Deck {
             #[cfg(feature = "ghostty-pane")]
             if let Some(ghostty) = &pane.ghostty {
                 ghostty.set_scrollback_lines(preferences.scrollback_lines);
+                let scale = screen::zoomed(pane.scale.get(), preferences.font_size, Some(0));
+                pane.scale.set(scale);
+                screen::dress(ghostty, &preferences, scale);
             }
         }
         if let Some(callback) = self.on_appearance.borrow().as_ref() {
@@ -1582,7 +1651,8 @@ impl Deck {
 
     pub fn selected_commit(&self) -> Result<SelectedCommit> {
         let (terminal, worktree) = self.active_worktree()?;
-        let selection = screen::selected_text(&terminal)
+        let selection = self
+            .selected_text(&terminal)
             .ok_or_else(|| Error::new("Select a Git commit ID in the terminal first."))?;
         let hash = selection.trim();
         if !(7..=64).contains(&hash.len()) || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -1624,12 +1694,20 @@ impl WeakDeck {
     }
 }
 
+/// Set a tooltip only if it changes. On X11 GTK asks the server four questions
+/// for each one it sets, and the tab strip is brought up to date at every prompt.
+fn set_tooltip(widget: &impl IsA<gtk::Widget>, text: Option<&str>) {
+    if widget.tooltip_text().as_deref() != text {
+        widget.set_tooltip_text(text);
+    }
+}
+
 /// Show or clear a tab's attention square. Colour is never the only cue:
 /// the square is a shape, its tooltip says what asked, and the tab carries the
 /// same words for assistive tools.
 fn show_attention(mark: &gtk::Box, reason: Option<&str>) {
     mark.set_visible(reason.is_some());
-    mark.set_tooltip_text(reason);
+    set_tooltip(mark, reason);
     if let Some(tab) = mark.parent() {
         if let Some(reason) = reason {
             let words = format!("Needs attention: {reason}");
@@ -1815,7 +1893,7 @@ mod tests {
                 deck.focus_other();
                 assert_eq!(GtkWindowExt::focus(&window), Some(left.clone().upcast()));
                 let switch = start.elapsed();
-                find.open(&left);
+                find.open(&left, None);
                 let query = (110 + i).to_string();
                 let start = Instant::now();
                 find.probe_search(&query);
@@ -1991,9 +2069,11 @@ mod tests {
             };
             let rung = (true, Some(kajo::deck::BELL.into()));
 
-            let mut tabs = vec![("vte", start(Engine::Vte, "vte"))];
-            #[cfg(feature = "ghostty-pane")]
-            tabs.push(("ghostty", start(Engine::Ghostty, "ghostty")));
+            let tabs = [
+                ("vte", start(Engine::Vte, "vte")),
+                #[cfg(feature = "ghostty-pane")]
+                ("ghostty", start(Engine::Ghostty, "ghostty")),
+            ];
             let here = start(Engine::Vte, "here");
             for (name, id) in &tabs {
                 wait("the title", &|| titled(*id, &format!("ready {name}")));
@@ -2006,6 +2086,22 @@ mod tests {
             std::fs::write(fixture.join("here"), "").unwrap();
             wait("the end of the ring", &|| titled(here, "rang here"));
             assert_eq!(mark(here), (false, None));
+
+            // Bringing the strip up to date sets no tooltip that stays the same.
+            let row = {
+                let panes = deck.panes.borrow();
+                let pane = panes.iter().find(|pane| pane.id == here).unwrap();
+                pane.title.upgrade().unwrap().parent().unwrap()
+            };
+            let tip = row.tooltip_text().unwrap();
+            assert!(tip.contains("rang here"), "{tip}");
+            let set = Rc::new(Cell::new(0));
+            row.connect_tooltip_text_notify({
+                let set = set.clone();
+                move |_| set.set(set.get() + 1)
+            });
+            deck.render();
+            assert_eq!(set.get(), 0, "the same tooltip was set again");
 
             // Going there answers it, by Next Attention or by choosing the tab.
             assert_eq!(deck.next_attention().as_deref(), Some(kajo::deck::BELL));

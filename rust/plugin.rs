@@ -1153,12 +1153,12 @@ impl Manifest {
         // Exit 4 from a text plugin: a result, but only part of one.
         let partial = matches!(self.output, OutputFormat::Text) && output.status.code() == Some(4);
         if !output.status.success() && !partial {
-            return Err(Error::new(format!(
-                "{} exited with {}: {}",
-                self.label,
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
+            let said = String::from_utf8_lossy(&output.stderr);
+            let (label, status) = (&self.label, output.status);
+            return Err(Error::new(match said.trim() {
+                "" => format!("{label} exited with {status}."),
+                said => format!("{label} exited with {status}: {said}"),
+            }));
         }
         if matches!(self.output, OutputFormat::Text) {
             let text = String::from_utf8(output.stdout)

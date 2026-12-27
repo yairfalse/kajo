@@ -20,10 +20,11 @@ static DISPLAY: Mutex<()> = Mutex::new(());
 const READY_ZSHRC: &str = r#"_kajo_ready() {
     [[ -n $_kajo_reported ]] && return
     _kajo_reported=1
+    print -r -- $$ > "$KAJO_TERMINAL_TEST_STATE/newest"
     print -r -- "$PWD" >> "$KAJO_TERMINAL_TEST_STATE/ready"
 }
 zle -N zle-line-init _kajo_ready
-_kajo_answer() { : > "$KAJO_TERMINAL_TEST_STATE/answered" }
+_kajo_answer() { print -r -- $$ > "$KAJO_TERMINAL_TEST_STATE/answered" }
 zle -N _kajo_answer
 bindkey "\e[20~" _kajo_answer
 bindkey "^G" _kajo_answer
@@ -104,6 +105,47 @@ fn keys(args: &[&str]) {
     );
 }
 
+/// A Russian keyboard, with a U.S. one set up behind it, until this is dropped.
+/// Press its keys by number: xdotool changes the layout to find a letter.
+/// Keeps the layout and variant to put back.
+struct RussianKeyboard([String; 2]);
+
+impl RussianKeyboard {
+    fn new() -> Self {
+        let guard = Self(keyboard());
+        set_keyboard(["ru,us", ""]);
+        // An X server without other clients forgets it at once, and says nothing.
+        assert_eq!(keyboard(), ["ru,us", ""], "the display kept its keyboard");
+        guard
+    }
+}
+
+impl Drop for RussianKeyboard {
+    fn drop(&mut self) {
+        set_keyboard([&self.0[0], &self.0[1]]);
+    }
+}
+
+fn keyboard() -> [String; 2] {
+    let query = Command::new("setxkbmap").arg("-query").output();
+    let text = String::from_utf8(query.expect("install setxkbmap").stdout).unwrap();
+    ["layout:", "variant:"].map(|name| {
+        let value = text.lines().find_map(|line| line.strip_prefix(name));
+        value.unwrap_or_default().trim().to_owned()
+    })
+}
+
+fn set_keyboard([layout, variant]: [&str; 2]) {
+    let set = Command::new("setxkbmap")
+        .args(["-layout", layout, "-variant", variant])
+        .status();
+    // A second panic would hide the first one.
+    assert!(
+        thread::panicking() || set.is_ok_and(|status| status.success()),
+        "could not set the {layout} keyboard"
+    );
+}
+
 /// Type text and press Return. Not `--clearmodifiers`: it restores the
 /// modifiers it saw held, and right after a chord such as Ctrl+Shift+K it
 /// can still see the chord's own keys and press them again, turning Return
@@ -136,6 +178,18 @@ fn await_answer(fixture: &Path, key: &str) {
         keys(&["key", key]);
         thread::sleep(Duration::from_millis(65));
         answers.exists().then_some(())
+    });
+}
+
+/// Press F9 until the shell that opened last answers. Before that, keys can still
+/// go to the pane it was opened from.
+fn await_new_shell(fixture: &Path) {
+    let read = |name| fs::read_to_string(fixture.join(name)).unwrap_or_default();
+    wait_for("the new shell answers keys", || {
+        keys(&["key", "F9"]);
+        thread::sleep(Duration::from_millis(65));
+        let answered = read("answered");
+        (!answered.is_empty() && answered == read("newest")).then_some(())
     });
 }
 
@@ -376,7 +430,9 @@ preexec() {{ print -r -- "$1" > "$KAJO_TERMINAL_TEST_STATE/command"; }}
             .ok()
             .filter(|command| command.trim() == "pwd")
     });
-    println!("PASS Git Graph followed cd without taking the keyboard; Projects opened another review without moving the shell");
+    println!(
+        "PASS Git Graph followed cd without taking the keyboard; Projects opened another review without moving the shell"
+    );
 
     // Other worktree commands keep their chooser and in-place switch.
     // Seed both targets as known; discovery in Projects itself doesn't
@@ -547,7 +603,9 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
         !fixture.0.join("find-escaped").exists(),
         "The Find query reached the shell"
     );
-    println!("PASS the Find shortcut took keyboard focus and Escape returned it without resizing the PTY");
+    println!(
+        "PASS the Find shortcut took keyboard focus and Escape returned it without resizing the PTY"
+    );
     keys(&["windowsize", &window, "1140", "680"]);
     thread::sleep(Duration::from_millis(220));
     send(r#"stty size > "$KAJO_TERMINAL_TEST_STATE/after""#);
@@ -573,6 +631,7 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
             .ok()
             .filter(|text| text.lines().last() == repo.to_str())
     });
+    await_new_shell(&fixture.0);
     send(r#"print -r -- "$PWD" > "$KAJO_TERMINAL_TEST_STATE/worktree-cwd""#);
     assert_eq!(observed(&fixture.0, "worktree-cwd"), repo.to_str().unwrap());
     println!("PASS Vim ran in Kajo; a second shell opened in the registered worktree");
@@ -690,7 +749,9 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     });
     send(r#"print -r -- "$PWD" > "$KAJO_TERMINAL_TEST_STATE/after-git""#);
     assert_eq!(observed(&fixture.0, "after-git"), repo.to_str().unwrap());
-    println!("PASS recorded Git shortcut opened the native staged diff and Escape focused the originating shell");
+    println!(
+        "PASS recorded Git shortcut opened the native staged diff and Escape focused the originating shell"
+    );
 
     let commit = Command::new("/usr/bin/git")
         .arg("-C")
@@ -894,9 +955,15 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     wait_for("clearing the name restores the shell title", || {
         visible_window("^Kajo — Shell task running$")
     });
-    println!("PASS tab name survives a shell title update, split and pane close; clearing restores the automatic title");
-    println!("PASS split PTYs share the worktree but have distinct state, resize by keyboard, and restore the publishing pane without stealing focus");
-    println!("PASS closing a live pane hangs up its shell even with its Git result open; the other shell survives");
+    println!(
+        "PASS tab name survives a shell title update, split and pane close; clearing restores the automatic title"
+    );
+    println!(
+        "PASS split PTYs share the worktree but have distinct state, resize by keyboard, and restore the publishing pane without stealing focus"
+    );
+    println!(
+        "PASS closing a live pane hangs up its shell even with its Git result open; the other shell survives"
+    );
 
     // Xvfb supplies a private clipboard. Capture the exact bytes delivered to the live PTY.
     gtk::init().unwrap();
@@ -910,7 +977,10 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     ));
     assert_eq!(observed(&fixture.0, "paste-ready"), "ready");
     clipboard.set_text(sample);
-    keys(&["key", "ctrl+shift+v"]);
+    // The V key of a Russian keyboard types no Latin letter, with Shift either.
+    let russian = RussianKeyboard::new();
+    keys(&["key", "ctrl+shift+55"]);
+    drop(russian);
     let pasted = wait_for("clipboard reached the PTY", || {
         while gtk::glib::MainContext::default().iteration(false) {}
         fs::read(fixture.0.join("pasted"))
@@ -918,7 +988,9 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
             .filter(|bytes| bytes.len() >= expected.len())
     });
     assert_eq!(pasted, expected.as_bytes());
-    println!("PASS native clipboard paste preserved combining text, CJK and emoji inside bracketed-paste markers");
+    println!(
+        "PASS native clipboard paste preserved combining text, CJK and emoji inside bracketed-paste markers"
+    );
 
     if std::env::var_os("KAJO_TMUX_PROBE").is_some() {
         let socket = fixture.0.join("tmux.sock");
@@ -1032,7 +1104,9 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
     keys(&["key", "ctrl+shift+n"]);
     send("human decision");
     assert_eq!(observed(&fixture.0, "agent-reply"), "human decision");
-    println!("PASS a shell ran beside the agent in its worktree; attention returned to the waiting agent only on request");
+    println!(
+        "PASS a shell ran beside the agent in its worktree; attention returned to the waiting agent only on request"
+    );
     drop(app);
 
     fs::write(&workspace_file, b"{bad workspace").unwrap();
@@ -1136,6 +1210,7 @@ fn native_return_preserves_the_starting_workspace_after_cd_and_split() {
             .ok()
             .filter(|s| s.lines().last() == first.to_str())
     });
+    await_new_shell(&fixture.0);
     send(&format!(
         "cd '{}' && pwd > \"$KAJO_TERMINAL_TEST_STATE/second-cwd\"",
         second.display()
@@ -1147,6 +1222,7 @@ fn native_return_preserves_the_starting_workspace_after_cd_and_split() {
             .ok()
             .filter(|s| s.lines().last() == second.to_str())
     });
+    await_new_shell(&fixture.0);
     send(
         r#"printf '{"round":"gtk"}\n' | "$KAJO_TERMINAL_TEST_CLI" view json && "$KAJO_TERMINAL_TEST_CLI" attention 'GTK review ready' && pwd > "$KAJO_TERMINAL_TEST_STATE/returned""#,
     );
@@ -1171,7 +1247,9 @@ fn native_return_preserves_the_starting_workspace_after_cd_and_split() {
             .records
             .is_empty());
     }
-    println!("PASS new tab and split each inherited the live cwd, and socket publications and attention used the original workspace");
+    println!(
+        "PASS new tab and split each inherited the live cwd, and socket publications and attention used the original workspace"
+    );
 
     let outside = fixture.0.join("outside.json");
     fs::write(&outside, r#"{ "unattributed": true }"#).unwrap();
@@ -1194,7 +1272,9 @@ fn native_return_preserves_the_starting_workspace_after_cd_and_split() {
             .len(),
         2
     );
-    println!("PASS a publication without a pane token displayed without being attributed to the active workspace");
+    println!(
+        "PASS a publication without a pane token displayed without being attributed to the active workspace"
+    );
 
     let command = |title: &str| {
         keys(&["windowfocus", "--sync", &window]);
@@ -1222,7 +1302,9 @@ fn native_return_preserves_the_starting_workspace_after_cd_and_split() {
             .is_none()
             .then_some(())
     });
-    println!("PASS keyboard opened and closed native Return and settings, and Return restored its originating split");
+    println!(
+        "PASS keyboard opened and closed native Return and settings, and Return restored its originating split"
+    );
     keys(&["windowfocus", "--sync", &window]);
     send("exit 37");
     let ended = wait_for(
@@ -1335,6 +1417,7 @@ fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing
             .ok()
             .filter(|text| text.lines().nth(2) == outside.to_str())
     });
+    await_new_shell(&fixture.0);
     send(r#"stty size > "$KAJO_TERMINAL_TEST_STATE/unsplit-layout-grid""#);
     let unsplit = observed(&fixture.0, "unsplit-layout-grid");
     command(&window, "Split Terminal Below");
@@ -1343,6 +1426,7 @@ fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing
             .ok()
             .filter(|text| text.lines().nth(3) == outside.to_str())
     });
+    await_new_shell(&fixture.0);
     send(&format!(
         "cd '{}' && KAJO_PROBE_STATE=live",
         split.display()
@@ -1474,7 +1558,9 @@ fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing
             .len(),
         1
     );
-    println!("PASS restart opened only the initial shell; explicit restore created three fresh shells in saved directories with the original Return key");
+    println!(
+        "PASS restart opened only the initial shell; explicit restore created three fresh shells in saved directories with the original Return key"
+    );
     drop(app);
 
     fs::remove_file(fixture.0.join("ready")).unwrap();
@@ -1546,7 +1632,9 @@ fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing
         format!("{}|kept", split.display())
     );
     assert_eq!(fs::read(&navigation_file).unwrap(), corrupt);
-    println!("PASS Workspaces switched to an existing zsh with unreadable saved navigation, leaving that file untouched");
+    println!(
+        "PASS Workspaces switched to an existing zsh with unreadable saved navigation, leaving that file untouched"
+    );
 }
 
 #[cfg(feature = "ghostty-pane")]
@@ -1593,6 +1681,18 @@ fn a_ghostty_shell_takes_keys_beside_vte_tabs_and_reports_its_directory_title_an
     send("New Ghostty Shell");
     assert_eq!(opened(2), place.to_str().unwrap());
     assert_eq!(engine("second"), "ghostty truecolor 32");
+    // Ctrl+C from a key without a Latin letter.
+    send(
+        r#"stty raw -echo; print on > "$KAJO_TERMINAL_TEST_STATE/raw"; head -c 1 > "$KAJO_TERMINAL_TEST_STATE/byte"; stty sane"#,
+    );
+    observed(&fixture.0, "raw");
+    let russian = RussianKeyboard::new();
+    keys(&["key", "ctrl+54"]);
+    wait_for("Ctrl+C from a Russian keyboard", || {
+        (fs::read(fixture.0.join("byte")).ok()? == [3]).then_some(())
+    });
+    drop(russian);
+    await_answer(&fixture.0, "ctrl+g");
     send(
         r#"printf '\033]2;Ghostty title\007'; read answer; print -r -- "$answer" > "$KAJO_TERMINAL_TEST_STATE/answer""#,
     );
@@ -1608,9 +1708,30 @@ fn a_ghostty_shell_takes_keys_beside_vte_tabs_and_reports_its_directory_title_an
     keys(&["key", "ctrl+shift+t"]);
     assert_eq!(opened(3), "/");
     assert_ne!(engine("third"), "ghostty truecolor 32");
+    let grid = |marker: &str| {
+        send(&format!(
+            r#"stty size > "$KAJO_TERMINAL_TEST_STATE/{marker}""#
+        ));
+        let size = observed(&fixture.0, marker);
+        let (rows, cols) = size.split_once(' ').unwrap();
+        (rows.parse::<u32>().unwrap(), cols.parse::<u32>().unwrap())
+    };
+    let vte = grid("vte-grid");
     keys(&["key", "ctrl+shift+Page_Up"]);
     await_answer(&fixture.0, "ctrl+g");
     assert_eq!(engine("back"), "ghostty truecolor 32");
+
+    // Zoom changes the grid its shell sees, and Ctrl+0 brings it back.
+    let before = grid("grid");
+    assert_eq!(before, vte, "the same settings give the same grid");
+    keys(&["key", "ctrl+equal", "ctrl+equal", "ctrl+equal"]);
+    let zoomed = grid("grid-zoomed");
+    assert!(
+        zoomed.0 < before.0 && zoomed.1 < before.1,
+        "{before:?} {zoomed:?}"
+    );
+    keys(&["key", "ctrl+0"]);
+    assert_eq!(grid("grid-reset"), before);
 
     // Its exit is recorded, and closing it then needs no confirmation.
     send("exit 7");
@@ -1625,4 +1746,420 @@ fn a_ghostty_shell_takes_keys_beside_vte_tabs_and_reports_its_directory_title_an
     keys(&["key", "ctrl+shift+w"]);
     await_answer(&fixture.0, "ctrl+g");
     assert_ne!(engine("last"), "ghostty truecolor 32");
+}
+
+/// A dialog over `window`. Some have no title to look for, and GTK keeps
+/// windows of one pixel that nobody sees.
+fn dialog(app: &App, window: &str) -> Option<String> {
+    let pid = app.0.id().to_string();
+    let search = ["search", "--all", "--onlyvisible", "--pid", &pid];
+    let found = xdo(&[&search[..], &["--name", ".*"]].concat());
+    let ids = String::from_utf8(found.stdout).unwrap();
+    ids.lines()
+        .filter(|id| *id != window)
+        .find(|id| {
+            let size = String::from_utf8(xdo(&["getwindowgeometry", id]).stdout).unwrap();
+            size.contains("Geometry: ") && !size.contains("Geometry: 1x1\n")
+        })
+        .map(str::to_owned)
+}
+
+#[test]
+fn commands_are_described_rebound_and_reset_by_keyboard_and_other_ctrl_keys_reach_a_program() {
+    let _display = DISPLAY.lock().unwrap_or_else(|error| error.into_inner());
+    let root = PathBuf::from("/tmp").join(format!("kajo-command-test-{}", std::process::id()));
+    DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let fixture = Fixture(root);
+    let (home, data) = (fixture.0.join("home"), fixture.0.join("data"));
+    fs::create_dir(&home).unwrap();
+    DirBuilder::new().mode(0o700).create(&data).unwrap();
+    fs::write(home.join(".zshrc"), READY_ZSHRC).unwrap();
+    let added = Command::new(env!("CARGO_BIN_EXE_kajo"))
+        .env("KAJO_DATA_DIR", &data)
+        .args(["plugin", "add", "probe-echo", "Probe Echo", "--"])
+        .args(["/bin/echo", "from the probe"])
+        .output()
+        .unwrap();
+    assert!(added.status.success(), "{added:?}");
+
+    let (app, window) = start(&fixture.0, &home, &data);
+    let shells =
+        || fs::read_to_string(fixture.0.join("ready")).map_or(0, |text| text.lines().count());
+
+    // Kajo takes no plain Ctrl+letter from a program that reads every key.
+    send(
+        r#"stty raw -echo; print on > "$KAJO_TERMINAL_TEST_STATE/raw"; head -c 26 > "$KAJO_TERMINAL_TEST_STATE/bytes"; stty sane"#,
+    );
+    observed(&fixture.0, "raw");
+    for letter in 'a'..='z' {
+        keys(&["key", &format!("ctrl+{letter}")]);
+    }
+    wait_for("26 control characters", || {
+        let bytes = fs::read(fixture.0.join("bytes")).ok()?;
+        (bytes.len() == 26).then_some(bytes)
+    });
+    assert_eq!(
+        fs::read(fixture.0.join("bytes")).unwrap(),
+        (1..=26).collect::<Vec<u8>>()
+    );
+    println!("PASS every Ctrl+letter reached a program in raw mode");
+
+    // Opens a command's dialog from the palette and gives it the keyboard.
+    let choose = |command: &str, action: &str| {
+        keys(&["windowfocus", "--sync", &window]);
+        await_prompt(&fixture.0);
+        keys(&["key", "ctrl+shift+k"]);
+        keys(&["type", "--delay", "7", command]);
+        keys(&["key", action]);
+        let opened = wait_for("the command's dialog", || dialog(&app, &window));
+        keys(&["windowfocus", "--sync", &opened]);
+        opened
+    };
+    let closed = |opened: &str| {
+        wait_for("the dialog closes", || {
+            (dialog(&app, &window).as_deref() != Some(opened)).then_some(())
+        });
+    };
+    let describe = choose("Probe Echo", "alt+d");
+    assert_eq!(visible_window("^Describe Command$"), Some(describe.clone()));
+    keys(&["key", "Escape"]);
+    closed(&describe);
+    keys(&["windowfocus", "--sync", &window]);
+    await_prompt(&fixture.0);
+
+    let bindings = || kajo::plugin::load_bindings(&data).unwrap();
+    let new_shell_key = || {
+        let before = shells();
+        keys(&["windowfocus", "--sync", &window]);
+        keys(&["key", "ctrl+shift+t"]);
+        wait_for("New Shell's own key", || {
+            (shells() == before + 1).then_some(())
+        });
+    };
+    // New Shell has this key. Kajo asks first, and Escape keeps both as they were.
+    let ask = |to: &[&str]| {
+        let record = choose("Probe Echo", "alt+s");
+        keys(&["key", "ctrl+shift+t"]);
+        closed(&record);
+        let replace = wait_for("the question before replacing", || dialog(&app, &window));
+        keys(&["windowfocus", "--sync", &replace]);
+        keys(to);
+        closed(&replace);
+    };
+    ask(&["key", "Escape"]);
+    assert!(bindings().is_empty(), "{:?}", bindings());
+    new_shell_key();
+    println!(
+        "PASS Describe and the question before replacing a key close with Escape and change nothing"
+    );
+
+    ask(&["key", "Tab", "Return"]);
+    let moved = wait_for("the moved key", || {
+        Some(bindings()).filter(|now| !now.is_empty())
+    });
+    assert_eq!(moved.get("probe-echo.run").unwrap(), "primary+shift+t");
+    assert_eq!(moved.get("builtin.new-shell").unwrap(), "");
+    let before = shells();
+    keys(&["windowfocus", "--sync", &window]);
+    await_prompt(&fixture.0);
+    keys(&["key", "ctrl+shift+t"]);
+    let view = wait_for("the plugin's view", || {
+        visible_window("^Kajo Workbench — Probe Echo$")
+    });
+    keys(&["windowfocus", "--sync", &view]);
+    keys(&["key", "Escape"]);
+    closed(&view);
+    assert_eq!(shells(), before, "the key still opens a shell too");
+
+    // Use Default gives each command back what it came with.
+    for command in ["New Shell", "Probe Echo"] {
+        let record = choose(command, "alt+s");
+        keys(&["key", "Tab", "Tab", "Return"]);
+        closed(&record);
+    }
+    wait_for("the first keys", || bindings().is_empty().then_some(()));
+    new_shell_key();
+    println!("PASS a key moved to a plugin command ran it, and Use Default gave it back");
+
+    // The Y key of a Russian keyboard is recorded as Y, and runs the command.
+    let record = choose("Probe Echo", "alt+s");
+    let russian = RussianKeyboard::new();
+    keys(&["key", "ctrl+shift+29"]);
+    closed(&record);
+    wait_for("the recorded key", || {
+        (bindings().get("probe-echo.run")? == "primary+shift+y").then_some(())
+    });
+    drop(russian);
+    keys(&["windowfocus", "--sync", &window]);
+    await_prompt(&fixture.0);
+    let russian = RussianKeyboard::new();
+    keys(&["key", "ctrl+shift+29"]);
+    wait_for("the plugin's view", || {
+        visible_window("^Kajo Workbench — Probe Echo$")
+    });
+    drop(russian);
+    println!("PASS a shortcut was recorded and used on a Russian keyboard");
+}
+
+#[test]
+fn a_commit_is_inspected_in_its_own_worktree_and_slow_or_failing_plugins_leave_a_draft_alone() {
+    let _display = DISPLAY.lock().unwrap_or_else(|error| error.into_inner());
+    let root = PathBuf::from("/tmp").join(format!("kajo-inspect-test-{}", std::process::id()));
+    DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let fixture = Fixture(root);
+    let (home, data) = (fixture.0.join("home"), fixture.0.join("data"));
+    fs::create_dir(&home).unwrap();
+    DirBuilder::new().mode(0o700).create(&data).unwrap();
+    // The shell says how large it is whenever that changes, without a command.
+    let sizes =
+        r#"TRAPWINCH() { print -r -- "$COLUMNS $PWD" >> "$KAJO_TERMINAL_TEST_STATE/widths" }"#;
+    fs::write(home.join(".zshrc"), format!("{READY_ZSHRC}{sizes}\n")).unwrap();
+    // Plugins get no variable of ours, so this one is told where to leave its mark.
+    let failed = fixture.0.join("failed");
+    let failing = format!("echo no > '{}'; exit 1", failed.display());
+    for (id, label, command) in [
+        ("slow", "Slow Probe", &["/bin/sleep", "4"][..]),
+        ("failing", "Failing Probe", &["/bin/sh", "-c", &failing][..]),
+    ] {
+        let added = Command::new(env!("CARGO_BIN_EXE_kajo"))
+            .env("KAJO_DATA_DIR", &data)
+            .args(["plugin", "add", id, label, "--"])
+            .args(command)
+            .output()
+            .unwrap();
+        assert!(added.status.success(), "{added:?}");
+    }
+    let git = |directory: &Path, args: &[&str]| {
+        let output = Command::new("/usr/bin/git")
+            .arg("-C")
+            .arg(directory)
+            .args(["-c", "user.name=Kajo", "-c", "commit.gpgsign=false"])
+            .args(["-c", "user.email=test@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let mut registered = Workspace::default();
+    let project = registered.add_project("Two checkouts").unwrap();
+    for name in ["one", "two"] {
+        let repo = fixture.0.join(name);
+        fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        let subject = format!("only in {name}");
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", &subject]);
+        registered.add_worktree(&project, &repo).unwrap();
+    }
+    registered.save(&data.join("workspace.json")).unwrap();
+    let commit = git(&fixture.0.join("one"), &["rev-parse", "HEAD"]);
+
+    let (app, window) = start(&fixture.0, &home, &data);
+    // The last width the shell in `repo` was told, if any.
+    let width = |repo: &Path| -> Option<u32> {
+        let widths = fs::read_to_string(fixture.0.join("widths")).ok()?;
+        let mut lines = widths.lines().rev().filter_map(|line| line.split_once(' '));
+        let (columns, _) = lines.find(|(_, at)| Some(*at) == repo.to_str())?;
+        columns.parse().ok()
+    };
+    let palette = |command: &str| {
+        keys(&["windowfocus", "--sync", &window]);
+        keys(&["key", "ctrl+shift+k"]);
+        send(command);
+    };
+    // Finish the line that was begun, and see that nothing of it is missing.
+    let finish = |name: &str| {
+        keys(&["windowfocus", "--sync", &window]);
+        send(&format!(
+            r#"'; print -r -- "$draft in $PWD" > "$KAJO_TERMINAL_TEST_STATE/{name}-draft""#
+        ));
+        let place = fixture.0.join(name.split('-').next().unwrap());
+        let whole = format!("half written {name} in {}", place.display());
+        assert_eq!(observed(&fixture.0, &format!("{name}-draft")), whole);
+    };
+    let begin = |name: &str| {
+        keys(&[
+            "type",
+            "--delay",
+            "7",
+            &format!("draft='half written {name}"),
+        ]);
+    };
+
+    for name in ["one", "two"] {
+        let repo = fixture.0.join(name);
+        palette("Workshop");
+        if name == "two" {
+            // The panel may not be drawn yet, and a second click would close the list.
+            wait_for("the list of worktrees", || {
+                keys(&["mousemove", "--window", &window, "755", "157", "click", "1"]);
+                thread::sleep(Duration::from_millis(250));
+                dialog(&app, &window)
+            });
+            keys(&["key", "Down", "Return"]);
+            wait_for("the list closes", || {
+                dialog(&app, &window).is_none().then_some(())
+            });
+        }
+        palette("Open Selected Worktree");
+        wait_for("a shell in the worktree", || {
+            let ready = fs::read_to_string(fixture.0.join("ready")).ok()?;
+            (ready.lines().last() == repo.to_str()).then_some(())
+        });
+        palette("Back to Terminal");
+        let full = wait_for("the panel closes", || width(&repo).filter(|now| *now > 70));
+        await_prompt(&fixture.0);
+        send(&format!("clear; repeat 12 print {commit}"));
+        await_prompt(&fixture.0);
+        begin(name);
+        // A double click selects one of the IDs.
+        keys(&["mousemove", "--window", &window, "90", "180"]);
+        keys(&["click", "--repeat", "2", "--delay", "60", "1"]);
+        palette("Inspect Commit");
+        let question = wait_for("the question before inspecting", || dialog(&app, &window));
+        keys(&["windowfocus", "--sync", &question]);
+        keys(&["key", "Tab", "Return"]);
+        if name == "one" {
+            wait_for("the commit beside the shell", || {
+                width(&repo).filter(|now| *now < full)
+            });
+            palette("Back to Terminal");
+            wait_for("the result closes", || {
+                width(&repo).filter(|now| *now == full)
+            });
+        } else {
+            // Kajo asks again only once it has shown what the first answer led to.
+            wait_for("the end of the first inspection", || {
+                palette("Inspect Commit");
+                thread::sleep(Duration::from_millis(250));
+                dialog(&app, &window)
+            });
+            assert_eq!(
+                width(&repo),
+                Some(full),
+                "a commit of another worktree opened"
+            );
+            keys(&["windowfocus", "--sync", &dialog(&app, &window).unwrap()]);
+            keys(&["key", "Escape"]);
+            wait_for("the second question closes", || {
+                dialog(&app, &window).is_none().then_some(())
+            });
+        }
+        finish(name);
+    }
+    println!("PASS a selected commit opened from its own worktree and not from another");
+
+    send(r#"print $$ > "$KAJO_TERMINAL_TEST_STATE/pid""#);
+    let pid = observed(&fixture.0, "pid");
+    begin("two-slow");
+    let started = Instant::now();
+    palette("Slow Probe");
+    let slow = wait_for("the slow plugin's view", || dialog(&app, &window));
+    for (tab, name) in [("Page_Up", "one"), ("Page_Down", "two")] {
+        keys(&["windowfocus", "--sync", &window]);
+        keys(&["key", &format!("ctrl+shift+{tab}")]);
+        if name == "one" {
+            await_prompt(&fixture.0);
+        }
+    }
+    finish("two-slow");
+    // The view gets the command's name with its answer.
+    let took = started.elapsed();
+    assert!(
+        visible_window("^Kajo Workbench — Slow Probe$").is_none(),
+        "the shell waited for the plugin: {took:?}"
+    );
+    keys(&["windowfocus", "--sync", &slow]);
+    keys(&["key", "Escape"]);
+    wait_for("the slow plugin's view closes", || {
+        dialog(&app, &window).is_none().then_some(())
+    });
+    keys(&["windowfocus", "--sync", &window]);
+    begin("two-failing");
+    palette("Failing Probe");
+    wait_for("the failing plugin's view", || dialog(&app, &window));
+    observed(&fixture.0, "failed");
+    // It has ended. Leave Kajo a moment to say so.
+    thread::sleep(Duration::from_millis(300));
+    finish("two-failing");
+    send(r#"print $$ > "$KAJO_TERMINAL_TEST_STATE/pid-after""#);
+    assert_eq!(observed(&fixture.0, "pid-after"), pid);
+    println!("PASS a half-written line and its shell outlived a slow and a failing plugin");
+
+    keys(&["windowfocus", "--sync", &window]);
+    let view = dialog(&app, &window).unwrap();
+    keys(&["windowfocus", "--sync", &view]);
+    keys(&["key", "Escape"]);
+    wait_for("the failing plugin's view closes", || {
+        dialog(&app, &window).is_none().then_some(())
+    });
+    keys(&["windowfocus", "--sync", &window]);
+    let repo = fixture.0.join("two");
+    let full = width(&repo).unwrap();
+    begin("two-");
+    let report = fixture.0.join("report.json");
+    fs::write(&report, r#"{"tests":"green"}"#).unwrap();
+    let published = Command::new(env!("CARGO_BIN_EXE_kajo"))
+        .env("KAJO_DATA_DIR", &data)
+        .env_remove("KAJO_PANE_TOKEN")
+        .args(["view", "json"])
+        .stdin(fs::File::open(&report).unwrap())
+        .output()
+        .unwrap();
+    assert!(published.status.success(), "{published:?}");
+    wait_for("the JSON beside the shell", || {
+        width(&repo).filter(|now| *now < full)
+    });
+    // Nothing gave the keyboard back, so this only arrives if it never left.
+    keys(&["type", "--delay", "7", "json"]);
+    // Go into the result and leave it by keyboard. The click must hit the list:
+    // above it, the gaps between the buttons move with the font.
+    keys(&["mousemove", "--window", &window, "720", "470", "click", "1"]);
+    keys(&["key", "Escape"]);
+    wait_for("Escape closes the JSON", || {
+        width(&repo).filter(|now| *now == full)
+    });
+    finish("two-json");
+    send(r#"print $$ > "$KAJO_TERMINAL_TEST_STATE/pid-last""#);
+    assert_eq!(observed(&fixture.0, "pid-last"), pid);
+    println!(
+        "PASS published JSON left a half-written line and the keyboard alone, and Escape went back"
+    );
+
+    // A Ghostty tab, in the worktree of the tab it was opened from.
+    #[cfg(feature = "ghostty-pane")]
+    {
+        let commit = git(&repo, &["rev-parse", "HEAD"]);
+        let shells = || {
+            let ready = fs::read_to_string(fixture.0.join("ready")).unwrap();
+            ready.lines().count()
+        };
+        let before = shells();
+        palette("New Ghostty Shell");
+        wait_for("a Ghostty shell", || (shells() > before).then_some(()));
+        await_answer(&fixture.0, "ctrl+g");
+        send(&format!("clear; repeat 12 print {commit}"));
+        await_answer(&fixture.0, "ctrl+g");
+        let full = width(&repo).unwrap();
+        begin("two-ghostty");
+        palette("Inspect Commit");
+        thread::sleep(Duration::from_millis(250));
+        assert!(dialog(&app, &window).is_none(), "nothing is selected yet");
+        keys(&["windowfocus", "--sync", &window]);
+        keys(&["mousemove", "--window", &window, "90", "180"]);
+        keys(&["click", "--repeat", "2", "--delay", "60", "1"]);
+        palette("Inspect Commit");
+        let question = wait_for("the question from a Ghostty tab", || dialog(&app, &window));
+        keys(&["windowfocus", "--sync", &question]);
+        keys(&["key", "Tab", "Return"]);
+        wait_for("the commit beside the Ghostty shell", || {
+            width(&repo).filter(|now| *now < full)
+        });
+        palette("Back to Terminal");
+        wait_for("the result closes beside Ghostty", || {
+            width(&repo).filter(|now| *now == full)
+        });
+        finish("two-ghostty");
+        println!("PASS a commit selected in a Ghostty tab opened beside its half-written line");
+    }
 }

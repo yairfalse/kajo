@@ -42,6 +42,8 @@ enum Probe: String, CaseIterable {
     case shortcut = "--shortcut-probe"
     case deck = "--deck-probe"
     case tabs = "--tabs-probe"
+    case switches = "--switch-probe"
+    case busy = "--busy-probe"
     case views = "--views-probe"
 
     /// The probe this launch runs: exactly one argument that names it.
@@ -87,6 +89,13 @@ extension TerminalSession {
         if let native { return native.cut?.screen.rows ?? 0 }
 #endif
         return Int(terminal.getWindowSize().ws_row)
+    }
+
+    var probeColumns: Int {
+#if KAJO_NATIVE
+        if let native { return native.cut?.screen.columns ?? 0 }
+#endif
+        return terminal.terminalStateSnapshot().dimensions.cols
     }
 
     var probeSelectionActive: Bool {

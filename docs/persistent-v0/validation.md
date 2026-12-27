@@ -544,6 +544,59 @@ the kernel. Times moved by up to 15% between three runs. A paint costs more when
 screen before it was shown: without showing, scrolling took 390 to 450 µs to paint. The
 run shows neither an iPhone, a GPU nor the time until the screen lights up.
 
+### A Ghostty tab beside a VTE tab on Linux (#94)
+
+Both kinds of tab in one Linux app, `make ghostty-desktop` at `68546a0`, opened the same
+way: a window with one VTE shell, then **New Shell** or **New Ghostty Shell** chosen in
+the command palette. The clock starts at Return, or at a key, and stops when a pixel of
+the window has the new colour. Medians and 95th percentiles in milliseconds, from
+[run 1](results/linux-tabs-1.raw) and [run 2](results/linux-tabs-2.raw), where the
+engines took turns:
+
+| | Tab | Samples a run | Run 1 | Run 2 |
+|---|---|---:|---:|---:|
+| First output of a new tab | VTE | 6 | 38.6 · 54.7 | 42.5 · 47.0 |
+| | Ghostty | 6 | 35.2 · 35.8 | 32.1 · 35.4 |
+| Echo of a key | VTE | 300 | 18.4 · 26.8 | 19.5 · 27.9 |
+| | Ghostty | 300 | 6.3 · 10.3 | 6.3 · 10.5 |
+
+The program in the tab repaints 18 rows for each key, so this is not the time of one
+typed letter. It also asks its terminal for its name, and the run stops if the wrong
+engine answers: a first comparison of two separate apps had timed VTE twice.
+
+This was Ubuntu 24.04 arm64 with GTK 4.14.5 and VTE 0.76, in a virtual machine on an
+M4 Pro, under Xvfb and without a GPU. It says how the two compare there, not how long
+either takes on a real screen. Wayland, output floods and lasting shells were not timed.
+
+**On a PC (x86_64) the echo of the two is about the same.** On 27 December 2026, the
+same comparison at `5e46544` on an Intel Core i7-11800H with Fedora 45, GTK 4.24.2 and VTE
+0.84.3, again under Xvfb and without a GPU. GTK's own choice there was its GL renderer
+in software; the last two runs asked for `GSK_RENDERER=cairo`. Median · 95th
+percentile in milliseconds:
+
+| | Tab | GL [1](results/linux-tabs-x86-gl-1.raw) | GL [2](results/linux-tabs-x86-gl-2.raw) | GL [3](results/linux-tabs-x86-gl-3.raw) | Cairo [1](results/linux-tabs-x86-cairo-1.raw) | Cairo [2](results/linux-tabs-x86-cairo-2.raw) |
+|---|---|---:|---:|---:|---:|---:|
+| First output of a new tab | VTE | 38.5 · 50.3 | 41.1 · 47.4 | 38.9 · 51.7 | 36.9 · 39.9 | 35.4 · 41.5 |
+| | Ghostty | 40.0 · 59.4 | 46.4 · 53.8 | 49.2 · 52.6 | 30.0 · 36.2 | 29.7 · 34.2 |
+| Echo of a key | VTE | 19.3 · 23.4 | 19.1 · 23.1 | 19.0 · 22.7 | 16.5 · 21.4 | 17.2 · 21.1 |
+| | Ghostty | 21.0 · 30.3 | 20.4 · 24.5 | 20.4 · 24.7 | 17.1 · 21.2 | 16.6 · 20.9 |
+
+So the threefold lead in the VM is not a property of the engine alone. Why it is
+missing here is not known: GTK, VTE, the processor and the renderer all differ. Other programs, a
+virtual machine among them, ran on the PC meanwhile (load 2.6 to 4 of 16 threads).
+
+**After #207**, which lets a Ghostty tab wait up to 3 ms for the answer to a key, the VM ran
+the comparison again at `6480dbc`, taking turns with the same build without that wait. Echo
+of a key, median · 95th percentile in milliseconds:
+
+| | With the wait ([1](results/linux-tabs-207-1.raw), [2](results/linux-tabs-207-2.raw)) | Without ([1](results/linux-tabs-before-207-1.raw), [2](results/linux-tabs-before-207-2.raw)) |
+|---|---:|---:|
+| VTE | 18.4 · 24.1, 18.4 · 26.0 | 17.5 · 23.2, 17.7 · 23.5 |
+| Ghostty | 4.1 · 7.1, 5.5 · 11.0 | 4.6 · 13.6, 5.5 · 12.0 |
+
+The wait changes little here. On the PC under Wayland it took a typed letter from 18 to
+4 ms (#207). The PC's X11 runs above have not been repeated.
+
 ### Stock engine or a fork of it (#108)
 
 **Recommendation: stay on the stock libghostty-vt**, since nothing measured so far needs
@@ -666,13 +719,17 @@ and check bundled third-party notices separately. This does not ship an engine.
    For the initial extraction the old host at `47ad7b9` plus the replay test
    and the extracted host produced identical lines on macOS and Linux arm64
    (SHA-256 `c58990c1a6e51345db4ce45b38a6716354a3faf4f66620a2e423f5c4b8852b22`,
-   including line feeds). Linux x86_64 replay is pending.
+   including line feeds). On 27 December 2026 the same digest came out on Linux
+   x86_64 (Fedora 45) from three versions: `47ad7b9` with the replay calls written
+   for its older interface, the extraction `4f7c08d`, and `5e46544`.
 3. Qualify new artifacts separately for each architecture. Change the
    revision, declarations, approved digests and provenance together under
    review. Check that a separate directory with a wrong same-named library
    fails `cargo check --locked --manifest-path "$manifest"` with
    `unverified libghostty-vt`, then run the live gate below with the real
-   library. Never replace a library underneath an active owner. Roll back
+   library. On Linux x86_64 at `5e46544`, a text file and the qualified
+   library with one byte added were both refused with that message, and an empty
+   directory with `provision the verified v0 test library`. Never replace a library underneath an active owner. Roll back
    by restoring the previously reviewed host and its matching artifact for
    new sessions, then repeat the checks. Do not mix revisions.
 
@@ -767,6 +824,10 @@ KPT_INPUT_ONLY=1 dbus-run-session -- xvfb-run -a "$out/xframe" "$PWD/.build/kajo
 # XDG_RUNTIME_DIR (0700); fixture selects wlroots X11/pixman and GDK_BACKEND=wayland.
 rustc --edition 2024 "$lab/quantiles.rs" -o "$out/quantiles"
 "$out/quantiles" x11 "$out/x11.raw"
+# Ghostty tabs against VTE tabs, in the app that `make ghostty-desktop` builds:
+KPT_TABS_ONLY=1 dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" \
+  "$out/xframe" "$PWD/.build/ghostty-linux/kajo-desktop" "$out/tabs" > "$out/tabs.raw"
+"$out/quantiles" tabs "$out/tabs.raw"
 ```
 
 For A, build `native-host` from the [included host sources and instructions](../../research/native-execution/lab/host/README.md). The viewer’s two reference modules are byte-for-byte copies of the included research engine and host protocol and are explicit gate inputs. Build `rustc --edition 2024 -O "$lab/snapshot-frame.rs" -L "$KAJO_VT_LIB_DIR" -C "link-arg=-Wl,-rpath,$KAJO_VT_LIB_DIR" -o "$out/a-view"`. Repeat the xframe invocation with `KPT_SNAPSHOT_ONLY=1 KPT_RESEARCH_HOST=/absolute/native-host KPT_RESEARCH_VIEW="$out/a-view"` and a new output directory. This binary is **not** a production attachment option. Earlier exploratory comparator trials are retained separately, not pooled. Select the expected run profile (x11, wayland, snapshot-x11, snapshot-wayland or resources); even a wholly missing series must be reported. The quantile tool exits **4** on an incomplete series.

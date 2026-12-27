@@ -75,6 +75,118 @@ The early-launch check requires both request and child creation before
 AppKit finishes launching. The reported start is the kernel's time for
 the child PID, not the request timestamp in the older baseline.
 
+### Tabs and splits in both engines
+
+27 December 2026, default branch at `5318a18` plus the `--switch-probe` added with this
+section. Four runs of each build, alternating, after one of each that is not counted, in a
+visible window of 1500 × 700 points ([raw lines](mac-switches.raw)). The lowest and highest
+of the four runs, in milliseconds:
+
+| | SwiftTerm | Ghostty |
+|---|---:|---:|
+| Another tab, p50 | 11.9 to 13.4 | 8.3 to 8.7 |
+| Another tab, p95 | 22.5 to 27.3 | 23.2 to 24.5 |
+| A new split's first output, p50 | 25.3 to 26.6 | 36.8 to 38.7 |
+| A new split's first output, p95 | 27.2 to 29.4 | 41.5 to 42.6 |
+| 100 tab switches without a pause | 268 to 277 | 738 to 775 |
+
+The clocks stop as in the launch probe: SwiftTerm at the first finished frame in the
+window, which can be blank or belong to the other pane of the split; Ghostty at a draw of
+the new pane that covers text. That makes the split harder on Ghostty, by an unknown part
+of the difference. After the 100 switches, SwiftTerm's last frame can still be that of the
+tab before. A drawn frame is not yet on the screen. Limits for these were not set
+beforehand.
+
+```sh
+"$a" --switch-probe   # about ten seconds; the window floats and leaves the keyboard alone
+```
+
+### A first start, in both engines
+
+27 December 2026, default branch at `8e38476` plus the driver's `--fresh`, both apps built
+from one checkout. Each sample starts a new copy (an APFS clone) of the app that has never
+run. So its files should not be in memory and macOS should check its signature again;
+neither was verified. 20 per side per round, taking turns ([raw lines](mac-first-start.raw)),
+start to first output, p50 / p95 in milliseconds:
+
+| | SwiftTerm | Ghostty |
+|---|---:|---:|
+| Round 1 | 347.0 / 364.5 | 401.2 / 411.3 |
+| Round 2 | 346.4 / 368.0 | 403.3 / 416.5 |
+| Of that, before Kajo's own code runs, p50 | 180 | 231 |
+
+So a first start takes about 0.35 s, and Ghostty's about 55 ms longer, nearly all of it
+before Kajo's code runs. Its app file is larger, 21 against 16 MB; whether that is the
+reason was not looked into. In a trial the second start of a copy took 130 to 134 ms with
+SwiftTerm. This is like a first start after installing, not one after a restart, when
+the system's own libraries are not in memory either. No limit had been set for it; the
+10 ms below are for later starts, and Ghostty would not meet them here. By the end of the
+second round someone was using the Mac again; the two rounds agree.
+
+```sh
+.build/launch "$a" "$b" 10 --ghostty --fresh > .build/first.raw   # a minute and a half of windows
+```
+
+### Commands beside a pane that prints without end
+
+27 December 2026, default branch at `47a55b2` plus `--busy-probe`, both apps built from one
+checkout. The palette, the other pane and a search
+in the history are asked for from outside the main thread, so waiting for a busy one
+counts. The split beside is quiet or runs `seq` without end, in turns, and must have
+printed more after each sample. The lowest and highest of four runs of 40 samples each,
+the builds taking turns ([raw lines](mac-busy.raw)), in milliseconds:
+
+| | SwiftTerm, quiet | SwiftTerm, busy | Ghostty, quiet | Ghostty, busy |
+|---|---:|---:|---:|---:|
+| The palette, p50 | 13.6 to 13.9 | 13.7 to 14.0 | 29.0 to 29.6 | 18.7 to 20.3 |
+| The palette, p95 | 15.6 to 16.4 | 15.7 to 15.9 | 32.4 to 33.2 | 21.4 to 22.6 |
+| The other pane, p50 | 1.0 to 1.1 | 0.9 to 0.9 | 1.7 to 1.8 | 1.0 to 1.0 |
+| The other pane, p95 | 1.1 to 1.2 | 0.9 to 1.0 | 2.0 to 2.2 | 1.1 to 1.2 |
+| A search in the history, p50 | 3.3 to 3.4 | 3.0 to 3.1 | 314.7 to 316.2 | 287.1 to 289.6 |
+| A search in the history, p95 | 3.6 to 3.7 | 3.1 to 3.2 | 321.1 to 322.1 | 289.2 to 290.6 |
+
+**A busy pane slows none of the three down**, in either engine. The clocks stop when the
+palette's field or the other pane has the keyboard and when the match is selected, not at a
+drawn frame. Both engines keep 500 lines here. SwiftTerm selects the match in the terminal;
+Ghostty opens a sheet for lines that have left the screen, which takes about 0.3 s. Where
+that time goes was not traced, nor why Ghostty's palette is slower beside a quiet pane. One
+of 23 Ghostty runs of an earlier version of this probe ended without a result, and its
+message was not kept. That version could start the next step before the flood had ended;
+these eight runs waited for the shell. A slow plugin was not part of this. No limits had
+been set.
+
+```sh
+"$a" --busy-probe   # up to a minute; the window floats and leaves the keyboard alone
+```
+
+### Direct and lasting shells, on the Mac and in a Linux VM
+
+27 December 2026, default branch at `77842b4` plus the test below. The same `/bin/sh -i`
+with the same environment, once started by the app's own engine and once through a host
+that keeps it running. They take turns, 31 of each per run, two runs per system: the Mac
+(M4 Pro) and Ubuntu 24.04.5 arm64 in a VM on it with 6 vCPU. p50 / p95 in milliseconds:
+
+| | [Mac](lasting-mac.raw), run 1 | Run 2 | [Linux](lasting-linux.raw), run 1 | Run 2 |
+|---|---:|---:|---:|---:|
+| First output, direct | 4.8 / 5.3 | 4.8 / 5.2 | 0.4 / 0.5 | 0.4 / 0.6 |
+| First output, lasting | 48.8 / 80.3 | 48.7 / 82.1 | 14.2 / 15.3 | 14.0 / 15.1 |
+| — of that, until it is created | 46.8 / 78.2 | 46.7 / 79.9 | 13.4 / 14.1 | 13.3 / 14.3 |
+| Five typed letters echoed, direct | 0.0 / 0.0 | 0.0 / 0.0 | 0.0 / 0.0 | 0.0 / 0.0 |
+| Five typed letters echoed, lasting | 2.6 / 2.7 | 2.6 / 2.7 | 2.3 / 2.5 | 2.3 / 2.5 |
+| Coming back to a running shell | 2.0 / 2.2 | 2.0 / 2.4 | 0.8 / 1.0 | 0.7 / 0.9 |
+
+The clocks stop when a viewer has the rows and may type, before anything is drawn. A
+lasting shell takes about 44 ms longer to open on the Mac and 14 ms on Linux, nearly all of
+it to create it, and 2 to 3 ms longer to echo. Two earlier runs on a busier Mac gave about
+60 ms. The limits below are for drawn frames and single keys, so these numbers neither pass
+nor fail them. Where the 2 to 3 ms go was not looked into. New shells stay direct.
+
+```sh
+export KAJO_VT_LIB_DIR=$PWD/.build/persistent-vt   # and LD_LIBRARY_PATH on Linux
+cargo test --locked --release --manifest-path Experiments/PersistentTerminal/Cargo.toml \
+  -p kajo-host --test lifecycle direct_and_lasting -- --ignored --nocapture
+```
+
 ## Linux — Ubuntu 24.04.5 arm64 VM, 4 vCPU, 6 GB, GTK4/VTE 0.76
 
 For the later experimental pane on Fedora x86_64, see
@@ -112,6 +224,24 @@ command discovery, plugin scheduling or painted frames.
 | [X11 2](x11-work-2.raw) | 22053 | 12075 / 13566 | 576 / 680 | 347 / 395 |
 | [Wayland 1](wayland-work-1.raw) | 20308 | 2262 / 2607 | 45 / 51 | 215 / 248 |
 | [Wayland 2](wayland-work-2.raw) | 21796 | 2358 / 2637 | 46 / 50 | 220 / 239 |
+
+**The X11 palette and the X server** (27 December 2026, the same kind of VM
+with 6 vCPU). GTK asks the X server where the pointer is whenever a visible widget gets a
+tooltip, four questions each time. The palette set two for every row and the tab strip set
+one for every tab, so opening the palette waited about 257 times for the server (9 now).
+The buttons of a row are now made when it is selected, and a tab's tooltip is set only when
+it changes. So many waits make the time depend on how fast the VM wakes the server, which
+fits the difference between the two X11 runs above, but those runs were not traced. The
+lowest and highest of four runs each, taking turns ([samples](x11-palette.raw)), in
+microseconds:
+
+| | Palette p50 | Palette p95 | Switch p50 | Switch p95 | Search p50 |
+|---|---:|---:|---:|---:|---:|
+| `8e38476` | 9813 to 11033 | 10201 to 11781 | 494 to 518 | 524 to 645 | 282 to 320 |
+| With the change | 1096 to 1289 | 1181 to 1505 | 16 to 19 | 22 to 24 | 280 to 334 |
+
+Each key typed in the palette rebuilds its rows, so it saves the same questions; that was
+not timed. Not measured on a real PC or on Wayland, where there is no X server to ask.
 
 Only measurement rows retained. Warnings included unavailable accessibility
 bus and DRI3/EGL acceleration, Mesa Zink failure, missing XWayland,
@@ -178,10 +308,10 @@ including waiting on the sleeping plugin. Do not pass incomplete data:
   X11** or **3 ms nested Wayland**, per load. Same-app p50 and p95
   drift was under 1 ms; tails were noisier (Wayland quiet p99 reached
   58.5 ms). For GTK commands block a repeated increase over **1 ms**
-  per command and display, except the X11 palette: the same app varied
-  by 5.4 ms at p95, so investigate that variance before using it as a
-  gate. These are manual comparison limits. Split needs more samples.
+  per command and display. The X11 palette counts too: the same app once
+  varied by 5.4 ms at p95, but now stays within 0.4 ms (see above).
+  These are manual comparison limits. Split needs more samples.
 
 Pending: physical iPhone attach and draw (device untouched), physical
-key-to-display and controlled cold launches. No Mac busy-pane command
-distribution yet. No inference about Ghostty from the delayed control.
+key-to-display, and a start after restarting the Mac. No inference about
+Ghostty from the delayed control.

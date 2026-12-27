@@ -2,7 +2,7 @@
 //! panel and the command palette. `Workshop` holds the handles every action
 //! needs, and each action is one of its methods.
 
-use crate::actions::wire_plugins;
+use crate::actions::{run_shortcuts_on_every_layout, wire_plugins};
 use crate::agents::{launch_agent, local_tool, show_sessions};
 use crate::events::{self, Event, EventSender};
 use crate::hints::{bottom_line, intro_wanted, palette_label, KeyHints};
@@ -242,6 +242,7 @@ pub(crate) fn open(
         .default_height(580)
         .build();
     window.set_icon_name(Some(APP_ID));
+    run_shortcuts_on_every_layout(app, &window);
     let panel = Panel::build();
     let preferences = preferences(&data, &panel.status);
     let hints = KeyHints::default();
@@ -832,7 +833,8 @@ impl Workshop {
             Some(forward) if self.find_bar.is_open() => self.find_bar.find(forward),
             _ => {
                 if let Some(terminal) = self.deck.active() {
-                    self.find_bar.open(&terminal);
+                    let search = self.deck.searcher(&terminal);
+                    self.find_bar.open(&terminal, search);
                 }
             }
         }
@@ -1037,7 +1039,7 @@ impl Workshop {
                 .set_text("Open a worktree shell before resolving a terminal reference.");
             return;
         };
-        let Some(reference) = crate::screen::selected_text(&terminal)
+        let Some(reference) = (self.deck.selected_text(&terminal))
             .filter(|text| !text.is_empty() && text.len() <= 4096)
         else {
             self.panel
@@ -1048,7 +1050,6 @@ impl Workshop {
         let Some(window) = self.window() else {
             return;
         };
-        let reference = reference.to_string();
         let bench = self.clone();
         glib::spawn_future_local(async move {
             let dialog = gtk::MessageDialog::builder()

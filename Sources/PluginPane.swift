@@ -634,9 +634,10 @@ extension Workshop {
         pluginTicket = ticket
         pluginError = nil
         let original = pluginPages.first
-        let focusPane = graph == nil || !focus ? nil : terminals.active
+        let focusPane = terminals.active
         let focusWindow = focusPane?.surface.window
         let firstResponder = focusWindow?.firstResponder
+        let finds = terminals.findFocus
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = Result {
                 let root = try path.map { try Workspace.resolveWorktree(URL(fileURLWithPath: $0)) }
@@ -651,12 +652,13 @@ extension Workshop {
                 switch result {
                 case let .failure(error): self.pluginError = error.localizedDescription
                 case let .success(page):
-                    // A late reply may still be useful after a same-checkout
-                    // tab switch. Explicit navigation can replace its own
+                    // A late reply is still useful after you moved to another
+                    // pane or opened Find or the palette, but leaves the
+                    // keyboard there. Explicit navigation can replace its own
                     // control, but a background request cannot reclaim focus.
-                    self.pluginWantsFocus = focus && (self.graph == nil ||
-                        (focusWindow != nil && self.terminals.active === focusPane &&
-                            (!checkResponder || focusWindow?.firstResponder === firstResponder)))
+                    let searching = self.paletteVisible || (self.terminals.findVisible && self.terminals.findFocus != finds)
+                    self.pluginWantsFocus = focus && !searching && self.terminals.active === focusPane && (self.graph == nil ||
+                        (focusWindow != nil && (!checkResponder || focusWindow?.firstResponder === firstResponder)))
                     switch mode {
                     case .replace, .updated: self.pluginPages = [page]
                     case .push:

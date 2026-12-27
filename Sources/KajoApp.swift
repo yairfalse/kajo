@@ -86,8 +86,12 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, event.window === self.window, self.window?.attachedSheet == nil,
                   !self.model.recordingShortcut, !self.model.paletteVisible,
-                  NSApplication.shared.modalWindow == nil, let key = CommandRegistry.Key(event),
-                  let id = self.model.monitoredKeys[key] else { return event }
+                  NSApplication.shared.modalWindow == nil else { return event }
+            if self.leavesSideView(event) {
+                if !event.isARepeat { self.model.backToTerminal() }
+                return nil
+            }
+            guard let key = CommandRegistry.Key(event), let id = self.model.monitoredKeys[key] else { return event }
             if !event.isARepeat { self.model.run(id) }
             return nil
         }
@@ -99,6 +103,8 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .shortcut: runShortcutProbe(window)
         case .deck: runDeckProbe(window)
         case .tabs: runTabsProbe(window)
+        case .switches: runSwitchProbe(window)
+        case .busy: runBusyProbe(window)
         case .views: runViewsProbe(window)
         case .workspace: runWorkspaceProbe(window)
         case .gitReview:
@@ -110,6 +116,21 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSApplication.shared.activate(ignoringOtherApps: true)
             readPresence()
         }
+    }
+
+    /// Escape in the text of a result, a plugin's answer or Return closes it. In a build made
+    /// with a newer SDK, macOS's selectable text keeps the key and `onExitCommand` never runs.
+    /// Rows and fields you type in have their own Escape.
+    private func leavesSideView(_ event: NSEvent) -> Bool {
+        guard event.keyCode == 53, event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+              model.resultVisible || model.pluginVisible || model.returnTarget != nil,
+              let focus = window?.firstResponder as? NSView, !(focus is NSTableView),
+              (focus as? NSText)?.isEditable != true else { return false }
+        // Only from its own column of the split: not a terminal's, nor the status line below.
+        var column = focus
+        while let above = column.superview, !(above is NSSplitView) { column = above }
+        return column.superview is NSSplitView
+            && !model.terminals.visiblePanes.contains { $0.surface.isDescendant(of: column) }
     }
 
     /// macOS may open Kajo behind another app, and then no notification follows.
