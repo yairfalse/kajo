@@ -126,6 +126,11 @@ impl Pane {
         self.area.grab_focus();
     }
 
+    /// The text a copy would take now, if any is selected.
+    pub fn selected_text(&self) -> Option<String> {
+        self.visible.borrow().text()
+    }
+
     /// Keep about this many rows of earlier output in a local shell, 512 KiB
     /// until this is called. A host decides for its own shells.
     pub fn set_scrollback_lines(&self, lines: u32) {
