@@ -618,6 +618,7 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
             .ok()
             .filter(|text| text.lines().last() == repo.to_str())
     });
+    await_prompt(&fixture.0);
     send(r#"print -r -- "$PWD" > "$KAJO_TERMINAL_TEST_STATE/worktree-cwd""#);
     assert_eq!(observed(&fixture.0, "worktree-cwd"), repo.to_str().unwrap());
     println!("PASS Vim ran in Kajo; a second shell opened in the registered worktree");
@@ -1196,6 +1197,7 @@ fn native_return_preserves_the_starting_workspace_after_cd_and_split() {
             .ok()
             .filter(|s| s.lines().last() == first.to_str())
     });
+    await_prompt(&fixture.0);
     send(&format!(
         "cd '{}' && pwd > \"$KAJO_TERMINAL_TEST_STATE/second-cwd\"",
         second.display()
@@ -1207,6 +1209,7 @@ fn native_return_preserves_the_starting_workspace_after_cd_and_split() {
             .ok()
             .filter(|s| s.lines().last() == second.to_str())
     });
+    await_prompt(&fixture.0);
     send(
         r#"printf '{"round":"gtk"}\n' | "$KAJO_TERMINAL_TEST_CLI" view json && "$KAJO_TERMINAL_TEST_CLI" attention 'GTK review ready' && pwd > "$KAJO_TERMINAL_TEST_STATE/returned""#,
     );
@@ -1401,6 +1404,7 @@ fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing
             .ok()
             .filter(|text| text.lines().nth(2) == outside.to_str())
     });
+    await_prompt(&fixture.0);
     send(r#"stty size > "$KAJO_TERMINAL_TEST_STATE/unsplit-layout-grid""#);
     let unsplit = observed(&fixture.0, "unsplit-layout-grid");
     command(&window, "Split Terminal Below");
@@ -1409,6 +1413,7 @@ fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing
             .ok()
             .filter(|text| text.lines().nth(3) == outside.to_str())
     });
+    await_prompt(&fixture.0);
     send(&format!(
         "cd '{}' && KAJO_PROBE_STATE=live",
         split.display()
