@@ -101,6 +101,34 @@ beforehand.
 "$a" --switch-probe   # about ten seconds; the window floats and leaves the keyboard alone
 ```
 
+### Direct and lasting shells, on the Mac and in a Linux VM
+
+27 December 2026, default branch at `77842b4` plus the test below. The same `/bin/sh -i`
+with the same environment, once started by the app's own engine and once through a host
+that keeps it running. They take turns, 31 of each per run, two runs per system: the Mac
+(M4 Pro) and Ubuntu 24.04.5 arm64 in a VM on it with 6 vCPU. p50 / p95 in milliseconds:
+
+| | [Mac](lasting-mac.raw), run 1 | Run 2 | [Linux](lasting-linux.raw), run 1 | Run 2 |
+|---|---:|---:|---:|---:|
+| First output, direct | 4.8 / 5.3 | 4.8 / 5.2 | 0.4 / 0.5 | 0.4 / 0.6 |
+| First output, lasting | 48.8 / 80.3 | 48.7 / 82.1 | 14.2 / 15.3 | 14.0 / 15.1 |
+| — of that, until it is created | 46.8 / 78.2 | 46.7 / 79.9 | 13.4 / 14.1 | 13.3 / 14.3 |
+| Five typed letters echoed, direct | 0.0 / 0.0 | 0.0 / 0.0 | 0.0 / 0.0 | 0.0 / 0.0 |
+| Five typed letters echoed, lasting | 2.6 / 2.7 | 2.6 / 2.7 | 2.3 / 2.5 | 2.3 / 2.5 |
+| Coming back to a running shell | 2.0 / 2.2 | 2.0 / 2.4 | 0.8 / 1.0 | 0.7 / 0.9 |
+
+The clocks stop when a viewer has the rows and may type, before anything is drawn. A
+lasting shell takes about 44 ms longer to open on the Mac and 14 ms on Linux, nearly all of
+it to create it, and 2 to 3 ms longer to echo. Two earlier runs on a busier Mac gave about
+60 ms. The limits below are for drawn frames and single keys, so these numbers neither pass
+nor fail them. Where the 2 to 3 ms go was not looked into. New shells stay direct.
+
+```sh
+export KAJO_VT_LIB_DIR=$PWD/.build/persistent-vt   # and LD_LIBRARY_PATH on Linux
+cargo test --locked --release --manifest-path Experiments/PersistentTerminal/Cargo.toml \
+  -p kajo-host --test lifecycle direct_and_lasting -- --ignored --nocapture
+```
+
 ## Linux — Ubuntu 24.04.5 arm64 VM, 4 vCPU, 6 GB, GTK4/VTE 0.76
 
 For the later experimental pane on Fedora x86_64, see
