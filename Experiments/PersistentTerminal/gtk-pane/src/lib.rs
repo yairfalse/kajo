@@ -3334,15 +3334,17 @@ fn a_key_waits_a_moment_for_its_answer_and_no_longer() {
     );
     // Another computer's terminal is never waited for. A busy machine may
     // still take its time, so one quick try of many is enough.
-    let quick = (0..50).any(|_| {
-        let start = std::time::Instant::now();
-        viewer.type_in(key(), true) && start.elapsed() < ECHO / 2
-    });
-    assert!(quick);
+    let quick = |hosted| {
+        (0..50).any(|_| {
+            let start = std::time::Instant::now();
+            viewer.type_in(key(), hosted) && start.elapsed() < ECHO / 2
+        })
+    };
+    assert!(quick(true));
     // An answer ends the wait, and stays there to be read.
     worker.write_all(&[1]).unwrap();
     assert!(viewer.answered(Duration::from_secs(5)));
-    assert!(viewer.type_in(key(), false));
+    assert!(quick(false));
     assert_eq!((&viewer.socket).read(&mut [0]).unwrap(), 1);
     // A closed pane has nothing to wait for either.
     drop(worker);
