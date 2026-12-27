@@ -717,8 +717,8 @@ impl Direct {
         let key = e.key_bytes(if rows < 0 { b"A" } else { b"B" })?;
         Ok(key.repeat(rows.unsigned_abs().min(60) as usize))
     }
-    /// Keep about this many rows above the screen. Fewer than before drops the
-    /// oldest at once.
+    /// Keep at least this many rows above the screen. Many fewer than before
+    /// drops the oldest at once.
     pub fn keep_rows(&mut self, rows: usize) -> Result<()> {
         // A view of dropped rows now shows others.
         self.surface.valid = false;
@@ -1317,6 +1317,33 @@ fn a_search_goes_up_from_the_newest_match_and_brings_each_into_view() -> Result<
     assert_eq!(found_text(&mut d, "missing", true)?, (0, 0, String::new()));
     d.find("", true)?;
     assert!(d.find_step()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn a_shell_never_keeps_fewer_rows_than_were_asked_for() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.resize(200, 50)?;
+    d.keep_rows(500)?;
+    // Resized with the output kept, the narrow ones wrap every row.
+    for cols in [200, 80, 20, 10, 40, 512, 80] {
+        d.resize(cols, 50)?;
+        let term = &mut d.inner.as_mut().unwrap().term;
+        term.feed(&b"line\r\n".repeat(12_000));
+        let mut kept = usize::MAX..0;
+        for _ in 0..6000 {
+            term.feed(b"line\r\n");
+            let rows = term.screen()?.history;
+            kept = kept.start.min(rows)..kept.end.max(rows);
+        }
+        let page = 48_000 / usize::from(cols);
+        assert!(kept.start >= 500, "{kept:?} at {cols} columns");
+        assert!(kept.end <= 501 + page, "{kept:?} at {cols} columns");
+    }
+    d.keep_rows(0)?;
+    let term = &mut d.inner.as_mut().unwrap().term;
+    term.feed(&b"line\r\n".repeat(100));
+    assert_eq!(term.screen()?.history, 0);
     Ok(())
 }
 

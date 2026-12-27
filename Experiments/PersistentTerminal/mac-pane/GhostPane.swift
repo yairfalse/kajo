@@ -316,6 +316,14 @@ final class GhostPane: NSView, NSTextInputClient {
         return sentSize == [cut.screen.columns, cut.screen.rows]
     }
     private var focused = false
+    /// The cursor's shape in Terminal Settings.
+    private var caret = CursorShape.block
+    private var spacing: CGFloat = 1
+    /// Rows of earlier output, passed on when the shell starts and when it changes.
+    private var keep: UInt32?
+    private var started = false
+    /// Points that the text was made larger here than in the settings.
+    private var zoomed: CGFloat = 0
     private var font = InstrumentStyle.defaultFont()
     private var palette = CorePalette.fallback
     private var painter: Painter!
@@ -359,6 +367,8 @@ final class GhostPane: NSView, NSTextInputClient {
     func start(_ program: String, _ args: [String], _ directory: String, _ environment: [String:String]) {
         var config: [String:Any] = ["program":program, "args":args, "directory":directory, "environment":environment]
         if let attach { config["attach"] = attach }
+        config["keep"] = keep
+        started = true
         worker.start(config, view: self)
     }
 
@@ -436,21 +446,33 @@ final class GhostPane: NSView, NSTextInputClient {
     }
 
     func configure(_ preferences: TerminalPreferences, _ colors: CorePalette) {
-        font = preferences.font(at: CGFloat(preferences.fontSize))
+        font = preferences.font(at: TerminalSession.clampedFontSize(CGFloat(preferences.fontSize) + zoomed))
+        spacing = CGFloat(preferences.lineSpacing)
+        if keep != preferences.scrollbackLines {
+            keep = preferences.scrollbackLines
+            if started, attach == nil, session?.finished == false { send("keep", preferences.scrollbackLines) }
+        }
         palette = colors
+        caret = switch preferences.cursor {
+        case .system, .block: .block
+        case .bar: .bar
+        case .underline: .underline
+        }
         rebuild()
     }
     func zoom(_ step: Int?, _ preferences: TerminalPreferences) {
         let size = step.map { font.pointSize + CGFloat($0) } ?? CGFloat(preferences.fontSize)
         font = preferences.font(at: TerminalSession.clampedFontSize(size))
+        zoomed = font.pointSize - CGFloat(preferences.fontSize)
         rebuild()
     }
     var renderedScale: CGFloat? { painted == nil ? nil : painter.scale }
     var ground: RGB { painter.theme.ground }
     func rebuild(scale: CGFloat? = nil) {
         let theme = Theme(ground: RGB(packed: Int(palette.background))!, text: RGB(packed: Int(palette.foreground))!,
-                          cursor: RGB(packed: Int(palette.cursor))!)
-        painter = Painter(font: font as CTFont, scale: scale ?? window?.backingScaleFactor ?? 2, theme: theme)
+                          cursor: RGB(packed: Int(palette.cursor))!, shape: caret)
+        painter = Painter(font: font as CTFont, scale: scale ?? window?.backingScaleFactor ?? 2, theme: theme,
+                          spacing: spacing)
         painted = nil
         needsDisplay = true
         resizeOwner()
@@ -514,7 +536,7 @@ final class GhostPane: NSView, NSTextInputClient {
         var screen = cut.screen
         if session?.finished == true { screen.live = false }
         let filled = traceReply == nil ? 0 : DispatchTime.now().uptimeNanoseconds
-        guard painter.paint(screen, role: .controller, in: ctx, over: painted, redrawing: dirtyRect,
+        guard painter.paint(screen, role: typing ? .controller : .observer, in: ctx, over: painted, redrawing: dirtyRect,
                             streaming: attach == nil) else {
             paintFailed = true
             finish("Unable to draw the terminal.")
@@ -579,11 +601,16 @@ final class GhostPane: NSView, NSTextInputClient {
         return true
     }
 
+    /// Keys typed now reach this terminal. If not, its cursor is an outline.
+    private var typing: Bool { window?.isKeyWindow == true && window?.firstResponder === self }
+
     @objc private func windowFocusChanged(_ note: Notification) {
-        updateFocus(window?.isKeyWindow == true && window?.firstResponder === self)
+        updateFocus(typing)
     }
 
     private func updateFocus(_ value: Bool) {
+        // The whole row: a wide character's cursor covers two cells.
+        setNeedsDisplay(NSRect(x: 0, y: cursor.minY, width: bounds.width, height: cursor.height))
         guard attach == nil, focused != value, session?.finished == false else { return }
         if send("focus", value) { focused = value }
     }
