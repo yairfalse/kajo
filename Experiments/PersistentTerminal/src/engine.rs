@@ -27,6 +27,21 @@ pub enum Shape {
     Underline,
 }
 
+/// A key as a desktop saw it.
+pub struct Key<'a> {
+    /// Where it is on the keyboard: a macOS key code, or an XKB one on Linux.
+    pub code: u16,
+    /// Shift 1, Ctrl 2, Alt 4, Super 8, Caps Lock 16.
+    pub mods: u16,
+    /// The modifiers that went into making `text`.
+    pub consumed: u16,
+    pub text: &'a str,
+    /// What the key types without modifiers, or 0.
+    pub plain: u32,
+    /// Released 0, pressed 1, repeated 2.
+    pub action: i32,
+}
+
 pub struct Screen {
     pub cols: u16,
     pub rows: u16,
@@ -317,6 +332,61 @@ impl Engine {
     }
     pub fn application_cursor(&self) -> Result<bool> {
         self.mode(1)
+    }
+    /// The Kitty keyboard flags of the running program. 0 if it asked for none.
+    pub fn keyboard(&self) -> Result<u8> {
+        let mut flags = 0u8;
+        unsafe {
+            check(ghostty_terminal_get(
+                self.term,
+                TERMINAL_DATA_KITTY_KEYBOARD_FLAGS,
+                out(&mut flags),
+            ))?;
+        }
+        Ok(flags)
+    }
+    /// What `key` sends to a program that asked for the Kitty keyboard
+    /// protocol. Empty if that program does not want to hear of it.
+    pub fn key(&self, key: &Key) -> Result<Vec<u8>> {
+        struct Handles(H, H);
+        impl Drop for Handles {
+            fn drop(&mut self) {
+                unsafe {
+                    ghostty_key_event_free(self.1);
+                    ghostty_key_encoder_free(self.0);
+                }
+            }
+        }
+        let mut handles = Handles(null_mut(), null_mut());
+        // The associated text comes as numbers, up to seven digits and a colon each.
+        let mut bytes = vec![0u8; 64 + key.text.len() * 8];
+        let mut written = 0;
+        unsafe {
+            handles.0 = allocate(|out| ghostty_key_encoder_new(null(), out))?;
+            handles.1 = allocate(|out| ghostty_key_event_new(null(), out))?;
+            let Handles(encoder, event) = handles;
+            check(ghostty_key_encoder_set_from_terminal(encoder, self.term))?;
+            check(ghostty_key_event_set_action(event, key.action))?;
+            check(ghostty_key_event_set_key(event, engine_key(key.code)))?;
+            check(ghostty_key_event_set_mods(event, key.mods))?;
+            check(ghostty_key_event_set_consumed_mods(event, key.consumed))?;
+            check(ghostty_key_event_set_unshifted_codepoint(event, key.plain))?;
+            // The event borrows the text until it is encoded, below.
+            let text = Str {
+                ptr: key.text.as_ptr(),
+                len: key.text.len(),
+            };
+            check(ghostty_key_event_set_utf8(event, text))?;
+            check(ghostty_key_encoder_encode(
+                encoder,
+                event,
+                bytes.as_mut_ptr(),
+                bytes.len(),
+                &mut written,
+            ))?;
+        }
+        bytes.truncate(written);
+        Ok(bytes)
     }
     pub fn sgr_mouse(&self) -> Result<bool> {
         self.mode(1006)
@@ -742,6 +812,133 @@ impl Engine {
         Ok((row, wraps))
     }
 }
+/// The engine's name for the key at `code`, or 0 if it is not one Kajo sends.
+fn engine_key(code: u16) -> i32 {
+    KEYS.iter()
+        .find(|(mac, xkb, ..)| {
+            code == if cfg!(target_os = "macos") {
+                *mac
+            } else {
+                *xkb
+            }
+        })
+        .map_or(0, |(_, _, key, _)| *key)
+}
+
+/// macOS and XKB key codes, the engine's number for the key and its name there. From
+/// the pinned src/input/keycodes.zig; the qualification test checks numbers and names.
+#[rustfmt::skip]
+const KEYS: &[(u16, u16, i32, &str)] = &[
+    (0x32, 0x31, 1, "BACKQUOTE"),
+    (0x2a, 0x33, 2, "BACKSLASH"),
+    (0x21, 0x22, 3, "BRACKET_LEFT"),
+    (0x1e, 0x23, 4, "BRACKET_RIGHT"),
+    (0x2b, 0x3b, 5, "COMMA"),
+    (0x1d, 0x13, 6, "DIGIT_0"),
+    (0x12, 0x0a, 7, "DIGIT_1"),
+    (0x13, 0x0b, 8, "DIGIT_2"),
+    (0x14, 0x0c, 9, "DIGIT_3"),
+    (0x15, 0x0d, 10, "DIGIT_4"),
+    (0x17, 0x0e, 11, "DIGIT_5"),
+    (0x16, 0x0f, 12, "DIGIT_6"),
+    (0x1a, 0x10, 13, "DIGIT_7"),
+    (0x1c, 0x11, 14, "DIGIT_8"),
+    (0x19, 0x12, 15, "DIGIT_9"),
+    (0x18, 0x15, 16, "EQUAL"),
+    (0x0a, 0x5e, 17, "INTL_BACKSLASH"),
+    (0x5e, 0x61, 18, "INTL_RO"),
+    (0x5d, 0x84, 19, "INTL_YEN"),
+    (0x00, 0x26, 20, "A"),
+    (0x0b, 0x38, 21, "B"),
+    (0x08, 0x36, 22, "C"),
+    (0x02, 0x28, 23, "D"),
+    (0x0e, 0x1a, 24, "E"),
+    (0x03, 0x29, 25, "F"),
+    (0x05, 0x2a, 26, "G"),
+    (0x04, 0x2b, 27, "H"),
+    (0x22, 0x1f, 28, "I"),
+    (0x26, 0x2c, 29, "J"),
+    (0x28, 0x2d, 30, "K"),
+    (0x25, 0x2e, 31, "L"),
+    (0x2e, 0x3a, 32, "M"),
+    (0x2d, 0x39, 33, "N"),
+    (0x1f, 0x20, 34, "O"),
+    (0x23, 0x21, 35, "P"),
+    (0x0c, 0x18, 36, "Q"),
+    (0x0f, 0x1b, 37, "R"),
+    (0x01, 0x27, 38, "S"),
+    (0x11, 0x1c, 39, "T"),
+    (0x20, 0x1e, 40, "U"),
+    (0x09, 0x37, 41, "V"),
+    (0x0d, 0x19, 42, "W"),
+    (0x07, 0x35, 43, "X"),
+    (0x10, 0x1d, 44, "Y"),
+    (0x06, 0x34, 45, "Z"),
+    (0x1b, 0x14, 46, "MINUS"),
+    (0x2f, 0x3c, 47, "PERIOD"),
+    (0x27, 0x30, 48, "QUOTE"),
+    (0x29, 0x2f, 49, "SEMICOLON"),
+    (0x2c, 0x3d, 50, "SLASH"),
+    (0x33, 0x16, 53, "BACKSPACE"),
+    (0x24, 0x24, 58, "ENTER"),
+    (0x31, 0x41, 63, "SPACE"),
+    (0x30, 0x17, 64, "TAB"),
+    (0x75, 0x77, 68, "DELETE"),
+    (0x77, 0x73, 69, "END"),
+    (0x73, 0x6e, 71, "HOME"),
+    (0x72, 0x76, 72, "INSERT"),
+    (0x79, 0x75, 73, "PAGE_DOWN"),
+    (0x74, 0x70, 74, "PAGE_UP"),
+    (0x7d, 0x74, 75, "ARROW_DOWN"),
+    (0x7b, 0x71, 76, "ARROW_LEFT"),
+    (0x7c, 0x72, 77, "ARROW_RIGHT"),
+    (0x7e, 0x6f, 78, "ARROW_UP"),
+    (0x52, 0x5a, 80, "NUMPAD_0"),
+    (0x53, 0x57, 81, "NUMPAD_1"),
+    (0x54, 0x58, 82, "NUMPAD_2"),
+    (0x55, 0x59, 83, "NUMPAD_3"),
+    (0x56, 0x53, 84, "NUMPAD_4"),
+    (0x57, 0x54, 85, "NUMPAD_5"),
+    (0x58, 0x55, 86, "NUMPAD_6"),
+    (0x59, 0x4f, 87, "NUMPAD_7"),
+    (0x5b, 0x50, 88, "NUMPAD_8"),
+    (0x5c, 0x51, 89, "NUMPAD_9"),
+    (0x45, 0x56, 90, "NUMPAD_ADD"),
+    (0xffff, 0x00, 92, "NUMPAD_CLEAR"),
+    (0x5f, 0x81, 94, "NUMPAD_COMMA"),
+    (0x41, 0x5b, 95, "NUMPAD_DECIMAL"),
+    (0x4b, 0x6a, 96, "NUMPAD_DIVIDE"),
+    (0x4c, 0x68, 97, "NUMPAD_ENTER"),
+    (0x51, 0x7d, 98, "NUMPAD_EQUAL"),
+    (0x43, 0x3f, 104, "NUMPAD_MULTIPLY"),
+    (0x4e, 0x52, 107, "NUMPAD_SUBTRACT"),
+    (0x35, 0x09, 120, "ESCAPE"),
+    (0x7a, 0x43, 121, "F1"),
+    (0x78, 0x44, 122, "F2"),
+    (0x63, 0x45, 123, "F3"),
+    (0x76, 0x46, 124, "F4"),
+    (0x60, 0x47, 125, "F5"),
+    (0x61, 0x48, 126, "F6"),
+    (0x62, 0x49, 127, "F7"),
+    (0x64, 0x4a, 128, "F8"),
+    (0x65, 0x4b, 129, "F9"),
+    (0x6d, 0x4c, 130, "F10"),
+    (0x67, 0x5f, 131, "F11"),
+    (0x6f, 0x60, 132, "F12"),
+    (0x69, 0xbf, 133, "F13"),
+    (0x6b, 0xc0, 134, "F14"),
+    (0x71, 0xc1, 135, "F15"),
+    (0x6a, 0xc2, 136, "F16"),
+    (0x40, 0xc3, 137, "F17"),
+    (0x4f, 0xc4, 138, "F18"),
+    (0x50, 0xc5, 139, "F19"),
+    (0x5a, 0xc6, 140, "F20"),
+    (0xffff, 0xc7, 141, "F21"),
+    (0xffff, 0xc8, 142, "F22"),
+    (0xffff, 0xc9, 143, "F23"),
+    (0xffff, 0xca, 144, "F24"),
+];
+
 // Handwritten subset of ghostty/vt.h at 2f1c682. Only the adapter calls C.
 mod abi {
     use super::*;
@@ -828,6 +1025,9 @@ mod abi {
         for (key, value) in SELECTORS {
             c += &format!("_Static_assert(GHOSTTY_{key} == {value}, \"{key}\");\n");
         }
+        for (_, _, key, name) in KEYS {
+            c += &format!("_Static_assert(GHOSTTY_KEY_{name} == {key}, \"{name}\");\n");
+        }
         macro_rules! layout {
             ($rust:ty, $name:ident $(, $field:ident)*) => {
                 let name = stringify!($name);
@@ -861,6 +1061,9 @@ mod abi {
         layout!(i32, GhosttyCursorStyle);
         layout!(i32, GhosttyTerminalScreen);
         layout!(i32, GhosttyResult);
+        layout!(i32, GhosttyKey);
+        layout!(i32, GhosttyKeyAction);
+        layout!(u16, GhosttyMods);
         c += &format!(
             "_Static_assert(offsetof(GhosttyPointCoordinate, y) == {}, \"coordinate.y\");\n",
             offset_of!(Coordinate, y)
@@ -946,6 +1149,24 @@ mod abi {
         pub len: u64,
     }
     unsafe extern "C" {
+        pub(super) fn ghostty_key_encoder_new(a: *const c_void, e: *mut H) -> R;
+        pub(super) fn ghostty_key_encoder_free(e: H);
+        pub(super) fn ghostty_key_encoder_set_from_terminal(e: H, t: H) -> R;
+        pub(super) fn ghostty_key_encoder_encode(
+            e: H,
+            event: H,
+            buf: *mut u8,
+            n: usize,
+            written: *mut usize,
+        ) -> R;
+        pub(super) fn ghostty_key_event_new(a: *const c_void, event: *mut H) -> R;
+        pub(super) fn ghostty_key_event_free(event: H);
+        pub(super) fn ghostty_key_event_set_action(event: H, action: i32) -> R;
+        pub(super) fn ghostty_key_event_set_key(event: H, key: i32) -> R;
+        pub(super) fn ghostty_key_event_set_mods(event: H, mods: u16) -> R;
+        pub(super) fn ghostty_key_event_set_consumed_mods(event: H, mods: u16) -> R;
+        pub(super) fn ghostty_key_event_set_unshifted_codepoint(event: H, plain: u32) -> R;
+        pub(super) fn ghostty_key_event_set_utf8(event: H, text: Str) -> R;
         pub(super) fn ghostty_search_new(a: *const c_void, s: *mut H, t: H) -> R;
         pub(super) fn ghostty_search_free(s: H);
         pub(super) fn ghostty_search_tick(s: H, status: *mut i32) -> R;
