@@ -75,6 +75,32 @@ The early-launch check requires both request and child creation before
 AppKit finishes launching. The reported start is the kernel's time for
 the child PID, not the request timestamp in the older baseline.
 
+### Tabs and splits in both engines
+
+27 December 2026, default branch at `5318a18` plus the `--switch-probe` added with this
+section. Four runs of each build, alternating, after one of each that is not counted, in a
+visible window of 1500 × 700 points ([raw lines](mac-switches.raw)). The lowest and highest
+of the four runs, in milliseconds:
+
+| | SwiftTerm | Ghostty |
+|---|---:|---:|
+| Another tab, p50 | 11.9 to 13.4 | 8.3 to 8.7 |
+| Another tab, p95 | 22.5 to 27.3 | 23.2 to 24.5 |
+| A new split's first output, p50 | 25.3 to 26.6 | 36.8 to 38.7 |
+| A new split's first output, p95 | 27.2 to 29.4 | 41.5 to 42.6 |
+| 100 tab switches without a pause | 268 to 277 | 738 to 775 |
+
+The clocks stop as in the launch probe: SwiftTerm at the first finished frame in the
+window, which can be blank or belong to the other pane of the split; Ghostty at a draw of
+the new pane that covers text. That makes the split harder on Ghostty, by an unknown part
+of the difference. After the 100 switches, SwiftTerm's last frame can still be that of the
+tab before. A drawn frame is not yet on the screen. Limits for these were not set
+beforehand.
+
+```sh
+"$a" --switch-probe   # about ten seconds; the window floats and leaves the keyboard alone
+```
+
 ## Linux — Ubuntu 24.04.5 arm64 VM, 4 vCPU, 6 GB, GTK4/VTE 0.76
 
 For the later experimental pane on Fedora x86_64, see
