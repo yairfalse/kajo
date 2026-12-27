@@ -4,7 +4,8 @@ use gtk::{gdk, glib, pango, prelude::*};
 use kajo_client_core::view::PaintedRow;
 use kajo_client_core::wire::{HOSTED_LIMIT, LOCAL_LIMIT};
 pub use kajo_host::Matches;
-use kajo_host::{Direct, Hosted, PaneFrame as Frame, ROW};
+use kajo_host::{Direct, Hosted, KAJO_ANSI, PaneFrame as Frame, ROW};
+mod boxes;
 #[cfg(feature = "wayland-preview")]
 mod preview;
 use std::{
@@ -129,6 +130,17 @@ impl Pane {
     /// The text a copy would take now, if any is selected.
     pub fn selected_text(&self) -> Option<String> {
         self.visible.borrow().text()
+    }
+
+    /// Draw in these colors, with this cursor.
+    pub fn set_look(&self, look: Look) {
+        if self.visible.borrow().look == look {
+            return;
+        }
+        self.visible.borrow_mut().look = look;
+        #[cfg(feature = "wayland-preview")]
+        self.tx.preview.borrow_mut().take();
+        self.area.queue_draw();
     }
 
     /// Keep about this many rows of earlier output in a local shell, 512 KiB
@@ -1274,6 +1286,7 @@ impl Face {
 struct Viewport {
     frame: Frame,
     face: Face,
+    look: Look,
     anchor: Option<Hit>,
     selection: Option<(Hit, Hit)>,
     /// Outline the cursor: keys typed now would not reach this terminal.
@@ -1563,7 +1576,7 @@ fn backgrounds_keep_cell_widths_and_selection_without_filling_each_space() {
     let mut pixels = [GROUND; 90];
     let mut fills = 0;
     // Start on the continuation and end inside the long run, across a gap.
-    backgrounds(&row, 7..10, |columns, color| {
+    backgrounds(&Look::default(), &row, 7..10, |columns, color| {
         pixels[columns].fill(color);
         fills += 1;
     });
@@ -1579,10 +1592,82 @@ fn backgrounds_keep_cell_widths_and_selection_without_filling_each_space() {
 }
 
 // Kajo Ink, as in rust/theme.rs. This prototype has no theme setting yet.
+/// The shape of the cursor while the pane has the keyboard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Shape {
+    #[default]
+    Block,
+    Bar,
+    Underline,
+}
+
+/// The colors of a pane, as red, green and blue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Look {
+    pub ground: [u8; 3],
+    pub text: [u8; 3],
+    pub cursor: [u8; 3],
+    /// A letter under a block cursor.
+    pub cursor_text: [u8; 3],
+    pub selected: [u8; 3],
+    pub ansi: [[u8; 3]; 16],
+    pub shape: Shape,
+}
+
+/// Kajo Ink, which every host draws in.
+impl Default for Look {
+    fn default() -> Self {
+        Self {
+            ground: [0x19, 0x18, 0x16],
+            text: [0xf2, 0xe8, 0xd5],
+            cursor: [0xe8, 0x3b, 0x18],
+            cursor_text: [0x19, 0x18, 0x16],
+            selected: [0x17, 0x46, 0x9e],
+            ansi: KAJO_ANSI.map(rgb),
+            shape: Shape::Block,
+        }
+    }
+}
+
+#[cfg(test)]
 const GROUND: [u8; 3] = [0x19, 0x18, 0x16];
+#[cfg(test)]
 const TEXT: [u8; 3] = [0xf2, 0xe8, 0xd5];
+#[cfg(test)]
 const CURSOR: [u8; 3] = [0xe8, 0x3b, 0x18];
+#[cfg(test)]
 const SELECTED: [u8; 3] = [0x17, 0x46, 0x9e];
+
+fn rgb(color: u32) -> [u8; 3] {
+    let [_, r, g, b] = color.to_be_bytes();
+    [r, g, b]
+}
+
+impl Look {
+    /// Frames carry colors, not their numbers, and the sixteen are always Kajo
+    /// Ink's. Find the number again. A program that asks for exactly one of
+    /// these in true color gets the theme's too.
+    fn themed(&self, color: [u8; 3]) -> [u8; 3] {
+        let known = KAJO_ANSI.iter().position(|&ink| rgb(ink) == color);
+        known.map_or(color, |number| self.ansi[number])
+    }
+
+    /// The colors of a run's letters and of the ground behind them.
+    fn colors(&self, run: &kajo_client_core::view::Run) -> ([u8; 3], [u8; 3]) {
+        let mut fg = run.fg.map_or(self.text, |color| self.themed(color));
+        let mut bg = run.bg.map_or(self.ground, |color| self.themed(color));
+        if run.flags & INVERSE != 0 {
+            (fg, bg) = (bg, fg);
+        }
+        if run.flags & FAINT != 0 {
+            // The same share of the background as the Mac painter.
+            fg = std::array::from_fn(|i| {
+                (f64::from(fg[i]) * 0.55 + f64::from(bg[i]) * 0.45).round() as u8
+            });
+        }
+        (fg, bg)
+    }
+}
 
 // Style bits of `Run::flags`. The engine reports blink; it is painted steady.
 const BOLD: u16 = 1;
@@ -1595,30 +1680,17 @@ const OVERLINE: u16 = 1 << 7;
 const UNDERLINE: u16 = 7 << 8;
 const LINES: u16 = STRIKE | OVERLINE | UNDERLINE;
 
-fn colors(run: &kajo_client_core::view::Run) -> ([u8; 3], [u8; 3]) {
-    let (mut fg, mut bg) = (run.fg.unwrap_or(TEXT), run.bg.unwrap_or(GROUND));
-    if run.flags & INVERSE != 0 {
-        (fg, bg) = (bg, fg);
-    }
-    if run.flags & FAINT != 0 {
-        // The same share of the background as the Mac painter.
-        fg = std::array::from_fn(|i| {
-            (f64::from(fg[i]) * 0.55 + f64::from(bg[i]) * 0.45).round() as u8
-        });
-    }
-    (fg, bg)
-}
-
 // Paint the row in layers: run backgrounds, selection (including gaps),
-// then individually clipped glyphs. The whole surface already has GROUND.
+// then individually clipped glyphs. The whole surface already has the ground.
 fn backgrounds(
+    look: &Look,
     row: &PaintedRow,
     mut selected: std::ops::Range<usize>,
     mut fill: impl FnMut(std::ops::Range<usize>, [u8; 3]),
 ) {
     for run in &row.runs {
-        let bg = colors(run).1;
-        if bg == GROUND && run.span.is_none() {
+        let bg = look.colors(run).1;
+        if bg == look.ground && run.span.is_none() {
             continue;
         }
         let start = usize::from(run.x);
@@ -1627,7 +1699,7 @@ fn backgrounds(
             .map(usize::from)
             .unwrap_or_else(|| run.text.chars().count());
         let end = start + width;
-        if bg != GROUND {
+        if bg != look.ground {
             fill(start..end, bg);
         }
         // A span is one indivisible glyph, even when only its tail is selected.
@@ -1637,7 +1709,7 @@ fn backgrounds(
         }
     }
     if !selected.is_empty() {
-        fill(selected, SELECTED);
+        fill(selected, look.selected);
     }
 }
 
@@ -1679,10 +1751,6 @@ struct Pen<'a> {
     shaped: [RefCell<HashMap<Box<str>, Shaped>>; 4],
     line: RefCell<Line>,
     cell: (f64, f64),
-    /// The font's own row height. Lines and blocks stretch over the rest.
-    height: f64,
-    /// Empty pixels above the letters when rows are spaced out.
-    lead: f64,
     baseline: i32,
     /// Top edges of the underline and strikethrough, and their thickness.
     under: f64,
@@ -1732,8 +1800,6 @@ impl<'a> Pen<'a> {
             shaped: Default::default(),
             line: Default::default(),
             cell,
-            height,
-            lead,
             baseline,
             under: line(metrics.underline_position()),
             strike: line(metrics.strikethrough_position()),
@@ -1773,6 +1839,12 @@ impl<'a> Pen<'a> {
         fg: [u8; 3],
     ) {
         use glib::translate::ToGlibPtr;
+        if text.starts_with(boxes::KNOWN) {
+            self.color(fg);
+            if boxes::draw(self.cr, text, self.rect(&columns, y)) {
+                return;
+            }
+        }
         let style = usize::from(flags & (BOLD | ITALIC));
         let mut shaped = self.shaped[style].borrow_mut();
         if !shaped.contains_key(text) {
@@ -1780,11 +1852,7 @@ impl<'a> Pen<'a> {
         }
         let unit = &shaped[text];
         let (x, y, w, h) = self.rect(&columns, y);
-        // Lines and blocks must meet the next row, so they fill spaced rows.
-        let stretch =
-            h > self.height && text.starts_with(|c| ('\u{2500}'..='\u{259f}').contains(&c));
         if let Some((font, glyph)) = &unit.single
-            && !stretch
             && unit.ink[0] >= 0.
             && unit.ink[1] >= 0.
             && unit.ink[2] <= w
@@ -1812,13 +1880,7 @@ impl<'a> Pen<'a> {
         self.cr.rectangle(x, y, w, h);
         self.cr.clip();
         self.color(fg);
-        if stretch {
-            self.cr.translate(x, y);
-            self.cr.scale(1., h / self.height);
-            self.cr.move_to(0., unit.shift - self.lead);
-        } else {
-            self.cr.move_to(x, y + unit.shift);
-        }
+        self.cr.move_to(x, y + unit.shift);
         // SAFETY: GTK owns the context for this draw and the layout
         // stays live on the same thread for this synchronous call.
         unsafe { pango_cairo_show_layout(self.cr.to_raw_none(), unit.layout.to_glib_none().0) };
@@ -1964,20 +2026,33 @@ impl<'a> Pen<'a> {
             });
         }
         let (flags, columns, text) = under;
+        let look = &view.look;
+        if look.shape != Shape::Block {
+            let (x, y, w, h) = self.rect(&columns, y);
+            // Thick enough to find, and thicker in a large font.
+            let line = (h / 12.).round().max(1.);
+            self.color(look.cursor);
+            match look.shape {
+                Shape::Bar => self.cr.rectangle(x, y, line, h),
+                _ => self.cr.rectangle(x, y + h - line, w, line),
+            }
+            let _ = self.cr.fill();
+            return;
+        }
         if view.hollow {
             let (x, y, w, h) = self.rect(&columns, y);
-            self.color(CURSOR);
+            self.color(look.cursor);
             self.cr.set_line_width(1.);
             self.cr.rectangle(x + 0.5, y + 0.5, w - 1., h - 1.);
             let _ = self.cr.stroke();
             return;
         }
-        self.fill(&columns, y, CURSOR);
+        self.fill(&columns, y, look.cursor);
         // A full block in the ground colour would hide the cursor.
         if flags & INVISIBLE == 0 && text != "█" {
-            self.glyph(flags, columns.clone(), y, &text, GROUND);
+            self.glyph(flags, columns.clone(), y, &text, look.cursor_text);
             self.flush();
-            self.lines(flags, columns, y, GROUND);
+            self.lines(flags, columns, y, look.cursor_text);
         }
     }
 }
@@ -1992,7 +2067,8 @@ fn draw_while(
     mut defer: impl FnMut(&kajo_client_core::view::Run, usize, usize, &str) -> bool,
 ) -> bool {
     let pen = Pen::new(area, cr, &view.face, (w, h));
-    pen.color(GROUND);
+    let look = &view.look;
+    pen.color(look.ground);
     let _ = cr.paint();
     if view.frame.part > 0 {
         // Whole rows end here too, so the space below them stays empty.
@@ -2006,7 +2082,7 @@ fn draw_while(
             return false;
         }
         let selected = view.columns(y);
-        backgrounds(row, selected.clone(), |columns, bg| {
+        backgrounds(look, row, selected.clone(), |columns, bg| {
             pen.fill(&columns, y, bg)
         });
         row.visit_units(|run, x, n, s| {
@@ -2014,9 +2090,9 @@ fn draw_while(
                 return;
             }
             let fg = if x < selected.end && x + n > selected.start {
-                TEXT
+                look.text
             } else {
-                colors(run).0
+                look.colors(run).0
             };
             pen.glyph(run.flags, x..x + n, y, s, fg);
         });
@@ -2036,10 +2112,10 @@ fn draw_while(
                 selected.start.clamp(start, end),
                 selected.end.clamp(start, end),
             );
-            let fg = colors(run).0;
+            let fg = look.colors(run).0;
             if from < to {
                 pen.lines(run.flags, start..from, y, fg);
-                pen.lines(run.flags, from..to, y, TEXT);
+                pen.lines(run.flags, from..to, y, look.text);
                 pen.lines(run.flags, to..end, y, fg);
             } else {
                 pen.lines(run.flags, start..end, y, fg);
@@ -2184,11 +2260,63 @@ fn check_styles(area: &gtk::DrawingArea) {
     let (tall, normal) = spaced("H");
     assert_eq!(tall[lead * W..], normal[..(H - lead) * W]);
     assert_eq!(ink(&tall[..lead * W]), 0);
+    // No row of the line is missing, however tall the cell is.
     let (tall, normal) = spaced("│");
-    // Some fonts leave a pixel above the line themselves.
-    assert!(first(&tall) <= first(&normal) + 1);
-    let last = (H - 1) * W;
-    assert!(ink(&tall[last..]) > 0 && ink(&normal[last..]) == 0);
+    for cell in [tall, normal] {
+        assert!(cell.chunks(W).all(|row| has(row, TEXT)));
+    }
+
+    // A theme replaces every color of the pane, but not a program's own.
+    let red = rgb(KAJO_ANSI[1]);
+    let own = [1, 2, 3];
+    let mut look = Look {
+        ground: [250, 250, 250],
+        text: [10, 10, 10],
+        cursor: [0, 0, 200],
+        cursor_text: [200, 200, 0],
+        selected: [0, 200, 0],
+        shape: Shape::Block,
+        ansi: Default::default(),
+    };
+    look.ansi[1] = [120, 0, 0];
+    let filled = |x, bg| Run {
+        bg: Some(bg),
+        ..run(x, " ", None, 0)
+    };
+    let runs = vec![
+        run(0, "H", None, 0),
+        filled(1, red),
+        filled(2, own),
+        run(3, "H", None, 0),
+        run(4, "H", None, 0),
+        run(5, "H", None, INVERSE),
+    ];
+    let themed = paint(runs, Some(3), &|view| {
+        view.look = look.clone();
+        view.selection = Some(((0, 4), (0, 4)));
+    });
+    assert!(themed[0][0] == look.ground && has(&themed[0], look.text));
+    assert!(themed[1].iter().all(|&p| p == look.ansi[1]));
+    assert!(themed[2].iter().all(|&p| p == own));
+    assert!(themed[3][0] == look.cursor && has(&themed[3], look.cursor_text));
+    assert!(themed[4][0] == look.selected && has(&themed[4], look.text));
+    assert_eq!(themed[5][0], look.text);
+    assert!(themed[7].iter().all(|&p| p == look.ground));
+
+    // A bar and an underline leave the letter alone, with or without the keyboard.
+    for hollow in [false, true] {
+        let shape = |shape| {
+            let runs = vec![run(0, "H", None, 0)];
+            paint(runs, Some(0), &|view| {
+                (view.look.shape, view.hollow) = (shape, hollow);
+            })
+        };
+        let (bar, line) = (shape(Shape::Bar), shape(Shape::Underline));
+        assert!((0..H).all(|y| bar[0][y * W] == CURSOR && bar[0][y * W + W - 1] != CURSOR));
+        assert!(line[0][(H - 1) * W..].iter().all(|&p| p == CURSOR));
+        assert!(line[0][..H / 2 * W].iter().all(|&p| p != CURSOR));
+        assert!(has(&bar[0], TEXT) && has(&line[0], TEXT));
+    }
 
     // Neighbours are drawn together. Each must look as it does alone, also
     // across gaps, colours and glyphs that leave their cell.
