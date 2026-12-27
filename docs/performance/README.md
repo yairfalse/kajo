@@ -101,6 +101,60 @@ beforehand.
 "$a" --switch-probe   # about ten seconds; the window floats and leaves the keyboard alone
 ```
 
+### A first start, in both engines
+
+27 December 2026, default branch at `8e38476` plus the driver's `--fresh`, both apps built
+from one checkout. Each sample starts a new copy of the app: none of its files are in
+memory, and macOS checks its signature again. 20 per side per round, taking turns
+([raw lines](mac-first-start.raw)), start to first output, p50 / p95 in milliseconds:
+
+| | SwiftTerm | Ghostty |
+|---|---:|---:|
+| Round 1 | 347.0 / 364.5 | 401.2 / 411.3 |
+| Round 2 | 346.4 / 368.0 | 403.3 / 416.5 |
+| Of that, before Kajo's own code runs, p50 | 180 | 231 |
+
+So a first start takes about 0.35 s, and Ghostty's about 55 ms longer, nearly all of it
+before Kajo's code runs. Its app file is larger, 21 against 16 MB; whether that is the
+reason was not looked into. In a trial the second start of a copy took 130 to 134 ms with
+SwiftTerm. This is a first start after installing, not one after a restart of the Mac, when
+the system's own libraries are not in memory either. No limit had been set for it; the
+10 ms below are for later starts, and Ghostty would not meet them here.
+
+```sh
+.build/launch "$a" "$b" 10 --ghostty --fresh > .build/first.raw   # a minute and a half of windows
+```
+
+### Commands beside a pane that prints without end
+
+27 December 2026, same apps plus `--busy-probe`. The palette, the other pane and a search
+in the history are asked for from outside the main thread, so waiting for a busy one
+counts. The split beside is quiet or runs `seq` without end, in turns, and must have
+printed more after each sample. The lowest and highest of four runs of 40 samples each,
+the builds taking turns ([raw lines](mac-busy.raw)), in milliseconds:
+
+| | SwiftTerm, quiet | SwiftTerm, busy | Ghostty, quiet | Ghostty, busy |
+|---|---:|---:|---:|---:|
+| The palette, p50 | 11.7 to 13.1 | 12.4 to 13.2 | 14.3 to 32.0 | 14.1 to 14.5 |
+| The palette, p95 | 15.3 to 16.1 | 14.8 to 15.2 | 34.6 to 36.2 | 16.0 to 17.4 |
+| The other pane, p50 | 1.2 to 1.4 | 1.2 to 1.3 | 1.5 to 2.2 | 1.4 to 1.5 |
+| The other pane, p95 | 2.6 to 3.3 | 1.9 to 2.9 | 2.8 to 3.2 | 3.1 to 3.6 |
+| A search in the history, p50 | 4.0 to 5.7 | 4.4 to 5.2 | 290.4 to 321.5 | 289.8 to 290.5 |
+| A search in the history, p95 | 7.1 to 7.8 | 7.0 to 8.0 | 324.5 to 329.3 | 297.0 to 297.4 |
+
+**A busy pane slows none of the three down**, in either engine. The clocks stop when the
+palette's field or the other pane has the keyboard and when the match is selected, not at a
+drawn frame. Both engines keep 500 lines here. SwiftTerm selects the match in the terminal;
+Ghostty opens a sheet for lines that have left the screen, which takes about 0.3 s. Where
+that time goes was not traced, nor why Ghostty's palette is slower beside a quiet pane. One
+of 23 Ghostty runs that day ended without a result, and its message was not kept; a search
+that fails now says what the sheet shows. A slow plugin was not part of this. No limits had
+been set.
+
+```sh
+"$a" --busy-probe   # up to a minute; the window floats and leaves the keyboard alone
+```
+
 ### Direct and lasting shells, on the Mac and in a Linux VM
 
 27 December 2026, default branch at `77842b4` plus the test below. The same `/bin/sh -i`
@@ -255,5 +309,5 @@ including waiting on the sleeping plugin. Do not pass incomplete data:
   These are manual comparison limits. Split needs more samples.
 
 Pending: physical iPhone attach and draw (device untouched), physical
-key-to-display and controlled cold launches. No Mac busy-pane command
-distribution yet. No inference about Ghostty from the delayed control.
+key-to-display, and a start after restarting the Mac. No inference about
+Ghostty from the delayed control.

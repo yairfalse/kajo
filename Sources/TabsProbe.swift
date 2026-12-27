@@ -243,8 +243,18 @@ extension KajoApp {
                 // In the history, which keeps the last 500 of the lines, and not on the screen.
                 let query = "\(600 + block * 11 + index)"
                 deck.findQuery = query
-                let search = try await time("the match for \(query)", { deck.find(forward: true) },
+                let search: (whole: Double, queue: Double)
+                do {
+                    search = try await time("the match for \(query)", { deck.find(forward: true) },
                                             until: { matched(query) })
+                } catch {
+#if KAJO_NATIVE
+                    let says = left.native?.history?.status.stringValue ?? "no sheet"
+#else
+                    let says = deck.findStatus
+#endif
+                    throw KajoError("\(error.localizedDescription) With the split \(load), it says: \(says)")
+                }
 #if KAJO_NATIVE
                 left.native?.history?.done()
                 try await waitFor("the end of the search") { left.native?.history == nil }

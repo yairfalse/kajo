@@ -1,0 +1,80 @@
+# run 1
+Ghostty, quiet split, palette: median 14.26 ms, p95 35.53 ms, max 40.18 ms (40 samples)
+Ghostty, busy split, palette: median 14.18 ms, p95 15.97 ms, max 17.26 ms (40 samples)
+Ghostty, quiet split, pane switch: median 1.46 ms, p95 2.83 ms, max 2.89 ms (40 samples)
+Ghostty, busy split, pane switch: median 1.46 ms, p95 3.45 ms, max 3.99 ms (40 samples)
+Ghostty, quiet split, search: median 290.43 ms, p95 324.52 ms, max 328.75 ms (40 samples)
+Ghostty, busy split, search: median 290.39 ms, p95 296.98 ms, max 299.25 ms (40 samples)
+Ghostty, quiet split, wait to begin: median 3.07 ms, p95 6.16 ms, max 7.04 ms (40 samples)
+Ghostty, busy split, wait to begin: median 2.65 ms, p95 6.99 ms, max 7.16 ms (40 samples)
+Ghostty: the flood printed 15441188 lines between the first and last command of each sample.
+# run 1
+SwiftTerm, quiet split, palette: median 12.44 ms, p95 15.90 ms, max 16.92 ms (40 samples)
+SwiftTerm, busy split, palette: median 12.94 ms, p95 14.80 ms, max 15.09 ms (40 samples)
+SwiftTerm, quiet split, pane switch: median 1.31 ms, p95 3.25 ms, max 3.56 ms (40 samples)
+SwiftTerm, busy split, pane switch: median 1.22 ms, p95 1.91 ms, max 3.31 ms (40 samples)
+SwiftTerm, quiet split, search: median 4.43 ms, p95 7.68 ms, max 7.98 ms (40 samples)
+SwiftTerm, busy split, search: median 4.39 ms, p95 6.96 ms, max 7.94 ms (40 samples)
+SwiftTerm, quiet split, wait to begin: median 2.78 ms, p95 5.35 ms, max 5.64 ms (40 samples)
+SwiftTerm, busy split, wait to begin: median 2.15 ms, p95 5.13 ms, max 5.51 ms (40 samples)
+SwiftTerm: the flood printed 1678580 lines between the first and last command of each sample.
+# run 2
+Ghostty, quiet split, palette: median 32.04 ms, p95 36.19 ms, max 36.58 ms (40 samples)
+Ghostty, busy split, palette: median 14.10 ms, p95 15.97 ms, max 16.94 ms (40 samples)
+Ghostty, quiet split, pane switch: median 2.14 ms, p95 3.15 ms, max 4.73 ms (40 samples)
+Ghostty, busy split, pane switch: median 1.41 ms, p95 3.43 ms, max 3.73 ms (40 samples)
+Ghostty, quiet split, search: median 318.10 ms, p95 328.64 ms, max 331.34 ms (40 samples)
+Ghostty, busy split, search: median 290.50 ms, p95 297.05 ms, max 297.68 ms (40 samples)
+Ghostty, quiet split, wait to begin: median 5.55 ms, p95 7.91 ms, max 8.63 ms (40 samples)
+Ghostty, busy split, wait to begin: median 2.58 ms, p95 6.93 ms, max 6.99 ms (40 samples)
+Ghostty: the flood printed 15251902 lines between the first and last command of each sample.
+# run 2
+SwiftTerm, quiet split, palette: median 11.74 ms, p95 15.32 ms, max 16.26 ms (40 samples)
+SwiftTerm, busy split, palette: median 13.17 ms, p95 14.89 ms, max 15.45 ms (40 samples)
+SwiftTerm, quiet split, pane switch: median 1.24 ms, p95 2.58 ms, max 3.13 ms (40 samples)
+SwiftTerm, busy split, pane switch: median 1.28 ms, p95 2.12 ms, max 3.11 ms (40 samples)
+SwiftTerm, quiet split, search: median 5.65 ms, p95 7.14 ms, max 7.64 ms (40 samples)
+SwiftTerm, busy split, search: median 4.85 ms, p95 7.85 ms, max 8.86 ms (40 samples)
+SwiftTerm, quiet split, wait to begin: median 4.19 ms, p95 4.94 ms, max 4.96 ms (40 samples)
+SwiftTerm, busy split, wait to begin: median 2.27 ms, p95 5.33 ms, max 5.59 ms (40 samples)
+SwiftTerm: the flood printed 1716087 lines between the first and last command of each sample.
+# run 3
+Ghostty, quiet split, palette: median 31.77 ms, p95 34.64 ms, max 35.87 ms (40 samples)
+Ghostty, busy split, palette: median 14.50 ms, p95 17.18 ms, max 17.41 ms (40 samples)
+Ghostty, quiet split, pane switch: median 2.16 ms, p95 3.11 ms, max 3.63 ms (40 samples)
+Ghostty, busy split, pane switch: median 1.45 ms, p95 3.65 ms, max 4.26 ms (40 samples)
+Ghostty, quiet split, search: median 318.85 ms, p95 329.33 ms, max 333.08 ms (40 samples)
+Ghostty, busy split, search: median 289.82 ms, p95 297.04 ms, max 297.33 ms (40 samples)
+Ghostty, quiet split, wait to begin: median 5.35 ms, p95 7.59 ms, max 8.74 ms (40 samples)
+Ghostty, busy split, wait to begin: median 2.56 ms, p95 6.77 ms, max 6.81 ms (40 samples)
+Ghostty: the flood printed 15355733 lines between the first and last command of each sample.
+# run 3
+SwiftTerm, quiet split, palette: median 11.74 ms, p95 15.30 ms, max 16.23 ms (40 samples)
+SwiftTerm, busy split, palette: median 12.42 ms, p95 14.80 ms, max 15.18 ms (40 samples)
+SwiftTerm, quiet split, pane switch: median 1.33 ms, p95 3.00 ms, max 3.72 ms (40 samples)
+SwiftTerm, busy split, pane switch: median 1.21 ms, p95 2.06 ms, max 3.14 ms (40 samples)
+SwiftTerm, quiet split, search: median 5.38 ms, p95 7.09 ms, max 7.41 ms (40 samples)
+SwiftTerm, busy split, search: median 5.22 ms, p95 7.97 ms, max 8.19 ms (40 samples)
+SwiftTerm, quiet split, wait to begin: median 2.81 ms, p95 4.77 ms, max 5.04 ms (40 samples)
+SwiftTerm, busy split, wait to begin: median 2.31 ms, p95 5.20 ms, max 5.39 ms (40 samples)
+SwiftTerm: the flood printed 1705124 lines between the first and last command of each sample.
+# run 4
+Ghostty, quiet split, palette: median 31.95 ms, p95 35.63 ms, max 36.08 ms (40 samples)
+Ghostty, busy split, palette: median 14.24 ms, p95 17.39 ms, max 17.60 ms (40 samples)
+Ghostty, quiet split, pane switch: median 2.18 ms, p95 3.21 ms, max 3.32 ms (40 samples)
+Ghostty, busy split, pane switch: median 1.40 ms, p95 3.09 ms, max 3.36 ms (40 samples)
+Ghostty, quiet split, search: median 321.50 ms, p95 328.75 ms, max 334.62 ms (40 samples)
+Ghostty, busy split, search: median 290.44 ms, p95 297.43 ms, max 298.90 ms (40 samples)
+Ghostty, quiet split, wait to begin: median 5.70 ms, p95 8.48 ms, max 8.68 ms (40 samples)
+Ghostty, busy split, wait to begin: median 2.61 ms, p95 6.56 ms, max 7.16 ms (40 samples)
+Ghostty: the flood printed 15503720 lines between the first and last command of each sample.
+# run 4
+SwiftTerm, quiet split, palette: median 13.14 ms, p95 16.10 ms, max 17.27 ms (40 samples)
+SwiftTerm, busy split, palette: median 12.84 ms, p95 15.23 ms, max 15.48 ms (40 samples)
+SwiftTerm, quiet split, pane switch: median 1.35 ms, p95 3.26 ms, max 3.76 ms (40 samples)
+SwiftTerm, busy split, pane switch: median 1.29 ms, p95 2.90 ms, max 3.43 ms (40 samples)
+SwiftTerm, quiet split, search: median 4.02 ms, p95 7.81 ms, max 9.02 ms (40 samples)
+SwiftTerm, busy split, search: median 4.70 ms, p95 7.15 ms, max 7.97 ms (40 samples)
+SwiftTerm, quiet split, wait to begin: median 2.46 ms, p95 4.80 ms, max 5.72 ms (40 samples)
+SwiftTerm, busy split, wait to begin: median 2.18 ms, p95 5.05 ms, max 5.29 ms (40 samples)
+SwiftTerm: the flood printed 1719038 lines between the first and last command of each sample.
