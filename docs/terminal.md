@@ -7,7 +7,7 @@ Kajo embeds SwiftTerm on macOS and VTE GTK 4 on Linux. Both terminal hosts own t
 **Proposal: no default switch on any platform.** The owner decides, for each platform
 separately. This replaces the page of 19 December for
 [#107](https://github.com/yairfalse/kajo/issues/107) and describes the default branch at
-`2313949`. It releases nothing.
+`b5d4e5e`. It releases nothing.
 
 | Target | Proposal | What has to happen before that changes |
 |---|---|---|
@@ -52,10 +52,12 @@ someone was also using. Medians, and 95th percentiles where there are two number
 | Mac, taking in 1,040 KiB, two runs of five launches, taking turns ([summary](performance/mac-engines-work.raw)) | 5.9, 5.3 ms | 12.6, 6.0 ms | None set | Slower in both runs; ranges overlap |
 | Mac, app memory when idle, same runs | 156, 156 MiB | 48, 48 MiB | None set | A third |
 | Mac, app memory after that output | 166, 166 MiB | 181, 187 MiB | None set | **A bit more** |
+| Mac, another tab, p50 in four runs ([tabs and splits](performance/README.md#tabs-and-splits-in-both-engines)) | 11.9 to 13.4 ms | 8.3 to 8.7 ms | None set | Sooner |
+| Mac, a new split's first output, same runs | 25.3 to 26.6 ms | 36.8 to 38.7 ms | None set | **Later** |
 | Linux arm64 VM, echo of a key, X11 without a GPU, two runs ([#94](persistent-v0/validation.md#a-ghostty-tab-beside-a-vte-tab-on-linux-94)) | 18.4 · 26.8, 19.5 · 27.9 ms | 6.3 · 10.3, 6.3 · 10.5 ms | 2 ms more | Passes |
 | Linux x86_64 PC, the same, GTK's own renderer, three runs (#203) | 19.3 · 23.4, 19.1 · 23.1, 19.0 · 22.7 ms | 21.0 · 30.3, 20.4 · 24.5, 20.4 · 24.7 ms | 2 ms more | **Does not pass**: the 95th percentile is 6.9 and 2.1 ms more in two of three runs |
 
-The two clocks stop at different moments. SwiftTerm's stops at the first finished frame
+On the Mac, the two clocks stop at different moments, for the start and for the split. SwiftTerm's stops at the first finished frame
 after output, which may still be blank; Ghostty's only at a frame with text. So the
 comparison is harder on Ghostty.
 
