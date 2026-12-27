@@ -23,10 +23,25 @@ enum Action {
     Input(String),
     Paste(String),
     Key(String),
+    Press(Press),
     Mouse(u8, bool, u16, u16),
     Size(u16, u16),
     Focus(bool),
     History(Option<(u64, u32)>),
+}
+
+/// A key press or release. A program that asked for the Kitty keyboard protocol
+/// gets the key itself. Any other gets the cursor key or the bytes it always got.
+#[derive(Deserialize)]
+struct Press {
+    code: u16,
+    mods: u16,
+    consumed: u16,
+    text: String,
+    plain: u32,
+    action: i32,
+    cursor: Option<String>,
+    input: String,
 }
 
 fn history_event(page: std::result::Result<HistoryPage, HistoryError>) -> Value {
@@ -183,6 +198,26 @@ impl Source {
                 Self::Local(d) => *pending = d.desktop().key_bytes(k.as_bytes())?,
                 Self::Remote(h) => h.send(KEY, k.as_bytes())?,
             },
+            Action::Press(p) => {
+                // Asked for now, as it is written: a program may have changed
+                // its mind since the key went down. A host does not tell.
+                if let Self::Local(d) = self
+                    && d.desktop().term.keyboard()? != 0
+                {
+                    *pending = d.desktop().term.key(&crate::engine::Key {
+                        code: p.code,
+                        mods: p.mods,
+                        consumed: p.consumed,
+                        text: &p.text,
+                        plain: p.plain,
+                        action: p.action,
+                    })?;
+                } else if let Some(cursor) = p.cursor {
+                    return self.act(Action::Key(cursor), pending);
+                } else if !p.input.is_empty() {
+                    return self.act(Action::Input(p.input), pending);
+                }
+            }
             Action::Focus(focused) => {
                 if let Self::Local(d) = self
                     && d.desktop().term.focus_reporting()?
@@ -720,6 +755,7 @@ impl Pane {
         self.size = [m[0], m[1]];
         let mut event = json!({
             "frame": self.serial, "pid": pid, "exit":exit, "reaped":reaped, "notice":notice, "pointer": shape, "mouse": m[9],
+            "keyboard": m[7],
             "scrollback": m[8], "alternate": m[4] != 0,
             "history_sequence": self.history_sequence,
             "history_available": match source {

@@ -73,7 +73,8 @@ final class PaneWorker: @unchecked Sendable {
                 var byte: UInt8 = 1
                 guard Darwin.write(wake.fileHandleForWriting.fileDescriptor, &byte, 1) == 1 else { return false }
             }
-            let text = action["input"] != nil || action["paste"] != nil
+            let typed = (action["press"] as? [String: Any])?["input"] as? String ?? ""
+            let text = action["input"] != nil || action["paste"] != nil || !typed.isEmpty
             // The worker can dequeue this key before AppKit takes the
             // older frame. Don't spend this key's fast draw on that frame.
             if text { pending?.event["coalesce"] = true }
