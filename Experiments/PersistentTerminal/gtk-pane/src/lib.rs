@@ -73,7 +73,6 @@ pub struct Pane {
     area: gtk::DrawingArea,
     im: gtk::IMMulticontext,
     cell: (i32, i32),
-    #[cfg(feature = "wayland-preview")]
     visible: Rc<RefCell<Viewport>>,
     tx: Rc<Viewer>,
     closed: Rc<Cell<bool>>,
@@ -100,6 +99,11 @@ impl Pane {
 
     pub fn grab_focus(&self) {
         self.area.grab_focus();
+    }
+
+    /// The text a copy would take now, if any is selected.
+    pub fn selected_text(&self) -> Option<String> {
+        self.visible.borrow().text()
     }
 
     /// Keep about this many rows of earlier output in a local shell, 512 KiB
@@ -440,6 +444,9 @@ impl Input {
     }
 }
 
+/// How long typing may hold the window for its answer.
+const ECHO: Duration = Duration::from_millis(3);
+
 /// One byte in each direction per empty-to-ready transition. The queue
 /// and frame slot hold the data, so neither socket can fill under load.
 struct Viewer {
@@ -485,6 +492,30 @@ impl Viewer {
             layer.arm();
         }
         accepted
+    }
+
+    /// Send what was typed. A program on this computer usually answers within
+    /// 2 ms. GTK runs its frame clock right after each input event and then not
+    /// again for a whole refresh, so an answer that is not here yet waits up to
+    /// 25 ms to be drawn. Give it a moment, but do not hold the window for one
+    /// that is slow. The answer is read as usual, before the clock runs.
+    fn type_in(&self, input: Input, hosted: bool) -> bool {
+        let accepted = self.offer(input);
+        if accepted && !hosted {
+            self.answered(ECHO);
+        }
+        accepted
+    }
+
+    /// Whether the worker has news, waiting for it at most this long.
+    fn answered(&self, limit: Duration) -> bool {
+        let mut news = glib::ffi::GPollFD {
+            fd: self.socket.as_raw_fd(),
+            events: glib::ffi::G_IO_IN as _,
+            revents: 0,
+        };
+        // SAFETY: the one entry and its open descriptor live across the call.
+        unsafe { glib::ffi::g_poll(&mut news, 1, limit.as_millis() as i32) > 0 }
     }
 
     fn update(&self, change: impl FnOnce(&mut Inbox) -> bool) -> bool {
@@ -3294,6 +3325,37 @@ fn a_found_match_is_selected_until_the_user_or_a_new_search_changes_that() {
 }
 
 #[test]
+fn a_key_waits_a_moment_for_its_answer_and_no_longer() {
+    let (viewer, mut worker) = Viewer::pair().unwrap();
+    let key = || Input::Text(b"x".to_vec());
+    // Nobody answers. The key counts all the same.
+    let start = std::time::Instant::now();
+    assert!(viewer.type_in(key(), false));
+    let held = start.elapsed();
+    assert!(
+        (ECHO..Duration::from_millis(500)).contains(&held),
+        "{held:?}"
+    );
+    // Another computer's terminal is never waited for. A busy machine may
+    // still take its time, so one quick try of many is enough.
+    let quick = |hosted| {
+        (0..50).any(|_| {
+            let start = std::time::Instant::now();
+            viewer.type_in(key(), hosted) && start.elapsed() < ECHO / 2
+        })
+    };
+    assert!(quick(true));
+    // An answer ends the wait, and stays there to be read.
+    worker.write_all(&[1]).unwrap();
+    assert!(viewer.answered(Duration::from_secs(5)));
+    assert!(quick(false));
+    assert_eq!((&viewer.socket).read(&mut [0]).unwrap(), 1);
+    // A closed pane has nothing to wait for either.
+    drop(worker);
+    assert!(viewer.answered(Duration::from_secs(5)));
+}
+
+#[test]
 fn a_search_overtakes_keys_and_only_the_last_text_counts() {
     let (viewer, mut worker) = Viewer::pair().unwrap();
     worker.set_nonblocking(true).unwrap();
@@ -3912,7 +3974,7 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
             sender.input.lock().unwrap().paused = true;
             false
         } else {
-            sender.offer(Input::Text(s.as_bytes().to_vec()))
+            sender.type_in(Input::Text(s.as_bytes().to_vec()), hosted)
         };
         if !accepted {
             banner.set_visible(true);
@@ -3961,7 +4023,7 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
         let Some(input) = keystroke(key, state) else {
             return glib::Propagation::Proceed;
         };
-        if !sender.offer(input) {
+        if !sender.type_in(input, hosted) {
             resume.set_visible(true);
             gdk::Display::default().unwrap().beep();
         }
@@ -3974,7 +4036,6 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
             tell(Event::Finished);
         }
     });
-    #[cfg(feature = "wayland-preview")]
     let screen = visible.clone();
     let context = im.clone();
     let input = tx.input.clone();
@@ -4014,7 +4075,6 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
         area,
         im: context,
         cell: (w, h),
-        #[cfg(feature = "wayland-preview")]
         visible: screen,
         tx,
         closed,

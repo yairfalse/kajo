@@ -1039,7 +1039,7 @@ impl Workshop {
                 .set_text("Open a worktree shell before resolving a terminal reference.");
             return;
         };
-        let Some(reference) = crate::screen::selected_text(&terminal)
+        let Some(reference) = (self.deck.selected_text(&terminal))
             .filter(|text| !text.is_empty() && text.len() <= 4096)
         else {
             self.panel
@@ -1050,7 +1050,6 @@ impl Workshop {
         let Some(window) = self.window() else {
             return;
         };
-        let reference = reference.to_string();
         let bench = self.clone();
         glib::spawn_future_local(async move {
             let dialog = gtk::MessageDialog::builder()

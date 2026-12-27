@@ -585,6 +585,18 @@ So the threefold lead in the VM is not a property of the engine alone. Why it is
 missing here is not known: GTK, VTE, the processor and the renderer all differ. Other programs, a
 virtual machine among them, ran on the PC meanwhile (load 2.6 to 4 of 16 threads).
 
+**After #207**, which lets a Ghostty tab wait up to 3 ms for the answer to a key, the VM ran
+the comparison again at `6480dbc`, taking turns with the same build without that wait. Echo
+of a key, median · 95th percentile in milliseconds:
+
+| | With the wait ([1](results/linux-tabs-207-1.raw), [2](results/linux-tabs-207-2.raw)) | Without ([1](results/linux-tabs-before-207-1.raw), [2](results/linux-tabs-before-207-2.raw)) |
+|---|---:|---:|
+| VTE | 18.4 · 24.1, 18.4 · 26.0 | 17.5 · 23.2, 17.7 · 23.5 |
+| Ghostty | 4.1 · 7.1, 5.5 · 11.0 | 4.6 · 13.6, 5.5 · 12.0 |
+
+The wait changes little here. On the PC under Wayland it took a typed letter from 18 to
+4 ms (#207). The PC's X11 runs above have not been repeated.
+
 ### Stock engine or a fork of it (#108)
 
 **Recommendation: stay on the stock libghostty-vt**, since nothing measured so far needs

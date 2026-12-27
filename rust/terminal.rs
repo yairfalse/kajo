@@ -879,6 +879,18 @@ impl Deck {
         );
     }
 
+    pub fn selected_text(&self, terminal: &gtk::Widget) -> Option<String> {
+        #[cfg(feature = "ghostty-pane")]
+        if let Some(id) = self.id_of(terminal) {
+            let panes = self.panes.borrow();
+            let pane = panes.iter().find(|pane| pane.id == id);
+            if let Some(ghostty) = pane.and_then(|pane| pane.ghostty.as_ref()) {
+                return ghostty.selected_text();
+            }
+        }
+        screen::selected_text(terminal).map(Into::into)
+    }
+
     /// Searches a pane that VTE does not draw.
     pub fn searcher(&self, terminal: &gtk::Widget) -> Option<Box<crate::terminal_find::Search>> {
         #[cfg(feature = "ghostty-pane")]
@@ -1614,7 +1626,8 @@ impl Deck {
 
     pub fn selected_commit(&self) -> Result<SelectedCommit> {
         let (terminal, worktree) = self.active_worktree()?;
-        let selection = screen::selected_text(&terminal)
+        let selection = self
+            .selected_text(&terminal)
             .ok_or_else(|| Error::new("Select a Git commit ID in the terminal first."))?;
         let hash = selection.trim();
         if !(7..=64).contains(&hash.len()) || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
