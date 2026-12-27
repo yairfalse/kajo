@@ -5,6 +5,7 @@ use kajo_client_core::view::PaintedRow;
 use kajo_client_core::wire::{HOSTED_LIMIT, LOCAL_LIMIT};
 pub use kajo_host::Matches;
 use kajo_host::{Direct, Hosted, KAJO_ANSI, PaneFrame as Frame, ROW};
+mod boxes;
 #[cfg(feature = "wayland-preview")]
 mod preview;
 use std::{
@@ -1750,10 +1751,6 @@ struct Pen<'a> {
     shaped: [RefCell<HashMap<Box<str>, Shaped>>; 4],
     line: RefCell<Line>,
     cell: (f64, f64),
-    /// The font's own row height. Lines and blocks stretch over the rest.
-    height: f64,
-    /// Empty pixels above the letters when rows are spaced out.
-    lead: f64,
     baseline: i32,
     /// Top edges of the underline and strikethrough, and their thickness.
     under: f64,
@@ -1803,8 +1800,6 @@ impl<'a> Pen<'a> {
             shaped: Default::default(),
             line: Default::default(),
             cell,
-            height,
-            lead,
             baseline,
             under: line(metrics.underline_position()),
             strike: line(metrics.strikethrough_position()),
@@ -1844,6 +1839,12 @@ impl<'a> Pen<'a> {
         fg: [u8; 3],
     ) {
         use glib::translate::ToGlibPtr;
+        if text.starts_with(boxes::KNOWN) {
+            self.color(fg);
+            if boxes::draw(self.cr, text, self.rect(&columns, y)) {
+                return;
+            }
+        }
         let style = usize::from(flags & (BOLD | ITALIC));
         let mut shaped = self.shaped[style].borrow_mut();
         if !shaped.contains_key(text) {
@@ -1851,11 +1852,7 @@ impl<'a> Pen<'a> {
         }
         let unit = &shaped[text];
         let (x, y, w, h) = self.rect(&columns, y);
-        // Lines and blocks must meet the next row, so they fill spaced rows.
-        let stretch =
-            h > self.height && text.starts_with(|c| ('\u{2500}'..='\u{259f}').contains(&c));
         if let Some((font, glyph)) = &unit.single
-            && !stretch
             && unit.ink[0] >= 0.
             && unit.ink[1] >= 0.
             && unit.ink[2] <= w
@@ -1883,13 +1880,7 @@ impl<'a> Pen<'a> {
         self.cr.rectangle(x, y, w, h);
         self.cr.clip();
         self.color(fg);
-        if stretch {
-            self.cr.translate(x, y);
-            self.cr.scale(1., h / self.height);
-            self.cr.move_to(0., unit.shift - self.lead);
-        } else {
-            self.cr.move_to(x, y + unit.shift);
-        }
+        self.cr.move_to(x, y + unit.shift);
         // SAFETY: GTK owns the context for this draw and the layout
         // stays live on the same thread for this synchronous call.
         unsafe { pango_cairo_show_layout(self.cr.to_raw_none(), unit.layout.to_glib_none().0) };
@@ -2269,11 +2260,11 @@ fn check_styles(area: &gtk::DrawingArea) {
     let (tall, normal) = spaced("H");
     assert_eq!(tall[lead * W..], normal[..(H - lead) * W]);
     assert_eq!(ink(&tall[..lead * W]), 0);
+    // No row of the line is missing, however tall the cell is.
     let (tall, normal) = spaced("│");
-    // Some fonts leave a pixel above the line themselves.
-    assert!(first(&tall) <= first(&normal) + 1);
-    let last = (H - 1) * W;
-    assert!(ink(&tall[last..]) > 0 && ink(&normal[last..]) == 0);
+    for cell in [tall, normal] {
+        assert!(cell.chunks(W).all(|row| has(row, TEXT)));
+    }
 
     // A theme replaces every color of the pane, but not a program's own.
     let red = rgb(KAJO_ANSI[1]);
