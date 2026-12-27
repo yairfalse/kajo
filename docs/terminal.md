@@ -29,7 +29,7 @@ separately. This replaces the page of 19 December for
 | Mouse in programs | Yes | Yes | Yes | Yes | — |
 | Font, theme, text zoom | Yes | Yes | Yes | — | — |
 | Cursor shape, from the settings and from programs | Yes | — | Yes | — | — |
-| Commands on selected text | Yes | Yes | Yes | Yes | Not tested |
+| Commands on selected text | Yes | Yes, but not in a hosted shell | Yes | Yes | Not tested |
 | Splits of the same kind | Yes | Yes | Yes | —, adds a VTE pane | —, adds a VTE pane |
 | Reopened with a saved workspace | Yes | Yes | Yes | As a VTE shell | As a VTE shell |
 | Follows directory and title | Yes | Yes | Yes | Yes | — |
