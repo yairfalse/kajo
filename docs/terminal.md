@@ -49,11 +49,13 @@ tabs and splits, on an M4 Pro with visible windows that someone was also using. 
 | | Today | Ghostty | Limit | |
 |---|---:|---:|---|---|
 | Mac, start to first output, two rounds of 20 ([launches](performance/mac-engines-launch.raw)) | 170.8 · 207.1, 175.8 · 199.1 ms | 168.7 · 206.3, 171.9 · 195.0 ms | 10 ms more | Within it, but see below |
+| Mac, first start of a new copy, two rounds of 20 ([first starts](performance/README.md#a-first-start-in-both-engines)) | 347.0 · 364.5, 346.4 · 368.0 ms | 401.2 · 411.3, 403.3 · 416.5 ms | None set | **55 ms later** |
 | Mac, taking in 1,040 KiB, two runs of five launches, taking turns ([summary](performance/mac-engines-work.raw)) | 5.9, 5.3 ms | 12.6, 6.0 ms | None set | Slower in both runs; ranges overlap |
 | Mac, app memory when idle, same runs | 156, 156 MiB | 48, 48 MiB | None set | A third |
 | Mac, app memory after that output | 166, 166 MiB | 181, 187 MiB | None set | **A bit more** |
 | Mac, another tab, p50 in four runs ([tabs and splits](performance/README.md#tabs-and-splits-in-both-engines)) | 11.9 to 13.4 ms | 8.3 to 8.7 ms | None set | Sooner, but see below |
 | Mac, a new split's first output, same runs | 25.3 to 26.6 ms | 36.8 to 38.7 ms | None set | **Later**, but see below |
+| Mac, a search in the history beside a busy pane, p50 in four runs ([commands](performance/README.md#commands-beside-a-pane-that-prints-without-end)) | 3.0 to 3.1 ms | 287.1 to 289.6 ms | None set | **Later**: it opens a sheet. The palette takes about 14 and 20 ms, the other pane 1 ms |
 | Linux arm64 VM, echo of a key, X11 without a GPU, two runs ([#94](persistent-v0/validation.md#a-ghostty-tab-beside-a-vte-tab-on-linux-94)) | 18.4 · 24.1, 18.4 · 26.0 ms | 4.1 · 7.1, 5.5 · 11.0 ms | 2 ms more | Passes |
 | Linux x86_64 PC, the same, GTK's own renderer, three runs, **before #207** (#203) | 19.3 · 23.4, 19.1 · 23.1, 19.0 · 22.7 ms | 21.0 · 30.3, 20.4 · 24.5, 20.4 · 24.7 ms | 2 ms more | **Does not pass**: the 95th percentile is 6.9 and 2.1 ms more in two of three runs. Not timed since |
 | Linux x86_64 PC, one typed letter, GNOME's compositor without a screen, two runs (#207) | 18.3 · 24.9, 17.3 · 25.7 ms | 3.7 · 4.3, 3.8 · 4.4 ms | 3 ms more | Passes |
