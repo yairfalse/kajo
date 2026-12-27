@@ -20,10 +20,11 @@ static DISPLAY: Mutex<()> = Mutex::new(());
 const READY_ZSHRC: &str = r#"_kajo_ready() {
     [[ -n $_kajo_reported ]] && return
     _kajo_reported=1
+    print -r -- $$ > "$KAJO_TERMINAL_TEST_STATE/newest"
     print -r -- "$PWD" >> "$KAJO_TERMINAL_TEST_STATE/ready"
 }
 zle -N zle-line-init _kajo_ready
-_kajo_answer() { : > "$KAJO_TERMINAL_TEST_STATE/answered" }
+_kajo_answer() { print -r -- $$ > "$KAJO_TERMINAL_TEST_STATE/answered" }
 zle -N _kajo_answer
 bindkey "\e[20~" _kajo_answer
 bindkey "^G" _kajo_answer
@@ -177,6 +178,18 @@ fn await_answer(fixture: &Path, key: &str) {
         keys(&["key", key]);
         thread::sleep(Duration::from_millis(65));
         answers.exists().then_some(())
+    });
+}
+
+/// Press F9 until the shell that opened last answers. Before that, keys can still
+/// go to the pane it was opened from.
+fn await_new_shell(fixture: &Path) {
+    let read = |name| fs::read_to_string(fixture.join(name)).unwrap_or_default();
+    wait_for("the new shell answers keys", || {
+        keys(&["key", "F9"]);
+        thread::sleep(Duration::from_millis(65));
+        let answered = read("answered");
+        (!answered.is_empty() && answered == read("newest")).then_some(())
     });
 }
 
@@ -618,7 +631,7 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
             .ok()
             .filter(|text| text.lines().last() == repo.to_str())
     });
-    await_prompt(&fixture.0);
+    await_new_shell(&fixture.0);
     send(r#"print -r -- "$PWD" > "$KAJO_TERMINAL_TEST_STATE/worktree-cwd""#);
     assert_eq!(observed(&fixture.0, "worktree-cwd"), repo.to_str().unwrap());
     println!("PASS Vim ran in Kajo; a second shell opened in the registered worktree");
@@ -1197,7 +1210,7 @@ fn native_return_preserves_the_starting_workspace_after_cd_and_split() {
             .ok()
             .filter(|s| s.lines().last() == first.to_str())
     });
-    await_prompt(&fixture.0);
+    await_new_shell(&fixture.0);
     send(&format!(
         "cd '{}' && pwd > \"$KAJO_TERMINAL_TEST_STATE/second-cwd\"",
         second.display()
@@ -1209,7 +1222,7 @@ fn native_return_preserves_the_starting_workspace_after_cd_and_split() {
             .ok()
             .filter(|s| s.lines().last() == second.to_str())
     });
-    await_prompt(&fixture.0);
+    await_new_shell(&fixture.0);
     send(
         r#"printf '{"round":"gtk"}\n' | "$KAJO_TERMINAL_TEST_CLI" view json && "$KAJO_TERMINAL_TEST_CLI" attention 'GTK review ready' && pwd > "$KAJO_TERMINAL_TEST_STATE/returned""#,
     );
@@ -1404,7 +1417,7 @@ fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing
             .ok()
             .filter(|text| text.lines().nth(2) == outside.to_str())
     });
-    await_prompt(&fixture.0);
+    await_new_shell(&fixture.0);
     send(r#"stty size > "$KAJO_TERMINAL_TEST_STATE/unsplit-layout-grid""#);
     let unsplit = observed(&fixture.0, "unsplit-layout-grid");
     command(&window, "Split Terminal Below");
@@ -1413,7 +1426,7 @@ fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing
             .ok()
             .filter(|text| text.lines().nth(3) == outside.to_str())
     });
-    await_prompt(&fixture.0);
+    await_new_shell(&fixture.0);
     send(&format!(
         "cd '{}' && KAJO_PROBE_STATE=live",
         split.display()
