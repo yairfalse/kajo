@@ -3,6 +3,7 @@ mod client;
 mod engine;
 mod execution;
 pub use client::{Hosted, PaneFrame};
+pub use engine::Shape;
 use execution::Execution;
 #[cfg(test)]
 use execution::resize_requires_retirement;

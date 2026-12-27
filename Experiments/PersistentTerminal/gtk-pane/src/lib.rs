@@ -3,8 +3,8 @@
 use gtk::{gdk, glib, pango, prelude::*};
 use kajo_client_core::view::PaintedRow;
 use kajo_client_core::wire::{HOSTED_LIMIT, LOCAL_LIMIT};
-pub use kajo_host::Matches;
 use kajo_host::{Direct, Hosted, KAJO_ANSI, PaneFrame as Frame, ROW};
+pub use kajo_host::{Matches, Shape};
 mod boxes;
 #[cfg(feature = "wayland-preview")]
 mod preview;
@@ -838,6 +838,7 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                 }
             }
             (frame.scrolled, frame.part, frame.found) = (cut.scrolled, cut.part, cut.found);
+            frame.shape = cut.shape;
             if let Some(below) = cut.below {
                 if below.meta[5] == 1 {
                     (frame.meta[3], frame.meta[5]) = (frame.meta[1], 1);
@@ -1592,15 +1593,6 @@ fn backgrounds_keep_cell_widths_and_selection_without_filling_each_space() {
 }
 
 // Kajo Ink, as in rust/theme.rs. This prototype has no theme setting yet.
-/// The shape of the cursor while the pane has the keyboard.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Shape {
-    #[default]
-    Block,
-    Bar,
-    Underline,
-}
-
 /// The colors of a pane, as red, green and blue.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Look {
@@ -1611,6 +1603,7 @@ pub struct Look {
     pub cursor_text: [u8; 3],
     pub selected: [u8; 3],
     pub ansi: [[u8; 3]; 16],
+    /// The cursor, unless a program asks for another.
     pub shape: Shape,
 }
 
@@ -2027,12 +2020,13 @@ impl<'a> Pen<'a> {
         }
         let (flags, columns, text) = under;
         let look = &view.look;
-        if look.shape != Shape::Block {
+        let shape = view.frame.shape.unwrap_or(look.shape);
+        if shape != Shape::Block {
             let (x, y, w, h) = self.rect(&columns, y);
             // Thick enough to find, and thicker in a large font.
             let line = (h / 12.).round().max(1.);
             self.color(look.cursor);
-            match look.shape {
+            match shape {
                 Shape::Bar => self.cr.rectangle(x, y, line, h),
                 _ => self.cr.rectangle(x, y + h - line, w, line),
             }
@@ -2317,6 +2311,18 @@ fn check_styles(area: &gtk::DrawingArea) {
         assert!(line[0][..H / 2 * W].iter().all(|&p| p != CURSOR));
         assert!(has(&bar[0], TEXT) && has(&line[0], TEXT));
     }
+
+    // What a program asks for wins, also a block over a chosen bar.
+    let asked = |shape, chosen| {
+        let runs = vec![run(0, "H", None, 0)];
+        paint(runs, Some(0), &|view| {
+            (view.frame.shape, view.look.shape) = (shape, chosen);
+        })
+    };
+    let (block, bar) = (Shape::Block, Shape::Bar);
+    assert!(asked(Some(bar), block) == asked(None, bar));
+    assert!(asked(Some(block), bar) == asked(None, block));
+    assert!(asked(None, bar) != asked(None, block));
 
     // Neighbours are drawn together. Each must look as it does alone, also
     // across gaps, colours and glyphs that leave their cell.

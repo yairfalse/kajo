@@ -253,6 +253,8 @@ pub struct Presentation<'a> {
     pub below: Option<&'a super::wire::View>,
     /// The match a search stands on, if it is in view.
     pub found: Option<Found>,
+    /// The cursor a program asked for. None is for the viewer to choose.
+    pub shape: Option<super::Shape>,
 }
 
 /// Where a search stands. Zeros if it found nothing.
@@ -291,6 +293,7 @@ struct Surface {
     part: u16,
     below: Option<super::wire::View>,
     found: Option<Found>,
+    shape: Option<super::Shape>,
 }
 
 impl Surface {
@@ -327,12 +330,13 @@ impl Surface {
         if full && rows.len() != usize::from(meta[1]) {
             return Err(bad("incomplete viewport"));
         }
+        let shape = term.cursor_shape()?;
         let changed = self.grid.apply_rows(meta, rows).map_err(bad)?;
         if full {
             self.damage = RowSet::first(meta[1]);
         } else {
             self.damage.union(changed);
-            if old[2..6] != meta[2..6] {
+            if old[2..6] != meta[2..6] || self.shape != shape {
                 for m in [old, meta] {
                     if m[5] != 0 {
                         self.damage.insert(m[3]);
@@ -340,6 +344,7 @@ impl Surface {
                 }
             }
         }
+        self.shape = shape;
         self.valid = true;
         {
             self.below = None;
@@ -365,6 +370,7 @@ impl Surface {
             scrolled: self.scrolled,
             part: self.part,
             below: self.below.as_ref(),
+            shape: self.shape,
             found: self.found.and_then(|[from, to]| {
                 let last = self.grid.rows.len() - usize::from(self.below.is_none());
                 let edge = (last, usize::from(self.grid.meta[0]) - 1);
@@ -1437,5 +1443,34 @@ fn going_down_never_goes_around_to_a_match_that_is_only_the_oldest_so_far() -> R
     // Presses that come while a search runs all count.
     assert_eq!(step(&[true; 5])?.at, 6);
     assert_eq!(step(&[false, false, true])?.at, 5);
+    Ok(())
+}
+
+#[test]
+fn a_program_chooses_its_cursor_and_gives_the_choice_back() -> Result<()> {
+    use super::Shape::{Bar, Block, Underline};
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.resize(20, 5)?;
+    assert_eq!(d.present()?.shape, None);
+    for (sent, shape) in [
+        ("\x1b[6 q", Some(Bar)),
+        ("\x1b[4 q", Some(Underline)),
+        ("\x1b[2 q", Some(Block)),
+        ("\x1b[5 q", Some(Bar)),
+        ("\x1b[0 q", None),
+        ("\x1b[3 q", Some(Underline)),
+        ("\x1b[1 q", Some(Block)),
+        ("\x1b[ q", None),
+        ("\x1b[6 q", Some(Bar)),
+        // A full reset.
+        ("\x1bc", None),
+    ] {
+        d.inner.as_mut().unwrap().term.feed(sent.as_bytes());
+        let before = d.surface.shape;
+        let cut = d.present()?;
+        assert_eq!(cut.shape, shape, "{sent:?}");
+        // A viewer that repaints only what changed must draw it anew.
+        assert_eq!(cut.repaint().any(|y| y == 0), before != shape, "{sent:?}");
+    }
     Ok(())
 }

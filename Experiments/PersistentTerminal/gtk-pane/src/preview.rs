@@ -173,6 +173,7 @@ fn current(latest: &Latest, preview: &Viewport) -> bool {
 fn same_frame(frame: &Frame, preview: &Frame) -> bool {
     // Changed rows get a fresh Arc, even when the cursor hasn't moved.
     frame.meta == preview.meta
+        && frame.shape == preview.shape
         && frame.rows.len() == preview.rows.len()
         && frame
             .rows

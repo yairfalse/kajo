@@ -18,6 +18,15 @@ pub struct Config {
     pub reply_bytes: usize,
 }
 
+/// The shape of a cursor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Shape {
+    #[default]
+    Block,
+    Bar,
+    Underline,
+}
+
 pub struct Screen {
     pub cols: u16,
     pub rows: u16,
@@ -154,6 +163,13 @@ impl Engine {
                 h,
                 TERMINAL_OPT_COLOR_PALETTE,
                 c.palette.as_ptr().cast(),
+            ))?;
+            // No program can ask for a hollow cursor, so that is how to tell
+            // that none asked for a shape, or that one gave it back.
+            check(ghostty_terminal_set(
+                h,
+                TERMINAL_OPT_DEFAULT_CURSOR_STYLE,
+                val(&CURSOR_STYLE_BLOCK_HOLLOW),
             ))?;
             check(ghostty_terminal_set(
                 h,
@@ -536,6 +552,24 @@ impl Engine {
             },
         })
     }
+    /// The cursor a program asked for, as of the last `rows`.
+    pub fn cursor_shape(&self) -> Result<Option<Shape>> {
+        let mut style = 0i32;
+        // The pinned header specifies GhosttyCursorStyle (a C enum).
+        unsafe {
+            check(ghostty_render_state_get(
+                self.state,
+                RENDER_STATE_DATA_CURSOR_VISUAL_STYLE,
+                out(&mut style),
+            ))?
+        }
+        Ok(match style {
+            CURSOR_STYLE_BAR => Some(Shape::Bar),
+            CURSOR_STYLE_BLOCK => Some(Shape::Block),
+            CURSOR_STYLE_UNDERLINE => Some(Shape::Underline),
+            _ => None,
+        })
+    }
     pub fn rows(
         &mut self,
         all: bool,
@@ -730,6 +764,7 @@ mod abi {
         TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE = 17;
         TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE = 18;
         TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM = 19;
+        TERMINAL_OPT_DEFAULT_CURSOR_STYLE = 23;
         TERMINAL_OPT_SCROLLBACK_MAX_BYTES = 28;
         TERMINAL_OPT_SCROLLBACK_MAX_LINES = 29;
         TERMINAL_OPT_CONTINUATION_MAX_BYTES = 32;
@@ -751,6 +786,11 @@ mod abi {
         #[cfg(target_os = "macos")]
         TERMINAL_DATA_MOUSE_SHAPE = 41;
         RENDER_STATE_DATA_ROW_ITERATOR = 4;
+        RENDER_STATE_DATA_CURSOR_VISUAL_STYLE = 10;
+        CURSOR_STYLE_BAR = 0;
+        CURSOR_STYLE_BLOCK = 1;
+        CURSOR_STYLE_UNDERLINE = 2;
+        CURSOR_STYLE_BLOCK_HOLLOW = 3;
         RENDER_STATE_ROW_DATA_RAW = 2;
         ROW_DATA_WRAP = 1;
         RENDER_STATE_ROW_DATA_CELLS = 3;
@@ -818,6 +858,7 @@ mod abi {
         layout!([u8; 3], GhosttyColorRgb);
         layout!(u64, GhosttyCell);
         layout!(i32, GhosttyCellWide);
+        layout!(i32, GhosttyCursorStyle);
         layout!(i32, GhosttyTerminalScreen);
         layout!(i32, GhosttyResult);
         c += &format!(
