@@ -74,7 +74,8 @@ On macOS, the archive contains `Kajo.app` and its standalone `kajo` CLI,
 with the bundled `kajo-git` and `kajo-workflow` beside it so that `kajo
 plugin run` finds them. Move the app to `~/Applications` and the three
 executables to a directory on your `PATH`, such as `~/.local/bin`. `make
-install` uses those locations by default.
+install` uses those locations by default. On Apple silicon there is a fourth
+executable, `kajo-host`; keep it beside the others.
 On Linux, extract the archive relative to the prefix (usually `~/.local`),
 or run `make install PREFIX="$HOME/.local"`. The desktop session must have
 that prefix's `bin` directory on `PATH` for the menu entry to appear.
@@ -86,9 +87,9 @@ checksum `packaging/cask.sh` fills in.
 
 ## Ghostty desktop build
 
-On Apple silicon, [build the Ghostty desktop](terminal.md#ghostty-desktop-on-macos)
-to produce `.build/kajo-VERSION-macos-arm64-ghostty.tar.gz`.
-Extract it to a new folder. Keep `Kajo.app`, `kajo`, `kajo-git`,
+On Apple silicon `make package` [builds the Ghostty desktop](terminal.md#ghostty-desktop-on-macos)
+into `.build/kajo-VERSION-macos-arm64.tar.gz`. The SwiftTerm build's archive
+ends in `-swiftterm.tar.gz`. To try one without installing it, extract it to a new folder. Keep `Kajo.app`, `kajo`, `kajo-git`,
 `kajo-workflow` and `kajo-host` together. The engine is linked into the
 app and host. No Ghostty.app or developer library directory is needed
 to run them. The local signature is ad hoc, not notarization.
@@ -99,20 +100,17 @@ An upgrade requires a new [engine qualification](persistent-v0/validation.md#rep
 including its license, ABI checks and independent rollback test; changing a
 digest to accept a local build is not qualification.
 
-For a source archive use `make KAJO_ENGINE=ghostty source` on macOS.
-The separate `kajo-VERSION-ghostty.tar.gz` vendors both the desktop
-and host Cargo workspaces. The normal distribution archive vendors
-only the former. Building from source still requires SwiftTerm and the
+`make source` on an Apple silicon Mac vendors the crates of both the desktop
+and the host. On Linux, and with `KAJO_ENGINE=swiftterm`, it vendors only the
+desktop's. Building from source still requires SwiftTerm and the
 qualified VT archive; neither is fetched by Cargo.
 
 To try it without installing, quit Kajo, then run `./kajo open` in the
 extracted folder. A local shell closes when its pane closes; do not
 expect switching builds to transfer live processes. For a side-by-side
-install use `make KAJO_ENGINE=ghostty install PREFIX="$HOME/Applications/Kajo-Ghostty"`.
+install use `make install PREFIX="$HOME/Applications/Kajo-Ghostty" APPLICATIONS="$HOME/Applications/Kajo-Ghostty/bin"`.
 This puts the app and matching tools together under `PREFIX/bin` so
-that `kajo open` selects the right bundle. Choose a fresh prefix; the
-install refuses to overwrite an existing app or tools. Leave `APPLICATIONS`
-unset. In the shell where you want these commands, including new shells
+that `kajo open` selects the right bundle. In the shell where you want these commands, including new shells
 inside Kajo, put the matching tools first:
 
 ```sh
@@ -123,9 +121,9 @@ command -v kajo
 For a lasting change, add the export to your shell startup file. Remove
 it when rolling back and start a fresh shell.
 
-To roll back, quit the Ghostty build and run the original app and CLI
-together. `make KAJO_ENGINE=swiftterm package` builds the original
-archive independently. Keep the matching host and CLI for persistent
+To roll back, quit the Ghostty build, move its `Kajo.app` aside and run the
+SwiftTerm app and CLI together. `make KAJO_ENGINE=swiftterm package` builds
+that archive independently. Keep the matching host and CLI for persistent
 executions. No profile migration or removal is needed.
 
 ## Remove Kajo

@@ -23,7 +23,7 @@ KAJO_VT_LIB_DIR ?= $(CURDIR)/.build/persistent-vt
 export KAJO_VT_LIB_DIR
 endif
 persistent: cli
-	@test -n "$(KAJO_VT_LIB_DIR)" || { echo 'Set KAJO_VT_LIB_DIR to the pinned libghostty-vt directory (see docs/persistent-v0).' >&2; exit 2; }
+	@test -n "$(KAJO_VT_LIB_DIR)" || { echo 'Set KAJO_VT_LIB_DIR to the pinned libghostty-vt directory (see docs/persistent-v0). On a Mac, KAJO_ENGINE=swiftterm builds without it.' >&2; exit 2; }
 	$(CARGO) build --locked --release --manifest-path Experiments/PersistentTerminal/Cargo.toml
 	install -m 755 "$(CARGO_TARGET_DIR)/release/kajo-host" .build/kajo-host
 
@@ -312,19 +312,22 @@ compare-terminal: build
 probe-typing: build
 	python3 Tests/wayland-output.py --typing .build/kajo-desktop
 else
-# Never select an engine from a stale library in .build. The reference
-# app remains independently buildable, even without the VT toolchain.
-KAJO_ENGINE ?= swiftterm
+# Ghostty's engine is the default where it is qualified, on Apple silicon.
+# The CPU decides, never a stale library in .build. The SwiftTerm app stays
+# independently buildable, even without the VT toolchain, as the way back.
+QUALIFIED_ENGINE := $(if $(filter arm64,$(ARCH)),ghostty,swiftterm)
+KAJO_ENGINE ?= $(QUALIFIED_ENGINE)
 ifeq ($(KAJO_ENGINE),ghostty)
 MAC_DIR = .build/ghostty
 MAC_TOOLS = kajo kajo-git kajo-workflow kajo-host
-MAC_SUFFIX = -ghostty
+MAC_SUFFIX =
 VENDOR_SYNC = --sync Experiments/PersistentTerminal/Cargo.toml
 build: desktop
 else ifeq ($(KAJO_ENGINE),swiftterm)
 MAC_DIR = .build
 MAC_TOOLS = kajo kajo-git kajo-workflow
-MAC_SUFFIX =
+# Only the default build carries the plain archive name.
+MAC_SUFFIX = $(if $(filter ghostty,$(QUALIFIED_ENGINE)),-swiftterm)
 build: $(APP_EXECUTABLE) $(CLI)
 else
 $(error Set KAJO_ENGINE to swiftterm or ghostty)
@@ -442,25 +445,18 @@ GHOSTTY ?= /Applications/Ghostty.app/Contents/MacOS/ghostty
 compare-terminal: build .build/kajo-tests
 	.build/kajo-tests --compare-terminal $(MAC_DIR)/Kajo.app/Contents/MacOS/kajo "$(GHOSTTY)"
 
-ifneq ($(KAJO_ENGINE),ghostty)
 APPLICATIONS ?= $(HOME)/Applications
-endif
 install: build
-ifeq ($(KAJO_ENGINE),ghostty)
-	@test -z "$(APPLICATIONS)" || { echo 'Use a fresh PREFIX and leave APPLICATIONS unset for a Ghostty install.' >&2; exit 2; }
-	# kajo open selects its sibling first. Check and copy to that same directory.
-	@for file in Kajo.app $(MAC_TOOLS); do \
-		if test -e "$(PREFIX)/bin/$$file" || test -L "$(PREFIX)/bin/$$file"; then echo "Refusing to overwrite $$file; choose a fresh PREFIX." >&2; exit 2; fi; \
-	done
-	install -d "$(PREFIX)/bin"
-	ditto $(MAC_DIR)/Kajo.app "$(PREFIX)/bin/Kajo.app"
-else
-	@if test -e "$(PREFIX)/bin/Kajo.app/Contents/MacOS/kajo-host"; then echo 'Use a separate PREFIX for the SwiftTerm build.' >&2; exit 2; fi
+	# kajo open takes the app beside itself first, so one there would hide this one.
+	@if test "$(APPLICATIONS)" != "$(PREFIX)/bin" && test -e "$(PREFIX)/bin/Kajo.app"; then \
+		echo 'Move $(PREFIX)/bin/Kajo.app aside, or set APPLICATIONS="$(PREFIX)/bin" to install there.' >&2; exit 2; fi
+ifneq ($(KAJO_ENGINE),ghostty)
+	# The Ghostty app has more files; copying over it would leave them behind.
 	@if test -e "$(APPLICATIONS)/Kajo.app/Contents/MacOS/kajo-host"; then \
 		echo 'Move the existing Ghostty build aside before rolling back.' >&2; exit 2; fi
+endif
 	install -d "$(APPLICATIONS)" "$(PREFIX)/bin"
 	ditto $(MAC_DIR)/Kajo.app "$(APPLICATIONS)/Kajo.app"
-endif
 	install -m 755 $(addprefix $(MAC_DIR)/,$(MAC_TOOLS)) "$(PREFIX)/bin/"
 
 package: build

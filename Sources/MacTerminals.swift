@@ -235,7 +235,7 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
 #if KAJO_NATIVE
         // Only the SwiftTerm-specific measurement and renderer probes
         // need the reference widget. Workbench tests use the real pane.
-        if !isAgent && ![Probe.reference, .terminal, .typing, .tabs].contains(where: { $0 == Probe.current }) {
+        if ![Probe.reference, .terminal, .typing, .tabs].contains(where: { $0 == Probe.current }) {
             let view = GhostPane(session: self, attach: GhostPane.takeAttachment())
             native = view
             view.configure(preferences, palette)

@@ -1,27 +1,29 @@
 # Terminal integration decision
 
-Kajo embeds SwiftTerm on macOS and VTE GTK 4 on Linux. Both terminal hosts own the PTY, terminal state, and rendering. Kajo supplies the explicit shell or agent command and starting directory; workspace loading and Git inspection are separate from terminal I/O. SwiftTerm is pinned in `Package.swift` and `Package.resolved` and builds with the macOS Command Line Tools. For now it comes from the `kajo-2` branch of the fork yairfalse/SwiftTerm: upstream's main at 00ff034 plus the curly underline fix proposed upstream as migueldeicaza/SwiftTerm#899, and nothing else; it is the head of #899 at the time. The fork's `kajo` branch holds what Kajo pinned before (upstream b3066961 plus the same fix). These branches are the only thing that keeps the pinned commits fetchable, so they are never rewritten or deleted, even if #899 changes. Once #899 is merged, Kajo goes back to upstream. Upstream's newer SwiftTerm lets a program in the terminal set the mouse pointer over it (OSC 22), as Ghostty 1.4.0 does, and Kajo takes that (the owner's choice, 2026-12-14). A shape stays until the program sets another, leaves the alternate screen, the terminal is reset, or the pane's shell exits. Kajo refuses one shape, `none`, which would hide the pointer: SwiftTerm hides it over the whole terminal view, Kajo's find bar and palette included, which sit on top of it, and Ghostty has no such shape either. `--terminal-probe` checks that a program can set the pointer and put it back, but not hide it.
+Kajo is moving to one terminal engine, libghostty-vt. A build from source on an Apple silicon Mac uses it for every pane. SwiftTerm is the engine on an Intel Mac and the way back on Apple silicon, and the released 0.2.1 still uses it. Linux uses VTE GTK 4 until its Ghostty tabs take over. SwiftTerm and VTE each own the PTY, terminal state, and rendering. Kajo supplies the explicit shell or agent command and starting directory; workspace loading and Git inspection are separate from terminal I/O. SwiftTerm is pinned in `Package.swift` and `Package.resolved` and builds with the macOS Command Line Tools. For now it comes from the `kajo-2` branch of the fork yairfalse/SwiftTerm: upstream's main at 00ff034 plus the curly underline fix proposed upstream as migueldeicaza/SwiftTerm#899, and nothing else; it is the head of #899 at the time. The fork's `kajo` branch holds what Kajo pinned before (upstream b3066961 plus the same fix). These branches are the only thing that keeps the pinned commits fetchable, so they are never rewritten or deleted, even if #899 changes. Once #899 is merged, Kajo goes back to upstream. Upstream's newer SwiftTerm lets a program in the terminal set the mouse pointer over it (OSC 22), as Ghostty 1.4.0 does, and Kajo takes that (the owner's choice, 2026-12-14). A shape stays until the program sets another, leaves the alternate screen, the terminal is reset, or the pane's shell exits. Kajo refuses one shape, `none`, which would hide the pointer: SwiftTerm hides it over the whole terminal view, Kajo's find bar and palette included, which sit on top of it, and Ghostty has no such shape either. `--terminal-probe` checks that a program can set the pointer and put it back, but not hide it.
 
 ## Where Salomoniko stands — 27 December 2026
 
-**Proposal: no default switch on any platform.** The owner decides, for each platform
-separately. This replaces the page of 19 December for
+**Decision, by the owner: Ghostty's engine becomes the default.** On Apple silicon a build
+from source uses it now. Linux is next. An earlier version of this page, and a comment on
+[#107](https://github.com/yairfalse/kajo/issues/107), said the owner had decided against a
+switch. That was recorded wrongly. This replaces the page of 19 December for
 [#107](https://github.com/yairfalse/kajo/issues/107) and describes the default branch at
 `6480dbc`, with the Linux font, color and cursor work since then
 ([#211](https://github.com/yairfalse/kajo/pull/211),
 [#213](https://github.com/yairfalse/kajo/pull/213),
 [#217](https://github.com/yairfalse/kajo/pull/217)). It releases nothing.
 
-| Target | Proposal | What has to happen before that changes |
+| Target | Default | What is left to do |
 |---|---|---|
-| macOS arm64 | Ghostty stays an opt-in build, SwiftTerm the default | Memory after output explained; an input method and VoiceOver tried by a person; agent panes on the same engine; an install on a Mac without developer tools |
-| Linux arm64 and x86_64 | Ghostty tabs stay experimental, VTE the default | The gaps in the next table; key echo on x86_64 timed again under X11, after #207; timings on a real screen; a package that contains the pane |
+| macOS arm64 | **Ghostty**, in builds from source. The released 0.2.1 has SwiftTerm | Before a release: Shift+Return and the other keys that programs ask for, and the cursor shape. Also memory after output explained; an input method and VoiceOver tried by a person; an install on a Mac without developer tools |
+| Linux arm64 and x86_64 | VTE, until Ghostty takes over | The gaps in the next table; key echo on x86_64 timed again under X11, after #207; timings on a real screen; a package that contains the pane |
 | Intel Mac | SwiftTerm only | An engine qualified for it. The build refuses the Apple silicon library |
 | iPhone | Experimental | A real iPhone and an independently powered host ([#103](https://github.com/yairfalse/kajo/issues/103), [#105](https://github.com/yairfalse/kajo/issues/105)). Everything so far ran in the simulator |
 
 ### What each kind of terminal does
 
-"Today" is what the installed app opens. A dash means it is missing.
+"Today" is what the released app, 0.2.1, opens. A dash means it is missing.
 
 | | Mac today | Mac Ghostty build | Linux today | Linux Ghostty tab | Linux lasting shell |
 |---|---|---|---|---|---|
@@ -37,8 +39,9 @@ separately. This replaces the page of 19 December for
 | Reopened with a saved workspace | Yes | Yes | Yes | As a VTE shell | As a VTE shell |
 | Follows directory and title | Yes | Yes | Yes | Yes | — |
 | Screen reader | SwiftTerm's | Text and ranges, by probe only | VTE's | — | — |
-| Agent panes | Yes | SwiftTerm in them | Yes | VTE in them | VTE in them |
-| In a package | Yes | Its own archive | Yes | — | — |
+| Agent panes | Yes | Yes | Yes | VTE in them | VTE in them |
+| Shift+Return and other keys that programs can ask for | Yes | — | Not checked | — | — |
+| In a package | Yes | Yes | Yes | — | — |
 
 Kajo turned Ghostty's images off, and the Ghostty panes do not support the keyboard
 protocols that programs can switch on.
@@ -113,18 +116,19 @@ means opening the other build: settings and workspaces are shared, live shells d
 
 ## Ghostty desktop on macOS
 
-On Apple silicon, provision the pinned static VT archive per the
+This is the default build. On Apple silicon, provision the pinned static VT archive per the
 [qualification notes](persistent-v0/validation.md#qualification-and-rollback).
 Then build the full desktop with the normal commands:
 
 ```sh
-make KAJO_ENGINE=ghostty build
-make KAJO_ENGINE=ghostty run
-make KAJO_ENGINE=ghostty test-desktop test-terminal
-make KAJO_ENGINE=ghostty package
+make build
+make run
+make test-desktop test-terminal
+make package
 ```
 
-`make desktop` is shorthand for the Ghostty build. The app is
+`make KAJO_ENGINE=swiftterm build` builds the SwiftTerm app instead, without the
+VT archive. The Ghostty app is
 `.build/ghostty/Kajo.app`; its sibling `.build/ghostty/kajo` handles
 `open`, publications and terminal commands. Quit other instances of Kajo
 before switching builds: two windows must not serve the same profile.
@@ -209,7 +213,7 @@ provides OSC 22 shapes (unmapped shapes use a visible I-beam); the hosted
 profile does not carry pointer shape or focus reporting. A hosted pane
 has no local child PID or child directory. This slice does not provide
 remote path mapping, rich keyboard protocols
-or a renderer cutover. Agent panes keep SwiftTerm.
+or lasting agent panes.
 
 Run `make test-mac-pane` with the window visible, zsh, Vim, less and fzf on
 PATH. It runs the SwiftTerm reference and native probes separately, without

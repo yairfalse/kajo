@@ -17,6 +17,7 @@ cask "kajo" do
   binary "kajo"
   binary "kajo-git"
   binary "kajo-workflow"
+  binary "kajo-host"
 
   caveats <<~EOS
     Kajo is not notarized yet, so macOS blocks the app and its kajo commands

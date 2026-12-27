@@ -297,7 +297,9 @@ It is not part of a normal build or installation. Read the [research index](rese
 ## Contributing
 
 Use the Rust toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml).
-macOS needs Apple Command Line Tools with Swift 6.2 or later. Linux needs
+macOS needs Apple Command Line Tools with Swift 6.2 or later. On Apple silicon
+it also needs the pinned [libghostty-vt archive](docs/terminal.md#ghostty-desktop-on-macos);
+`make KAJO_ENGINE=swiftterm build` works without it. Linux needs
 `pkg-config` and the GTK 4 and VTE GTK 4 development packages:
 `libgtk-4-dev` and `libvte-2.91-gtk4-dev` on Ubuntu 24.04;
 `gtk4-devel` and `vte291-gtk4-devel` on Fedora.
