@@ -211,6 +211,13 @@ zoom or commands that act on selected text yet. Splitting it adds a VTE
 pane, and a saved workspace reopens it as a VTE shell. Grids can grow to
 512 × 256 cells.
 
+A typed letter is usually drawn at once. GTK runs its frame clock right after
+each key and then not again for a whole refresh, so an answer that comes 2 ms
+later would wait up to 25 ms. A Ghostty tab therefore holds the window for up to
+3 ms after a key, until there is news from the program. That is usually the
+letter. A slower answer, or one that other news came before, is drawn as before.
+Lasting tabs do not wait.
+
 The wheel, a touchpad and Shift with Page Up, Page Down, Home or End move
 through earlier output, in its colors. **Terminal Settings** sets how many
 lines to keep, as for VTE shells, and a change reaches open tabs at once.
