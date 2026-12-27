@@ -518,22 +518,35 @@ extension KajoApp {
         guard model.resultVisible, window.firstResponder === origin.surface else {
             throw KajoError("Escape in the shell closed the published JSON.")
         }
-        // Click its text. In a build made with a newer SDK, macOS's text does not take the
+        // Click text. In a build made with a newer SDK, macOS's text does not take the
         // keyboard in a window that is not the active one, as here: then hand it over.
+        func enterText(at spot: NSPoint) async throws -> Bool {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                guard let click = NSEvent.mouseEvent(with: type, location: spot, modifierFlags: [],
+                                                     timestamp: ProcessInfo.processInfo.systemUptime,
+                                                     windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                                     clickCount: 1, pressure: 1) else { throw KajoError("Could not create a click.") }
+                NSApp.postEvent(click, atStart: false)
+            }
+            if try await !waitFor({ window.firstResponder !== origin.surface }, 0.5),
+               let text = window.contentView?.hitTest(spot), text.acceptsFirstResponder {
+                window.makeFirstResponder(text)
+            }
+            guard let text = window.firstResponder as? NSView else { return false }
+            return text === window.contentView?.hitTest(spot) && !(text is NSControl)
+        }
+        // Escape in the status line below the panes has nothing to do with the JSON.
+        model.status = "A message long enough to click"
+        try await Task.sleep(for: .milliseconds(100))
         let shells = peer.surface.convert(peer.surface.bounds, to: nil)
-        let spot = NSPoint(x: shells.maxX + 58, y: shells.maxY - 58)
-        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-            guard let click = NSEvent.mouseEvent(with: type, location: spot, modifierFlags: [],
-                                                 timestamp: ProcessInfo.processInfo.systemUptime,
-                                                 windowNumber: window.windowNumber, context: nil, eventNumber: 0,
-                                                 clickCount: 1, pressure: 1) else { throw KajoError("Could not create a click.") }
-            NSApp.postEvent(click, atStart: false)
+        guard try await enterText(at: NSPoint(x: 40, y: shells.minY / 2)) else {
+            throw KajoError("The status line's text did not take the keyboard.")
         }
-        if try await !waitFor({ window.firstResponder !== origin.surface }, 0.5),
-           let text = window.contentView?.hitTest(spot), text.acceptsFirstResponder {
-            window.makeFirstResponder(text)
-        }
-        guard window.firstResponder !== origin.surface, window.firstResponder !== window, model.resultVisible else {
+        try press("\u{1b}", code: 53)
+        try await Task.sleep(for: .milliseconds(100))
+        guard model.resultVisible else { throw KajoError("Escape in the status line closed the published JSON.") }
+        model.terminals.focus()
+        guard try await enterText(at: NSPoint(x: shells.maxX + 58, y: shells.maxY - 58)), model.resultVisible else {
             throw KajoError("The published JSON's text did not take the keyboard.")
         }
         try press("\u{1b}", code: 53)

@@ -119,13 +119,17 @@ final class KajoApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// Escape in the text of a result, a plugin's answer or Return closes it. In a build made
     /// with a newer SDK, macOS's selectable text keeps the key and `onExitCommand` never runs.
-    /// Terminals, rows and fields you type in have their own Escape.
+    /// Rows and fields you type in have their own Escape.
     private func leavesSideView(_ event: NSEvent) -> Bool {
         guard event.keyCode == 53, event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
               model.resultVisible || model.pluginVisible || model.returnTarget != nil,
               let focus = window?.firstResponder as? NSView, !(focus is NSTableView),
               (focus as? NSText)?.isEditable != true else { return false }
-        return !model.terminals.visiblePanes.contains { focus.isDescendant(of: $0.surface) }
+        // Only from its own column of the split: not a terminal's, nor the status line below.
+        var column = focus
+        while let above = column.superview, !(above is NSSplitView) { column = above }
+        return column.superview is NSSplitView
+            && !model.terminals.visiblePanes.contains { $0.surface.isDescendant(of: column) }
     }
 
     /// macOS may open Kajo behind another app, and then no notification follows.
