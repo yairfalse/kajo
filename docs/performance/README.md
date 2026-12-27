@@ -101,6 +101,34 @@ beforehand.
 "$a" --switch-probe   # about ten seconds; the window floats and leaves the keyboard alone
 ```
 
+### Direct and lasting shells, on the Mac and in a Linux VM
+
+27 December 2026, default branch at `77842b4` plus the test below. The same `/bin/sh -i`
+with the same environment, once started by the app's own engine and once through a host
+that keeps it running. They take turns, 31 of each per run, two runs per system: the Mac
+(M4 Pro) and Ubuntu 24.04.5 arm64 in a VM on it with 6 vCPU. p50 / p95 in milliseconds:
+
+| | [Mac](lasting-mac.raw), run 1 | Run 2 | [Linux](lasting-linux.raw), run 1 | Run 2 |
+|---|---:|---:|---:|---:|
+| First output, direct | 4.8 / 11.5 | 7.1 / 12.2 | 0.3 / 0.5 | 0.4 / 0.6 |
+| First output, lasting | 69.2 / 98.2 | 65.1 / 90.6 | 13.7 / 14.6 | 13.9 / 15.8 |
+| — of that, until it is created | 64.7 / 93.9 | 58.2 / 87.3 | 13.0 / 13.7 | 13.1 / 14.7 |
+| Five typed letters echoed, direct | 0.0 / 0.6 | 0.1 / 0.7 | 0.0 / 0.0 | 0.0 / 0.0 |
+| Five typed letters echoed, lasting | 2.7 / 5.2 | 3.0 / 5.5 | 2.3 / 2.4 | 2.3 / 2.5 |
+| Coming back to a running shell | 2.1 / 6.3 | 4.0 / 8.7 | 0.8 / 0.9 | 0.8 / 1.0 |
+
+The clocks stop when a viewer has the rows, before anything is drawn, so these are not
+times on a screen. A lasting shell costs about 60 ms more to open on the Mac and 13 ms on
+Linux, nearly all of it to create it, and 2 to 3 ms more per echo. As a replacement for a
+direct shell it would exceed the limits below for the Mac's launch (10 ms) and for a key on
+X11 (2 ms). New shells stay direct. Where the 2 to 3 ms go was not looked into.
+
+```sh
+export KAJO_VT_LIB_DIR=$PWD/.build/persistent-vt   # and LD_LIBRARY_PATH on Linux
+cargo test --locked --release --manifest-path Experiments/PersistentTerminal/Cargo.toml \
+  -p kajo-host --test lifecycle direct_and_lasting -- --ignored --nocapture
+```
+
 ## Linux — Ubuntu 24.04.5 arm64 VM, 4 vCPU, 6 GB, GTK4/VTE 0.76
 
 For the later experimental pane on Fedora x86_64, see
