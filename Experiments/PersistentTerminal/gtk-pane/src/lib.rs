@@ -2644,9 +2644,10 @@ fn clipboard_controls(
     let sender = tx.clone();
     let resume = resume.clone();
     let view = visible.clone();
-    keys.connect_key_pressed(move |controller, key, _, state| {
+    keys.connect_key_pressed(move |controller, key, code, state| {
         use gdk::Key;
         use gdk::ModifierType as Mods;
+        let key = latin(key, code, state);
         let shortcut = Mods::CONTROL_MASK | Mods::SHIFT_MASK;
         let relevant = shortcut | Mods::ALT_MASK | Mods::META_MASK | Mods::SUPER_MASK;
         if state & relevant == shortcut
@@ -3043,6 +3044,23 @@ fn scroll_rows(key: gdk::Key, state: gdk::ModifierType, page: u16) -> Option<i32
         Key::End | Key::KP_End => Some(i32::MAX),
         _ => None,
     }
+}
+
+/// The key a Ctrl chord means. On a Russian or Hebrew layout the C key has no
+/// Latin letter, so look for one in the other layouts set up, as VTE does.
+fn latin(key: gdk::Key, code: u32, state: gdk::ModifierType) -> gdk::Key {
+    let ascii = |key: &gdk::Key| key.to_unicode().map(|letter| letter.is_ascii());
+    let Some(display) = gdk::Display::default() else {
+        return key;
+    };
+    if ascii(&key) != Some(false) || !state.contains(gdk::ModifierType::CONTROL_MASK) {
+        return key;
+    }
+    (0..4)
+        .filter_map(|layout| display.translate_key(code, state, layout))
+        .map(|(key, ..)| key)
+        .find(|key| ascii(key) == Some(true))
+        .unwrap_or(key)
 }
 
 /// What a pressed key sends, in xterm's encoding. `None` leaves the key to
@@ -3904,8 +3922,9 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
     let sender = tx.clone();
     let tell = notify.clone();
     let screen = visible.clone();
-    keys.connect_key_pressed(move |controller, key, _, state| {
+    keys.connect_key_pressed(move |controller, key, code, state| {
         use gdk::Key;
+        let key = latin(key, code, state);
         if hosted
             && matches!(key, Key::D | Key::d)
             && state.contains(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)

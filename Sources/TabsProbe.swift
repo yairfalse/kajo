@@ -152,11 +152,115 @@ extension KajoApp {
                      echo[echo.count / 2], echo.last ?? 0))
     }
 
+    /// `kajo --switch-probe`: how soon another tab, and a new split's first output, are drawn
+    /// in the engine this build uses. Measurements only, about ten seconds, in a window that
+    /// floats without taking the keyboard. The engines stop the clock differently, as in the
+    /// launch probe: SwiftTerm at its first finished frame, Ghostty at a draw that covers text.
+    @MainActor
+    func runSwitchProbe(_ window: NSWindow) {
+        window.level = .floating
+        window.setContentSize(NSSize(width: 1500, height: 700))
+        window.center()
+        window.orderFrontRegardless()
+        Task { @MainActor in
+            var status: Int32 = 0
+            do { try await measureSwitches() } catch {
+                fputs("FAIL: \(error.localizedDescription)\n", stderr)
+                status = 1
+            }
+            model.terminals.stopAll()
+            exitDesktopProbe(status)
+        }
+    }
+
+    @MainActor
+    private func measureSwitches() async throws {
+        let deck = model.terminals
+#if KAJO_NATIVE
+        let engine = "Ghostty"
+        func arm(_ session: TerminalSession) { session.native?.probeNextDraw() }
+        func drawn(_ session: TerminalSession) -> Date? { session.native?.launchOutputFrame }
+#else
+        let engine = "SwiftTerm"
+        let frames = OSAllocatedUnfairLock(initialState: [Date]())
+        TerminalView.onFramePresented = {
+            let now = Date()
+            frames.withLock { $0.append(now) }
+        }
+        defer { TerminalView.onFramePresented = nil }
+        func arm(_ session: TerminalSession) { frames.withLock { $0 = [] } }
+        func drawn(_ session: TerminalSession) -> Date? {
+            guard let output = session.firstOutputAt else { return nil }
+            return frames.withLock { $0.first { $0 > output } }
+        }
+#endif
+        func wait(_ session: TerminalSession, _ what: String) async throws -> Date {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+            while ContinuousClock.now < deadline {
+                if let at = drawn(session) { return at }
+                try await Task.sleep(for: .milliseconds(1))
+            }
+            let visible = window?.occlusionState.contains(.visible) == true
+            throw KajoError("\(what) was not drawn.\(visible ? "" : " The window is off screen.")")
+        }
+        guard let first = deck.active else { throw KajoError("The probe shell did not open.") }
+        _ = try await wait(first, "The first shell")
+        while deck.tabs.count < 3 {
+            try deck.openShell(probe: true)
+            guard let tab = deck.active else { throw KajoError("A tab did not open.") }
+            _ = try await wait(tab, "A new tab")
+        }
+        // A steady cursor, set by the shell's output: a blink would count as a frame.
+        for tab in deck.tabs { tab.probeType("print -n '\\e[2 q'\r") }
+        var switches: [Double] = [], splits: [Double] = []
+        for index in 0..<33 {
+            // Quiet shells: the next frame can only be the new tab's.
+            try await Task.sleep(for: .milliseconds(120))
+            let tabs = deck.tabs
+            let next = tabs[(index + 1) % tabs.count]
+            guard deck.active !== next else { continue }
+            arm(next)
+            let start = Date()
+            deck.activate(next)
+            let at = try await wait(next, "Tab switch \(index + 1)")
+            if index >= 3 { switches.append(at.timeIntervalSince(start) * 1000) }
+        }
+        for index in 0..<21 {
+            guard let left = deck.active else { throw KajoError("No tab to split.") }
+            try await Task.sleep(for: .milliseconds(200))
+            arm(left)
+            let start = Date()
+            try deck.openShell(probe: true, split: true)
+            guard let right = deck.active, right !== left else { throw KajoError("The tab did not split.") }
+            let at = try await wait(right, "Split \(index + 1)")
+            if index >= 1 { splits.append(at.timeIntervalSince(start) * 1000) }
+            deck.close(right)
+        }
+        // Many switches with no pause: the last tab must still be drawn.
+        let start = Date()
+        for _ in 0..<99 {
+            deck.cycle(1)
+            await Task.yield()
+        }
+        let tabs = deck.tabs
+        guard let shown = deck.active, let index = tabs.firstIndex(where: { $0 === shown }) else {
+            throw KajoError("No tab is shown after 99 switches.")
+        }
+        let last = tabs[(index + 1) % tabs.count]
+        arm(last)
+        deck.activate(last)
+        let settled = try await wait(last, "The tab after 100 switches")
+        print("\(engine): another tab \(Self.summary(switches)); a new split's first output \(Self.summary(splits)); "
+              + String(format: "100 switches without a pause %.0f ms", settled.timeIntervalSince(start) * 1000))
+    }
+
     private static func summary(_ samples: [Double]) -> String {
         guard !samples.isEmpty else { return "not drawn" }
         let sorted = samples.sorted()
+        // Nearest rank, as in docs/performance.
+        func rank(_ percent: Int) -> Double { sorted[(sorted.count * percent + 99) / 100 - 1] }
         return String(format: "median %.2f ms, p95 %.2f ms, max %.2f ms (%d samples)",
-                      sorted[sorted.count / 2], sorted[sorted.count * 95 / 100], sorted[sorted.count - 1], sorted.count)
+                      rank(50), rank(95), rank(100), sorted.count)
     }
 
     private static func usage() throws -> (footprint: UInt64, cpu: UInt64, at: UInt64) {

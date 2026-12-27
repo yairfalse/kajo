@@ -2,7 +2,7 @@
 //! panel and the command palette. `Workshop` holds the handles every action
 //! needs, and each action is one of its methods.
 
-use crate::actions::wire_plugins;
+use crate::actions::{run_shortcuts_on_every_layout, wire_plugins};
 use crate::agents::{launch_agent, local_tool, show_sessions};
 use crate::events::{self, Event, EventSender};
 use crate::hints::{bottom_line, intro_wanted, palette_label, KeyHints};
@@ -242,6 +242,7 @@ pub(crate) fn open(
         .default_height(580)
         .build();
     window.set_icon_name(Some(APP_ID));
+    run_shortcuts_on_every_layout(app, &window);
     let panel = Panel::build();
     let preferences = preferences(&data, &panel.status);
     let hints = KeyHints::default();

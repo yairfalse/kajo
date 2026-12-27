@@ -158,7 +158,30 @@ extension KajoApp {
             pane.probeType("echo STOPPED$((1+1))\(mark)\r")
             try await waitFor("Ctrl-C typed as \(letter) to stop the program") { pane.probeOutput.contains("STOPPED2\(mark)") }
         }
-        print("PASS Kajo.app: menu titles and keys follow the registry; a corrupt shortcuts file keeps every default and is never overwritten; a rebound command frees its old key, and a key bound to a plugin runs it, also on a Hebrew keyboard; Ctrl-C reaches the program on both.")
+        // Kajo takes no plain Ctrl letter from a program that reads every key.
+        pane.probeType("sh -c 'stty raw -echo; echo RAW$((1+1)); head -c 26 | od -An -v -tu1; stty sane'\r")
+        try await waitFor("a program that reads every key") { pane.probeOutput.contains("RAW2") }
+        let codes: [UInt16] = [0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6]
+        for (index, code) in codes.enumerated() {
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .control,
+                                               timestamp: ProcessInfo.processInfo.systemUptime,
+                                               windowNumber: window.windowNumber, context: nil,
+                                               characters: String(UnicodeScalar(UInt8(index + 1))),
+                                               charactersIgnoringModifiers: String(UnicodeScalar(UInt8(index + 97))),
+                                               isARepeat: false, keyCode: code) else {
+                throw KajoError("Could not create a Ctrl key.")
+            }
+            NSApp.postEvent(event, atStart: false)
+        }
+        let everyLetter = (1...26).map(String.init).joined(separator: " ")
+        do {
+            try await waitFor("26 control characters") {
+                pane.probeOutput.split(whereSeparator: \.isWhitespace).joined(separator: " ").contains(everyLetter)
+            }
+        } catch {
+            throw KajoError("\(error.localizedDescription) The program shows: \(pane.probeOutput.suffix(300).debugDescription)")
+        }
+        print("PASS Kajo.app: menu titles and keys follow the registry; a corrupt shortcuts file keeps every default and is never overwritten; a rebound command frees its old key, and a key bound to a plugin runs it, also on a Hebrew keyboard; Ctrl-C reaches the program on both, and every Ctrl letter on a Latin one.")
     }
 
     @MainActor

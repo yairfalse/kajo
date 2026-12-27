@@ -1090,7 +1090,9 @@ fn a_submission_whose_write_fails_is_accepted_and_may_have_been_sent() {
 #[test]
 fn closing_a_session_on_one_socket_ends_the_connection_for_both_ends() {
     let (s, mut relay) = session();
-    attached(s, &mut relay, b"observer", Some(b"receipt-v1"));
+    // Everything sent is read before the close. On Linux an unread message turns the
+    // end of the stream into a reset, and can end a reader that nothing else stopped.
+    unanswered(s, &mut relay, b"observer");
     relay
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();

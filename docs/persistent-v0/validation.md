@@ -568,6 +568,23 @@ This was Ubuntu 24.04 arm64 with GTK 4.14.5 and VTE 0.76, in a virtual machine o
 M4 Pro, under Xvfb and without a GPU. It says how the two compare there, not how long
 either takes on a real screen. Wayland, output floods and lasting shells were not timed.
 
+**On a PC (x86_64) the echo of the two is about the same.** On 27 December 2026, the
+same comparison at `5e46544` on an Intel Core i7-11800H with Fedora 45, GTK 4.24.2 and VTE
+0.84.3, again under Xvfb and without a GPU. GTK's own choice there was its GL renderer
+in software; the last two runs asked for `GSK_RENDERER=cairo`. Median · 95th
+percentile in milliseconds:
+
+| | Tab | GL [1](results/linux-tabs-x86-gl-1.raw) | GL [2](results/linux-tabs-x86-gl-2.raw) | GL [3](results/linux-tabs-x86-gl-3.raw) | Cairo [1](results/linux-tabs-x86-cairo-1.raw) | Cairo [2](results/linux-tabs-x86-cairo-2.raw) |
+|---|---|---:|---:|---:|---:|---:|
+| First output of a new tab | VTE | 38.5 · 50.3 | 41.1 · 47.4 | 38.9 · 51.7 | 36.9 · 39.9 | 35.4 · 41.5 |
+| | Ghostty | 40.0 · 59.4 | 46.4 · 53.8 | 49.2 · 52.6 | 30.0 · 36.2 | 29.7 · 34.2 |
+| Echo of a key | VTE | 19.3 · 23.4 | 19.1 · 23.1 | 19.0 · 22.7 | 16.5 · 21.4 | 17.2 · 21.1 |
+| | Ghostty | 21.0 · 30.3 | 20.4 · 24.5 | 20.4 · 24.7 | 17.1 · 21.2 | 16.6 · 20.9 |
+
+So the threefold lead in the VM is not a property of the engine alone. Why it is
+missing here is not known: GTK, VTE, the processor and the renderer all differ. Other programs, a
+virtual machine among them, ran on the PC meanwhile (load 2.6 to 4 of 16 threads).
+
 ### Stock engine or a fork of it (#108)
 
 **Recommendation: stay on the stock libghostty-vt**, since nothing measured so far needs
@@ -690,13 +707,17 @@ and check bundled third-party notices separately. This does not ship an engine.
    For the initial extraction the old host at `47ad7b9` plus the replay test
    and the extracted host produced identical lines on macOS and Linux arm64
    (SHA-256 `c58990c1a6e51345db4ce45b38a6716354a3faf4f66620a2e423f5c4b8852b22`,
-   including line feeds). Linux x86_64 replay is pending.
+   including line feeds). On 27 December 2026 the same digest came out on Linux
+   x86_64 (Fedora 45) from three versions: `47ad7b9` with the replay calls written
+   for its older interface, the extraction `4f7c08d`, and `5e46544`.
 3. Qualify new artifacts separately for each architecture. Change the
    revision, declarations, approved digests and provenance together under
    review. Check that a separate directory with a wrong same-named library
    fails `cargo check --locked --manifest-path "$manifest"` with
    `unverified libghostty-vt`, then run the live gate below with the real
-   library. Never replace a library underneath an active owner. Roll back
+   library. On Linux x86_64 at `5e46544`, a text file and the qualified
+   library with one byte added were both refused with that message, and an empty
+   directory with `provision the verified v0 test library`. Never replace a library underneath an active owner. Roll back
    by restoring the previously reviewed host and its matching artifact for
    new sessions, then repeat the checks. Do not mix revisions.
 
