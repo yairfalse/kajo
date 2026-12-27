@@ -93,7 +93,8 @@ of the four runs, in milliseconds:
 The clocks stop as in the launch probe: SwiftTerm at the first finished frame in the
 window, which can be blank or belong to the other pane of the split; Ghostty at a draw of
 the new pane that covers text. That makes the split harder on Ghostty, by an unknown part
-of the difference. A drawn frame is not yet on the screen. Limits for these were not set
+of the difference. After the 100 switches, SwiftTerm's last frame can still be that of the
+tab before. A drawn frame is not yet on the screen. Limits for these were not set
 beforehand.
 
 ```sh
