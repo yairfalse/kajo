@@ -52,8 +52,8 @@ fn sample(app: &str, expected: Option<&str>) -> io::Result<(String, f64)> {
 }
 
 /// A copy of the app that has never been started. The clone's files are new to macOS, so
-/// nothing of them is in memory and their signature has not been checked yet. Libraries of
-/// the system stay warm: this is a first start after installing, not one after a restart.
+/// they should be neither in memory nor checked yet; this does not verify either. Libraries
+/// of the system stay warm: it is like a first start after installing, not after a restart.
 struct Fresh(PathBuf);
 
 impl Fresh {

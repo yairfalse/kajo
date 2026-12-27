@@ -208,8 +208,9 @@ extension KajoApp {
         try deck.openShell(probe: true, split: true)
         guard let right = deck.active, right !== left else { throw KajoError("The tab did not split.") }
         try await waitFor("the split's shell") { right.hasOutput }
+        // Without the last row, which may hold the beginning of a number.
         func lastNumber() -> Int {
-            right.probeOutput.split(whereSeparator: \.isNewline).reversed().lazy.compactMap { Int($0) }.first ?? 0
+            right.probeOutput.split(whereSeparator: \.isNewline).dropLast().reversed().lazy.compactMap { Int($0) }.first ?? 0
         }
         func matched(_ query: String) -> Bool {
 #if KAJO_NATIVE
@@ -274,9 +275,10 @@ extension KajoApp {
                 }
             }
             if busy {
+                // The shell answers only once the flood has ended.
                 right.probeType("\u{3}")
-                var last = -1
-                try await waitFor("the end of the flood") { defer { last = lastNumber() }; return last == lastNumber() }
+                right.probeType("echo ENDED\(block)_$((6*7))\r")
+                try await waitFor("the end of the flood") { right.probeOutput.contains("ENDED\(block)_42") }
             }
         }
 #if KAJO_NATIVE
