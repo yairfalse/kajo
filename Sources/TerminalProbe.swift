@@ -283,10 +283,16 @@ extension KajoApp {
             }
             let pid = view.process.shellPid
             var settings = TerminalPreferences.defaults
-            // SwiftTerm does not say how many lines it keeps, but its thumb shows it.
-            view.send(txt: "seq 2000\n")
-            guard await waitFor({ view.scrollThumbsize < CGFloat(normalGrid.rows) / 1500 }) else {
-                fputs("FAIL: A new terminal keeps fewer than \(settings.scrollbackLines) lines: thumb \(view.scrollThumbsize).\n", stderr)
+            // The first line that is kept, out of more than there is room for.
+            view.send(txt: "seq -f 'kept-%.0f' 12000\r")
+            let oldest = { () -> Int in
+                guard let first = buffer().firstRange(of: "kept-") else { return 0 }
+                return Int(buffer()[first.upperBound...].prefix { $0.isNumber }) ?? 0
+            }
+            let expected = 12000 - Int(settings.scrollbackLines)
+            // A row more or less than the screen: the shell's prompt can take more than one.
+            guard await waitFor({ buffer().contains("kept-12000") && abs(oldest() - expected) <= normalGrid.rows }) else {
+                fputs("FAIL: A new terminal keeps lines from \(oldest()) on, not from \(expected).\n", stderr)
                 model.terminals.stopAll()
                 exit(1)
             }
