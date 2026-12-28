@@ -34,8 +34,9 @@ enum Action {
     Scroll(i32),
     /// Rows turned on the wheel in a full-screen program, up when negative.
     Wheel(i32),
-    /// Go to the next match of a text, up or down. An empty text ends the search.
-    Find(String, bool),
+    /// Go to the next match of a text, up or down. An empty text ends the search. The
+    /// answer carries the number, so that the viewer knows a late one.
+    Find(String, bool, u32),
     History(Option<(u64, u32)>),
 }
 
@@ -229,7 +230,7 @@ impl Source {
                 Self::Local(d) => *pending = d.wheel_bytes(rows)?,
                 Self::Remote(_) => (),
             },
-            Action::Find(text, up) => {
+            Action::Find(text, up, _) => {
                 if let Self::Local(d) = self {
                     d.find(&text, up)?;
                 }
@@ -594,6 +595,8 @@ struct Pane {
     title: String,
     // Output may have advanced since the last frame sent to AppKit.
     history_sequence: u64,
+    /// The number of the last search.
+    asked: u32,
 }
 
 /// Action and wait work completed before a frame is rendered. `interactive` is
@@ -615,6 +618,9 @@ enum StepStart {
 impl Pane {
     fn prepare(&mut self, wake: RawFd, action: Option<Action>) -> Result<StepStart> {
         let interactive = action.is_some() || !self.pending.is_empty() || self.serial == 0;
+        if let Some(Action::Find(_, _, number)) = &action {
+            self.asked = *number;
+        }
         let source = self.source.as_mut().map_err(|e| bad(&e.to_string()))?;
         let mut local_page = None;
         let mut drain = Drain::Full;
@@ -860,7 +866,7 @@ impl Pane {
             event["match"] = json!([top, left, bottom, right]);
         }
         if let Some(finds) = finds {
-            event["finds"] = json!([finds.at, finds.total, finds.more as u8]);
+            event["finds"] = json!([finds.at, finds.total, finds.more as u8, self.asked]);
         }
         if let Some(page) = page {
             event["history"] = page;
@@ -922,6 +928,7 @@ unsafe extern "C" fn kajo_pane_open(raw: *const c_char) -> *mut Pane {
         size: [0, 0],
         title: String::new(),
         history_sequence: 0,
+        asked: 0,
     }))
 }
 
@@ -984,6 +991,7 @@ mod tests {
             size: [0, 0],
             title: String::new(),
             history_sequence: 0,
+            asked: 0,
         }
     }
 

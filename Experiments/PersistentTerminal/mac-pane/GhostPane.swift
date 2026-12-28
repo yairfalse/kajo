@@ -341,6 +341,9 @@ final class GhostPane: NSView, NSTextInputClient {
     private var findMatch: GridText.Match?
     /// The selection is the match that the engine's search stands on.
     private var followsFind = false
+    /// Searches are numbered. This is the one whose answer counts.
+    private var asked: Int?
+    private var searches = 0
     /// Hears where a search stands, such as "3 of 120".
     var onFound: ((String) -> Void)?
     private var selected: NSRange {
@@ -420,7 +423,8 @@ final class GhostPane: NSView, NSTextInputClient {
             }
             NSAccessibility.post(element: self, notification: .valueChanged)
         }
-        if let answer = event["finds"] as? [Int], answer.count == 3 {
+        // Only the last question counts, and none after Find was closed.
+        if let answer = event["finds"] as? [Int], answer.count == 4, answer[3] == asked {
             followsFind = true
             onFound?(answer[1] == 0 ? "No matches" : "\(answer[0]) of \(answer[1])" + (answer[2] == 0 ? "" : "+"))
         }
@@ -908,14 +912,15 @@ final class GhostPane: NSView, NSTextInputClient {
     /// there is no engine here to ask: with a host, or after the end.
     func search(_ text: String, up: Bool) -> Bool {
         guard attach == nil, session?.finished == false else { return false }
-        return send("find", [text, up] as [Any])
+        searches += 1
+        asked = text.isEmpty ? nil : searches
+        return send("find", [text, up, searches] as [Any])
     }
     /// End the search and drop its highlight. The view stays.
     func endSearch() {
-        guard followsFind else { return }
+        if followsFind { clearSelection() }
         followsFind = false
-        clearSelection()
-        _ = search("", up: true)
+        if asked != nil { _ = search("", up: true) }
     }
     /// A cell, or its word after a double click, or its line after a third.
     private func unit(at place: GridText.Place) -> NSRange {
