@@ -34,6 +34,8 @@ enum Action {
     Scroll(i32),
     /// Rows turned on the wheel in a full-screen program, up when negative.
     Wheel(i32),
+    /// Go to the next match of a text, up or down. An empty text ends the search.
+    Find(String, bool),
     History(Option<(u64, u32)>),
 }
 
@@ -118,6 +120,9 @@ impl Drain {
 fn typed(d: &mut Direct, pending: &mut Vec<u8>, bytes: Vec<u8>) -> Result<bool> {
     let any = !bytes.is_empty();
     *pending = bytes;
+    if any {
+        d.stop_finding();
+    }
     Ok(any && d.scroll(i32::MAX)?)
 }
 
@@ -164,6 +169,9 @@ impl Source {
             }
             Self::Remote(h) => (h.wake.as_raw_fd(), 500),
         };
+        // A search goes on between two looks at the terminal and the viewer.
+        let searching = matches!(self, Self::Local(d) if d.searching());
+        let timeout = if searching { 0 } else { timeout };
         let mut fds = [fd, wake].map(|fd| libc::pollfd {
             fd,
             events: libc::POLLIN,
@@ -221,6 +229,13 @@ impl Source {
                 Self::Local(d) => *pending = d.wheel_bytes(rows)?,
                 Self::Remote(_) => (),
             },
+            Action::Find(text, up) => {
+                if let Self::Local(d) = self {
+                    d.find(&text, up)?;
+                }
+                // The end of a search takes its highlight away.
+                return Ok(true);
+            }
             Action::Key(k) => match self {
                 Self::Local(d) => {
                     let bytes = d.desktop().key_bytes(k.as_bytes())?;
@@ -695,6 +710,8 @@ impl Pane {
         // Whether the view is above the running screen, by how many 256ths of a row
         // it starts below the top of one, and the row that shows at the bottom then.
         let (mut scrolled, mut part, mut below) = (false, 0, None);
+        // The match in view that a search stands on, and where it stands if it just ended.
+        let (mut found, mut finds) = (None, None);
         let (pid, pointer, cursor, ended, m) = match source {
             Source::Local(d) => {
                 let running = d.desktop().status.is_none();
@@ -716,6 +733,8 @@ impl Pane {
                     }
                 }
                 changed |= drain.read(d, &mut self.frames)?;
+                finds = d.find_step()?;
+                changed |= finds.is_some();
                 let ended = d.ended();
                 if changed {
                     self.history_sequence += 1;
@@ -726,7 +745,7 @@ impl Pane {
                     let data = crate::history_reply(&d.desktop().term, self.history_sequence, q);
                     page = Some(history_event(q.read(&data)));
                 }
-                let lifecycle = ended || running != d.desktop().status.is_none();
+                let lifecycle = ended || finds.is_some() || running != d.desktop().status.is_none();
                 let now = Instant::now();
                 let present = if wrote && !lifecycle {
                     self.frames.after_write(now, changed)
@@ -766,7 +785,7 @@ impl Pane {
                         .ok_or_else(|| bad("invalid paint damage"))?;
                     push(y, &row);
                 }
-                (scrolled, part) = (cut.scrolled, cut.part);
+                (scrolled, part, found) = (cut.scrolled, cut.part, cut.found);
                 let mut meta = cut.grid.meta;
                 if let Some(row) = cut.below {
                     if row.meta[5] == 1 {
@@ -836,6 +855,12 @@ impl Pane {
         }
         if let Some(row) = below {
             event["below"] = row;
+        }
+        if let Some([(top, left), (bottom, right)]) = found {
+            event["match"] = json!([top, left, bottom, right]);
+        }
+        if let Some(finds) = finds {
+            event["finds"] = json!([finds.at, finds.total, finds.more as u8]);
         }
         if let Some(page) = page {
             event["history"] = page;

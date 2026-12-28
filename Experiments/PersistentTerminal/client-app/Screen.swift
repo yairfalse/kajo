@@ -150,6 +150,15 @@ struct Screen: Equatable {
     var part: CGFloat = 0
     var below: [Run]?
 
+    /// With the row that shows at the bottom between two rows.
+    var visible: Screen {
+        guard let below else { return self }
+        var all = self
+        all.lines.append(below)
+        all.rows += 1
+        return all
+    }
+
     init() {}
 
     init(event: [String: Any]) {

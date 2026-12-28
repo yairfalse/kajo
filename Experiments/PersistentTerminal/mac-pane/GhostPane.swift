@@ -275,7 +275,7 @@ final class GhostPane: NSView, NSTextInputClient {
     private(set) var historyAvailable = false
     private var revision: UInt64?
     func livePrefix(at sequence: UInt64) -> String? {
-        guard revision == sequence, !alternate else { return nil }
+        guard revision == sequence, !alternate, cut?.screen.scrolled != true else { return nil }
         return String(grid.text.unicodeScalars.prefix(512))
     }
     private var alternate = false
@@ -339,6 +339,10 @@ final class GhostPane: NSView, NSTextInputClient {
     private var selectionRange = NSRange(location: NSNotFound, length: 0)
     /// The selection by its cells. Its query is empty if Find did not make it.
     private var findMatch: GridText.Match?
+    /// The selection is the match that the engine's search stands on.
+    private var followsFind = false
+    /// Hears where a search stands, such as "3 of 120".
+    var onFound: ((String) -> Void)?
     private var selected: NSRange {
         if let match = findMatch { return grid.range(of: match) }
         return selectionRange
@@ -356,7 +360,7 @@ final class GhostPane: NSView, NSTextInputClient {
     private var mapped: GridText?
     private var grid: GridText {
         if let mapped { return mapped }
-        let value = GridText(cut?.screen ?? Screen())
+        let value = GridText(cut?.screen.visible ?? Screen())
         mapped = value
         return value
     }
@@ -397,7 +401,8 @@ final class GhostPane: NSView, NSTextInputClient {
     func accept(_ next: ScreenFrame, event: [String: Any]) {
         let rows = event["changed"] as? [NSNumber]
         let changed = rows?.isEmpty != true
-        let prior = cut?.screen
+        let prior = cut?.screen.visible
+        let shown = next.screen.visible
         cut = next
         let depth = event["scrollback"] as? Int ?? 0
         // New output does not move a view of earlier output.
@@ -406,13 +411,27 @@ final class GhostPane: NSView, NSTextInputClient {
         if changed || moved {
             mapped = nil
             // A drag goes on over output elsewhere, such as an agent's spinner.
-            if moved || anchor.map({ prior?.lines[$0.row] != next.screen.lines[$0.row] }) == true { anchor = nil }
+            if let at = anchor?.row, let old = prior?.lines, moved || !old.indices.contains(at)
+                || !shown.lines.indices.contains(at) || old[at] != shown.lines[at] { anchor = nil }
             // Rebase the text range lazily on copy, accessibility or Find
             // Next. Painting can reuse the same cells even during a flood.
-            if moved || findMatch?.survives(from: prior, to: next.screen) != true {
+            if moved || findMatch?.survives(from: prior, to: shown) != true {
                 clearSelection()
             }
             NSAccessibility.post(element: self, notification: .valueChanged)
+        }
+        if let answer = event["finds"] as? [Int], answer.count == 3 {
+            followsFind = true
+            onFound?(answer[1] == 0 ? "No matches" : "\(answer[0]) of \(answer[1])" + (answer[2] == 0 ? "" : "+"))
+        }
+        // The match is the selection, until the user makes another.
+        if followsFind {
+            if let at = event["match"] as? [Int], at.count == 4 {
+                let range = grid.cell(.init(row: at[0], column: at[1])).union(grid.cell(.init(row: at[2], column: at[3])))
+                if range != selected { select(range) }
+            } else {
+                clearSelection()
+            }
         }
         pid = (event["pid"] as? NSNumber)?.int32Value ?? 0
         mouseMode = event["mouse"] as? Int ?? 0
@@ -552,12 +571,11 @@ final class GhostPane: NSView, NSTextInputClient {
         if session?.finished == true { screen.live = false }
         let filled = traceReply == nil ? 0 : DispatchTime.now().uptimeNanoseconds
         ctx.saveGState()
-        if let below = screen.below {
+        if screen.below != nil {
             // Between two rows: one more shows, a part of it above and a part below.
             ctx.clip(to: CGRect(origin: .zero, size: painter.size(of: screen)))
             ctx.translateBy(x: 0, y: -shift)
-            screen.lines.append(below)
-            screen.rows += 1
+            screen = screen.visible
         }
         let complete = painter.paint(screen, role: typing ? .controller : .observer, in: ctx, over: painted,
                                      redrawing: dirtyRect.offsetBy(dx: 0, dy: shift), streaming: attach == nil)
@@ -877,13 +895,27 @@ final class GhostPane: NSView, NSTextInputClient {
         reportLeft = !event.modifierFlags.contains(.shift) && pointer(event, button: 0)
         guard !reportLeft else { anchor = nil; return }
         let place = place(convert(event.locationInWindow, from: nil))
+        followsFind = false
         anchor = place
         clicks = event.clickCount
         select(clicks > 1 ? unit(at: place) : NSRange(location: grid.cell(place).location, length: 0))
     }
     private func place(_ point: NSPoint) -> GridText.Place {
-        .init(row: min(max(0, Int((point.y + shift) / painter.cell.height)), (cut?.screen.rows ?? 1) - 1),
+        .init(row: min(max(0, Int((point.y + shift) / painter.cell.height)), (cut?.screen.visible.rows ?? 1) - 1),
               column: max(0, Int(point.x / painter.cell.width)))
+    }
+    /// Go to the next match of a text in all the output kept here, up or down. False if
+    /// there is no engine here to ask: with a host, or after the end.
+    func search(_ text: String, up: Bool) -> Bool {
+        guard attach == nil, session?.finished == false else { return false }
+        return send("find", [text, up] as [Any])
+    }
+    /// End the search and drop its highlight. The view stays.
+    func endSearch() {
+        guard followsFind else { return }
+        followsFind = false
+        clearSelection()
+        _ = search("", up: true)
     }
     /// A cell, or its word after a double click, or its line after a third.
     private func unit(at place: GridText.Place) -> NSRange {
@@ -934,7 +966,7 @@ final class GhostPane: NSView, NSTextInputClient {
     func pasteText(from board: NSPasteboard) {
         if let text = board.string(forType: .string) { type(text, paste: true) }
     }
-    override func selectAll(_ sender: Any?) { select(NSRange(location: 0, length: grid.text.utf16.count)) }
+    override func selectAll(_ sender: Any?) { followsFind = false; select(NSRange(location: 0, length: grid.text.utf16.count)) }
     func find(_ query: String, forward: Bool, wrap: Bool = true) -> Bool {
         let text = grid.text as NSString
         let all = NSRange(location: 0, length: text.length)

@@ -189,9 +189,11 @@ pane. Double-click selects a word and triple-click a line, through soft wraps. A
 selection lasts until its own rows change or the view moves.
 
 A hosted shell's output is with its host: scrolling up or Shift–Page Up opens
-Terminal History, a sheet of text. In a direct shell, ⌘F starts on the grid in view
-and a miss opens the same sheet with the match. Press Return in its search field to
-look for the next one. Search is literal and case-sensitive, newest first. Older
+Terminal History, a sheet of text. ⌘F in a direct shell searches all the output kept,
+from the newest match, moves the view to it and says which it is, such as "3 of 120";
+letters match in either case. In a hosted shell it starts on the grid in view, and a
+miss opens the sheet with the match. Press Return there to look for the next one. The rest
+of this part is about the sheet. Search is literal and case-sensitive, newest first. Older
 and Newer browse pages. Select text to copy, then close to return to the
 running shell. A match can continue onto the next page or the same-cut
 live screen; only text on the displayed page is selected. Opening history

@@ -759,6 +759,12 @@ impl Direct {
         Ok(())
     }
 
+    /// A search has no answer yet: `find_step` is due.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn searching(&self) -> bool {
+        !self.finding.is_empty()
+    }
+
     /// Forget the searches without an answer, so that none moves the view later.
     pub fn stop_finding(&mut self) {
         self.finding.clear();

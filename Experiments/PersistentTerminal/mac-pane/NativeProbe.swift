@@ -210,7 +210,7 @@ extension KajoApp {
         }
         guard let rows = pane.cut?.screen.rows else { throw KajoError("No grid") }
         // The last line holds the shell, so that no prompt adds a row. More comes later by itself.
-        pane.text("seq 1 300; printf 'SCROLL%d' $((40+2)); sleep 1.5; printf '\\nnew%d' 1 2 3 4 5; read -r reply\r")
+        pane.text("seq 1 300; printf 'SCROLL%d' $((40+2)); sleep 2.5; printf '\\nnew%d' 1 2 3 4 5; read -r reply\r")
         try await wait("300 lines") { pane.content.contains("SCROLL42") }
         let first = top()
         try wheel(1)
@@ -225,6 +225,17 @@ extension KajoApp {
         try await wait("between two rows") { pane.cut?.screen.below != nil }
         let between = try picture()
         let shift = Int((pane.cut!.screen.part * CGFloat(cell)).rounded())
+        // The row that shows at the bottom can be clicked too.
+        guard let click = NSEvent.mouseEvent(with: .leftMouseDown, location: pane.convert(NSPoint(x: 1,
+                y: CGFloat(rows) * pane.painter.cell.height - 2), to: nil), modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 2, pressure: 1)
+        else { throw KajoError("No mouse event") }
+        pane.mouseDown(with: click)
+        guard let picked = pane.selection.flatMap({ Int($0) }), picked == first - 2 + rows else {
+            throw KajoError("A click on the bottom row selected \(pane.selection ?? "nothing"), not \(first - 2 + rows)")
+        }
+        pane.mouseUp(with: click)
+        pane.clearSelection()
         guard top() == first - 2, shift > 0, shift < cell,
               same(between, two, from: 0, count: rows * cell - shift, down: shift),
               same(between, one, from: cell - shift, count: rows * cell - (cell - shift), down: shift - cell) else {
@@ -233,9 +244,18 @@ extension KajoApp {
         // New output leaves the view where it is.
         try wheel(half)
         try await wait("whole rows again") { pane.cut?.screen.below == nil && top() == first - 2 }
+        // Turns that come faster than the engine takes them add up.
+        for _ in 0..<40 { try wheel(1) }
+        try await wait("forty rows up") { top() == first - 42 }
+        for _ in 0..<40 { try wheel(-1) }
+        try await wait("forty rows down") { top() == first - 2 }
+        pane.mouseDown(with: click)
+        pane.mouseUp(with: click)
+        guard let picked = pane.selection, Int(picked) != nil else { throw KajoError("Nothing selected in earlier output") }
         let kept = pane.scrollback
         try await wait("output below the view") { pane.scrollback >= kept + 5 }
         guard top() == first - 2, pane.cut?.screen.scrolled == true else { throw KajoError("New output moved the view") }
+        guard pane.selection == picked else { throw KajoError("New output below the view cleared the selection in it") }
         pane.text("\r")
         try await wait("back at the prompt after a key") { pane.cut?.screen.scrolled == false && pane.content.contains("new5") }
         try press(116)
@@ -308,6 +328,17 @@ extension KajoApp {
         pane.text("printf '\\033[2;1HOPEN\\033[6;1H'\r")
         try await wait("a changed line") { pane.content.contains("OPEN (src") }
         try expect(nil, "Output over the selection")
+        // A resize can take the row that a drag began on.
+        guard let rows = pane.cut?.screen.rows, let height = Optional(pane.frame.height) else { throw KajoError("No grid") }
+        try click(.leftMouseDown, 0, rows - 1, 1)
+        var preferences = TerminalPreferences.defaults
+        preferences.lineSpacing = 1.5
+        pane.configure(preferences, CorePalette.resolve(preferences))
+        try await wait("fewer rows during a drag") { pane.cut.map { $0.screen.rows < rows } == true && pane.frame.height == height }
+        try click(.leftMouseDragged, 3, 0, 1)
+        try click(.leftMouseUp, 3, 0, 1)
+        pane.configure(.defaults, CorePalette.resolve(.defaults))
+        try await wait("the rows back") { pane.cut?.screen.rows == rows }
         print("PASS double and triple clicks select words and lines, and a selection outlives output elsewhere")
     }
 
@@ -1158,6 +1189,30 @@ extension KajoApp {
         print("PASS live Find: 50000 lines below, UTF-16 shift above, replacement and duplicate scroll")
     }
 
+    /// Leaves the sheet open on the match above the screen.
+    private func checkFindInPlace(_ pane: GhostPane, _ query: String) async throws {
+        let deck = model.terminals
+        // All the output kept here, from the newest match up. The third is above the screen.
+        var places: [Int] = []
+        for (step, status) in ["1 of 3", "2 of 3", "3 of 3"].enumerated() {
+            deck.find(forward: false)
+            try await wait("match \(status)") { deck.findStatus == status && pane.selection == query }
+            places.append(pane.selectedRange().location)
+            guard pane.cut?.screen.scrolled == (step == 2) else { throw KajoError("Match \(status) is not where it was printed") }
+        }
+        guard places[0] > places[1], pane.history == nil else { throw KajoError("Find went down, or opened a sheet") }
+        deck.find(forward: true)
+        try await wait("down again") { deck.findStatus == "2 of 3" && pane.selection == query }
+        deck.findQuery = query + "x"
+        try await wait("no highlight for another text") { pane.selection == nil && deck.findStatus.isEmpty }
+        deck.find(forward: false)
+        try await wait("no match") { deck.findStatus == "No matches" && pane.selection == nil }
+        deck.dismissFind()
+        pane.text(" \u{7f}")
+        try await wait("the prompt after Find") { pane.cut?.screen.scrolled == false }
+        pane.showHistory(query)
+    }
+
     private func checkHistory(_ pane: GhostPane) async throws {
         try await checkLiveFind(pane)
         let query = "build-error-界-97"
@@ -1178,15 +1233,18 @@ extension KajoApp {
         let deck = model.terminals
         deck.showFind()
         deck.findQuery = query
-        guard pane.find("center-97", forward: true) else { throw KajoError("Missing prior selection") }
-        deck.find(forward: true)
-        guard pane.selection == query else { throw KajoError("Live Find missed the first match") }
-        let first = pane.selectedRange()
-        deck.find(forward: true)
-        guard pane.selection == query, pane.selectedRange().location > first.location else {
-            throw KajoError("Live Find skipped a match")
+        if pane.attach == nil { try await checkFindInPlace(pane, query) } else {
+            // The grid of a hosted shell, and then the sheet.
+            guard pane.find("center-97", forward: true) else { throw KajoError("Missing prior selection") }
+            deck.find(forward: true)
+            guard pane.selection == query else { throw KajoError("Live Find missed the first match") }
+            let first = pane.selectedRange()
+            deck.find(forward: true)
+            guard pane.selection == query, pane.selectedRange().location > first.location else {
+                throw KajoError("Live Find skipped a match")
+            }
+            deck.find(forward: true)
         }
-        deck.find(forward: true)
         guard let reader = pane.history else { throw KajoError("No history sheet") }
         try await wait("search older pages") { reader.text.selectedRange().length > 0 }
         let selected = reader.text.selectedRange()

@@ -196,7 +196,7 @@ final class PaneWorker: @unchecked Sendable {
                     // are geometry changes: keep them, hosted frames, titles, bells, history,
                     // errors and final rows ordered behind any pending screen.
                     if direct, let frame, frame.screen.live, initial || event["changed"] != nil,
-                       event["title"] == nil, event["bell"] == nil, event["history"] == nil,
+                       event["title"] == nil, event["bell"] == nil, event["history"] == nil, event["finds"] == nil,
                        post(Delivery(frame: frame, event: event, returned: returned, decoded: decoded),
                             writing: kajo_pane_pending(handle), replaced: &replaced) {
                         return true
