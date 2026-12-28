@@ -1069,8 +1069,9 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         clicks = event.clickCount
         let hit = unit(at: place)
         select(clicks > 1 ? hit : NSRange(location: grid.cell(place).location, length: 0))
-        let shown: Any = clicks > 1 ? (grid.text as NSString).substring(with: hit) : NSNull()
-        guard mark(["from": [view, grid.ends(of: hit, at: place), shown] as [Any]]) else { return }
+        let ends = grid.ends(of: hit, at: place)
+        let shown: Any = clicks > 1 ? grid.text(ends) : NSNull()
+        guard mark(["from": [view, ends, shown] as [Any]]) else { return }
         marking = clicks > 1
         dragging = point
     }

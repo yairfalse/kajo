@@ -584,6 +584,18 @@ extension KajoApp {
         try await wait("the selection after two new sizes") { pane.selection == before }
         try mouse(.leftMouseDown, 0, 0)
         try mouse(.leftMouseUp, 0, 0)
+        // The engine selects a clicked line only if it has the text that the pane shows.
+        let columns = pane.cut?.screen.columns ?? 0
+        pane.text("\r")
+        pane.text("clear; printf '\\tone  two\\nkey \\033[8msecret\\033[0m end\\n\\033[44mbar\\033[K\\033[0m\\n界 é end\\n%0*d\\nODD%d' \(columns + 5) 7 $((40+2)); read -r reply\r")
+        try await wait("lines with more than text in them") { pane.content.contains("ODD42") }
+        for (row, text) in ["        one  two", "key        end", "bar", "界 é end", String(repeating: "0", count: columns + 4) + "7"].enumerated() {
+            try mouse(.leftMouseDown, 1, CGFloat(row), clicks: 3)
+            try mouse(.leftMouseUp, 1, CGFloat(row), clicks: 3)
+            try await copied(text, "Copy of clicked line \(row)")
+        }
+        try mouse(.leftMouseDown, 0, 0)
+        try mouse(.leftMouseUp, 0, 0)
         pane.text("\r")
         print("PASS a drag past the edge scrolls and selects, and Copy takes everything selected above and below the view")
     }
