@@ -416,8 +416,10 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     private var copying: (board: NSPasteboard, number: Int)?
     /// The number of the view on screen. The engine knows by it what a place in it means.
     private var view = 0
-    /// Where the pointer is while the button is down, and what scrolls while it is held
-    /// above or below the pane.
+    /// The button is down, and the engine knows where.
+    private var pressed = false
+    /// Where the pointer is if it moved since, and what scrolls while it is held above or
+    /// below the pane.
     private var dragging: NSPoint?
     private var pulling: Timer?
     private var anchor: GridText.Place?
@@ -499,6 +501,8 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         window?.invalidateCursorRects(for: self)
         session?.failure = why
         session?.ended(exitCode, observed: attach == nil && reaped)
+        // Nothing is left that could move the view.
+        hideBar()
         needsDisplay = true
     }
 
@@ -705,25 +709,33 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         updateFocus(false)
-        dragging = nil
+        (pressed, dragging) = (false, nil)
         pull()
         NSObject.cancelPreviousPerformRequests(withTarget: self)
         bar.isHidden = true
+        hiding = false
         settling = false
         cover.stop()
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         NotificationCenter.default.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: window)
         NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
         super.viewWillMove(toWindow: newWindow)
     }
+
+    /// Reduce Motion can have been turned on or off.
+    @objc private func motionChanged() { showCursor() }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         drawn = 0
         needsDisplay = true
         guard let window else { return }
+        if NSScroller.preferredScrollerStyle == .legacy, place.up > 0 { showBar() }
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
             NotificationCenter.default.addObserver(self, selector: #selector(windowFocusChanged), name: name, object: window)
         }
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(motionChanged),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
         DispatchQueue.main.async { [weak self] in
             guard let self, let window = self.window, !self.isHiddenOrHasHiddenAncestor else { return }
             if self.shouldFocus?() == true { window.makeFirstResponder(self) }
@@ -1079,10 +1091,11 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     }
     override func mouseExited(with event: NSEvent) { if !bar.isHidden { hideBarSoon() } }
     override func mouseMoved(with event: NSEvent) {
-        if !bar.isHidden {
+        if hasBar, bar.frame.contains(convert(event.locationInWindow, from: nil)) {
+            if bar.isHidden { showBar() } else { hideBarSoon() }
+        } else if !bar.isHidden, !hiding {
+            // It rested on the bar until now. Later moves do not keep the bar up.
             hideBarSoon()
-        } else if hasBar, bar.frame.contains(convert(event.locationInWindow, from: nil)) {
-            showBar()
         }
         if mouseMode == 3 && !event.modifierFlags.contains(.shift) { _ = pointer(event, button: 35) }
     }
@@ -1128,7 +1141,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     /// A full-screen program has no earlier output. Where a program has the mouse, the
     /// edge of its screen is the program's too.
     private var hasBar: Bool {
-        attach == nil && place.most > 0 && !alternate && (mouseMode == 0 || place.up > 0)
+        attach == nil && session?.finished == false && place.most > 0 && !alternate && (mouseMode == 0 || place.up > 0)
     }
     private func showBar() {
         guard hasBar else { return hideBar() }
@@ -1137,12 +1150,16 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         bar.isHidden = false
         hideBarSoon()
     }
+    /// The bar is about to hide.
+    private var hiding = false
     private func hideBarSoon() {
+        hiding = true
         NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(hideBar), object: nil)
         perform(#selector(hideBar), with: nil, afterDelay: 1, inModes: [.common])
     }
     @objc private func hideBar() {
         if bar.held { return hideBarSoon() }
+        hiding = false
         // The next move of the pointer asks again, and so does the view.
         if hasBar, let window, window.isKeyWindow,
            bar.frame.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil)) { return }
@@ -1177,7 +1194,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         let shown: Any = clicks > 1 ? grid.text(ends) : NSNull()
         guard mark(["from": [view, ends, shown] as [Any]]) else { return }
         marking = clicks > 1
-        dragging = point
+        pressed = true
     }
     /// Ask the engine for a change to the selection. False if there is none here to ask.
     private func mark(_ change: Any) -> Bool {
@@ -1260,17 +1277,17 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         }
         let point = convert(event.locationInWindow, from: nil)
         if let anchor { select(unit(at: anchor).union(unit(at: place(point)))) }
-        guard dragging != nil else { return }
+        guard pressed else { return }
         dragging = point
         extend()
         pull()
     }
     override func mouseUp(with event: NSEvent) {
-        let pressed = dragging != nil
         anchor = nil
         dragging = nil
         pull()
         if marking { _ = mark("text") } else if pressed { _ = mark("clear") }
+        pressed = false
         if reportLeft { _ = pointer(event, button: 0, up: true) }
         reportLeft = false
     }
