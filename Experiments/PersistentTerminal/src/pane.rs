@@ -858,6 +858,8 @@ impl Pane {
                 if ended && !self.over {
                     d.retire()?;
                     self.over = true;
+                    // Nobody reads the rest, and it would hold up everything behind it.
+                    self.pending.clear();
                 }
                 reaped = status.is_some();
                 exit = status.and_then(|s| s.code());
@@ -1493,6 +1495,67 @@ mod tests {
         // A key that was on its way when the shell ended.
         p.step(fd, Some(Action::Paste("late".into())))?;
         assert!(p.pending.is_empty());
+        Ok(())
+    }
+
+    /// A pane whose terminal is a socket, to choose what it reads and when it ends.
+    /// The real terminal comes along: without it the program would be hung up.
+    fn wired(script: &str) -> Result<(Pane, UnixStream, std::fs::File)> {
+        let mut direct = shell(script)?;
+        let (master, far) = UnixStream::pair()?;
+        master.set_nonblocking(true)?;
+        let master = std::os::fd::OwnedFd::from(master).into();
+        let real = std::mem::replace(&mut direct.desktop().master, master);
+        let mut p = pane(direct);
+        p.serial = 1;
+        Ok((p, far, real))
+    }
+
+    #[test]
+    fn input_that_was_only_partly_written_does_not_outlive_the_shell() -> Result<()> {
+        let (mut p, far, _real) = wired("exec sleep 60")?;
+        let (reader, _writer) = UnixStream::pair()?;
+        // The program does not read, and then it ends in the turn that tries to write.
+        let Ok(Source::Local(d)) = &mut p.source else {
+            unreachable!()
+        };
+        while d.try_input(b"x")? == 1 {}
+        p.pending = b"x".to_vec();
+        far.shutdown(std::net::Shutdown::Write)?;
+        let end = p
+            .step(reader.as_raw_fd(), Some(Action::Scroll(0)))?
+            .unwrap();
+        assert_eq!(end["status"], "ended");
+        // While input waits, the pane listens to nothing else.
+        assert!(p.pending.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_size_told_after_the_shell_but_before_its_end_still_counts() -> Result<()> {
+        let (mut p, far, _real) = wired("exit 0")?;
+        let (reader, _writer) = UnixStream::pair()?;
+        let Ok(Source::Local(d)) = &mut p.source else {
+            unreachable!()
+        };
+        let until = Instant::now() + Duration::from_secs(3);
+        while d.status()?.is_none() {
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(1));
+        }
+        // Another program still holds the terminal.
+        for size in [(50, 30), (40, 20)] {
+            p.step(reader.as_raw_fd(), Some(Action::Size(size.0, size.1)))?;
+        }
+        far.shutdown(std::net::Shutdown::Write)?;
+        let end = loop {
+            assert!(Instant::now() < until, "it never ended");
+            match p.step(reader.as_raw_fd(), None)? {
+                Some(frame) if frame["status"] == "ended" => break frame,
+                _ => (),
+            }
+        };
+        assert_eq!((&end["columns"], &end["rows"]), (&json!(40), &json!(20)));
         Ok(())
     }
 
