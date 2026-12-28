@@ -1,5 +1,5 @@
 #!/usr/bin/make -f
-# Built by Launchpad from the source archive `make source` writes: its
+# Built by Launchpad from the source archive `make KAJO_ENGINE=vte source` writes: its
 # vendored crates let Ubuntu's packaged Rust build it without a network.
 export CARGO = cargo-1.97
 export RUSTC = rustc-1.97

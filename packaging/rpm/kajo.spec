@@ -1,4 +1,4 @@
-# Built by Fedora Copr from the source archive `make source` writes, whose
+# Built by Fedora Copr from the source archive `make KAJO_ENGINE=vte source` writes, whose
 # vendored crates let it build without a network.
 %global debug_package %{nil}
 
