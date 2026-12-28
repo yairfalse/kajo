@@ -1488,13 +1488,15 @@ fn a_shell_inside_a_shell_leaves_the_page_keys() -> Result<()> {
         let front = unsafe { libc::tcgetpgrp(fd) } as u32;
         Ok((front != d.pid(), d.takes_pages()?))
     }
-    // Leave a pager. Until a shell is in front again, it eats what is typed.
+    // Leave a pager. Until the shell takes the terminal back, it eats what is typed.
     fn quit(d: &mut Direct) -> Result<()> {
+        let fd = d.inner.as_ref().unwrap().master.as_raw_fd();
+        // SAFETY: the master is open.
+        let front = || unsafe { libc::tcgetpgrp(fd) };
+        let pager = front();
         d.try_input(b"q")?;
         let end = Instant::now() + Duration::from_secs(8);
-        // SAFETY: the master is open.
-        while !only_shells(unsafe { libc::tcgetpgrp(d.inner.as_ref().unwrap().master.as_raw_fd()) })
-        {
+        while front() == pager {
             d.pump(Duration::from_millis(20))?;
             assert!(Instant::now() < end, "the pager stays");
         }
