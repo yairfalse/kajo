@@ -210,6 +210,7 @@ pane. Double-click selects a word and triple-click a line, through soft wraps. A
 selection lasts until its own rows change. In a direct shell it stays with its
 text when the view scrolls or the window gets another width: drag past the top
 or bottom edge to select more than one screen, and Copy takes all of it.
+All of this works on after a direct shell or an agent has ended, until its pane closes.
 A scroll bar shows over the right edge when the view moves or the pointer is there. It
 hides a second later, or once the view is back at the end if macOS always shows scroll
 bars.

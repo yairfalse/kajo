@@ -743,12 +743,15 @@ extension KajoApp {
             let (draws, cover) = (pane.traceCount, pane.cover)
             guard cover.frame.contains(pane.cursor), cover.hitTest(.zero) == nil,
                   let image = cover.bitmapImageRepForCachingDisplay(in: cover.bounds) else { throw KajoError("Nothing covers the cursor") }
+            // Between its turns it is clear, and then the image would be empty.
+            cover.alphaValue = 1
             cover.cacheDisplay(in: cover.bounds, to: image)
+            cover.alphaValue = 0
             // Every row of it: the cursor can be a line at the bottom.
             for y in 0..<image.pixelsHigh {
                 for x in 0..<image.pixelsWide {
-                    guard let color = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), color.redComponent < 0.6
-                    else { throw KajoError("The cursor is in the picture that hides it") }
+                    guard let color = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), color.alphaComponent > 0.99, color.redComponent < 0.6
+                    else { throw KajoError("The picture that hides the cursor shows it, or lets it through") }
                 }
             }
             // What is on the glass changes, though nothing is drawn.
@@ -1490,16 +1493,69 @@ extension KajoApp {
         print("PASS no new frames during one idle second")
         try await checkHandoff(pane)
         try await checkStartupHandoff(origin)
-        pane.text("printf 'exit-%d\\n' 42; exit 7\r")
+        let room = pane.frame.height
+        // Programs leave such modes on when they die.
+        pane.text("printf '\\033[?1002h\\033]22;pointer\\007'; seq -f 'end-%.0f' 1 200; printf 'exit-%d\\n' 42; exit 7\r")
         try await wait("last rows and direct child cleanup") {
             pane.worker.finished && origin.finished && pane.content.contains("exit-42")
         }
         guard origin.failure == nil, !pane.cut!.screen.live, origin.shellPID == 0 else {
             throw KajoError("Direct terminal lost its final state")
         }
+        print("PASS final screen retained after direct exit")
+        try await checkFinished(pane, room)
+    }
+
+    /// What a shell left can be scrolled, selected, searched and copied like that of a running one.
+    private func checkFinished(_ pane: GhostPane, _ room: CGFloat) async throws {
+        guard let window = pane.window else { throw KajoError("No window") }
+        func press(_ code: UInt16) throws {
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "",
+                isARepeat: false, keyCode: code) else { throw KajoError("No key") }
+            pane.keyDown(with: event)
+        }
+        // The window says below the pane that the shell ended, and takes the room from it.
+        try await wait("room for the notice") {
+            pane.frame.height < room && pane.cut?.screen.rows == Int(pane.bounds.height / pane.painter.cell.height)
+        }
+        pane.mouseMoved(with: try moveToEdge(pane))
+        guard !pane.bar.isHidden else { throw KajoError("No scroll bar after the end") }
+        let last = pane.content
+        try dragBar(pane, by: -2 * pane.frame.height)
+        try await wait("the oldest output after the end") { pane.content != last && pane.bar.doubleValue == 0 }
+        try dragBar(pane, by: 2 * pane.frame.height)
+        try await wait("the end again") { pane.cut?.screen.scrolled == false && pane.content == last }
+        try press(116)
+        try await wait("Page Up after the end") { pane.cut?.screen.scrolled == true && !pane.content.contains("exit-42") }
+        guard pane.shape == 8, pane.mouseMode == 0 else { throw KajoError("The program that is gone has the pointer") }
+        let board = NSPasteboard(name: .init("com.falsesystems.kajo.finished-probe"))
+        defer { board.releaseGlobally() }
+        board.clearContents()
+        pane.selectAll(nil)
+        pane.copySelection(to: board)
+        try await wait("all of it copied") {
+            board.string(forType: .string).map { $0.contains("end-1\n") && $0.contains("end-200\nexit-42") } == true
+        }
+        guard pane.search("end-77", up: true) else { throw KajoError("No search after the end") }
+        try await wait("a match after the end") { pane.selection == "end-77" }
+        pane.endSearch()
+        // Another size wraps it anew, also with the program gone.
+        let frame = window.frame
+        let columns = pane.cut?.screen.columns ?? 0
+        window.setFrame(NSRect(x: frame.minX, y: frame.minY, width: frame.width - 120, height: frame.height), display: true)
+        try await wait("fewer columns after the end") { pane.cut.map { $0.screen.columns < columns } == true }
+        window.setFrame(frame, display: true)
+        try await wait("the columns back") { pane.cut?.screen.columns == columns }
+        let match = pane.content
+        try press(121)
+        try await wait("Page Down after the end") { pane.content != match }
+        guard !pane.worker.closed, pane.cut?.screen.live == false else { throw KajoError("The finished pane changed") }
+        print("PASS a finished shell scrolls, searches, copies and wraps anew")
+        // Without its worker, nothing can move the view.
+        pane.finish(nil)
         pane.mouseMoved(with: try moveToEdge(pane))
         guard pane.bar.isHidden else { throw KajoError("A scroll bar shows, and nothing can move the view") }
-        print("PASS final screen retained after direct exit")
     }
 
     private func checkLiveFind(_ pane: GhostPane) async throws {
