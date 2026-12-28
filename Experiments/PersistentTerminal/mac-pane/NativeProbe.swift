@@ -1420,6 +1420,8 @@ extension KajoApp {
     /// Leaves the sheet open on the match above the screen.
     private func checkFindInPlace(_ pane: GhostPane, _ query: String) async throws {
         let deck = model.terminals
+        // Else a match can look misplaced that is not.
+        guard pane.cut?.screen.scrolled == false else { throw KajoError("The view was not at the end before Find") }
         // All the output kept here, from the newest match up. The third is above the screen.
         var places: [Int] = []
         for (step, status) in ["1 of 3", "2 of 3", "3 of 3"].enumerated() {
