@@ -528,8 +528,8 @@ impl Inbox {
             return true;
         }
         if matches!(self.access, Access::ReadOnly | Access::Ended)
-            || ((self.access == Access::Connecting || self.paused)
-                && !matches!(input, Input::Resize(..)))
+            || (self.access == Access::Connecting && !matches!(input, Input::Resize(..)))
+            || (self.paused && !matches!(input, Input::Resize(..)) && !input.lets_go())
         {
             return false;
         }
@@ -551,7 +551,7 @@ impl Inbox {
             (Input::Mouse(Mouse { up: false, .. }) | Input::Wheel(_), _) if full => {
                 return false;
             }
-            (Input::Mouse(Mouse { up: true, .. }) | Input::Press(Press { action: 0, .. }), _) => {
+            _ if input.lets_go() => {
                 self.pending.push_back(input);
                 return true;
             }
@@ -594,6 +594,14 @@ type Inputs = Arc<Mutex<Inbox>>;
 impl Input {
     fn waiting(&self) -> bool {
         matches!(self, Self::Paste(bytes) if bytes.is_empty())
+    }
+
+    /// A button or a key goes up.
+    fn lets_go(&self) -> bool {
+        matches!(
+            self,
+            Self::Mouse(Mouse { up: true, .. }) | Self::Press(Press { action: 0, .. })
+        )
     }
 
     fn typed(&self) -> bool {
@@ -689,7 +697,15 @@ impl Viewer {
     /// 25 ms to be drawn. Give it a moment, but do not hold the window for one
     /// that is slow. The answer is read as usual, before the clock runs.
     fn type_in(&self, input: Input, hosted: bool) -> bool {
+        let down = match &input {
+            Input::Press(press) if press.action == 1 => Some((press.code, press.plain)),
+            _ => None,
+        };
         let accepted = self.offer(input);
+        // Of a key that was refused, the program hears nothing at all.
+        if let Some((code, plain)) = down.filter(|_| accepted) {
+            self.held.borrow_mut().insert(code.into(), plain);
+        }
         if accepted && !hosted {
             self.answered(ECHO);
         }
@@ -719,7 +735,7 @@ impl Viewer {
             (plain, _) => plain,
         };
         let plain = plain.map_or(0, u32::from);
-        let repeated = self.held.borrow_mut().insert(code, plain).is_some();
+        let repeated = self.held.borrow().contains_key(&code);
         Input::Press(Press {
             code: code as u16,
             mods: key_modifiers(event.modifier_state()),
@@ -742,6 +758,15 @@ impl Viewer {
                 action: 0,
                 otherwise: None,
             }));
+        }
+    }
+
+    /// Nobody will say here when the keys that are down go up, so they go up now.
+    fn let_go(&self) {
+        let wanted = self.keyboard() & 2 != 0;
+        let codes: Vec<_> = self.held.borrow().keys().copied().collect();
+        for code in codes {
+            self.release(code, gdk::ModifierType::empty(), wanted);
         }
     }
 
@@ -4937,6 +4962,70 @@ fn a_whole_key_counts_as_typing_and_its_release_is_never_lost() {
     assert!(inbox.offer(press(0)) && !inbox.paused);
     assert_eq!(inbox.pending.len(), SLOTS * KEYS + 1);
     assert!(!inbox.offer(press(1)) && inbox.paused);
+    // Typing waits now, but what went down before still goes up.
+    assert!(inbox.offer(press(0)));
+    let mouse = |up| {
+        Input::Mouse(Mouse {
+            button: 0,
+            up,
+            x: 1,
+            y: 1,
+        })
+    };
+    assert!(inbox.offer(mouse(true)) && !inbox.offer(mouse(false)));
+    assert!(!inbox.offer(press(2)) && !inbox.offer(Input::Text(b"x".to_vec())));
+    assert_eq!(inbox.pending.len(), SLOTS * KEYS + 3);
+}
+
+#[test]
+fn a_key_is_held_from_an_accepted_press_until_it_goes_up_or_the_keyboard_leaves() {
+    let (viewer, _socket) = Viewer::pair().unwrap();
+    let press = |code| {
+        Input::Press(Press {
+            code,
+            mods: 0,
+            text: String::new(),
+            plain: code.into(),
+            action: 1,
+            otherwise: None,
+        })
+    };
+    let ups = || {
+        let mut inbox = viewer.input.lock().unwrap();
+        let mut codes: Vec<_> = (inbox.pending.drain(..))
+            .filter_map(|input| match input {
+                Input::Press(press) if press.action == 0 => Some((press.code, press.plain)),
+                _ => None,
+            })
+            .collect();
+        codes.sort_unstable();
+        codes
+    };
+    {
+        let mut inbox = viewer.input.lock().unwrap();
+        inbox.access = Access::Writable;
+        inbox.keyboard = 2;
+        inbox.paused = true;
+    }
+    // Its press was refused, so there is nothing to let go of.
+    assert!(!viewer.type_in(press(9), true));
+    viewer.let_go();
+    assert_eq!(ups(), []);
+    viewer.input.lock().unwrap().paused = false;
+    assert!(viewer.type_in(press(1), true) && viewer.type_in(press(2), true));
+    assert!(viewer.type_in(press(3), true));
+    viewer.release(1, gdk::ModifierType::empty(), true);
+    assert_eq!(ups(), [(1, 1)]);
+    viewer.let_go();
+    assert_eq!(ups(), [(2, 2), (3, 3)]);
+    viewer.let_go();
+    assert_eq!(ups(), []);
+    // A program that does not ask is not told.
+    assert!(viewer.type_in(press(4), true));
+    viewer.input.lock().unwrap().keyboard = 0;
+    viewer.let_go();
+    assert_eq!(ups(), []);
+    assert!(viewer.held.borrow().is_empty());
 }
 
 #[test]
@@ -5217,7 +5306,7 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
     });
     let sender = tx.clone();
     let focus = gtk::EventControllerFocus::new();
-    focus.connect_leave(move |_| sender.held.borrow_mut().clear());
+    focus.connect_leave(move |_| sender.let_go());
     area.add_controller(focus);
     let finished = Cell::new(false);
     let tell = notify.clone();
