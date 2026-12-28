@@ -221,8 +221,16 @@ extension KajoApp {
             return left.terminal.getSelection() == query
 #endif
         }
-        let remove = try addProbePlugins([("probe-wait", "sleep 50")])
-        defer { remove() }
+        let pidFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kajo-probe-wait-\(ProcessInfo.processInfo.processIdentifier)")
+        let remove = try addProbePlugins([("probe-wait", "echo $$ > '\(pidFile.path)'; exec sleep 50")])
+        defer {
+            remove()
+            try? FileManager.default.removeItem(at: pidFile)
+        }
+        func waitingPlugin() -> pid_t? {
+            (try? String(contentsOf: pidFile, encoding: .utf8)).flatMap { pid_t($0.trimmingCharacters(in: .newlines)) }
+        }
         try await waitFor("the slow plugin's command") { model.pluginActions["probe-wait.run"] != nil }
         let loads = ["quiet split", "busy split", "slow plugin"]
         var times: [String: [Double]] = [:], printed = 0
@@ -233,6 +241,7 @@ extension KajoApp {
                 model.run("probe-wait.run")
                 ticket = model.pluginTicket
                 guard ticket != nil, model.pluginVisible else { throw KajoError("The slow plugin did not start.") }
+                try await waitFor("the slow plugin to run") { waitingPlugin() != nil }
             }
             if busy {
                 right.probeType("seq -f %.0f 1 1000000000\r")
@@ -284,11 +293,11 @@ extension KajoApp {
                 right.probeType("echo ENDED\(block)_$((6*7))\r")
                 try await waitFor("the end of the flood") { right.probeOutput.contains("ENDED\(block)_42") }
             }
-            if ticket != nil {
+            if ticket != nil, let plugin = waitingPlugin() {
                 model.backToTerminal()
-                guard !model.pluginVisible, model.pluginTicket == nil else {
-                    throw KajoError("Closing the slow plugin did not stop it.")
-                }
+                // The process itself, or it would run on beside the next quiet block.
+                try await waitFor("the slow plugin to end") { !model.pluginVisible && kill(plugin, 0) != 0 }
+                try FileManager.default.removeItem(at: pidFile)
             }
         }
 #if KAJO_NATIVE
