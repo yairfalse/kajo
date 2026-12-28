@@ -2,7 +2,7 @@
 //! open through drop. Only decoded rows cross into the native view.
 use super::*;
 use crate::execution::FrameClock;
-use crate::{Direct, Shape, wire::RowSet};
+use crate::{Direct, Mark, Shape, wire::RowSet};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::ffi::{CStr, CString, c_char};
@@ -38,7 +38,23 @@ enum Action {
     /// carry the number from then on, so that the viewer knows a late one. The last field says
     /// whether the viewer still waits for an answer: ending the search then goes back.
     Find(String, bool, u32, bool),
+    /// Change the selection. Frames carry the number from then on, so that the viewer
+    /// knows whether they show the change.
+    Mark(u32, Marking),
     History(Option<(u64, u32)>),
+}
+
+/// Cells are a view's number, and the row and column of the first and the last one.
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Marking {
+    /// Begin here. If the last field is false, nothing is selected until it extends.
+    From(u32, [usize; 4], bool),
+    To(u32, [usize; 4]),
+    All,
+    Clear,
+    /// Tell the selected text, once.
+    Text,
 }
 
 /// A key press or release. A program that asked for the Kitty keyboard protocol
@@ -247,6 +263,26 @@ impl Source {
                     }
                 }
                 // The end of a search takes its highlight away.
+                return Ok(true);
+            }
+            Action::Mark(_, marking) => {
+                let cells = |[top, left, bottom, right]: [usize; 4]| [(top, left), (bottom, right)];
+                if let Self::Local(d) = self {
+                    match marking {
+                        Marking::From(view, at, shows) => d.mark(Mark::From {
+                            view,
+                            at: cells(at),
+                            shows,
+                        })?,
+                        Marking::To(view, at) => d.mark(Mark::To {
+                            view,
+                            at: cells(at),
+                        })?,
+                        Marking::All => d.mark(Mark::All)?,
+                        Marking::Clear => d.mark(Mark::Clear)?,
+                        Marking::Text => (),
+                    }
+                }
                 return Ok(true);
             }
             Action::Key(k) => match self {
@@ -612,14 +648,17 @@ struct Pane {
     title: String,
     // Output may have advanced since the last frame sent to AppKit.
     history_sequence: u64,
-    /// The number of the last search.
+    /// The number of the last search, and of the last change to the selection.
     asked: u32,
+    marks: u32,
 }
 
 /// Action and wait work completed before a frame is rendered. `interactive` is
 /// captured before an action can change the pending input suffix.
 struct PreparedStep {
     interactive: bool,
+    /// The viewer asked for the selected text.
+    tells: bool,
     dirty: bool,
     drain: Drain,
     local_page: Option<HistoryRequest>,
@@ -637,6 +676,11 @@ impl Pane {
         let interactive = action.is_some() || !self.pending.is_empty() || self.serial == 0;
         if let Some(Action::Find(_, _, number, _)) = &action {
             self.asked = *number;
+        }
+        let mut tells = false;
+        if let Some(Action::Mark(number, marking)) = &action {
+            self.marks = *number;
+            tells = matches!(marking, Marking::Text);
         }
         let source = self.source.as_mut().map_err(|e| bad(&e.to_string()))?;
         let mut local_page = None;
@@ -698,6 +742,7 @@ impl Pane {
         };
         Ok(StepStart::Run(PreparedStep {
             interactive,
+            tells,
             dirty,
             drain,
             local_page,
@@ -707,6 +752,7 @@ impl Pane {
     fn step(&mut self, wake: RawFd, action: Option<Action>) -> Result<Option<Value>> {
         let PreparedStep {
             interactive,
+            tells,
             dirty,
             drain,
             local_page,
@@ -735,6 +781,8 @@ impl Pane {
         let (mut scrolled, mut part, mut below) = (false, 0, None);
         // The match in view that a search stands on, and where it stands if it just ended.
         let (mut found, mut finds) = (None, None);
+        // The number of the view, what it shows of the selection, and all its text if asked.
+        let (mut view, mut marked, mut told) = (0, None, None);
         let (pid, pointer, cursor, ended, m) = match source {
             Source::Local(d) => {
                 let running = d.desktop().status.is_none();
@@ -809,6 +857,7 @@ impl Pane {
                     push(y, &row);
                 }
                 (scrolled, part, found) = (cut.scrolled, cut.part, cut.found);
+                (view, marked) = (cut.view, cut.marked);
                 let mut meta = cut.grid.meta;
                 if let Some(row) = cut.below {
                     if row.meta[5] == 1 {
@@ -825,6 +874,9 @@ impl Pane {
                     Some(Shape::Bar) => 2,
                     Some(Shape::Underline) => 3,
                 };
+                if tells {
+                    told = Some(d.marked_text()?.unwrap_or_default());
+                }
                 (pid, pointer, cursor, ended, meta)
             }
             Source::Remote(h) => {
@@ -888,6 +940,20 @@ impl Pane {
         if self.asked > 0 {
             event["search"] = json!(self.asked);
         }
+        event["view"] = json!(view);
+        if self.marks > 0 {
+            event["mark"] = json!(self.marks);
+        }
+        if let Some(marked) = marked {
+            let at = marked
+                .at
+                .map(|[(top, left), (bottom, right)]| [top, left, bottom, right]);
+            event["marked"] = json!(at.as_ref().map_or(&[][..], |at| &at[..]));
+            event["beyond"] = json!(marked.cut);
+        }
+        if let Some(text) = told {
+            event["marked_text"] = json!(text);
+        }
         if let Some(page) = page {
             event["history"] = page;
         }
@@ -949,6 +1015,7 @@ unsafe extern "C" fn kajo_pane_open(raw: *const c_char) -> *mut Pane {
         title: String::new(),
         history_sequence: 0,
         asked: 0,
+        marks: 0,
     }))
 }
 
@@ -1012,6 +1079,7 @@ mod tests {
             title: String::new(),
             history_sequence: 0,
             asked: 0,
+            marks: 0,
         }
     }
 

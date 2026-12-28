@@ -88,6 +88,15 @@ pub struct Engine {
     #[cfg(test)]
     pub fail_after_resize: bool,
 }
+/// A cell that the engine follows through output, scrolling and new widths.
+pub struct Tracked(H);
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        // This is fine after the terminal is gone too.
+        unsafe { ghostty_tracked_grid_ref_free(self.0) }
+    }
+}
+
 impl Drop for Engine {
     fn drop(&mut self) {
         unsafe {
@@ -617,6 +626,82 @@ impl Engine {
         Ok(Some(ends))
     }
 
+    /// Follow a cell, by its row from the oldest one kept and its column.
+    pub fn track(&self, (row, column): (usize, usize)) -> Result<Tracked> {
+        let at = Point {
+            tag: POINT_TAG_SCREEN,
+            value: Coordinate {
+                x: column as u16,
+                y: row as u32,
+                reserved: 0,
+            },
+        };
+        let mut cell = null_mut();
+        check(unsafe { ghostty_terminal_grid_ref_track(self.term, at, &mut cell) })?;
+        Ok(Tracked(cell))
+    }
+
+    /// Where a cell is now, or None if its row is no longer kept.
+    pub fn tracked(&self, cell: &Tracked) -> Result<Option<(usize, usize)>> {
+        let mut at = Place::default();
+        match unsafe { ghostty_tracked_grid_ref_point(cell.0, POINT_TAG_SCREEN, &mut at) } {
+            NO_VALUE => Ok(None),
+            code => check(code).map(|()| Some((at.y as usize, at.x.into()))),
+        }
+    }
+
+    /// The text from one cell through another, as Ghostty copies it: a wrapped line is
+    /// one line, and spaces at the end of a line are left out.
+    pub fn text(&self, from: &Tracked, to: &Tracked) -> Result<Option<String>> {
+        let mut range = Selection::default();
+        for (cell, end) in [(from, &mut range.start), (to, &mut range.end)] {
+            match unsafe { ghostty_tracked_grid_ref_snapshot(cell.0, end) } {
+                NO_VALUE => return Ok(None),
+                code => check(code)?,
+            }
+        }
+        struct Formatter(H);
+        impl Drop for Formatter {
+            fn drop(&mut self) {
+                unsafe { ghostty_formatter_free(self.0) }
+            }
+        }
+        let mut made = Formatter(null_mut());
+        let (joined, mut size) = (true, 0);
+        unsafe {
+            check(ghostty_formatter_terminal_new(
+                null(),
+                &mut made.0,
+                self.term,
+            ))?;
+            check(ghostty_formatter_set(
+                made.0,
+                FORMATTER_OPT_UNWRAP,
+                (&raw const joined).cast(),
+            ))?;
+            check(ghostty_formatter_set(
+                made.0,
+                FORMATTER_OPT_SELECTION,
+                (&raw const range).cast(),
+            ))?;
+            match ghostty_formatter_format_buf(made.0, null_mut(), 0, &mut size) {
+                OUT_OF_SPACE => (),
+                code => return check(code).map(|()| Some(String::new())),
+            }
+            let mut text = vec![0; size];
+            check(ghostty_formatter_format_buf(
+                made.0,
+                text.as_mut_ptr(),
+                size,
+                &mut size,
+            ))?;
+            text.truncate(size);
+            String::from_utf8(text)
+                .map(Some)
+                .map_err(|e| Error::new(ErrorKind::InvalidData, e))
+        }
+    }
+
     pub fn screen(&self) -> Result<Screen> {
         // Every untyped C out parameter is paired with its header type here.
         macro_rules! read {
@@ -1034,7 +1119,10 @@ mod abi {
         SEARCH_DATA_SELECTED_INDEX = 4;
         SEARCH_DATA_SELECTED_MATCH = 5;
         TERMINAL_SCROLL_VIEWPORT_DELTA = 2;
+        FORMATTER_OPT_UNWRAP = 2;
+        FORMATTER_OPT_SELECTION = 4;
         NO_VALUE = -4;
+        OUT_OF_SPACE = -3;
         UNSUPPORTED = -8;
     }
 
@@ -1238,6 +1326,19 @@ mod abi {
         pub(super) fn ghostty_row_get(row: u64, key: i32, out: H) -> i32;
         pub(super) fn ghostty_cell_get(cell: u64, key: i32, out: H) -> i32;
         pub(super) fn ghostty_terminal_grid_ref(t: H, p: Point, r: *mut GridRef) -> i32;
+        pub(super) fn ghostty_terminal_grid_ref_track(t: H, p: Point, r: *mut H) -> R;
+        pub(super) fn ghostty_tracked_grid_ref_free(r: H);
+        pub(super) fn ghostty_tracked_grid_ref_point(r: H, tag: i32, out: *mut Place) -> R;
+        pub(super) fn ghostty_tracked_grid_ref_snapshot(r: H, out: *mut GridRef) -> R;
+        pub(super) fn ghostty_formatter_terminal_new(a: *const c_void, f: *mut H, t: H) -> R;
+        pub(super) fn ghostty_formatter_set(f: H, key: i32, value: *const c_void) -> R;
+        pub(super) fn ghostty_formatter_format_buf(
+            f: H,
+            buf: *mut u8,
+            n: usize,
+            written: *mut usize,
+        ) -> R;
+        pub(super) fn ghostty_formatter_free(f: H);
         pub(super) fn ghostty_grid_ref_graphemes(
             r: *const GridRef,
             buf: *mut u32,

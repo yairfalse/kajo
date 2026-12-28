@@ -48,6 +48,17 @@ struct GridText {
         return row[max(0, min(row.count - 1, at.column))]
     }
 
+    /// The first and the last cell of a unit of text, or the place itself where there is none.
+    func ends(of unit: NSRange, at place: Place) -> [Int] {
+        var found: [Int] = []
+        for (y, row) in cells.enumerated() {
+            let hit: (NSRange) -> Bool = { NSIntersectionRange(unit, $0).length > 0 }
+            guard let start = row.firstIndex(where: hit), let end = row.lastIndex(where: hit) else { continue }
+            found = Array(found.prefix(2)) + (found.isEmpty ? [y, start] : []) + [y, end]
+        }
+        return found.isEmpty ? [place.row, place.column, place.row, place.column] : found
+    }
+
     /// The word around a cell, through soft wraps. A cell outside any word is alone.
     func word(_ hit: NSRange) -> NSRange {
         let text = text as NSString

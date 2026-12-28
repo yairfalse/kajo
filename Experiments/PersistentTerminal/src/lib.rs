@@ -7,9 +7,11 @@ pub use engine::Shape;
 use execution::Execution;
 #[cfg(test)]
 use execution::resize_requires_retirement;
-pub use execution::{Direct, Matches, Presentation};
+pub use execution::{Direct, Mark, Matches, Presentation};
 pub use execution::{Found, ROW};
 mod io;
+mod marks;
+pub use marks::Marked;
 mod registry;
 use engine::Engine;
 use io::{bad, hex};

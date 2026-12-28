@@ -35,7 +35,7 @@ switch. That was recorded wrongly. This replaces the page of 19 December for
 | Keeps running when Kajo closes | — | Only a hosted shell opened with `--attach` | — | — | Yes, until a restart; logging out may end it |
 | Earlier output | Yes | Yes, in place; for a hosted shell in a sheet | Yes | Yes | — |
 | Select words and lines, and through output elsewhere | Yes | Yes | Yes | Yes | Yes |
-| Select more than one screen | Yes | — | Yes | — | — |
+| Select more than one screen | Yes | Yes, but not in a hosted shell | Yes | — | — |
 | Find | Yes | Yes | Yes | Yes | — |
 | Scroll bar | Yes | — | — | — | — |
 | Mouse in programs | Yes | Yes | Yes | Yes | — |
@@ -205,7 +205,9 @@ output; a key that reaches the program goes back to the running screen. A
 program that follows the mouse gets the wheel, and another full-screen program
 gets arrow keys. Shift, or looking at earlier output, keeps the mouse for the
 pane. Double-click selects a word and triple-click a line, through soft wraps. A
-selection lasts until its own rows change or the view moves.
+selection lasts until its own rows change. In a direct shell it stays with its
+text when the view scrolls or the window gets another width: drag past the top
+or bottom edge to select more than one screen, and Copy takes all of it.
 
 A hosted shell's output is with its host: scrolling up or Shift–Page Up opens
 Terminal History, a sheet of text. ⌘F in a direct shell searches all the output kept,
