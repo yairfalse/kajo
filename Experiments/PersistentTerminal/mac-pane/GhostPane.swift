@@ -653,10 +653,8 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     var renderedScale: CGFloat? { painted == nil ? nil : painter.scale }
     var ground: RGB { painter.theme.ground }
     func rebuild(scale: CGFloat? = nil) {
-        let theme = Theme(ground: RGB(packed: Int(palette.background))!, text: RGB(packed: Int(palette.foreground))!,
-                          cursor: RGB(packed: Int(palette.cursor))!, shape: caret)
-        painter = Painter(font: font as CTFont, scale: scale ?? window?.backingScaleFactor ?? 2, theme: theme,
-                          spacing: spacing)
+        painter = Painter(font: font as CTFont, scale: scale ?? window?.backingScaleFactor ?? 2,
+                          theme: Theme(palette, shape: caret), spacing: spacing)
         painted = nil
         needsDisplay = true
         showCursor()
