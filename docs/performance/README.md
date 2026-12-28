@@ -152,10 +152,11 @@ clocks stop when the palette's field or the other pane has the keyboard and when
 selected, not at a drawn frame. Both engines keep 500 lines here and select the match in the
 terminal.
 
-On 27 December, at `47a55b2`, Ghostty took 287 to 316 ms for that search, because it opened a
-sheet for lines that have left the screen, and 19 to 30 ms for the palette. Searching in
-place came with [#222](https://github.com/yairfalse/kajo/pull/222). Why the palette got
-faster was not traced, nor why SwiftTerm's search took 3 ms then and 3 to 5 ms now. One of 23
+On 27 December, at `47a55b2`, Ghostty took 287 to 316 ms for that search and 19 to 30 ms for
+the palette. It opened a sheet then to search lines that have left the screen; since
+[#222](https://github.com/yairfalse/kajo/pull/222) it searches in place. Where the time went
+was not traced, so other changes since then may have a part in it, nor why SwiftTerm's search
+took 3 ms then and 3 to 5 ms now. One of 23
 Ghostty runs of an earlier version of this probe ended without a result, and its message was
 not kept; that version could start the next step before the flood had ended. A slow plugin
 was not part of this. No limits had been set.
