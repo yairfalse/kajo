@@ -450,7 +450,11 @@ install: build
 	# kajo open takes the app beside itself first, so one there would hide this one.
 	@if test "$(APPLICATIONS)" != "$(PREFIX)/bin" && test -e "$(PREFIX)/bin/Kajo.app"; then \
 		echo 'Move $(PREFIX)/bin/Kajo.app aside, or set APPLICATIONS="$(PREFIX)/bin" to install there.' >&2; exit 2; fi
-ifneq ($(KAJO_ENGINE),ghostty)
+ifeq ($(KAJO_ENGINE),ghostty)
+	# PREFIX used to hold this app too, beside the usual one. Never replace that unasked.
+	@if test "$(origin APPLICATIONS)" = file && test "$(PREFIX)" != "$(HOME)/.local" && test -e "$(APPLICATIONS)/Kajo.app"; then \
+		echo 'This would replace $(APPLICATIONS)/Kajo.app. Set APPLICATIONS="$(PREFIX)/bin" to install beside it, or APPLICATIONS="$(APPLICATIONS)" to replace it.' >&2; exit 2; fi
+else
 	# The Ghostty app has more files; copying over it would leave them behind.
 	@if test -e "$(APPLICATIONS)/Kajo.app/Contents/MacOS/kajo-host"; then \
 		echo 'Move the existing Ghostty build aside before rolling back.' >&2; exit 2; fi
