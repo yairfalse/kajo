@@ -236,6 +236,8 @@ final class ScrollBar: NSScroller {
     private(set) var held = false
     override class var isCompatibleWithOverlayScrollers: Bool { true }
     override var acceptsFirstResponder: Bool { false }
+    /// Outside a scroll view, one that is laid over the content lets every click through.
+    override func hitTest(_ point: NSPoint) -> NSView? { !isHidden && frame.contains(point) ? self : nil }
     override func trackKnob(with event: NSEvent) {
         held = true
         defer { held = false }
@@ -378,8 +380,9 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     /// Some of it is not in view. Then the engine says what the text is.
     private var beyond = false
     private var markedText: String?
-    /// Copy was chosen before the engine told the text. The answer goes there.
-    private var copying: NSPasteboard?
+    /// Copy was chosen before the engine told the text. The answer with that number goes
+    /// there, whatever is selected by then.
+    private var copying: (board: NSPasteboard, number: Int)?
     /// The number of the view on screen. The engine knows by it what a place in it means.
     private var view = 0
     /// Where the pointer is while the button is down, and what scrolls while it is held
@@ -454,6 +457,10 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     func accept(_ next: ScreenFrame, event: [String: Any]) {
         if attach == nil, let title = event["title"] as? String { session?.onTitle?(title) }
         if event["bell"] as? Bool == true { session?.onBell?() }
+        if let copying, let told = event["marked_text"] as? [Any], told.first as? Int == copying.number {
+            self.copying = nil
+            if let text = told.last as? String, !text.isEmpty { put(text, on: copying.board) }
+        }
         // From before the end of a search that had no answer yet. The answer may have moved
         // the view, and the engine is about to move it back: draw neither.
         let search = event["search"] as? Int ?? 0
@@ -496,12 +503,6 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         let at = event["place"] as? [Int] ?? []
         let wasUp = place.up
         place = at.count == 2 ? (at[0], at[1]) : (0, 0)
-        // Not for output that a view at its end follows.
-        if place.up + wasUp > 0, seen != view || prior?.part != next.screen.part {
-            showBar()
-        } else if !bar.isHidden {
-            setBar()
-        }
         if searching, let answer = event["finds"] as? [Int], answer.count == 3 {
             // One answer is for every press of Return that the engine knew of.
             if search == searches { waiting = false }
@@ -512,7 +513,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         if followsFind {
             if let at = event["match"] as? [Int], at.count == 4 {
                 let range = grid.cell(.init(row: at[0], column: at[1])).union(grid.cell(.init(row: at[2], column: at[3])))
-                if range != selected { select(range) }
+                if !grid.has(findMatch, at: range) { select(range) }
             } else {
                 clearSelection()
             }
@@ -525,6 +526,12 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         revision = (event["history_sequence"] as? NSNumber)?.uint64Value
         alternate = event["alternate"] as? Bool ?? false
         if mouseMode == 0 { reportLeft = false; reported = [] }
+        // Not for output that a view at its end follows.
+        if place.up + wasUp > 0, seen != view || prior?.part != next.screen.part {
+            showBar()
+        } else if !bar.isHidden {
+            if hasBar { setBar() } else { hideBar() }
+        }
         let pointer = event["pointer"] as? Int ?? 8
         if pointer != shape {
             shape = pointer
@@ -968,10 +975,9 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     }
     override func mouseExited(with event: NSEvent) { if !bar.isHidden { hideBarSoon() } }
     override func mouseMoved(with event: NSEvent) {
-        // Where a program has the mouse, the edge is the program's too.
         if !bar.isHidden {
             hideBarSoon()
-        } else if mouseMode == 0 || place.up > 0, bar.frame.contains(convert(event.locationInWindow, from: nil)) {
+        } else if hasBar, bar.frame.contains(convert(event.locationInWindow, from: nil)) {
             showBar()
         }
         if mouseMode == 3 && !event.modifierFlags.contains(.shift) { _ = pointer(event, button: 35) }
@@ -1015,9 +1021,13 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         bar.doubleValue = Double(1 - up / CGFloat(place.most))
         bar.knobProportion = CGFloat(screen.rows) / CGFloat(screen.rows + place.most)
     }
+    /// A full-screen program has no earlier output. Where a program has the mouse, the
+    /// edge of its screen is the program's too.
+    private var hasBar: Bool {
+        attach == nil && place.most > 0 && !alternate && (mouseMode == 0 || place.up > 0)
+    }
     private func showBar() {
-        // A full-screen program has no earlier output.
-        guard attach == nil, place.most > 0, !alternate else { bar.isHidden = true; return }
+        guard hasBar else { return hideBar() }
         setBar()
         bar.knobStyle = NSColor(rgb: palette.background).brightnessComponent < 0.5 ? .light : .dark
         bar.isHidden = false
@@ -1030,10 +1040,10 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     @objc private func hideBar() {
         if bar.held { return hideBarSoon() }
         // The next move of the pointer asks again, and so does the view.
-        if let window, window.isKeyWindow,
+        if hasBar, let window, window.isKeyWindow,
            bar.frame.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil)) { return }
         // With "Show scroll bars: Always" it stays until the view is back at the end.
-        if NSScroller.preferredScrollerStyle == .legacy, place.up > 0 { return }
+        if hasBar, NSScroller.preferredScrollerStyle == .legacy, place.up > 0 { return }
         bar.isHidden = true
     }
     @objc private func barMoved() {
@@ -1083,16 +1093,12 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     private func showMarked(_ event: [String: Any]) {
         guard let at = event["marked"] as? [Int] else { marking = false; clearSelection(); return }
         beyond = event["beyond"] as? Bool == true
-        if let text = event["marked_text"] as? String {
-            markedText = text
-            if let copying { put(text, on: copying) }
-            copying = nil
-        }
+        if let told = event["marked_text"] as? [Any], told.first as? Int == marks { markedText = told.last as? String }
         var range = NSRange(location: NSNotFound, length: 0)
         if at.count == 4 {
             range = grid.cell(.init(row: at[0], column: at[1])).union(grid.cell(.init(row: at[2], column: at[3])))
         }
-        if range != selected { select(range) }
+        if !grid.has(findMatch, at: range) { select(range) }
     }
     /// Scroll while the pointer is held above or below the pane, faster further away.
     private func pull() {
@@ -1185,7 +1191,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     }
     func clearSelection() {
         if marking { marking = false; _ = mark("clear") }
-        (beyond, markedText, copying) = (false, nil, nil)
+        (beyond, markedText) = (false, nil)
         if selectionRange.location != NSNotFound { select(NSRange(location: NSNotFound, length: 0)) }
     }
     var selection: String? {
@@ -1199,7 +1205,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     @objc func copy(_ sender: Any?) { copySelection(to: .general) }
     func copySelection(to board: NSPasteboard) {
         // The text can be longer than what is in view, and the engine has not told it yet.
-        if marking, markedText == nil, mark("text") { copying = board; return }
+        if marking, markedText == nil, mark("text") { copying = (board, marks); return }
         if let text = markedText ?? selection { put(text, on: board) }
     }
     private func put(_ text: String, on board: NSPasteboard) {

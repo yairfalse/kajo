@@ -447,11 +447,6 @@ impl FrameClock {
 
 /// Where the selected match is in the view, cut to its first row.
 fn found(term: &mut Engine) -> Result<Option<Found>> {
-    if term.search_count()?.0 == 0 {
-        return Ok(None);
-    }
-    // The terminal may have changed since the search last saw it.
-    term.search_feed()?;
     let Some([from, to]) = term.searched()? else {
         return Ok(None);
     };
@@ -485,6 +480,31 @@ pub struct Direct {
     remaining: usize,
 }
 
+/// Whether nothing but shells runs in this process group, as at a prompt. A pager in a
+/// pipeline, in a script or in the place of a shell is something else.
+#[cfg(target_os = "macos")]
+fn only_shells(group: libc::pid_t) -> bool {
+    let mut members = [0 as libc::pid_t; 256];
+    let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: both calls write no more than they are told there is room for.
+    let count = unsafe {
+        let size = size_of_val(&members) as i32;
+        libc::proc_listpgrppids(group, members.as_mut_ptr().cast(), size)
+    };
+    let count = usize::try_from(count).unwrap_or(0).min(members.len());
+    members[..count].iter().all(|&pid| {
+        let length =
+            unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+        // One that is gone by now does not count.
+        let path = &path[..usize::try_from(length).unwrap_or(0)];
+        let name = path.rsplit(|&b| b == b'/').next().unwrap_or_default();
+        // Some are installed as zsh-5.9.
+        let name = name.split(|&b| b == b'-').next().unwrap_or_default();
+        let shells = "sh bash zsh fish ksh dash tcsh csh nu";
+        path.is_empty() || shells.split(' ').any(|shell| shell.as_bytes() == name)
+    })
+}
+
 impl Direct {
     #[cfg(test)]
     pub(crate) fn engine(&mut self) -> &mut Engine {
@@ -513,8 +533,9 @@ impl Direct {
         self.inner.as_ref().unwrap().child.id()
     }
     /// A program may want Page Up and Page Down: one with the full screen or the cursor
-    /// keys for itself, or one in front of the shell that reads single keys. Another shell
-    /// does that too, here or over ssh, but asks for bracketed paste at its prompt.
+    /// keys for itself, or one that reads single keys. A shell at its prompt does that too,
+    /// but wants to be scrolled. So does one over ssh, which only its request for bracketed
+    /// paste gives away, and any program that asks for that and leaves the screen to all.
     #[cfg(target_os = "macos")]
     pub(crate) fn takes_pages(&self) -> Result<bool> {
         let e = self.inner.as_ref().unwrap();
@@ -529,7 +550,7 @@ impl Direct {
             (known, mode, libc::tcgetpgrp(fd))
         };
         let reads_keys = known && mode.c_lflag & libc::ICANON == 0;
-        Ok(reads_keys && front > 0 && front as u32 != self.pid() && !e.term.paste()?)
+        Ok(reads_keys && !e.term.paste()? && !only_shells(front))
     }
     /// The title the running program last set, empty until it sets one.
     pub fn title(&self) -> Result<std::borrow::Cow<'_, str>> {
@@ -708,7 +729,16 @@ impl Direct {
         self.live()
     }
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
-        self.idle()?.resize(cols, rows, LOCAL_LIMIT)
+        let e = self.idle()?;
+        let found = e.term.searched()?.is_some();
+        e.resize(cols, rows, LOCAL_LIMIT)?;
+        // The engine begins its search again, once it is shown the new size.
+        e.term.search_feed()?;
+        if found {
+            e.term.keep_chosen()?;
+        }
+        self.sought.1 = false;
+        Ok(())
     }
     /// One nonblocking input attempt. Advance only by the returned count.
     /// On a short write (including zero), pump output and retry just the
@@ -845,6 +875,7 @@ impl Direct {
     pub fn find(&mut self, text: &str, up: bool) -> Result<()> {
         self.inner.as_mut().unwrap().term.search(text)?;
         if self.sought.0 != text {
+            self.inner.as_mut().unwrap().term.search_anew();
             self.sought = (text.to_owned(), false);
             self.finding.clear();
         }
@@ -900,7 +931,7 @@ impl Direct {
         let start = Instant::now();
         loop {
             let (at, total) = term.search_count()?;
-            if total - at > AHEAD.max(self.finding.len()) {
+            if at.is_some_and(|at| total - at > AHEAD.max(self.finding.len())) {
                 break;
             }
             if term.search_step()? {
@@ -918,7 +949,7 @@ impl Direct {
         for up in std::mem::take(&mut self.finding) {
             // Down from the newest match goes around to the oldest. Until the
             // search is complete, nobody knows which that is: stay.
-            if up || self.sought.1 || term.search_count()?.0 != 1 {
+            if up || self.sought.1 || term.search_count()?.0 != Some(1) {
                 // This also looks at what arrived since, so do it with no match too.
                 moved |= term.search_select(up)?;
             }
@@ -935,7 +966,7 @@ impl Direct {
             }
         }
         let (at, total) = term.search_count()?;
-        let more = !self.sought.1;
+        let (at, more) = (at.unwrap_or(0), !self.sought.1);
         Ok(Some(Matches { at, total, more }))
     }
 
@@ -1525,7 +1556,7 @@ fn a_scroll_bar_moves_the_view_to_a_place() -> Result<()> {
     Ok(())
 }
 
-/// It reads single keys in front of the first one, as a program that wants them does.
+/// They read single keys, as a program that wants them does.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_shell_inside_a_shell_leaves_the_page_keys() -> Result<()> {
@@ -1536,31 +1567,74 @@ fn a_shell_inside_a_shell_leaves_the_page_keys() -> Result<()> {
     let mut d = Direct::spawn(cmd)?;
     d.resize(80, 24)?;
     // The commands show too, so the quotes keep the words out of them.
-    let mut after = |typed: &str, word: &str| -> Result<(bool, bool)> {
+    fn after(d: &mut Direct, typed: &str, word: &str) -> Result<(bool, bool)> {
         d.try_input(typed.as_bytes())?;
         let end = Instant::now() + Duration::from_secs(8);
         loop {
             d.pump(Duration::from_millis(20))?;
             let shown = d.present()?;
-            let rows = 0..shown.grid.rows.len();
-            if (rows.filter_map(|y| super::view::PaintedRow::at(shown.grid, y)))
-                .any(|row| row.text.contains(word))
-            {
+            let rows = (0..shown.grid.rows.len())
+                .filter_map(|y| super::view::PaintedRow::at(shown.grid, y))
+                .map(|row| row.text.trim_end().to_owned())
+                .collect::<Vec<_>>();
+            if rows.iter().any(|row| row.contains(word)) {
                 break;
             }
-            assert!(Instant::now() < end, "no {word}");
+            assert!(Instant::now() < end, "no {word} in {rows:#?}");
         }
         let fd = d.inner.as_ref().unwrap().master.as_raw_fd();
         // SAFETY: the master is open.
         let front = unsafe { libc::tcgetpgrp(fd) } as u32;
         Ok((front != d.pid(), d.takes_pages()?))
-    };
-    assert_eq!(after("", "OUTER>")?, (false, false));
-    let inner = "PS1='IN''NER> ' /bin/zsh -f\r";
-    assert_eq!(after(inner, "INNER>")?, (true, false));
-    // A program that reads keys there and says nothing about it does want them.
-    let reads = "stty raw; printf 'RE''ADS'; sleep 1; stty sane\r";
-    assert_eq!(after(reads, "READS")?, (true, true));
+    }
+    // Leave a pager. Until the shell takes the terminal back, it eats what is typed.
+    fn quit(d: &mut Direct) -> Result<()> {
+        let fd = d.inner.as_ref().unwrap().master.as_raw_fd();
+        // SAFETY: the master is open.
+        let front = || unsafe { libc::tcgetpgrp(fd) };
+        let pager = front();
+        d.try_input(b"q")?;
+        let end = Instant::now() + Duration::from_secs(8);
+        while front() == pager {
+            d.pump(Duration::from_millis(20))?;
+            assert!(Instant::now() < end, "the pager stays");
+        }
+        Ok(())
+    }
+    // It reads keys and says nothing about it.
+    fn less(d: &mut Direct, command: &str, word: &str) -> Result<()> {
+        let less = "LESS= less -X --no-keypad";
+        let typed = command.replace("less", less) + "\r";
+        assert_eq!(after(d, &typed, word)?, (true, true), "{command}");
+        quit(d)
+    }
+    assert_eq!(after(&mut d, "", "OUTER>")?, (false, false));
+    let zsh = "PS1='IN''NER> ' /bin/zsh -f\r";
+    assert_eq!(after(&mut d, zsh, "INNER>")?, (true, false));
+    less(&mut d, "print 'ON''E' | less", "ONE")?;
+    // A shell feeds it here, and runs it there.
+    less(&mut d, "{ print 'TW''O'; sleep .2 } | less", "TWO")?;
+    less(
+        &mut d,
+        "/bin/sh -c \"echo 'THR''EE' | less; true\"",
+        "THREE",
+    )?;
+    // This shell says nothing about pasting.
+    let bash = "PS1='BA''SH> ' /bin/bash --norc --noprofile\r";
+    assert_eq!(after(&mut d, bash, "BASH>")?, (true, false));
+    less(&mut d, "echo 'FO''UR' | less", "FOUR")?;
+    // Over ssh a program is in front too, but the prompt behind it asks for pasting.
+    let ssh = "printf '\\033[?2004h'; echo 'FI''VE' | LESS= less -X --no-keypad\r";
+    assert_eq!(after(&mut d, ssh, "FIVE")?, (true, false));
+    quit(&mut d)?;
+    // It can also take the place of the first shell.
+    assert!(!after(&mut d, "exit\rexit\rprint 'BA''CK'\r", "BACK")?.0);
+    let file = std::env::temp_dir().join(format!("kajo-pager-{}", d.pid()));
+    std::fs::write(&file, "INSTEAD\n")?;
+    let exec = format!("exec env LESS= less -X --no-keypad '{}'\r", file.display());
+    let instead = after(&mut d, &exec, "INSTEAD");
+    std::fs::remove_file(&file)?;
+    assert_eq!(instead?, (false, true));
     Ok(())
 }
 
@@ -1623,6 +1697,223 @@ fn searching_again_finds_what_arrived_after_there_was_no_match() -> Result<()> {
     feed(&mut d, b"gone\r\n");
     feed(&mut d, &b"fine\r\n".repeat(15_000));
     assert_eq!(found_text(&mut d, "gone", true)?, (1, 1, "gone".into()));
+    Ok(())
+}
+
+/// An empty terminal and no search. Many new terminals at once can fail to open.
+#[cfg(test)]
+fn start_over(d: &mut Direct) -> Result<()> {
+    d.inner.as_mut().unwrap().term.feed(b"\x1bc");
+    d.find("", true)?;
+    assert_eq!(d.inner.as_ref().unwrap().term.scrolled()?, (0, 0));
+    Ok(())
+}
+
+/// The engine keeps rows in pages, and the end of one can be anywhere on the screen.
+#[test]
+fn matches_are_in_order_wherever_the_engine_cuts_its_pages() -> Result<()> {
+    // Wide rows make for short pages, so the last screen lies on more than two.
+    for (size, most) in [((80, 24), 700), ((512, 256), 40)] {
+        let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+        d.resize(size.0, size.1)?;
+        d.keep_rows(20_000)?;
+        for before in (0..most).step_by(7) {
+            start_over(&mut d)?;
+            let mut text = "hit 9\r\n".to_owned() + &"row\r\n".repeat(before);
+            for n in (0..9).rev() {
+                text += &format!("hit {n}\r\n");
+                text += &"row\r\n".repeat(usize::from(size.1) / 5);
+            }
+            d.inner.as_mut().unwrap().term.feed(text.as_bytes());
+            let mut go = |up| -> Result<(usize, String)> {
+                let (at, total, _) = found_text(&mut d, "hit", up)?;
+                assert_eq!(total, 10);
+                let cut = d.present()?;
+                let row = cut.found.expect("the match is in view")[0].0;
+                let row = super::view::PaintedRow::at(cut.grid, row).unwrap();
+                Ok((at, row.text.trim_end().to_owned()))
+            };
+            for n in (0..10).chain([0]) {
+                assert_eq!(go(true)?, (n + 1, format!("hit {n}")), "{before}, {size:?}");
+            }
+            for n in (0..10).rev() {
+                assert_eq!(
+                    go(false)?,
+                    (n + 1, format!("hit {n}")),
+                    "{before}, {size:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_match_whose_text_is_gone_is_not_shown_and_the_next_one_is_the_newest() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.resize(20, 5)?;
+    let feed = |d: &mut Direct, bytes: &[u8]| d.inner.as_mut().unwrap().term.feed(bytes);
+    feed(&mut d, b"hit 2\r\nhit 1\r\nhit 0");
+    for at in 1..=2 {
+        assert_eq!(found_text(&mut d, "hit", true)?, (at, 3, "hit".into()));
+    }
+    // Another program draws over it.
+    feed(&mut d, b"\x1b[2;1Hrow");
+    assert_eq!(d.present()?.found, None);
+    // Or it only draws itself anew.
+    feed(&mut d, b"\x1b[2;1Hhit");
+    assert_eq!(d.present()?.found, Some([(1, 0), (1, 2)]));
+    feed(&mut d, b"\x1b[2;1Hrow");
+    assert_eq!(found_text(&mut d, "hit", true)?, (1, 2, "hit".into()));
+    assert_eq!(d.present()?.found, Some([(2, 0), (2, 2)]));
+    Ok(())
+}
+
+/// A match on one screen is nowhere on the other.
+#[test]
+fn a_match_stays_on_its_own_screen() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.resize(20, 5)?;
+    let feed = |d: &mut Direct, bytes: &[u8]| d.inner.as_mut().unwrap().term.feed(bytes);
+    feed(&mut d, b"row\r\nhit");
+    found_text(&mut d, "hit", true)?;
+    let there = d.present()?.found;
+    feed(&mut d, b"\x1b[?1049h\x1b[2;1Hsome other text, hit");
+    assert_eq!(d.present()?.found, None);
+    feed(&mut d, b"\x1b[?1049l");
+    assert_eq!(d.present()?.found, there);
+    // And the other way around.
+    feed(&mut d, b"\x1b[?1049h\x1b[2;1Hsome other text, hit");
+    assert_eq!(found_text(&mut d, "hit", true)?, (1, 1, "hit".into()));
+    feed(&mut d, b"\x1b[?1049l");
+    assert_eq!(d.present()?.found, None);
+    // One that is above the running screen, as far down as a row of the other one.
+    start_over(&mut d)?;
+    feed(
+        &mut d,
+        &[&b"row\r\nhit"[..], &b"\r\nrow".repeat(2000)].concat(),
+    );
+    found_text(&mut d, "hit", true)?;
+    assert!(d.present()?.found.is_some());
+    feed(&mut d, b"\x1b[?1049h\x1b[2;1Hsome other text, hit");
+    assert_eq!(d.present()?.found, None);
+    Ok(())
+}
+
+/// Text up in the history does not change, so nothing looks there again.
+#[test]
+fn a_match_is_looked_at_once_more_when_it_leaves_the_screen() -> Result<()> {
+    // The last one leaves through the new size alone: so wide a page has few rows.
+    let sizes = [
+        ((20, 5), (20, 5)),
+        ((20, 5), (12, 5)),
+        ((20, 5), (30, 5)),
+        ((512, 256), (500, 2)),
+    ];
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.keep_rows(20_000)?;
+    for (gone, shown) in [(false, false), (false, true), (true, false), (true, true)] {
+        for (from, to) in sizes {
+            for more in [0, 5000] {
+                start_over(&mut d)?;
+                d.resize(from.0, from.1)?;
+                let feed = |d: &mut Direct, bytes: &[u8]| {
+                    d.inner.as_mut().unwrap().term.feed(bytes);
+                };
+                let below = "\r\nrow".repeat(usize::from(from.1) - 2);
+                feed(
+                    &mut d,
+                    format!("a row\r\na long row, hit{below}").as_bytes(),
+                );
+                found_text(&mut d, "hit", true)?;
+                if gone {
+                    feed(&mut d, b"\x1b[2;1Hsome other text\x1b[999;1H");
+                }
+                if shown {
+                    d.present()?;
+                }
+                d.resize(to.0, to.1)?;
+                feed(&mut d, &b"\r\nrow".repeat(more));
+                for _ in 0..2 {
+                    d.present()?;
+                }
+                d.scroll(-i32::MAX)?;
+                let at = d.present()?.found;
+                let case = format!("{shown}, {from:?} to {to:?}, {more}: {at:?}");
+                assert_eq!(at.is_none(), gone, "{case}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_width_keeps_the_place_among_the_matches() -> Result<()> {
+    for (at, scrolled) in [(1, false), (3, true)] {
+        let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+        d.resize(20, 5)?;
+        d.keep_rows(20_000)?;
+        let mut text = String::new();
+        for n in (0..6).rev() {
+            text += &format!("a long row, hit {n}\r\n{}", "row\r\n".repeat(700 * n));
+        }
+        d.inner.as_mut().unwrap().term.feed(text.as_bytes());
+        let shown = |d: &mut Direct| -> Result<String> {
+            let cut = d.present()?;
+            let row = cut.found.expect("the match is in view")[1].0;
+            let row = super::view::PaintedRow::at(cut.grid, row).unwrap();
+            Ok(row.text.trim_end().to_owned())
+        };
+        for n in 1..=at {
+            assert_eq!(found_text(&mut d, "hit", true)?.0, n);
+        }
+        assert_eq!(d.present()?.scrolled, scrolled);
+        // Each long row takes two now, and the engine begins its search again.
+        d.resize(12, 5)?;
+        if !scrolled {
+            assert_eq!(shown(&mut d)?, format!("hit {}", at - 1));
+        }
+        let (now, total, _) = found_text(&mut d, "hit", true)?;
+        assert_eq!((now, total), (at + 1, 6));
+        assert_eq!(shown(&mut d)?, format!("hit {at}"));
+        // Around the newest one to the oldest, which it has to look for first.
+        for n in (1..=at).rev() {
+            assert_eq!(found_text(&mut d, "hit", false)?.0, n);
+        }
+        d.resize(20, 5)?;
+        for n in [6, 5] {
+            assert_eq!(found_text(&mut d, "hit", false)?.0, n);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_width_searches_as_far_as_the_place_and_no_further() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.resize(80, 24)?;
+    d.keep_rows(20_000)?;
+    let lines = "e\r\n".repeat(AHEAD * 5 / 2);
+    d.inner.as_mut().unwrap().term.feed(lines.as_bytes());
+    let step = |d: &mut Direct, ways: &[bool]| -> Result<(usize, bool)> {
+        for up in ways {
+            d.find("e", *up)?;
+        }
+        loop {
+            if let Some(found) = d.find_step()? {
+                return Ok((found.at, found.more));
+            }
+        }
+    };
+    let far = AHEAD * 2;
+    assert_eq!(step(&mut d, &vec![true; far])?, (far, true));
+    assert_eq!(step(&mut d, &[true])?, (far + 1, false));
+    d.resize(79, 24)?;
+    assert_eq!(step(&mut d, &[true])?, (far + 2, false));
+    assert_eq!(step(&mut d, &vec![false; far + 1])?, (1, false));
+    // It knew the oldest one, and has to look for it again.
+    d.resize(80, 24)?;
+    assert_eq!(step(&mut d, &[false])?, (1, true));
     Ok(())
 }
 

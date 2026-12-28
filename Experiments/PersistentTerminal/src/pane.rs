@@ -962,7 +962,8 @@ impl Pane {
             event["beyond"] = json!(marked.cut);
         }
         if let Some(text) = told {
-            event["marked_text"] = json!(text);
+            // With the number of the request, as it can come with a later view.
+            event["marked_text"] = json!((self.marks, text));
         }
         if let Some(page) = page {
             event["history"] = page;
