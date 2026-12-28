@@ -18,7 +18,7 @@ commit. It releases nothing.
 | Target | Default | What is left to do |
 |---|---|---|
 | macOS arm64 | **Ghostty**, in builds from source. The released 0.2.1 has SwiftTerm | Before a release: a day of real use by a person, the first with scrolling, Find and Option keys in a Ghostty pane. Also memory after output explained; an input method and VoiceOver tried by a person; an install on a Mac without developer tools |
-| Linux arm64 and x86_64 | **Ghostty**, in builds from source. The packages have VTE | A decision on packages that contain the engine, which work on arm64; the work since #225 and a screen reader tried by a person, on x86_64 and under Wayland; key echo on x86_64 timed again under X11, after #207; timings on a real screen |
+| Linux arm64 and x86_64 | **Ghostty**, in builds from source. The packages have VTE | A decision on packages that contain the engine; an archive with it works on arm64; the work since #225 and a screen reader tried by a person, on x86_64 and under Wayland; key echo on x86_64 timed again under X11, after #207; timings on a real screen |
 | Intel Mac | SwiftTerm only | An engine qualified for it. The build refuses the Apple silicon library |
 | iPhone | Experimental | A real iPhone and an independently powered host ([#103](https://github.com/yairfalse/kajo/issues/103), [#105](https://github.com/yairfalse/kajo/issues/105)). Everything so far ran in the simulator |
 
