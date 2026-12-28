@@ -134,7 +134,9 @@ impl Marks {
         let mut on = On::new(track()?, None);
         if let Some(text) = text {
             let ends = track()?;
-            if !term.says(&ends[0], &ends[1], text)? {
+            // A viewer can have spaces after the end of a line, and no concealed text.
+            let now = term.text(&ends[0], &ends[1])?.unwrap_or_default();
+            if now != text.trim_end_matches(' ') {
                 return Ok(());
             }
             on.ends = Some(ends);
@@ -562,27 +564,29 @@ mod tests {
     #[test]
     fn a_double_click_selects_the_text_that_was_shown_or_nothing() -> Result<()> {
         let mut d = lines(0..90)?;
-        for (row, kept) in [(2, true), (3, false)] {
+        for (other, kept) in [("\x1b[2;1Hrm", true), ("\x1b[3;1Hline  8", false)] {
             let (view, _) = see(&mut d)?;
-            write(&mut d, &format!("\x1b[{row};1Hrm -rf"));
+            write(&mut d, other);
             let (at, text) = ([(2, 0), (2, 6)], list(87..88));
             d.mark(Mark::From { view, at, text })?;
             assert_eq!(d.marked_text()?, list(87..88).filter(|_| kept));
             assert_eq!(see(&mut d)?.1.is_some(), kept);
         }
-        // The pane's own text of a line is the engine's, whatever is in it.
-        for line in [
-            "\ttab and   spaces  ",
-            "key \x1b[8msecret\x1b[0m end",
-            "wide 界 é",
-            "\x1b[44m\x1b[K\x1b[0m",
-            "\x1b[7m \x1b[0m\x1b[1;12Hfar",
-            "",
+        write(&mut d, "\x1b[H\x1b[Jecho 'a  b'");
+        let (view, _) = see(&mut d)?;
+        write(&mut d, "\x1b[H\x1b[Jecho 'a b'");
+        let (at, text) = ([(0, 0), (0, 10)], Some("echo 'a  b'".to_owned()));
+        d.mark(Mark::From { view, at, text })?;
+        assert_eq!(d.marked_text()?, None);
+        // A viewer's text has spaces for concealed text, and can have some at the end.
+        for (line, text) in [
+            ("key \x1b[8msecret\x1b[0m end", "key        end"),
+            ("\x1b[44mbar\x1b[K\x1b[0m", "bar                 "),
+            ("", ""),
         ] {
             write(&mut d, &format!("\x1b[H\x1b[J{line}"));
-            let shown = d.present()?;
-            let text = crate::view::PaintedRow::at(shown.grid, 0).map(|row| row.text);
-            let (view, at) = (shown.view, [(0, 0), (0, 19)]);
+            let (view, _) = see(&mut d)?;
+            let (at, text) = ([(0, 0), (0, 19)], Some(text.to_owned()));
             d.mark(Mark::From { view, at, text })?;
             assert!(see(&mut d)?.1.is_some(), "{line:?}");
         }
