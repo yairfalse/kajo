@@ -18,7 +18,7 @@ commit. It releases nothing.
 | Target | Default | What is left to do |
 |---|---|---|
 | macOS arm64 | **Ghostty**, in builds from source. The released 0.2.1 has SwiftTerm | Before a release: a day of real use by a person, the first with scrolling, Find and Option keys in a Ghostty pane. Also memory after output explained; an input method and VoiceOver tried by a person; an install on a Mac without developer tools |
-| Linux arm64 and x86_64 | VTE, until Ghostty takes over | A screen reader; a package that contains the pane; the work since #225 tried by a person, on x86_64 and under Wayland; key echo on x86_64 timed again under X11, after #207; timings on a real screen |
+| Linux arm64 and x86_64 | VTE, until Ghostty takes over | A package that contains the pane; the work since #225 and a screen reader tried by a person, on x86_64 and under Wayland; key echo on x86_64 timed again under X11, after #207; timings on a real screen |
 | Intel Mac | SwiftTerm only | An engine qualified for it. The build refuses the Apple silicon library |
 | iPhone | Experimental | A real iPhone and an independently powered host ([#103](https://github.com/yairfalse/kajo/issues/103), [#105](https://github.com/yairfalse/kajo/issues/105)). Everything so far ran in the simulator |
 
@@ -46,7 +46,7 @@ commit. It releases nothing.
 | Splits of the same kind | Yes | Yes | Yes | Yes | —, adds a shell of the usual kind |
 | Reopened with a saved workspace | Yes | Yes | Yes | Yes | As a shell of the usual kind |
 | Follows directory and title | Yes | Yes | Yes | Yes | — |
-| Screen reader | SwiftTerm's | Text and ranges, by probe only | VTE's | — | — |
+| Screen reader | SwiftTerm's | Text and ranges, by probe only | VTE's | Text, words, lines, caret, selection and what changed, by a test only | Not tested |
 | Agent panes | Yes | Yes | Yes | Yes | — |
 | Shift+Return and other keys that programs can ask for | Yes | Yes, but not in a hosted shell | Not checked | Yes, but not Ctrl with a digit | — |
 | In a package | Yes | Yes | Yes | — | — |
@@ -601,7 +601,14 @@ Unicode, the paste limit, and drag, shortcut and middle-click input using
 ```sh
 GDK_BACKEND=x11 xvfb-run -a cargo test --locked --manifest-path Experiments/PersistentTerminal/gtk-pane/Cargo.toml -- --ignored gtk_draws
 cargo test --locked --manifest-path Experiments/PersistentTerminal/gtk-pane/Cargo.toml -- --ignored gtk_private_clipboards
+cargo test --locked --manifest-path Experiments/PersistentTerminal/gtk-pane/Cargo.toml -- --ignored gtk_screen_reader
 ```
+
+The last one is a screen reader's side of the accessibility bus. It starts a display and a
+bus of its own (`xvfb-run`, `dbus-run-session`, `at-spi2-core`), finds the terminal and reads
+text, words, lines, the caret and the selection. It hears each letter as it is echoed, and
+only the new lines when output moves all the others up. Nobody has listened to Orca read a
+Ghostty pane yet.
 
 On the arm64 VM, a private Xvfb display and xdotool drove a real /bin/sh:
 type a marker, resize to 900 × 512 pixels, run `stty size` (26 × 90),

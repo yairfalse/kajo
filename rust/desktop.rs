@@ -1,3 +1,7 @@
+// The Ghostty pane needs GTK 4.14's interface for screen readers, and with it the compiler
+// knows that GTK replaced these dialogs, lists and trees in 4.10. They still work.
+#![cfg_attr(feature = "ghostty-pane", allow(deprecated))]
+
 #[cfg(not(target_os = "linux"))]
 fn main() {
     eprintln!("Use make run to start the native macOS app.");

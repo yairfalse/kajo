@@ -1,6 +1,7 @@
 //! Linux terminal pane drawn from Kajo screen state. No VTE parser or generated VT stream.
 //! A pane is one widget. Its caller owns the window, the main loop and what a finish means.
 use gtk::{gdk, glib, pango, prelude::*};
+use kajo_client_core::reader::in_word;
 use kajo_client_core::view::PaintedRow;
 use kajo_client_core::wire::{HOSTED_LIMIT, LOCAL_LIMIT};
 use kajo_host::{Direct, Hosted, KAJO_ANSI, Key as Pressed, Mark, PaneFrame as Frame, ROW};
@@ -8,8 +9,10 @@ pub use kajo_host::{Matches, Shape};
 mod bar;
 mod blink;
 mod boxes;
+mod screen;
 use bar::Bar;
 use blink::Blink;
+use screen::{Screen, Shown};
 #[cfg(feature = "wayland-preview")]
 mod preview;
 use std::{
@@ -1894,10 +1897,6 @@ fn a_shell_that_stops_reading_keeps_its_session_and_gets_one_application_cursor_
 // Coordinates sort in reading order. Both endpoints include the hit cell.
 type Hit = (usize, usize);
 
-/// Besides letters and digits, what a double click keeps in a word: enough for
-/// paths, options and links. VTE keeps the same marks.
-const WORD: &str = "-#%&+,./=?@\\_~\u{b7}";
-
 /// One cell's width and height in whole pixels, for everything that draws or
 /// points at cells. A new font changes it.
 type Size = Rc<Cell<(f64, f64)>>;
@@ -1994,6 +1993,18 @@ impl Viewport {
             self.selection = range(&next);
         }
         self.frame = next;
+    }
+
+    /// What a screen reader gets of it.
+    fn shown(&self) -> Shown {
+        let Frame { rows, meta, .. } = &self.frame;
+        // A program can hide its cursor. It is still where the text goes.
+        let near = meta[5] == 1 || !self.frame.scrolled;
+        Shown {
+            rows: rows.clone(),
+            cursor: near.then(|| (meta[3].into(), meta[2].into())),
+            selection: self.selection,
+        }
     }
 
     /// Let go of what the engine selected. It hears of it with the next change.
@@ -2109,11 +2120,7 @@ impl Viewport {
         let mut columns = vec![false; usize::from(self.frame.meta[0])];
         self.frame.rows[y].visit_units(|run, x, width, glyph| {
             // Concealed text stays out, as it does when copied.
-            let word = run.flags & 32 == 0
-                && glyph
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_alphanumeric() || WORD.contains(c));
+            let word = run.flags & 32 == 0 && glyph.chars().next().is_some_and(in_word);
             let end = (x + width).min(columns.len());
             if x < end {
                 columns[x..end].fill(word);
@@ -2190,6 +2197,21 @@ impl Viewport {
         // A real, blank selection must replace any prior clipboard command.
         Some(out)
     }
+}
+
+#[test]
+fn a_screen_reader_finds_a_hidden_cursor_but_none_that_is_out_of_view() {
+    let mut view = Viewport::default();
+    (view.frame.meta[2], view.frame.meta[3], view.frame.meta[5]) = (4, 1, 1);
+    assert_eq!(view.shown().cursor, Some((1, 4)));
+    // The program hides it.
+    view.frame.meta[5] = 0;
+    assert_eq!(view.shown().cursor, Some((1, 4)));
+    // The view is above the screen, with the cursor in it and without.
+    view.frame.scrolled = true;
+    assert_eq!(view.shown().cursor, None);
+    view.frame.meta[5] = 1;
+    assert_eq!(view.shown().cursor, Some((1, 4)));
 }
 
 #[test]
@@ -6085,10 +6107,12 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
             notify(event);
         }
     });
-    let area = gtk::DrawingArea::builder()
-        .focusable(true)
-        .vexpand(true)
-        .build();
+    let area: gtk::DrawingArea = Screen::new(if hosted {
+        "Hosted terminal"
+    } else {
+        "Terminal"
+    })
+    .upcast();
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let resume =
         gtk::Button::with_label("Input paused: check the incomplete line. Resume (Ctrl+Shift+R)");
@@ -6311,6 +6335,9 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
                 let writable = input.lock().unwrap().access == Access::Writable;
                 visible.borrow_mut().hollow = !(writable && area.has_focus());
                 draw(area, cr, &visible.borrow(), w, h);
+            }
+            if let Some(screen) = area.downcast_ref::<Screen>() {
+                screen.show(visible.borrow().shown());
             }
             if let Some(blink) = blinks.upgrade().filter(|_| fresh) {
                 blink.wake();
