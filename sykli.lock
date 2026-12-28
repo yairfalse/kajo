@@ -1,7 +1,7 @@
 {
   "schema": "sykli-lock.v2",
   "contracts": {
-    "sykli-persistent.json": "6e90fe73a7db9bef63fcd2834261c565f38b9e842d27a0c8e8689f83246e8709",
-    "sykli.json": "20a225ca575f0e75e588202b9cbefbe787faead74243570f85a061841c3aab34"
+    "sykli-persistent.json": "cbc44d66a9c3914d26647d6bf9106ea724e32fe04ae210b190ea66bc7940b256",
+    "sykli.json": "e079b80e6a015ed8fcb8c0d2db11f387062181ee9d225751122d7e0737d68b25"
   }
 }
