@@ -188,6 +188,7 @@ struct Composing {
     // Until the next deliberate send, a command error cannot replace a warning
     // about bytes that may already have reached the terminal.
     private var unresolved: String?
+    var needsDeliveryReview: Bool { unresolved != nil }
     // A grant can precede the first screen or outlive the last. Remember it
     // for release, but only offer control on a live screen.
     private var granted = false
@@ -219,6 +220,8 @@ struct Composing {
     private var message = ""
     private var offlineDraft = false
     private var dictationNote: String?
+    /// Whether the newest words in `outcome` come after a warning that stays.
+    var addsToWarning: Bool { unresolved != nil && dictationNote != nil }
     var outcome: String {
         if offlineDraft && unresolved == nil { return "Offline · Draft not sent." }
         guard let unresolved else { return message }

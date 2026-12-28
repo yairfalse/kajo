@@ -31,7 +31,7 @@ final class Session {
         let request = json(route.merging(["handle": handle]) { _, new in new })
         let reply = request.withCString { answer(kajo_client_open($0)) }
         guard let id = (reply["session"] as? NSNumber)?.uint64Value else {
-            throw Failure(why: "open: \(reply["error"] ?? reply)", retry: SessionEvent(reply).retry)
+            throw Failure(why: "\(reply["error"] ?? reply)", retry: SessionEvent(reply).retry)
         }
         self.id = id
     }
@@ -101,8 +101,8 @@ final class ScreenModel {
         paintFailed = false
     }
 
-    init(font: CTFont, scale: CGFloat) {
-        painter = Painter(font: font, scale: scale)
+    init(font: CTFont, scale: CGFloat, theme: Theme = Theme()) {
+        painter = Painter(font: font, scale: scale, theme: theme)
     }
 
     /// The size of the last painted screen, in points; nil before the first.
