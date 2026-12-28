@@ -693,7 +693,9 @@ bytes. Kajo owns the child, policy limits, palette, PTY writes, row encoding
 and native drawing. No viewer needs the library or a second VT parser.
 The [upstream license at the pin](https://github.com/ghostty-org/ghostty/blob/2f1c682bc2443198540ddf5eca5e863b65489fb5/LICENSE)
 is MIT; preserve its copyright and permission notice in any redistribution
-and check bundled third-party notices separately. This does not ship an engine.
+and those of the projects compiled into the library, which its source lists in
+`deps/libghostty-vt-third-party.json`. `packaging/Ghostty-LICENSE` has them all, and
+Kajo's packages install it. A new pin needs that list read again.
 
 #### Qualification and rollback
 

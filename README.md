@@ -46,8 +46,8 @@ The rest is in the palette, and in [all shortcuts](docs/shortcuts.md).
 
 ## What it does
 
-- **A terminal first.** Ghostty's engine on macOS and VTE in the Linux packages.
-  Tabs and splits are independent shells that start where you are. Font, size,
+- **A terminal first.** Ghostty's engine on macOS and Linux. Tabs and splits
+  are independent shells that start where you are. Font, size,
   cursor and theme preview live on open panes, and find searches scrollback.
   [Workspaces](docs/workspaces.md) jumps between live shells and reopens
   saved layouts.
@@ -281,16 +281,15 @@ not permission to run it.
 ![Native Kajo connects a terminal to a local shell and worktree. The CLI sends inspections to the Rust core over a Unix socket; the core provides the native inspector model.](assets/branding/diagrams/local-machine.svg)
 
 The macOS app is Swift, and since 0.3.0 its panes are on **libghostty-vt**,
-Ghostty's terminal engine. The Linux app is Rust with **GTK 4**; its packages
-have **VTE GTK 4** as the engine. Both use the Rust core for local workspace data
+Ghostty's terminal engine. The Linux app is Rust with **GTK 4** on the same
+engine. Both use the Rust core for local workspace data
 and inspector requests. The CLI uses an [authenticated Unix socket](docs/protocol.md)
 to publish to the running app. Plugins run as separate processes.
 
-When you build from source, every pane is on libghostty-vt on
-[Linux](docs/terminal.md#ghostty-desktop-on-linux) too, as on
-[Apple silicon](docs/terminal.md#ghostty-desktop-on-macos). The workbench, CLI and native
-instruments are the same. The Linux packages have VTE until one with the engine in it is
-ready. An Intel Mac builds with SwiftTerm.
+The engine comes with Kajo on [Apple silicon](docs/terminal.md#ghostty-desktop-on-macos)
+and on [Linux](docs/terminal.md#ghostty-desktop-on-linux), in the downloads and in
+builds from source. The older engines, SwiftTerm and **VTE GTK 4**, can still be built,
+as a way back. An Intel Mac builds with SwiftTerm.
 
 Kajo has no account, network listener, daemon, or terminal recording.
 It owns the local PTYs it opens. Closing the app does not detach those
@@ -298,7 +297,7 @@ shells, and restoring a workspace does not restart commands.
 
 For an opt-in alternative, see [Persistent Terminal v0](docs/persistent-v0/README.md):
 a separate experimental host keeps a named shell alive while Kajo is closed.
-The Mac release and a build from source include that host, `kajo-host`, but nothing starts it until you ask; the Linux packages do not have it. Read the [research index](research/README.md) or the [mobile companion design](docs/mobile-companion.md) for the evidence and proposed phone experience.
+Kajo includes that host, `kajo-host`, but nothing starts it until you ask. Read the [research index](research/README.md) or the [mobile companion design](docs/mobile-companion.md) for the evidence and proposed phone experience.
 
 ## Contributing
 
@@ -309,8 +308,8 @@ it also needs the pinned [libghostty-vt archive](docs/terminal.md#ghostty-deskto
 `pkg-config`, the GTK 4 (4.14 or later) and VTE GTK 4 development packages:
 `libgtk-4-dev` and `libvte-2.91-gtk4-dev` on Ubuntu 24.04;
 `gtk4-devel` and `vte291-gtk4-devel` on Fedora. It also needs the pinned
-[libghostty-vt library](docs/terminal.md#ghostty-desktop-on-linux), which is not
-published for Linux yet: `make KAJO_ENGINE=vte build` works without it.
+[libghostty-vt library](docs/terminal.md#ghostty-desktop-on-linux), which each release
+has from 0.3.0 on; `make KAJO_ENGINE=vte build` works without it.
 
 ```sh
 make build        # Native app and CLI under .build/

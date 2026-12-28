@@ -37,7 +37,10 @@ fn a_linux_build_has_the_engine_where_it_is_qualified() {
     let host = |settings: &[&str]| {
         let (done, said) = linux(&[&["-n", "source", "ARCH=aarch64"], settings].concat());
         assert!(done && said.contains("source.sh"), "{said}");
-        said.contains("--sync Experiments/PersistentTerminal/Cargo.toml")
+        let host = said.contains("--sync Experiments/PersistentTerminal/Cargo.toml");
+        // Archives of the other engine say so in their names.
+        assert!(host != said.contains("-vte.tar.gz"), "{said}");
+        host
     };
     assert!(host(&[]) && !host(&["KAJO_ENGINE=vte"]));
 
@@ -53,6 +56,35 @@ fn a_linux_build_has_the_engine_where_it_is_qualified() {
     assert!(!done && said.contains("KAJO_ENGINE=vte"), "{said}");
     let (done, said) = linux(&["-n", "build", "ARCH=aarch64", "KAJO_ENGINE=other"]);
     assert!(!done && said.contains("vte or ghostty"), "{said}");
+}
+
+#[test]
+fn the_linux_packages_have_the_engine_with_every_notice_it_needs() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |file: &str| fs::read_to_string(root.join("packaging").join(file)).unwrap();
+    for (file, engine) in [
+        ("debian/rules", "export KAJO_ENGINE = ghostty"),
+        ("rpm/kajo.spec", "make install KAJO_ENGINE=ghostty"),
+    ] {
+        let recipe = read(file);
+        assert!(recipe.contains(engine), "{file} builds another engine");
+        assert!(!recipe.contains("KAJO_ENGINE=vte"), "{file} builds VTE");
+    }
+    // What the engine's own list says is compiled into it, at the pinned revision.
+    let notices = read("Ghostty-LICENSE");
+    for holder in [
+        "Mitchell Hashimoto",
+        "The simdutf authors",
+        "The Highway Project Authors",
+        "The Wuffs Authors",
+        "Jacob Sandlund",
+        "Bjoern Hoehrmann",
+        "Unicode, Inc.",
+        "Zig contributors",
+        "The Open Group",
+    ] {
+        assert!(notices.contains(holder), "no notice from {holder}");
+    }
 }
 
 #[test]
