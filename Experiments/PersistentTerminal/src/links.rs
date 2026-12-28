@@ -1,7 +1,7 @@
 //! Web addresses in the output. All of it can be written to deceive, so an address counts
 //! only if it can be shown in full as what it opens, and only a click opens it.
 use crate::engine::{Engine, Glyph};
-use std::{collections::VecDeque, io::Result, ops::RangeInclusive};
+use std::{collections::VecDeque, io::Result, net::Ipv6Addr, ops::RangeInclusive};
 
 /// An address, and the characters that lead to it: rows from the oldest one kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,11 +165,7 @@ fn names_a_site(site: &str) -> bool {
         let Some((number, port)) = rest.split_once(']') else {
             return false;
         };
-        let digits = |c: char| c.is_ascii_hexdigit() || c == ':' || c == '.';
-        (
-            (2..=45).contains(&number.len()) && number.chars().all(digits),
-            port,
-        )
+        (number.parse::<Ipv6Addr>().is_ok(), port)
     } else {
         let (name, port) = site.split_at(site.find(':').unwrap_or(site.len()));
         let letters = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
@@ -179,7 +175,8 @@ fn names_a_site(site: &str) -> bool {
     };
     let port = port.is_empty()
         || (port.strip_prefix(':')).is_some_and(|port| {
-            (1..=5).contains(&port.len()) && port.chars().all(|c| c.is_ascii_digit())
+            let digits = port.len() <= 5 && port.chars().all(|c| c.is_ascii_digit());
+            digits && port.parse::<u16>().is_ok()
         });
     named && port
 }
@@ -343,6 +340,8 @@ mod tests {
             "a.example:".into(),
             "a.example:80:80".into(),
             "a.example:x".into(),
+            "a.example:+80".into(),
+            "a.example:65536".into(),
             "a.example..".into(),
             "a..example".into(),
             format!("{}.example", "a".repeat(64)),
@@ -351,6 +350,7 @@ mod tests {
             "[::1]x".into(),
             "[]".into(),
             "[a.example]".into(),
+            "[ab]".into(),
             format!("[{}1]", "0:".repeat(30)),
         ] {
             assert_eq!(site(&format!("https://{name}/")), None, "{name}");
