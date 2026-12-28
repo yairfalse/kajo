@@ -46,8 +46,8 @@ The rest is in the palette, and in [all shortcuts](docs/shortcuts.md).
 
 ## What it does
 
-- **A terminal first.** Native SwiftTerm on macOS and VTE on Linux. Tabs and
-  splits are independent shells that start where you are. Font, size,
+- **A terminal first.** Ghostty's engine on macOS and VTE in the Linux packages.
+  Tabs and splits are independent shells that start where you are. Font, size,
   cursor and theme preview live on open panes, and find searches scrollback.
   [Workspaces](docs/workspaces.md) jumps between live shells and reopens
   saved layouts.
