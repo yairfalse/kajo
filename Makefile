@@ -101,15 +101,26 @@ client-app:
 # in an iPhone app, for the iOS simulator. Needs Xcode with the iOS platform, and once:
 # rustup target add aarch64-apple-ios-sim. Ad hoc signed, which only the simulator takes;
 # the same import guard as the Mac app. Shipped nowhere.
-PHONE_APP = .build/KajoPhone.app
+#
+# `make phone-device` builds the same app for an iPhone, after rustup target add
+# aarch64-apple-ios. It is not signed: an iPhone takes it only with a person's own
+# identity and provisioning profile.
+PHONE_FOR = simulator
+PHONE_APP_simulator = .build/KajoPhone.app
+PHONE_RUST_simulator = aarch64-apple-ios-sim
+PHONE_SWIFT_simulator = --sdk iphonesimulator swiftc -target arm64-apple-ios17.0-simulator
+PHONE_APP_device = .build/device/KajoPhone.app
+PHONE_RUST_device = aarch64-apple-ios
+PHONE_SWIFT_device = --sdk iphoneos swiftc -target arm64-apple-ios17.0
+PHONE_APP = $(or $(PHONE_APP_$(PHONE_FOR)),$(error PHONE_FOR is simulator or device, not "$(PHONE_FOR)"))
 # Names the Objective-C runtime calls on every object. An @objc method with one of them
 # replaces the runtime's own: `release` made the terminal screen spin forever when opened.
 # Refused for every method without arguments in the phone app's sources, @objc or not
 # (the attribute may sit on another line), as an @objc(name), and as an @objc property,
 # whose getter takes the same name.
 OBJC_RESERVED = release|retain|autorelease|retainCount|dealloc|finalize|copy|mutableCopy|zone|hash|description|debugDescription|class|superclass|self|isProxy
-PHONE_BINDING = $(CARGO_TARGET_DIR)/aarch64-apple-ios-sim/release/libkajo_client_binding.a
-.PHONY: phone-app
+PHONE_BINDING = $(CARGO_TARGET_DIR)/$(PHONE_RUST_$(PHONE_FOR))/release/libkajo_client_binding.a
+.PHONY: phone-app phone-device
 # Screen decoding and the composer's decisions: no simulator and no host.
 PHONE_LOGIC = Experiments/PersistentTerminal/client-app/Screen.swift \
 	Experiments/PersistentTerminal/client-app/SessionEvent.swift \
@@ -133,7 +144,7 @@ screen-costs:
 		-- native_bridge_stages --ignored --nocapture
 	.build/screen-costs --costs .build/screen-events
 
-phone-app: phone-logic-test
+phone-app: $(if $(filter simulator,$(PHONE_FOR)),phone-logic-test)
 	@rm -rf $(PHONE_APP) $(PHONE_APP).new
 	@hits=$$(grep -nE 'func[[:space:]]+`?($(OBJC_RESERVED))`?[[:space:]]*\([[:space:]]*\)|@objc[[:space:]]*\([[:space:]]*($(OBJC_RESERVED))[[:space:]]*\)|@objc[^/]*var[[:space:]]+`?($(OBJC_RESERVED))`?[^A-Za-z0-9_]' \
 	  Experiments/PersistentTerminal/phone-app/*.swift \
@@ -144,9 +155,9 @@ phone-app: phone-logic-test
 	  test -z "$$hits" || { printf '%s\n' "$$hits" >&2; \
 	  echo "phone app: a method takes a name the Objective-C runtime owns; as an @objc method the app would hang or crash" >&2; exit 1; }
 	IPHONEOS_DEPLOYMENT_TARGET=17.0 \
-	  $(CARGO) build --locked --release --manifest-path Experiments/PersistentTerminal/Cargo.toml -p kajo-client-binding --features ssh --target aarch64-apple-ios-sim
+	  $(CARGO) build --locked --release --manifest-path Experiments/PersistentTerminal/Cargo.toml -p kajo-client-binding --features ssh --target $(PHONE_RUST_$(PHONE_FOR))
 	@mkdir -p $(PHONE_APP).new
-	xcrun --sdk iphonesimulator swiftc -target arm64-apple-ios17.0-simulator -swift-version 5 -warnings-as-errors -O \
+	xcrun $(PHONE_SWIFT_$(PHONE_FOR)) -swift-version 5 -warnings-as-errors -O \
 		-I Experiments/PersistentTerminal/client-binding/include \
 		Experiments/PersistentTerminal/phone-app/main.swift \
 		Experiments/PersistentTerminal/phone-app/Look.swift \
@@ -175,8 +186,14 @@ phone-app: phone-logic-test
 	  test $$grc -le 1 || { echo "phone app: could not check its imports" >&2; exit 1; }; \
 	  test -z "$$hits" || { printf '%s\n' "$$hits" >&2; \
 	  echo "phone app: it imports a way to start a program; see docs/platform-boundary.md" >&2; exit 1; }
-	codesign --force --sign - $(PHONE_APP).new
+	@if [ "$(PHONE_FOR)" = device ]; then \
+	  plutil -replace CFBundleSupportedPlatforms -json '["iPhoneOS"]' $(PHONE_APP).new/Info.plist; \
+	else codesign --force --sign - $(PHONE_APP).new; fi
 	mv $(PHONE_APP).new $(PHONE_APP)
+
+# The logic test runs once, before either build, also with -j.
+phone-device: phone-logic-test
+	@$(MAKE) phone-app PHONE_FOR=device
 
 # Runs the phone app's self-test in an iPhone simulator, against a local sshd and host
 # (the ignored live test). Boots the first available iPhone unless KAJO_SIMULATOR names

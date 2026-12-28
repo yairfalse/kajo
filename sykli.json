@@ -647,7 +647,7 @@
     },
     {
       "name": "phone-app",
-      "run": "make phone-app",
+      "run": "make phone-app phone-device",
       "inputs": [
         "Experiments/PersistentTerminal/Cargo.lock",
         "Experiments/PersistentTerminal/Cargo.toml",
