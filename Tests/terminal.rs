@@ -1749,6 +1749,10 @@ fn a_ghostty_shell_takes_keys_beside_a_vte_tab_and_reports_its_directory_title_a
         b"\x1b[1;1:1A\x1b[1;1:2A\x1b[1;1:2A",
         &|| keys(&["keydown", "Up"]),
     );
+    // Two keys made this letter, so it is text and neither of them.
+    asked("composed", "9", "é".as_bytes(), &|| {
+        keys(&["key", "dead_acute", "e"]);
+    });
     // Programs know Ctrl+C by its Latin letter, whatever the key types.
     asked("cyrillic", "1", b"\x1b[99;5u", &|| {
         let _russian = RussianKeyboard::new();

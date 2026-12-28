@@ -275,6 +275,8 @@ struct Mouse {
 const CHUNK: usize = 8192;
 const MAX_PASTE: usize = CHUNK - b"paste:".len();
 const SLOTS: usize = 32;
+/// Whole keys that share a slot, as the letters of a text do.
+const KEYS: usize = 32;
 
 #[derive(Default, PartialEq)]
 enum Access {
@@ -339,6 +341,8 @@ struct Inbox {
     find: VecDeque<(String, bool)>,
     /// Changes to the selection and requests for its text, in order.
     marks: VecDeque<Input>,
+    /// The worker ended. The pane selects and copies what it shows by itself.
+    gone: bool,
     /// Something was typed, so the view goes back to the running screen. Not when the
     /// keys are sent: a search or the wheel may have moved the view since.
     home: bool,
@@ -360,6 +364,13 @@ impl Inbox {
 
     fn ready_to_send(&self) -> bool {
         self.pending.front().is_some_and(|event| !event.waiting())
+    }
+
+    fn full(&self) -> bool {
+        let keys = (self.pending.iter())
+            .filter(|input| matches!(input, Input::Press(_)))
+            .count();
+        self.pending.len() - keys + keys / KEYS >= SLOTS
     }
 
     fn finish_paste(&mut self, bytes: Option<Vec<u8>>) -> bool {
@@ -455,6 +466,9 @@ impl Inbox {
             return true;
         }
         if matches!(input, Input::Mark(..) | Input::Copy { .. }) {
+            if self.gone {
+                return false;
+            }
             // Of a drag, only the newest place matters.
             if let (Input::Mark(_, Mark::To { .. }), Some(Input::Mark(_, Mark::To { .. }))) =
                 (&input, self.marks.back())
@@ -480,7 +494,7 @@ impl Inbox {
         {
             return false;
         }
-        let full = self.pending.len() >= SLOTS;
+        let full = self.full();
         match (&input, self.pending.back_mut()) {
             // Only the newest place matters, and only the sum of the turns.
             (Input::Mouse(new), Some(Input::Mouse(old)))
@@ -521,7 +535,7 @@ impl Inbox {
                 return true;
             }
         }
-        if self.pending.len() >= SLOTS {
+        if self.full() {
             // GTK may not send another resize. Reserve the latest geometry
             // for the next free slot, ahead of any later keyboard input.
             if let Input::Resize(w, h) = input {
@@ -550,6 +564,11 @@ impl Input {
             _ => false,
         }
     }
+}
+
+/// Whether `text` is what this key types by itself.
+fn types(key: gdk::Key, text: &str) -> bool {
+    key.to_unicode().is_some_and(|own| text.chars().eq([own]))
 }
 
 /// How long typing may hold the window for its answer.
@@ -1291,6 +1310,43 @@ fn a_burst_of_character_commits_preserves_every_byte_before_return() {
         bytes.extend(chunk);
     }
     assert_eq!(bytes, [vec![b'x'; 256], vec![13]].concat());
+}
+
+/// A program that wants whole keys gets one at a time, however fast they are typed.
+#[test]
+fn a_burst_of_whole_keys_preserves_every_one_before_return() {
+    let mut inbox = Inbox {
+        access: Access::Writable,
+        ..Default::default()
+    };
+    let press = |plain, action| {
+        Input::Press(Press {
+            code: 0,
+            mods: 0,
+            text: String::new(),
+            plain,
+            action,
+            otherwise: None,
+        })
+    };
+    let mut typed = vec![];
+    for key in 100..356 {
+        for action in [1, 0] {
+            assert!(inbox.offer(press(key, action)), "key {key}");
+            typed.push((key, action));
+        }
+    }
+    // What needs a slot of its own still has one.
+    assert!(inbox.offer(Input::Text(vec![b'x'])));
+    assert!(inbox.offer(press(13, 1)));
+    typed.extend([(0, 0), (13, 1)]);
+    let sent: Vec<_> = (inbox.pending.iter())
+        .map(|input| match input {
+            Input::Press(press) => (press.plain, press.action),
+            _ => (0, 0),
+        })
+        .collect();
+    assert_eq!(sent, typed);
 }
 
 #[test]
@@ -2953,6 +3009,31 @@ fn check_long_selection(read: impl Fn(gdk::Clipboard) -> Option<Vec<u8>>) {
     pane.tx.offer(Input::Mark(1001, Mark::Clear));
     pump("no clear", &|| pane.visible.borrow().frame.marks == 1001);
     assert_eq!(text(read(pane.area.clipboard())), all);
+    // The shell ends. What it left can be selected as often as before, even with a key
+    // that came too late for the worker to read.
+    pointer("key Return");
+    pump("the shell is still there", &|| {
+        pane.watch.as_ref().unwrap().finished.get()
+    });
+    (pane.tx.input.lock().unwrap().pending).push_back(Input::Key(b'A'));
+    for row in [1, 2, 3] {
+        let line = number(row).to_string();
+        let y = 60 + h * (2 * row as i32 + 1) / 2;
+        let old = pane.area.primary_clipboard().content();
+        for step in [
+            format!("mousemove --window %1 2 {y} mousedown 1"),
+            format!("mousemove --window %1 {x} {y} mouseup 1"),
+        ] {
+            pointer(&format!(
+                "search --onlyvisible --name ^KajoLongSelection$ {step}"
+            ));
+        }
+        pump("nothing copied from a finished shell", &|| {
+            pane.area.primary_clipboard().content() != old
+        });
+        assert_eq!(text(read(pane.area.primary_clipboard())), line);
+        assert_eq!(pane.selected_text().as_deref(), Some(line.as_str()));
+    }
     window.destroy();
 }
 
@@ -2961,8 +3042,7 @@ fn check_long_selection(read: impl Fn(gdk::Clipboard) -> Option<Vec<u8>>) {
 #[cfg(test)]
 fn check_scroll_bar() {
     let mut cmd = Command::new("/bin/sh");
-    let script =
-        r"stty -echo; seq 1001 1300; printf READY; read a; printf '\033[?1000hMOUSE'; read a";
+    let script = r"stty -echo; seq 1001 1300; printf READY; read a; printf '\033[?1000hMOUSE'; read a; printf '\033[?1000l\033[?1049hFULL'; read a; printf '\033[?1049l'; read a";
     cmd.args(["-c", script]);
     let pane = Pane::open(Source::Shell(cmd), |_| ()).unwrap();
     let window = gtk::Window::builder()
@@ -3071,6 +3151,33 @@ fn check_scroll_bar() {
         !bar.widget.is_visible(),
         "the bar took the edge from a program"
     );
+
+    // A program takes the whole screen while the pointer holds the bar.
+    pane.tx.offer(Input::Scroll(-5 * ROW));
+    pump("no bar to hold", &|| bar.widget.is_visible());
+    // GTK gives it a place with the next frame.
+    turn(Duration::from_millis(100), &|| false);
+    let knob = height * 9 / 10;
+    to(width - 3, knob);
+    to(width - 4, knob);
+    pump("GTK missed the bar to hold", &|| {
+        bar.widget.has_css_class("hovering")
+    });
+    pointer("mousedown 1");
+    pump("not held", &|| bar.holds());
+    pane.tx.offer(Input::Text(b"\n".to_vec()));
+    pump("the bar stays", &|| {
+        shows("FULL") && !bar.widget.is_visible()
+    });
+    pointer("mouseup 1");
+    to(100, 100);
+    turn(Duration::from_millis(100), &|| false);
+    pane.tx.offer(Input::Text(b"\n".to_vec()));
+    pump("not back", &|| shows("MOUSE"));
+    pane.tx.offer(Input::Scroll(-5 * ROW));
+    pump("no bar after a full screen", &|| bar.widget.is_visible());
+    pump("the bar is stuck", &|| bar.at.value() == bottom() - 5.);
+    pump("the bar stays for good", &|| !bar.widget.is_visible());
     window.destroy();
 }
 
@@ -3435,6 +3542,7 @@ fn watch_frames(
             }
             report();
             ended.set(true);
+            receiver.input.lock().unwrap().gone = true;
             // Only a sequence-checked END leaves a hosted screen open.
             if receiver.input.lock().unwrap().access == Access::Ended {
                 return glib::ControlFlow::Break;
@@ -4846,6 +4954,24 @@ fn a_bell_is_reported_but_not_the_one_that_ends_a_title() {
 }
 
 #[test]
+fn composed_text_belongs_to_no_key() {
+    use gdk::Key;
+    for (key, text, own) in [
+        (Key::a, "a", true),
+        (Key::A, "A", true),
+        (Key::hebrew_shin, "ש", true),
+        (Key::space, " ", true),
+        // What a dead key and Compose made, and a word that Ctrl+J ended.
+        (Key::e, "é", false),
+        (Key::j, "한", false),
+        (Key::a, "aa", false),
+        (Key::Return, "n", false),
+    ] {
+        assert_eq!(types(key, text), own, "{key:?} {text}");
+    }
+}
+
+#[test]
 fn a_whole_key_counts_as_typing_and_its_release_is_never_lost() {
     let press = |action| {
         Input::Press(Press {
@@ -4866,11 +4992,12 @@ fn a_whole_key_counts_as_typing_and_its_release_is_never_lost() {
     assert!(!inbox.home);
     inbox.offer(press(1));
     assert!(inbox.home);
-    while inbox.pending.len() < SLOTS {
+    while !inbox.full() {
         assert!(inbox.offer(press(1)));
     }
+    assert_eq!(inbox.pending.len(), SLOTS * KEYS);
     assert!(inbox.offer(press(0)) && !inbox.paused);
-    assert_eq!(inbox.pending.len(), SLOTS + 1);
+    assert_eq!(inbox.pending.len(), SLOTS * KEYS + 1);
     assert!(!inbox.offer(press(1)) && inbox.paused);
 }
 
@@ -5077,12 +5204,14 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
             false
         } else {
             let mut input = Input::Text(s.as_bytes().to_vec());
-            // An input method that answers later has no key to tell of.
+            // An input method that answers later has no key to tell of. Nor has text
+            // that it made from several keys, whichever one ended it.
             let event = typing.upgrade().and_then(|keys| keys.current_event());
             if let Some(event) = event
                 .as_ref()
                 .and_then(|e| e.downcast_ref::<gdk::KeyEvent>())
                 && event.event_type() == gdk::EventType::KeyPress
+                && types(event.keyval(), s)
                 && sender.keyboard() != 0
             {
                 input = sender.whole(event, gdk::Key::VoidSymbol, s, input);
