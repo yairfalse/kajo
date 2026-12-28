@@ -1511,6 +1511,12 @@ extension KajoApp {
                 isARepeat: false, keyCode: code) else { throw KajoError("No key") }
             pane.keyDown(with: event)
         }
+        // The window says below the pane that the shell ended, and takes the room from it.
+        var (height, since) = (pane.frame.height, ContinuousClock.now)
+        try await wait("room for the notice") {
+            if pane.frame.height != height { (height, since) = (pane.frame.height, .now) }
+            return since.duration(to: .now) > .milliseconds(500)
+        }
         pane.mouseMoved(with: try moveToEdge(pane))
         guard !pane.bar.isHidden else { throw KajoError("No scroll bar after the end") }
         let last = pane.content
@@ -1539,7 +1545,9 @@ extension KajoApp {
         try await wait("fewer columns after the end") { pane.cut.map { $0.screen.columns < columns } == true }
         window.setFrame(frame, display: true)
         try await wait("the columns back") { pane.cut?.screen.columns == columns }
+        let match = pane.content
         try press(121)
+        try await wait("Page Down after the end") { pane.content != match }
         guard !pane.worker.closed, pane.cut?.screen.live == false else { throw KajoError("The finished pane changed") }
         print("PASS a finished shell scrolls, searches, copies and wraps anew")
         // Without its worker, nothing can move the view.
