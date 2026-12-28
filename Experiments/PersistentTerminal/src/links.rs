@@ -1,0 +1,295 @@
+//! Web addresses in the output. All of it can be written to deceive, so an address counts
+//! only if it can be shown in full as what it opens, and only a click opens it.
+use crate::engine::{Engine, Glyph};
+use std::{collections::VecDeque, io::Result, ops::RangeInclusive};
+
+/// An address, and the characters that lead to it: rows from the oldest one kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub target: String,
+    pub at: [(usize, usize); 2],
+}
+
+/// The longest address there is, as browsers have it.
+const LONGEST: usize = 2048;
+
+/// What the cell leads to: the address a program gave it (OSC 8), or one in the text.
+pub(crate) fn at(term: &Engine, (row, column): (usize, usize)) -> Result<Option<Link>> {
+    let screen = term.screen()?;
+    let end = term.scrolled()?.1 + usize::from(screen.rows);
+    if row >= end {
+        return Ok(None);
+    }
+    // The whole line, or more of it than an address can take.
+    let far = LONGEST / usize::from(screen.cols).max(1) + 1;
+    let (glyphs, mut wraps) = term.glyphs(row)?;
+    let mut line = VecDeque::from([(row, glyphs)]);
+    let (mut first, mut last) = (row, row);
+    while first > 0 && row - first < far {
+        let (glyphs, wraps) = term.glyphs(first - 1)?;
+        if !wraps {
+            break;
+        }
+        first -= 1;
+        line.push_front((first, glyphs));
+    }
+    while wraps && last + 1 < end && last - row < far {
+        last += 1;
+        let (glyphs, more) = term.glyphs(last)?;
+        line.push_back((last, glyphs));
+        wraps = more;
+    }
+    let line: Vec<(usize, Glyph)> = (line.into_iter())
+        .flat_map(|(y, glyphs)| glyphs.into_iter().map(move |glyph| (y, glyph)))
+        .collect();
+    let Some(hit) = (line.iter())
+        .position(|(y, g)| *y == row && (g.column..g.column + g.width).contains(&column))
+    else {
+        return Ok(None);
+    };
+    let (target, range) = if let Some(uri) = &line[hit].1.link {
+        // Text that a program gave an address is never read as another one.
+        if !opens(uri) {
+            return Ok(None);
+        }
+        let same = |(_, glyph): &&(usize, Glyph)| glyph.link.as_ref() == Some(uri);
+        let before = line[..hit].iter().rev().take_while(same).count();
+        let after = line[hit..].iter().take_while(same).count();
+        (uri.clone(), hit - before..=hit + after - 1)
+    } else {
+        let mut text = Vec::with_capacity(line.len());
+        for (i, (_, glyph)) in line.iter().enumerate() {
+            text.extend(glyph.text.chars().map(|c| (c, i)));
+        }
+        let Some(found) = in_text(&text, hit) else {
+            return Ok(None);
+        };
+        found
+    };
+    let (from, to) = (&line[*range.start()], &line[*range.end()]);
+    Ok(Some(Link {
+        target,
+        at: [
+            (from.0, from.1.column),
+            (to.0, to.1.column + to.1.width - 1),
+        ],
+    }))
+}
+
+/// The address in a line that covers a glyph. Each character comes with its glyph's place.
+fn in_text(text: &[(char, usize)], hit: usize) -> Option<(String, RangeInclusive<usize>)> {
+    let starts = |i: usize| {
+        let begins = |scheme: &str| {
+            let end = i + scheme.len();
+            text.get(i..end).is_some_and(|part| {
+                (part.iter().zip(scheme.chars())).all(|((a, _), b)| a.eq_ignore_ascii_case(&b))
+            })
+        };
+        let inside = i > 0 && text[i - 1].0.is_alphanumeric();
+        !inside && (begins("https://") || begins("http://"))
+    };
+    let mut i = 0;
+    while i < text.len() && text[i].1 <= hit {
+        if !starts(i) {
+            i += 1;
+            continue;
+        }
+        let part = &text[i..];
+        let length = part.iter().take_while(|(c, _)| plain(*c)).count();
+        let kept = trimmed(&part[..length]);
+        if (part[0].1..=part[kept - 1].1).contains(&hit) {
+            // Of an address cut short, nobody knows the rest.
+            let cut = part.get(length).is_some_and(|(c, _)| *c == '\u{2026}');
+            let target: String = part[..kept].iter().map(|(c, _)| c).collect();
+            return (!cut && opens(&target)).then(|| (target, part[0].1..=part[kept - 1].1));
+        }
+        i += length;
+    }
+    None
+}
+
+/// How much of it is the address, without what ends the sentence or the brackets around it.
+fn trimmed(part: &[(char, usize)]) -> usize {
+    let mut kept = part.len();
+    while let Some((last, _)) = part[..kept].last() {
+        let count = |c: char| part[..kept].iter().filter(|(at, _)| *at == c).count();
+        let ends = match last {
+            ')' => count(')') > count('('),
+            ']' => count(']') > count('['),
+            _ => ".,:;!?'*".contains(*last),
+        };
+        if !ends || kept == 1 {
+            break;
+        }
+        kept -= 1;
+    }
+    kept
+}
+
+/// Whether a character can be part of an address. Nothing here can hide or turn around the
+/// text beside it. A browser reads `\` as `/`, so what it leads to is not what it looks like.
+fn plain(c: char) -> bool {
+    c.is_alphanumeric() || c.is_ascii_graphic() && !"<>\"`{}|\\^".contains(c)
+}
+
+/// Whether a click may open it: a web address whose site can be read off it. So the site is
+/// in ASCII, and there is no name before it, as in `https://bank.example@elsewhere.example`.
+fn opens(target: &str) -> bool {
+    let Some((scheme, rest)) = target.split_once("://") else {
+        return false;
+    };
+    let site = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    ["http", "https"]
+        .iter()
+        .any(|web| scheme.eq_ignore_ascii_case(web))
+        && target.len() <= LONGEST
+        && target.chars().all(plain)
+        && site.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '[')
+        && (site.chars()).all(|c| c.is_ascii_alphanumeric() || "-._:[]".contains(c))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::opens;
+    use crate::Direct;
+    use std::{io::Result, process::Command};
+
+    /// A terminal of 20 columns and 5 rows with this output.
+    fn shows(output: &str) -> Result<(Direct, u32)> {
+        let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+        d.resize(20, 5)?;
+        d.engine().feed(output.as_bytes());
+        let view = d.present()?.view;
+        Ok((d, view))
+    }
+
+    /// What the cell leads to, and which cells do.
+    fn link(output: &str, at: (usize, usize)) -> Option<(String, [(usize, usize); 2])> {
+        let (mut d, view) = shows(output).unwrap();
+        (d.link(view, at).unwrap()).map(|link| (link.target, link.at))
+    }
+
+    fn target(output: &str) -> Option<String> {
+        // The first character of the last word.
+        link(output, (0, output.rfind(' ').map_or(0, |i| i + 1))).map(|link| link.0)
+    }
+
+    #[test]
+    fn an_address_in_the_text_ends_where_the_sentence_goes_on() {
+        let site = |text: &str| target(text);
+        let plain = Some("https://a.example".to_owned());
+        for text in [
+            "https://a.example",
+            "https://a.example.",
+            "https://a.example,",
+            "https://a.example'",
+            "https://a.example?!",
+            "https://a.example)",
+            "https://a.example]",
+            "https://a.example\"x",
+            "https://a.example>x",
+            "https://a.example\u{2502}x",
+        ] {
+            assert_eq!(site(text), plain, "{text}");
+        }
+        assert_eq!(
+            site("http://a.b/x_(y)").as_deref(),
+            Some("http://a.b/x_(y)")
+        );
+        assert_eq!(
+            site("HTTPS://a.b:80/#c").as_deref(),
+            Some("HTTPS://a.b:80/#c")
+        );
+        let own = link("(see https://a.b/c)", (0, 9)).unwrap();
+        assert_eq!(own, ("https://a.b/c".into(), [(0, 5), (0, 17)]));
+        // Beside it there is none.
+        assert_eq!(link("(see https://a.b/c)", (0, 4)), None);
+        assert_eq!(link("(see https://a.b/c)", (0, 18)), None);
+        assert_eq!(link("https://a.b", (3, 0)), None);
+        // An address in an address is a part of it.
+        let whole = link("http://a.b/http://c", (0, 13)).unwrap();
+        assert_eq!(whole.0, "http://a.b/http://c");
+    }
+
+    #[test]
+    fn a_wrapped_address_is_whole_also_where_it_is_out_of_view() -> Result<()> {
+        let long = format!("https://a.example/{}/end", "x".repeat(60));
+        let output = format!("one\r\n{long} two\r\n3\r\n4");
+        // Its first rows went up out of the view: 83 characters in five rows of 20.
+        let (mut d, view) = shows(&output)?;
+        let found = d.link(view, (0, 3))?.unwrap();
+        assert_eq!(found.target, long);
+        assert_eq!(found.at[0], (0, 0), "from the first cell in view");
+        assert_eq!(d.link(view, (2, 5))?, None, "the word after it");
+        assert_eq!(found.at[1], (2, 1));
+        // A view that is gone answers nothing.
+        assert_eq!(d.link(view + 9, (0, 3))?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn text_with_an_address_of_its_own_leads_there_and_nowhere_else() {
+        let link_to = |uri: &str, text: &str| format!("\x1b]8;;{uri}\x1b\\{text}\x1b]8;;\x1b\\");
+        let shown = format!("a {} b", link_to("https://a.example/1", "here now"));
+        let to = ("https://a.example/1".to_owned(), [(0, 2), (0, 9)]);
+        assert_eq!(link(&shown, (0, 2)), Some(to.clone()));
+        assert_eq!(link(&shown, (0, 6)), Some(to));
+        assert_eq!(link(&shown, (0, 1)), None);
+        assert_eq!(link(&shown, (0, 11)), None);
+        // The text can look like another address. What it leads to is told.
+        let other = link_to("https://b.example", "https://a.example");
+        assert_eq!(link(&other, (0, 3)).unwrap().0, "https://b.example");
+        // It leads nowhere if that cannot be opened, not to what the text says.
+        for uri in ["file:///etc/passwd", "javascript:1", "x"] {
+            assert_eq!(link(&link_to(uri, "https://a.example"), (0, 3)), None);
+        }
+        // Two links side by side are two.
+        let two = link_to("https://a.b/1", "one") + &link_to("https://a.b/2", "two");
+        assert_eq!(link(&two, (0, 2)).unwrap().1, [(0, 0), (0, 2)]);
+        // What is concealed leads nowhere.
+        let hidden = format!("\x1b[8m{}", link_to("https://a.b", "here"));
+        assert_eq!(link(&hidden, (0, 1)), None);
+        assert_eq!(link("\x1b[8mhttps://a.b", (0, 1)), None);
+    }
+
+    #[test]
+    fn a_wide_character_counts_as_both_of_its_cells() {
+        let found = link("日本 http://a.b/日本", (0, 17)).unwrap();
+        assert_eq!(found, ("http://a.b/日本".into(), [(0, 5), (0, 19)]));
+        assert_eq!(link("日本 http://a.b/日本", (0, 1)), None);
+    }
+
+    #[test]
+    fn an_address_that_does_not_say_where_it_leads_is_none() {
+        for text in [
+            "https://",
+            "https://a.b/c\u{2026}",
+            "https://bank.example@b.example",
+            "https://b\u{430}nk.example",
+            "ftp://a.example",
+            "xhttps://a.example",
+            "https://.",
+        ] {
+            // Not from any of its characters.
+            for x in 0..20 {
+                assert_eq!(link(text, (0, x)), None, "{text} at {x}");
+            }
+        }
+        for uri in [
+            "https://a.b/\u{202e}moc",
+            "https://a.b\\@c.d",
+            "https://a.b/c\\d",
+            "https://a.b/ c",
+            "https://a.b/\u{7}",
+            "https:///a",
+            "https://%61.b",
+            "https:a.b",
+        ] {
+            assert!(!opens(uri), "{uri:?}");
+        }
+        let long = |n: usize| format!("https://a.b/{}", "x".repeat(n - 12));
+        assert!(opens(&long(2048)));
+        assert!(!opens(&long(2049)));
+        assert!(opens("https://[::1]:8080/a?b=c#d"));
+    }
+}

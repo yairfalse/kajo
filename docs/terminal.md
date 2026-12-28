@@ -36,6 +36,7 @@ A dash means it is missing.
 | Find | Yes | Yes | Yes | Yes | — |
 | Scroll bar | Yes | Yes, but not in a hosted shell | — | Yes | — |
 | After the shell ends: scroll, search, select, copy | Yes | Yes, but a hosted shell keeps only its last screen | Yes | Yes | — |
+| Open a web address | — | Yes, but not in a hosted shell | — | Yes | — |
 | Mouse in programs | Yes | Yes | Yes | Yes | — |
 | Option or Alt as Meta | Yes | Yes, except where Option types an ASCII character | Yes | Yes | Yes |
 | Font, theme, text zoom | Yes | Yes | Yes | Yes | Yes |
@@ -50,7 +51,7 @@ A dash means it is missing.
 | Screen reader | SwiftTerm's | Text and ranges, by probe only | VTE's | Text, words, lines, caret, selection and what changed, by a test only | Not tested |
 | Agent panes | Yes | Yes | Yes | Yes | — |
 | Shift+Return and other keys that programs can ask for | Yes | Yes, but not in a hosted shell | Not checked | Yes, but not Ctrl with a digit | — |
-| In a package | Yes | Yes | Yes | Only in an archive made with `KAJO_ENGINE=ghostty` | The same |
+| In a package | Yes | Yes | Yes | Yes | Yes |
 
 Kajo turned Ghostty's images off. A direct Ghostty pane supports the
 [Kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) for a
@@ -210,6 +211,17 @@ the clipboard and accessibility. An execution worker owns each direct
 engine; a hosted pane consumes a validated replica. Input wakes a blocking
 worker, not a per-frame timer. The worker bounds queued input and hands
 off one frame at a time; it never schedules a scroll's worth of redraws.
+
+**Links.** Hold Command on a Mac, or Control on Linux, with the pointer on a web address in
+a direct shell. The address is underlined, and a corner of the pane tells where it leads. A
+click opens it in the browser. This works for an address in the text, also one that wraps or
+is partly out of view, and for text that a program made a link (OSC 8). Output can be written
+to deceive, so the corner always tells the real address, and a click opens only the one it
+told: not another that came there since. Nothing opens without the click. Only `http` and
+`https` addresses count, and only if the site can be read off them. So there is no link if
+the site's name is not in ASCII, if a user name comes before it, or if `…` cuts the address
+short. While it is held over a link, the click is Kajo's, also in a program that follows the
+mouse.
 
 **Scrollback.** Scroll up in a direct shell, or press Shift with Page Up, Page
 Down, Home or End. The view moves by parts of a row and holds still under new

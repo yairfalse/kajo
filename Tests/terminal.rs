@@ -3,7 +3,7 @@
 use kajo::Workspace;
 use std::{
     fs::{self, DirBuilder},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::Mutex,
@@ -1639,6 +1639,28 @@ fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing
     );
 }
 
+/// A browser for this home that only writes down what it is asked to open.
+#[cfg(feature = "ghostty-pane")]
+fn browser(home: &Path, visited: &Path) {
+    let program = home.join("browser");
+    let visited = visited.display();
+    let script =
+        format!("#!/bin/sh\nprintf %s \"$1\" > '{visited}.new'; mv '{visited}.new' '{visited}'\n");
+    fs::write(&program, script).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    let (applications, config) = (home.join(".local/share/applications"), home.join(".config"));
+    fs::create_dir_all(&applications).unwrap();
+    fs::create_dir_all(&config).unwrap();
+    let scheme = "x-scheme-handler/https";
+    let program = program.display();
+    let entry = format!(
+        "[Desktop Entry]\nType=Application\nName=Browser\nExec={program} %u\nMimeType={scheme};\n"
+    );
+    fs::write(applications.join("kajo-test-browser.desktop"), entry).unwrap();
+    let default = format!("[Default Applications]\n{scheme}=kajo-test-browser.desktop\n");
+    fs::write(config.join("mimeapps.list"), default).unwrap();
+}
+
 #[cfg(feature = "ghostty-pane")]
 #[test]
 fn a_ghostty_shell_takes_keys_beside_a_vte_tab_and_reports_its_directory_title_and_exit() {
@@ -1654,7 +1676,8 @@ fn a_ghostty_shell_takes_keys_beside_a_vte_tab_and_reports_its_directory_title_a
     fs::create_dir(&place).unwrap();
     DirBuilder::new().mode(0o700).create(&data).unwrap();
     fs::write(home.join(".zshrc"), READY_ZSHRC).unwrap();
-    let (_app, _window) = start(&fixture.0, &home, &data);
+    browser(&home, &fixture.0.join("visited"));
+    let (_app, window) = start(&fixture.0, &home, &data);
     let ready = || {
         fs::read_to_string(fixture.0.join("ready"))
             .unwrap_or_default()
@@ -1811,6 +1834,19 @@ fn a_ghostty_shell_takes_keys_beside_a_vte_tab_and_reports_its_directory_title_a
     });
     send("typed");
     assert_eq!(observed(&fixture.0, "answer"), "typed");
+
+    // An address opens in the browser with Ctrl and a click, whole. It fills many rows.
+    let address = format!("https://a.example/{}", "0".repeat(1500));
+    send("clear; printf 'https://a.example/%01500d\\n' 0");
+    await_answer(&fixture.0, "ctrl+g");
+    keys(&["mousemove", "--window", &window, "300", "180", "click", "1"]);
+    keys(&["keydown", "ctrl"]);
+    thread::sleep(Duration::from_millis(500));
+    assert!(!fixture.0.join("visited").exists(), "opened without Ctrl");
+    keys(&["click", "1"]);
+    keys(&["keyup", "ctrl"]);
+    assert_eq!(observed(&fixture.0, "visited"), address);
+    await_answer(&fixture.0, "ctrl+g");
 
     // The app's own keys work from it, and the way back to VTE inherits from it.
     send("cd /");

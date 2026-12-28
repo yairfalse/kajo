@@ -935,6 +935,25 @@ impl Direct {
         }
     }
 
+    /// The web address that a cell of a view leads to, and the cells in that view that do.
+    pub fn link(&mut self, view: u32, at: (usize, usize)) -> Result<Option<super::Link>> {
+        let (marks, term) = (&mut self.surface.marks, &self.inner.as_ref().unwrap().term);
+        let Some((cell, top)) = marks.cell(term, view, at)? else {
+            return Ok(None);
+        };
+        let Some(mut link) = super::links::at(term, cell)? else {
+            return Ok(None);
+        };
+        let screen = term.screen()?;
+        let last = (usize::from(screen.rows) - 1, usize::from(screen.cols) - 1);
+        let [from, to] = link.at;
+        link.at = [
+            (from.0.checked_sub(top)).map_or((0, 0), |y| (y, from.1)),
+            (to.0 - top, to.1).min(last),
+        ];
+        Ok(Some(link))
+    }
+
     /// The selected text, with what is not in view.
     pub fn marked_text(&mut self) -> Result<Option<String>> {
         let term = &self.inner.as_ref().unwrap().term;

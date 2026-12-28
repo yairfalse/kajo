@@ -1157,74 +1157,125 @@ impl Engine {
             return Err(Error::new(ErrorKind::InvalidInput, "invalid history row"));
         }
         let mut row = String::new();
+        let wraps = self.walk(POINT_TAG_HISTORY, y, |_, width, text, _| {
+            match text {
+                // Do not copy its text into any history reply, even for search or
+                // accessibility.
+                None => (0..width).for_each(|_| row.push(' ')),
+                Some([]) => row.push(' '),
+                Some(text) => row.extend(text.iter().map(|c| shown(*c))),
+            }
+            Ok(())
+        })?;
+        if !wraps {
+            row.truncate(row.trim_end_matches(' ').len());
+        }
+        Ok((row, wraps))
+    }
+
+    /// The characters of a row, counted from the oldest one kept, and whether its line goes
+    /// on in the next.
+    pub fn glyphs(&self, y: usize) -> Result<(Vec<Glyph>, bool)> {
+        let mut row = Vec::new();
+        let wraps = self.walk(POINT_TAG_SCREEN, y as u32, |x, width, text, cell| {
+            row.push(Glyph {
+                column: x.into(),
+                width,
+                text: match text {
+                    None | Some([]) => " ".into(),
+                    Some(text) => text.iter().map(|c| shown(*c)).collect(),
+                },
+                link: if text.is_some() {
+                    hyperlink(cell)?
+                } else {
+                    None
+                },
+            });
+            Ok(())
+        })?;
+        Ok((row, wraps))
+    }
+
+    /// Go over the characters of a row: the column, the width, the text unless it is
+    /// concealed, and the cell. True if the line goes on in the next row.
+    fn walk(
+        &self,
+        tag: i32,
+        y: u32,
+        mut visit: impl FnMut(u16, usize, Option<&[u32]>, &GridRef) -> Result<()>,
+    ) -> Result<bool> {
+        let gone = |what: &str| Error::new(ErrorKind::InvalidData, what);
         let mut wraps = false;
         let mut cp = [0u32; 1024];
-        for x in 0..screen.cols {
+        for x in 0..self.screen()?.cols {
             let mut r = GridRef::default();
             let p = Point {
-                tag: POINT_TAG_HISTORY,
+                tag,
                 value: Coordinate { x, y, reserved: 0 },
             };
+            let mut style = Style::default();
+            let (mut raw, mut width, mut n) = (0, 0i32, 0);
             unsafe {
                 if ghostty_terminal_grid_ref(self.term, p, &mut r) != 0 {
-                    return Err(Error::new(
-                        ErrorKind::InvalidData,
-                        "history reference unavailable",
-                    ));
+                    return Err(gone("history reference unavailable"));
                 }
                 if x == 0 {
                     let mut raw_row = 0;
                     check(ghostty_grid_ref_row(&r, &mut raw_row))?;
                     check(ghostty_row_get(raw_row, ROW_DATA_WRAP, out(&mut wraps)))?;
                 }
-                let mut raw = 0;
-                let mut width = 0i32;
                 if ghostty_grid_ref_cell(&r, &mut raw) != 0
                     || ghostty_cell_get(raw, CELL_DATA_WIDE, out(&mut width)) != 0
                 {
-                    return Err(Error::new(
-                        ErrorKind::InvalidData,
-                        "history width unavailable",
-                    ));
+                    return Err(gone("history width unavailable"));
                 }
                 if width >= CELL_WIDE_SPACER_TAIL {
                     continue;
                 }
-                // SGR 8 conceals the cell. Do not copy its grapheme into
-                // any history reply, even for search or accessibility.
-                let mut style = Style::default();
                 check(ghostty_grid_ref_style(&r, &mut style))?;
-                if style.flags & STYLE_FLAG_INVISIBLE as u16 != 0 {
-                    row.push(' ');
-                    if width == CELL_WIDE_WIDE {
-                        row.push(' ');
-                    }
-                    continue;
-                }
-                let mut n = 0;
-                if ghostty_grid_ref_graphemes(&r, cp.as_mut_ptr(), cp.len(), &mut n) != 0
-                    || n > cp.len()
-                {
-                    return Err(Error::new(
-                        ErrorKind::InvalidData,
-                        "history cell exceeds limit",
-                    ));
-                }
-                if n == 0 {
-                    row.push(' ')
-                } else {
-                    for c in &cp[..n] {
-                        let ch = char::from_u32(*c).unwrap_or(char::REPLACEMENT_CHARACTER);
-                        row.push(if ch.is_control() { ' ' } else { ch })
-                    }
-                }
             }
+            let cells = if width == CELL_WIDE_WIDE { 2 } else { 1 };
+            // SGR 8 conceals the cell.
+            if style.flags & STYLE_FLAG_INVISIBLE as u16 != 0 {
+                visit(x, cells, None, &r)?;
+                continue;
+            }
+            let code = unsafe { ghostty_grid_ref_graphemes(&r, cp.as_mut_ptr(), cp.len(), &mut n) };
+            let Some(text) = cp.get(..n).filter(|_| code == 0) else {
+                return Err(gone("history cell exceeds limit"));
+            };
+            visit(x, cells, Some(text), &r)?;
         }
-        if !wraps {
-            row.truncate(row.trim_end_matches(' ').len());
-        }
-        Ok((row, wraps))
+        Ok(wraps)
     }
+}
+
+/// One character with its marks, and the address a program gave it.
+pub struct Glyph {
+    pub column: usize,
+    pub width: usize,
+    /// A space if it is blank or concealed.
+    pub text: String,
+    pub link: Option<String>,
+}
+
+fn shown(code: u32) -> char {
+    match char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER) {
+        c if c.is_control() => ' ',
+        c => c,
+    }
+}
+
+/// The address a program gave a cell. One that is not text is none.
+fn hyperlink(cell: &GridRef) -> Result<Option<String>> {
+    let mut size = 0;
+    match unsafe { ghostty_grid_ref_hyperlink_uri(cell, null_mut(), 0, &mut size) } {
+        OUT_OF_SPACE => (),
+        code => return check(code).map(|()| None),
+    }
+    let mut uri = vec![0; size];
+    check(unsafe { ghostty_grid_ref_hyperlink_uri(cell, uri.as_mut_ptr(), size, &mut size) })?;
+    Ok(String::from_utf8(uri).ok())
 }
 /// The engine's name for the key at `code`, or 0 if it is not one Kajo sends.
 fn engine_key(code: u16) -> i32 {
@@ -1668,6 +1719,12 @@ mod abi {
         pub(super) fn ghostty_grid_ref_graphemes(
             r: *const GridRef,
             buf: *mut u32,
+            n: usize,
+            w: *mut usize,
+        ) -> i32;
+        pub(super) fn ghostty_grid_ref_hyperlink_uri(
+            r: *const GridRef,
+            buf: *mut u8,
             n: usize,
             w: *mut usize,
         ) -> i32;

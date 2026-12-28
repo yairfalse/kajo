@@ -10,9 +10,11 @@ pub use kajo_host::{Matches, Shape};
 mod bar;
 mod blink;
 mod boxes;
+mod links;
 mod screen;
 use bar::Bar;
 use blink::Blink;
+use links::Links;
 use screen::{Screen, Shown};
 #[cfg(feature = "wayland-preview")]
 mod preview;
@@ -69,6 +71,8 @@ pub enum Event {
     Ended,
     /// The user asked to leave an attached shell.
     Detach,
+    /// The user clicked on this web address in the output, with Ctrl held.
+    Open(String),
     /// The program is gone. Its last output is drawn, unless the window draws nothing.
     /// Sent once, for a local shell after `Exited`; close the pane for the result. A local
     /// pane still scrolls, searches, selects and wraps what is left.
@@ -83,7 +87,11 @@ struct Listeners {
     found: Listener<Matches>,
     /// The selected text, and whether it is for the primary clipboard.
     copied: Listener<Copied>,
+    /// The answer to a question for a link, with its number.
+    linked: Listener<Linked>,
 }
+
+type Linked = (u32, Option<kajo_host::Link>);
 
 /// One terminal, with its worker thread. Dropping it stops the worker without
 /// waiting. Never drop it inside its own event callback.
@@ -100,6 +108,7 @@ pub struct Pane {
     hears: Rc<Listeners>,
     _bar: Rc<Bar>,
     _blink: Rc<Blink>,
+    _links: Option<Rc<Links>>,
     watch: Option<Watch>,
     owner: Option<std::thread::JoinHandle<Result<()>>>,
 }
@@ -254,6 +263,8 @@ enum Input {
     Theme([[u8; 3]; 3]),
     /// A change to the selection, with its number.
     Mark(u32, Mark),
+    /// Tell which web address a cell leads to: the number of the question, and of the view.
+    Link(u32, u32, Hit),
     /// Tell the selected text for the clipboard, or for the primary one, and which copy it is.
     Copy {
         primary: bool,
@@ -367,6 +378,7 @@ struct Report {
     found: Option<Matches>,
     /// The selected text, and whether it is for the primary clipboard.
     copied: Vec<Copied>,
+    linked: Option<Linked>,
     /// `Hosted`, `ReadOnly` or `Ended`, for an attached pane.
     attached: Option<Event>,
 }
@@ -379,6 +391,7 @@ impl Report {
             && self.exited.is_none()
             && self.found.is_none()
             && self.copied.is_empty()
+            && self.linked.is_none()
             && self.attached.is_none()
     }
 
@@ -412,6 +425,8 @@ struct Inbox {
     find: VecDeque<(String, bool)>,
     /// Changes to the selection and requests for its text, in order.
     marks: VecDeque<Input>,
+    /// Only the cell that the pointer is on now matters.
+    link: Option<Input>,
     /// The program is gone, and what it left stays with the worker.
     over: bool,
     /// The worker ended. The pane selects and copies what it shows by itself.
@@ -433,6 +448,7 @@ impl Inbox {
             || self.theme.is_some()
             || !self.find.is_empty()
             || !self.marks.is_empty()
+            || self.link.is_some()
             || self.scroll.is_some()
             || self.place.is_some()
             || self.ready_to_send()
@@ -600,6 +616,12 @@ impl Inbox {
             }
             self.marks.push_back(input);
             return true;
+        }
+        if let Input::Link(..) = input {
+            if !self.gone {
+                self.link = Some(input);
+            }
+            return !self.gone;
         }
         if let Input::Place(up) = input {
             // Wherever the view was going, it goes here.
@@ -913,6 +935,8 @@ impl Inbox {
             Some(Input::Find(text, up))
         } else if let Some(mark) = self.marks.pop_front() {
             Some(mark)
+        } else if let Some(link) = self.link.take() {
+            Some(link)
         } else if let Some(up) = self.place.take() {
             Some(Input::Place(up))
         } else if let Some(rows) = self.scroll.take() {
@@ -989,7 +1013,7 @@ fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStrea
                 // The pane does not offer these for a host yet.
                 Some(Input::Press(_) | Input::Mouse(_) | Input::Wheel(_) | Input::Find(..)) => (),
                 // Its frames have no number, so nothing asks.
-                Some(Input::Mark(..) | Input::Copy { .. }) => (),
+                Some(Input::Mark(..) | Input::Link(..) | Input::Copy { .. }) => (),
             }
         }
     }
@@ -1106,6 +1130,10 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
             dirty = true;
             interactive = true;
         }
+        if let Some(Input::Link(number, view, at)) = next {
+            let link = direct.link(view, at)?;
+            report |= (rx.lock().unwrap()).tell(|r| r.linked = Some((number, link)));
+        }
         // Without a selection the clipboard keeps what it has.
         if let Some(Input::Copy { primary, copy }) = next
             && let Some(text) = direct.marked_text()?
@@ -1184,6 +1212,7 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                             | Input::Theme(_)
                             | Input::Find(..)
                             | Input::Mark(..)
+                            | Input::Link(..)
                             | Input::Copy { .. },
                         )
                         | None => (),
@@ -2002,6 +2031,8 @@ struct Viewport {
     held: bool,
     /// Where the pointer is, if it moved since.
     dragging: Option<(f64, f64)>,
+    /// The web address under the pointer while Ctrl is held.
+    link: Option<kajo_host::Link>,
     /// Outline the cursor: keys typed now would not reach this terminal.
     hollow: bool,
     /// The cursor blinks, and is not there now.
@@ -2499,6 +2530,7 @@ const INVISIBLE: u16 = 1 << 5;
 const STRIKE: u16 = 1 << 6;
 const OVERLINE: u16 = 1 << 7;
 const UNDERLINE: u16 = 7 << 8;
+const SINGLE: u16 = 1 << 8;
 const LINES: u16 = STRIKE | OVERLINE | UNDERLINE;
 
 // Paint the row in layers: run backgrounds, selection (including gaps),
@@ -2943,6 +2975,7 @@ fn draw_while(
                 pen.lines(run.flags, start..end, y, fg);
             }
         }
+        pen.lines(SINGLE, view.leads(y), y, look.text);
     }
     pen.cursor(view);
     true
@@ -3426,6 +3459,7 @@ fn gtk_private_clipboards() {
     check_clipboard_controls(area, read);
     check_long_selection(read);
     check_scroll_bar();
+    check_links();
     check_blinking();
 }
 
@@ -3920,6 +3954,120 @@ fn check_scroll_bar() {
     window.destroy();
 }
 
+/// With Ctrl held, an address is underlined and told, and a click opens what was told.
+#[cfg(test)]
+fn check_links() {
+    let mut cmd = Command::new("/bin/sh");
+    let script = r"stty -echo; printf 'see https://a.example/1. \033]8;;https://b.example/2\033\\https://a.example\033]8;;\033\\\nREADY'; read a; clear; printf GONE; read a";
+    cmd.args(["-c", script]);
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let heard = events.clone();
+    let pane = Pane::open(Source::Shell(cmd), Look::default(), move |event| {
+        if let Event::Open(target) = event {
+            heard.borrow_mut().push(target);
+        }
+    })
+    .unwrap();
+    let window = gtk::Window::builder()
+        .title("KajoLinks")
+        .decorated(false)
+        .default_width(600)
+        .default_height(300)
+        .child(pane.widget())
+        .build();
+    window.present();
+    let turn = |time: Duration, until: &dyn Fn() -> bool| {
+        let start = std::time::Instant::now();
+        while !until() && start.elapsed() < time {
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        until()
+    };
+    let pump = |what: &str, until: &dyn Fn() -> bool| {
+        assert!(turn(Duration::from_secs(8), until), "{what}");
+    };
+    let pointer = |args: &str| {
+        gdk::Display::default().unwrap().sync();
+        let status = Command::new("xdotool")
+            .args(args.split_ascii_whitespace())
+            .status();
+        assert!(status.unwrap().success());
+    };
+    let (w, h) = pane.cell();
+    let to = |column: i32| {
+        let (x, y) = (column * w + w / 2, h / 2);
+        pointer(&format!(
+            "search --onlyvisible --name ^KajoLinks$ mousemove --window %1 {x} {y}"
+        ));
+    };
+    let links = pane._links.clone().unwrap();
+    let shows = |text: &str| {
+        let view = pane.visible.borrow();
+        view.frame.rows.iter().any(|row| row.text.contains(text))
+    };
+    let link = || pane.visible.borrow().link.clone();
+    let told = || (links.hint.is_visible()).then(|| links.hint.text().trim().to_owned());
+    pointer("search --onlyvisible --name ^KajoLinks$ windowfocus");
+    pump("no output", &|| shows("READY") && pane.area.is_mapped());
+    pump("no size", &|| {
+        let meta = pane.visible.borrow().frame.meta;
+        (meta[0], meta[1]) == pane.tx.grid.get() && pane.area.has_focus()
+    });
+
+    // Without Ctrl there is none, and a click selects.
+    to(6);
+    pointer("click 1");
+    turn(Duration::from_millis(100), &|| false);
+    assert_eq!((link(), told()), (None, None));
+
+    // The key alone brings it, under a pointer that is there already. Letting go ends it.
+    let first = "https://a.example/1";
+    pointer("keydown ctrl");
+    pump("no link", &|| told().as_deref() == Some(first));
+    assert_eq!(link().unwrap().at, [(0, 4), (0, 22)]);
+    pointer("keyup ctrl");
+    pump("the link stays", &|| link().is_none() && told().is_none());
+    pointer("keydown ctrl");
+    pump("no link again", &|| told().as_deref() == Some(first));
+    pointer("click 1");
+    pump("nothing opened", &|| *events.borrow() == [first]);
+    // A double click opens it once.
+    turn(Duration::from_millis(600), &|| false);
+    pointer("click --repeat 2 --delay 50 1");
+    turn(Duration::from_millis(200), &|| false);
+    assert_eq!(*events.borrow(), [first, first]);
+
+    // Another one says something else than where it leads, and only that is told and opened.
+    let second = "https://b.example/2";
+    to(24);
+    pump("a link between two", &|| link().is_none());
+    to(30);
+    pump("no second link", &|| told().as_deref() == Some(second));
+    assert_eq!(link().unwrap().at, [(0, 25), (0, 41)]);
+    pointer("click 1");
+    pump("not opened", &|| events.borrow().last().unwrap() == second);
+    assert_eq!(events.borrow().len(), 3);
+
+    // Let go elsewhere, or after the text changed, and nothing opens.
+    pointer("mousedown 1");
+    to(1);
+    pointer("mouseup 1");
+    to(30);
+    pump("no link after it", &|| told().as_deref() == Some(second));
+    pointer("mousedown 1");
+    pane.tx.offer(Input::Text(b"\n".to_vec()));
+    pump("the text stays", &|| shows("GONE"));
+    pump("a link to text that is gone", &|| {
+        link().is_none() && told().is_none()
+    });
+    pointer("mouseup 1");
+    turn(Duration::from_millis(100), &|| false);
+    assert_eq!(events.borrow().len(), 3);
+    pointer("keyup ctrl");
+    window.destroy();
+}
+
 /// The cursor blinks as the desktop says, unless a program wants it steady or keys go
 /// elsewhere, and after a while nothing wakes the pane any more.
 #[cfg(test)]
@@ -4262,6 +4410,9 @@ fn tell_news(input: &Inputs, hears: &Listeners, tell: &dyn Fn(Event)) -> bool {
     }
     if let Some(tell) = &*hears.copied.borrow() {
         std::mem::take(&mut news.copied).into_iter().for_each(tell);
+    }
+    if let (Some(link), Some(tell)) = (news.linked.take(), &*hears.linked.borrow()) {
+        tell(link);
     }
     news.events().for_each(tell);
     over
@@ -4792,12 +4943,14 @@ fn pointer(
     tx: &Rc<Viewer>,
     visible: &Rc<RefCell<Viewport>>,
     size: &Size,
+    links: &Rc<Links>,
 ) -> gtk::EventControllerLegacy {
     let events = gtk::EventControllerLegacy::new();
     events.set_propagation_phase(gtk::PropagationPhase::Capture);
     let (sender, view, size) = (tx.clone(), visible.clone(), size.clone());
     let held = Cell::new(None);
     let last = Cell::new((0, 0));
+    let links = Rc::downgrade(links);
     events.connect_event(move |events, event| {
         use gdk::EventType as Type;
         let kind = event.event_type();
@@ -4833,6 +4986,12 @@ fn pointer(
             .and_then(|event| u8::try_from(event.button()).ok())
             .filter(|button| (1..=3).contains(button))
             .map(|button| button - 1);
+        if held.get().is_none()
+            && let Some(links) = links.upgrade()
+            && links.event(event, button)
+        {
+            return glib::Propagation::Stop;
+        }
         match (kind, button, held.get()) {
             (Type::ButtonPress, Some(button), None) if follows => {
                 area.grab_focus();
@@ -6279,10 +6438,13 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
     });
     let bar = Bar::new(&area, &visible, &tx);
     layers.add_overlay(&bar.widget);
-    if !hosted {
+    let links = (!hosted).then(|| {
+        let links = Links::new(&area, &visible, &tx, &cell, notify.clone());
+        layers.add_overlay(&links.hint);
         area.add_controller(wheel(&tx, &visible, &cell));
-        area.add_controller(pointer(&tx, &visible, &cell));
-    }
+        area.add_controller(pointer(&tx, &visible, &cell, &links));
+        links
+    });
     let sender = tx.clone();
     resume.connect_clicked(move |button| {
         sender.input.lock().unwrap().paused = false;
@@ -6412,6 +6574,13 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
         Copies::of(widget).put(widget, copied.primary, copied.copy, &copied.text);
         view.borrow_mut().hear(copied);
     })));
+    let shows = links.as_ref().map(Rc::downgrade).unwrap_or_default();
+    let answers = shows.clone();
+    hears.linked.replace(Some(Box::new(move |link| {
+        if let Some(links) = answers.upgrade() {
+            links.hear(link);
+        }
+    })));
     let (sender, moves) = (tx.clone(), Rc::downgrade(&bar));
     let blinks = Rc::downgrade(&blink);
     let watch = watch_frames(
@@ -6455,6 +6624,9 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
                     view.extend(&sender, (w, h), f64::from(area.height()));
                 }
             }
+            if let Some(links) = shows.upgrade().filter(|_| fresh) {
+                links.follow();
+            }
             if !painted {
                 let writable = input.lock().unwrap().access == Access::Writable;
                 visible.borrow_mut().hollow = !(writable && area.has_focus());
@@ -6481,6 +6653,7 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
         hears,
         _bar: bar,
         _blink: blink,
+        _links: links,
         watch: Some(watch),
         owner: Some(owner),
     })

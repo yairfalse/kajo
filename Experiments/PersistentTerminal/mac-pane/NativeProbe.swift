@@ -1383,6 +1383,7 @@ extension KajoApp {
         try await wait("paste echo") { pane.content.contains(draft) }
         try await checkLongPaste(pane, board)
         try await checkColorAnswers(pane)
+        try await checkLinks(pane)
         pane.text("\u{15}printf '\\033]22;pointer\\007'\r")
         try await wait("OSC 22") { pane.shape == 3 }
         pane.text("printf '\\033]22;text\\007'\r")
@@ -1803,6 +1804,70 @@ extension KajoApp {
         pane.configure(light, themes[1])
         try await wait("news of the light theme") { pane.content.contains(first + "?997;2n,\(ground(themes[1])),") }
         print("PASS a program that asks gets the theme's colours and the name Kajo, and hears when a light theme comes")
+    }
+
+    /// With Command held, an address is underlined and told, and a click opens that one.
+    private func checkLinks(_ pane: GhostPane) async throws {
+        let prior = pane.onLink
+        var opened: [String] = []
+        pane.onLink = { opened.append($0) }
+        defer { pane.onLink = prior }
+        pane.text("\u{15}clear; printf 'see https://a.example/1. \\033]8;;https://b.example/2\\033\\\\https://a.example\\033]8;;\\033\\\\\\nready%d\\n' 42\r")
+        try await wait("links") { pane.content.contains("ready42") }
+        guard let row = pane.cut?.screen.lines.firstIndex(where: { $0.map(\.text).joined().hasPrefix("see https") }) else {
+            throw KajoError("No row with links")
+        }
+        func at(_ column: Int) -> NSPoint {
+            NSPoint(x: (CGFloat(column) + 0.5) * pane.painter.cell.width, y: (CGFloat(row) + 0.5) * pane.painter.cell.height)
+        }
+        func mouse(_ type: NSEvent.EventType, _ column: Int, _ flags: NSEvent.ModifierFlags) throws -> NSEvent {
+            guard let event = NSEvent.mouseEvent(with: type, location: pane.convert(at(column), to: nil), modifierFlags: flags,
+                timestamp: 0, windowNumber: pane.window?.windowNumber ?? 0, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)
+            else { throw KajoError("No mouse event") }
+            return event
+        }
+        func click(_ column: Int, _ flags: NSEvent.ModifierFlags) throws {
+            pane.mouseDown(with: try mouse(.leftMouseDown, column, flags))
+            pane.mouseUp(with: try mouse(.leftMouseUp, column, flags))
+        }
+        /// The row as it is drawn, without the hint.
+        func picture() throws -> Data? {
+            let height = pane.painter.cell.height
+            let rect = NSRect(x: 0, y: CGFloat(row) * height, width: pane.bounds.width, height: height)
+            guard let image = pane.bitmapImageRepForCachingDisplay(in: rect) else { throw KajoError("No picture") }
+            pane.cacheDisplay(in: rect, to: image)
+            return image.tiffRepresentation
+        }
+        pane.mouseMoved(with: try mouse(.mouseMoved, 6, []))
+        try click(6, [])
+        guard pane.link == nil, opened.isEmpty else { throw KajoError("A link without Command") }
+        for (column, target, cells) in [(6, "https://a.example/1", 4...22), (30, "https://b.example/2", 25...41)] {
+            pane.mouseMoved(with: try mouse(.mouseMoved, column, .command))
+            try await wait("the link at \(column)") { pane.link?.target == target }
+            guard let link = pane.link, link.from.column == cells.lowerBound, link.to.column == cells.upperBound,
+                  !pane.hint.isHidden, pane.hint.stringValue.contains(target) else {
+                throw KajoError("Wrong link: \(String(describing: pane.link)) \(pane.hint.stringValue)")
+            }
+            let image = try picture()
+            pane.mouseMoved(with: try mouse(.mouseMoved, column, []))
+            guard pane.link == nil, pane.hint.isHidden, try picture() != image else {
+                throw KajoError("The link stays without Command")
+            }
+            pane.mouseMoved(with: try mouse(.mouseMoved, column, .command))
+            try await wait("the link again") { pane.link?.target == target }
+            try click(column, .command)
+        }
+        guard opened == ["https://a.example/1", "https://b.example/2"] else { throw KajoError("Opened \(opened)") }
+        // Let go elsewhere, or after the text changed, and nothing opens.
+        pane.mouseDown(with: try mouse(.leftMouseDown, 30, .command))
+        pane.mouseUp(with: try mouse(.leftMouseUp, 1, .command))
+        pane.mouseDown(with: try mouse(.leftMouseDown, 30, .command))
+        pane.text("clear\r")
+        try await wait("the link to go") { pane.link == nil }
+        pane.mouseUp(with: try mouse(.leftMouseUp, 30, .command))
+        guard opened.count == 2 else { throw KajoError("Opened \(opened)") }
+        pane.mouseMoved(with: try mouse(.mouseMoved, 1, []))
+        print("PASS with Command an address is underlined and told, and a click opens what was told")
     }
 
     /// More than fits in one request to a host, with an escape sequence in it.
