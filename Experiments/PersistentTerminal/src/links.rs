@@ -115,7 +115,13 @@ fn in_text(text: &[(char, usize)], hit: usize) -> Option<(String, RangeInclusive
         let length = part.iter().take_while(|(c, _)| plain(*c)).count();
         let kept = trimmed(&part[..length]);
         if (part[0].1..=part[kept - 1].1).contains(&hit) {
-            if part.get(length).is_some_and(|(c, _)| *c == CUT) || goes_on(part, length) {
+            // Two of these are in `https://`. With no other, the site itself is what ends here.
+            let marks = part[..length].iter().filter(|(c, _)| "/?#".contains(*c));
+            let site = marks.count() == 2;
+            if part
+                .get(length)
+                .is_some_and(|(c, _)| *c == CUT || site && !ends_a_site(*c))
+            {
                 return None;
             }
             let target = part[..kept].iter().map(|(c, _)| c).collect();
@@ -126,19 +132,11 @@ fn in_text(text: &[(char, usize)], hit: usize) -> Option<(String, RangeInclusive
     None
 }
 
-/// Whether the site goes on after what ended the address. A browser takes `\u{3002}` for a point
-/// and leaves some characters out, so the name before them is not the whole name.
-fn goes_on(part: &[(char, usize)], length: usize) -> bool {
-    let site = part[..length].iter().filter(|(c, _)| "/?#".contains(*c));
-    // Lines and blocks are drawn around text.
-    let joins = |c: char| {
-        !c.is_ascii() && !plain(c) && !c.is_whitespace() && !('\u{2500}'..='\u{259f}').contains(&c)
-    };
-    let mut after = part[length..].iter().map(|(c, _)| *c).peekable();
-    // Two of these are in `https://`.
-    site.count() == 2
-        && after.peek().is_some_and(|c| joins(*c))
-        && after.find(|c| !joins(*c)).is_some_and(plain)
+/// Whether a character after a site's name is no part of it. A browser takes `\u{3002}` for a point,
+/// leaves some characters out and has names with others, such as `\u{1f355}`. The lines and
+/// blocks that programs draw around text are in no name.
+fn ends_a_site(c: char) -> bool {
+    c.is_ascii() || c.is_whitespace() || ('\u{2500}'..='\u{259f}').contains(&c)
 }
 
 /// How much of it is the address, without what ends the sentence or the brackets around it.
@@ -350,29 +348,33 @@ mod tests {
     }
 
     #[test]
-    fn a_site_goes_on_after_what_a_browser_takes_for_a_point_or_leaves_out() {
-        for between in [
+    fn only_what_is_in_no_name_ends_a_site() {
+        // A browser takes some of these for a point, leaves some out, and has names with others.
+        for next in [
             "\u{3002}",
             "\u{ff0e}",
             "\u{ff61}",
             "\u{ad}",
-            "\u{ad}\u{2060}",
+            "\u{2010}",
+            "\u{1f355}",
         ] {
-            let text = format!("https://a.b{between}c.d/");
-            assert_eq!(link(&text, (0, 3)), None, "{between:?}");
-            let text = format!("https://a.b{between}\u{ff41}\u{ff44}");
-            assert_eq!(link(&text, (0, 3)), None, "{between:?}, not in ASCII");
+            for more in ["", " c", "c.d/", "\u{ff41}", "\u{1f355}", "\u{2060}c"] {
+                let text = format!("https://a.b{next}{more}");
+                assert_eq!(link(&text, (0, 3)), None, "{text}");
+            }
         }
-        // Where the site is over, they end the address, as they end a sentence.
         for text in [
-            "https://a.b\u{3002}",
-            "https://a.b\u{3002} c",
+            "https://a.b",
+            "https://a.b\u{3000}c",
             "https://a.b\u{2502}c",
+            "https://a.b\"c",
         ] {
             assert_eq!(link(text, (0, 3)).unwrap().0, "https://a.b", "{text}");
         }
-        let path = link("https://a.b/c\u{3002}d", (0, 3)).unwrap();
-        assert_eq!(path.0, "https://a.b/c");
+        // Behind the site they end the address, as they end a sentence.
+        for text in ["https://a.b/\u{3002}d", "https://a.b/\u{1f355}"] {
+            assert_eq!(link(text, (0, 3)).unwrap().0, "https://a.b/", "{text}");
+        }
     }
 
     #[test]

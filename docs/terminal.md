@@ -219,11 +219,16 @@ is partly out of view, and for text that a program made a link (OSC 8). Output c
 to deceive, so the corner always tells the real address, and a click opens only the one it
 told: not another that came there since. Nothing opens without the click. Only `http` and
 `https` addresses count, and only if the site can be read off them. So there is no link if
-the site's name is not in ASCII, if a user name comes before it, or if `…` cuts the address
-short or it runs into text with a link of its own. If the pane is too narrow for the
-address, the corner leaves out the beginning of a long site name, not its end, which says
-whose site it is. While it is held over a link, the click is Kajo's, also in a program that follows the
-mouse.
+
+- the site's name is not in ASCII, or a character that is neither ASCII, a space nor a drawn
+  line follows right after it, as in `https://a.example。b`;
+- the site is a number in another form than usual, such as `0177.0.0.1` for `127.0.0.1`;
+- a user name comes before the site;
+- `…` cuts the address short, or it runs into text with a link of its own.
+
+If the pane is too narrow for the address, the corner leaves out the beginning of a long site
+name, not its end, which says whose site it is. While it is held over a link, the click is
+Kajo's, also in a program that follows the mouse.
 
 **Scrollback.** Scroll up in a direct shell, or press Shift with Page Up, Page
 Down, Home or End. The view moves by parts of a row and holds still under new
