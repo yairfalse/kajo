@@ -72,7 +72,7 @@ type Listener<T> = RefCell<Option<Box<dyn Fn(T)>>>;
 struct Listeners {
     found: Listener<Matches>,
     /// The selected text, and whether it is for the primary clipboard.
-    copied: Listener<(bool, String)>,
+    copied: Listener<Copied>,
 }
 
 /// One terminal, with its worker thread. Dropping it stops the worker without
@@ -263,6 +263,13 @@ enum Access {
     Ended,
 }
 
+/// The selected text, as it was after so many changes to the selection.
+struct Copied {
+    primary: bool,
+    marks: u32,
+    text: String,
+}
+
 /// What the worker has to say apart from frames. A pane in a background tab
 /// is never drawn, so this must not wait for the frame slot.
 #[derive(Default)]
@@ -274,7 +281,7 @@ struct Report {
     /// Where a search stands.
     found: Option<Matches>,
     /// The selected text, and whether it is for the primary clipboard.
-    copied: Vec<(bool, String)>,
+    copied: Vec<Copied>,
     /// `Hosted`, `ReadOnly` or `Ended`, for an attached pane.
     attached: Option<Event>,
 }
@@ -811,9 +818,9 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
             interactive = true;
             report |= rx.lock().unwrap().tell_found(count);
         }
-        if let Some(Input::Mark(number, mark)) = next {
-            direct.mark(mark)?;
-            frame.marks = number;
+        if let Some(Input::Mark(number, mark)) = &next {
+            direct.mark(mark.clone())?;
+            frame.marks = *number;
             dirty = true;
             interactive = true;
         }
@@ -821,7 +828,12 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
         if let Some(Input::Copy { primary }) = next
             && let Some(text) = direct.marked_text()?
         {
-            report |= (rx.lock().unwrap()).tell(|r| r.copied.push((primary, text)));
+            let copied = Copied {
+                primary,
+                marks: frame.marks,
+                text,
+            };
+            report |= (rx.lock().unwrap()).tell(|r| r.copied.push(copied));
         }
         if let Some(Input::Scroll(rows)) = next
             && direct.scroll(rows)?
@@ -1361,7 +1373,9 @@ struct Viewport {
     beyond: bool,
     /// All its text, once the engine told it.
     told: Option<String>,
-    /// Where the pointer is while the button is down.
+    /// The button is down, and the engine knows where.
+    held: bool,
+    /// Where the pointer is, if it moved since.
     dragging: Option<(f64, f64)>,
     /// Outline the cursor: keys typed now would not reach this terminal.
     hollow: bool,
@@ -1441,6 +1455,13 @@ impl Viewport {
         self.marking |= self.mark(tx, Mark::To { view, at: [hit; 2] });
     }
 
+    /// The text can come after the next selection was made.
+    fn hear(&mut self, copied: Copied) {
+        if self.marking && copied.marks == self.marks {
+            self.told = Some(copied.text);
+        }
+    }
+
     /// The text of the whole selection, if it is known here.
     fn whole(&self) -> Option<String> {
         if self.marking && (self.beyond || self.frame.marks != self.marks) {
@@ -1450,9 +1471,11 @@ impl Viewport {
     }
 
     /// Put the selected text on a clipboard, now or when the engine told it.
-    fn copy(&self, tx: &Viewer, widget: &gtk::Widget, primary: bool) {
+    fn copy(&mut self, tx: &Viewer, widget: &gtk::Widget, primary: bool) {
         if let Some(text) = self.whole() {
             set_text(widget, primary, &text);
+            // It can be out of view when someone asks next.
+            self.told = Some(text);
         } else if self.marking {
             tx.offer(Input::Copy { primary });
         }
@@ -2735,7 +2758,7 @@ fn gtk_private_clipboards() {
 #[cfg(test)]
 fn check_long_selection(read: impl Fn(gdk::Clipboard) -> Option<Vec<u8>>) {
     let mut cmd = Command::new("/bin/sh");
-    let script = r"stty -echo; seq 1001 1300; printf 'key \033[8msecret\033[m\nREADY'; read a";
+    let script = r"stty -echo; seq 1001 1300; printf 'key \033[8msecret\033[m\nREADY'; read a; seq 2001 2300; printf THERE; read a";
     cmd.args(["-c", script]);
     let pane = Pane::open(Source::Shell(cmd), |_| ()).unwrap();
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -2787,7 +2810,7 @@ fn check_long_selection(read: impl Fn(gdk::Clipboard) -> Option<Vec<u8>>) {
     pointer(&format!(
         "search --onlyvisible --name ^KajoLongSelection$ windowfocus mousemove --window %1 {x} {y} mousedown 1"
     ));
-    pump("no press", &|| pane.visible.borrow().dragging.is_some());
+    pump("no press", &|| pane.visible.borrow().held);
     pointer("search --onlyvisible --name ^KajoLongSelection$ mousemove --window %1 2 20");
     // The pointer does not move again. The view goes on by itself.
     pump("no scrolling", &|| (1..last - 100).contains(&number(1)));
@@ -2830,6 +2853,45 @@ fn check_long_selection(read: impl Fn(gdk::Clipboard) -> Option<Vec<u8>>) {
     pane.tx.offer(Input::Mark(1001, Mark::Clear));
     pump("no clear", &|| pane.visible.borrow().frame.marks == 1001);
     assert_eq!(text(read(pane.area.clipboard())), all);
+    // A press alone selects nothing, also while output moves the text under it.
+    pointer(&format!(
+        "search --onlyvisible --name ^KajoLongSelection$ mousemove --window %1 {x} {y} mousedown 1"
+    ));
+    pump("no press", &|| pane.visible.borrow().held);
+    pane.tx.offer(Input::Text("\r".into()));
+    let there = |view: &Viewport| view.frame.rows.iter().any(|r| r.text.contains("THERE"));
+    pump("no output under it", &|| there(&pane.visible.borrow()));
+    pump("no frame after it", &|| {
+        let view = pane.visible.borrow();
+        view.frame.marks == view.marks
+    });
+    assert_eq!(pane.selected_text(), None);
+    pointer("mouseup 1");
+    pump("still held", &|| !pane.visible.borrow().held);
+    // What was all in view when it was copied is known out of view too.
+    let line = number(1).to_string();
+    let old = pane.area.primary_clipboard().content();
+    let top = 60 + h * 3 / 2;
+    pointer(&format!(
+        "search --onlyvisible --name ^KajoLongSelection$ mousemove --window %1 2 {top} mousedown 1"
+    ));
+    pointer(&format!(
+        "search --onlyvisible --name ^KajoLongSelection$ mousemove --window %1 {x} {top}"
+    ));
+    pump("nothing selected", &|| {
+        let view = pane.visible.borrow();
+        view.marking && view.frame.marks == view.marks
+    });
+    pointer("mouseup 1");
+    pump("nothing copied", &|| {
+        pane.area.primary_clipboard().content() != old
+    });
+    assert_eq!(pane.selected_text().as_deref(), Some(line.as_str()));
+    pane.tx.offer(Input::Scroll(-50 * ROW));
+    pump("it is still in view", &|| pane.visible.borrow().beyond);
+    assert_eq!(pane.selected_text().as_deref(), Some(line.as_str()));
+    pane.tx.offer(Input::Scroll(i32::MAX));
+    pump("not back", &|| there(&pane.visible.borrow()));
     // The shell ends. What it left can be selected as often as before, even with a key
     // that came too late for the worker to read.
     pointer("key Return");
@@ -3235,7 +3297,7 @@ fn clipboard_controls(
         {
             match key {
                 Key::C | Key::c => {
-                    view.borrow().copy(&sender, &widget, false);
+                    view.borrow_mut().copy(&sender, &widget, false);
                     return glib::Propagation::Stop;
                 }
                 Key::V | Key::v => {
@@ -3280,16 +3342,18 @@ fn clipboard_controls(
         if let Some((from, to)) = view.selection.or(hit.map(|hit| (hit, hit))) {
             let at = [from, to];
             let number = view.frame.view;
+            let text = shows.then(|| view.text().unwrap_or_default());
             let asked = view.mark(
                 &sender,
                 Mark::From {
                     view: number,
                     at,
-                    shows,
+                    text,
                 },
             );
             view.marking = asked && shows;
-            view.dragging = (asked && !shows).then_some((x, y));
+            view.held = asked && !shows;
+            view.dragging = None;
         }
         widget.queue_draw();
     });
@@ -3308,7 +3372,7 @@ fn clipboard_controls(
         let (w, h) = size_now.get();
         let (x, y) = (x + dx, y + dy);
         let mut now = view.borrow_mut();
-        if now.dragging.is_some() {
+        if now.held {
             now.dragging = Some((x, y));
             let height = f64::from(widget.height());
             now.extend(&sender, (w, h), height);
@@ -3325,6 +3389,7 @@ fn clipboard_controls(
     drag.connect_drag_end(move |gesture, _, _| {
         let mut view = view.borrow_mut();
         view.anchor = None;
+        view.held = false;
         view.dragging = None;
         if let Some(widget) = gesture.widget() {
             view.copy(&sender, &widget, true);
@@ -4211,7 +4276,7 @@ fn a_scrolled_view_keeps_its_place_and_colours_until_something_is_typed() {
         Mark::From {
             view,
             at,
-            shows: true
+            text: Some("row".into()),
         }
     ));
     held.marking = true;
@@ -4247,7 +4312,19 @@ fn a_scrolled_view_keeps_its_place_and_colours_until_something_is_typed() {
         std::thread::sleep(Duration::from_millis(5));
     };
     let rows: Vec<_> = (56..76).map(|i| format!("row {i}")).collect();
-    assert_eq!(copied, (true, rows.join("\n") + "\nrow"));
+    let text = rows.join("\n") + "\nrow";
+    assert_eq!((copied.primary, &copied.text), (true, &text));
+    // It is of this selection, and not of one that is made before it comes.
+    held.marks += 1;
+    let marks = held.marks;
+    held.hear(Copied { ..copied });
+    assert_eq!(held.whole(), None);
+    held.hear(Copied {
+        primary: true,
+        marks,
+        text: text.clone(),
+    });
+    assert_eq!(held.whole(), Some(text));
 
     // Another place shows other rows, so a selection of only the screen goes.
     let mut view = Viewport {
@@ -4702,12 +4779,9 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
     let input = tx.input.clone();
     let hears = Rc::<Listeners>::default();
     let (view, widget) = (visible.clone(), area.clone());
-    hears.copied.replace(Some(Box::new(move |(primary, text)| {
-        set_text(widget.upcast_ref(), primary, &text);
-        let mut view = view.borrow_mut();
-        if view.marking {
-            view.told = Some(text);
-        }
+    hears.copied.replace(Some(Box::new(move |copied| {
+        set_text(widget.upcast_ref(), copied.primary, &copied.text);
+        view.borrow_mut().hear(copied);
     })));
     let sender = tx.clone();
     let watch = watch_frames(
