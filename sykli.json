@@ -158,7 +158,7 @@
     },
     {
       "name": "test",
-      "run": "cargo test --locked --lib --test git_plugin --test contract --test plugin_host",
+      "run": "cargo test --locked --lib --test git_plugin --test contract --test install --test plugin_host",
       "after": [
         "fmt"
       ],
@@ -173,6 +173,7 @@
         "Experiments/PersistentTerminal/client-core/Cargo.toml",
         "Experiments/PersistentTerminal/gtk-pane/Cargo.toml",
         "Info.plist",
+        "Makefile",
         "Sources/Chrome.swift",
         "Sources/CommandPalette.swift",
         "Sources/Commands.swift",
