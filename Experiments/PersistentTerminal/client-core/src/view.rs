@@ -290,7 +290,8 @@ impl PaintedRow {
             .is_some_and(|run| run.x == 0 && run.flags & 0x8000 != 0)
     }
 
-    /// Omitted cells and concealed glyphs leave gaps, not clipboard text.
+    /// Omitted cells leave gaps, not clipboard text. Concealed text is a space for each
+    /// character, as the engine has it.
     pub fn copy_columns(&self, columns: std::ops::Range<usize>, continues: bool) -> String {
         if columns.is_empty() {
             return String::new();
@@ -298,9 +299,13 @@ impl PaintedRow {
         let mut next = columns.start;
         let mut text = String::new();
         self.visit_units(|run, x, width, glyph| {
-            if x < columns.end && x + width > columns.start && run.flags & 32 == 0 {
+            if x < columns.end && x + width > columns.start {
                 text.extend(std::iter::repeat_n(' ', x.saturating_sub(next)));
-                text.push_str(glyph);
+                if run.flags & 32 == 0 {
+                    text.push_str(glyph);
+                } else {
+                    text.extend(glyph.chars().map(|_| ' '));
+                }
                 next = x + width;
             }
         });
