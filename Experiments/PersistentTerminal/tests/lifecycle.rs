@@ -4447,7 +4447,7 @@ mod ssh_route {
         net::{Shutdown, TcpListener, TcpStream},
         sync::{
             Arc, Mutex,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
     };
 
@@ -4582,6 +4582,8 @@ mod ssh_route {
     struct Proxy {
         port: u16,
         up: Arc<AtomicBool>,
+        /// Bytes passed on to sshd, over all connections.
+        sent: Arc<AtomicUsize>,
         down: Arc<AtomicBool>,
         closed: Arc<AtomicBool>,
         connections: Arc<Mutex<Vec<Relayed>>>,
@@ -4592,12 +4594,14 @@ mod ssh_route {
             let p = Proxy {
                 port: listener.local_addr()?.port(),
                 up: Default::default(),
+                sent: Default::default(),
                 down: Default::default(),
                 closed: Default::default(),
                 connections: Default::default(),
             };
-            let (up, down, closed, connections) = (
+            let (up, sent, down, closed, connections) = (
                 p.up.clone(),
+                p.sent.clone(),
                 p.down.clone(),
                 p.closed.clone(),
                 p.connections.clone(),
@@ -4620,8 +4624,8 @@ mod ssh_route {
                     };
                     let cut = Arc::new(AtomicBool::new(false));
                     connections.lock().unwrap().push((cut.clone(), c2, s2));
-                    pump(c3, server, up.clone(), cut.clone());
-                    pump(s3, client, down.clone(), cut);
+                    pump(c3, server, up.clone(), cut.clone(), sent.clone());
+                    pump(s3, client, down.clone(), cut, Default::default());
                 }
             });
             Ok(p)
@@ -4653,7 +4657,13 @@ mod ssh_route {
         }
     }
     /// Copies one direction; while `held`, keeps what it read instead of passing it on.
-    fn pump(mut from: TcpStream, mut to: TcpStream, held: Arc<AtomicBool>, cut: Arc<AtomicBool>) {
+    fn pump(
+        mut from: TcpStream,
+        mut to: TcpStream,
+        held: Arc<AtomicBool>,
+        cut: Arc<AtomicBool>,
+        sent: Arc<AtomicUsize>,
+    ) {
         thread::spawn(move || {
             let mut b = [0; 16384];
             loop {
@@ -4667,6 +4677,7 @@ mod ssh_route {
                 if cut.load(Ordering::SeqCst) || to.write_all(&b[..n]).is_err() {
                     break;
                 }
+                sent.fetch_add(n, Ordering::SeqCst);
             }
             let _ = to.shutdown(Shutdown::Write);
         });
@@ -5341,10 +5352,13 @@ mod ssh_route {
             proxy.up.store(true, Ordering::SeqCst);
             answer("hold-again")?;
             until("pass-again")?;
-            // The host still counts the screen that was left: its last words are on the way.
+            // The host still counts the screen that was left. What that sent last is now passed
+            // on to sshd: the only thing asked for since the hold was control.
             assert_eq!(observed(l, &id, "clients")?, "1");
+            let sent = proxy.sent.load(Ordering::SeqCst);
             proxy.up.store(false, Ordering::SeqCst);
             clients("0")?;
+            assert!(proxy.sent.load(Ordering::SeqCst) > sent, "nothing was held");
             assert_eq!(observed(l, &id, "controller_active")?, "false");
             assert_eq!(
                 submitted(l, &id)?,
