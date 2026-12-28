@@ -1358,16 +1358,31 @@ extension WatchController {
         }
     }
 
-    /// The host stops reading, the next connection hangs before its first screen, and the
-    /// person goes Back while control is asked for. The test holds what the app sends when it
-    /// reads `hold`, and answers each word with a file.
+    /// What iOS counts against the app, in MiB.
+    private static func footprint() -> Double {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let read = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        return read == KERN_SUCCESS ? Double(info.phys_footprint) / 1_048_576 : .nan
+    }
+
+    /// Beside a program that prints without end: the host stops reading, the next connection
+    /// hangs before its first screen, and the person goes Back while control is asked for.
+    /// The test holds what the app sends when it reads `hold`, and answers each word with a file.
     private static func checkStalls(
         in window: UIWindow, answers: String, _ terminal: () -> WatchController
     ) async throws {
+        var page: WatchController! = terminal()
         func wait(_ what: String, _ seconds: Int = 12, _ ready: () -> Bool) async throws {
             let deadline = ContinuousClock.now.advanced(by: .seconds(seconds))
             while !ready() {
-                guard ContinuousClock.now < deadline else { throw Failure(why: "Waiting for \(what)") }
+                guard ContinuousClock.now < deadline else {
+                    throw Failure(why: "Waiting for \(what): \(page?.composing.status ?? ""), \(page?.composing.outcome ?? "")")
+                }
                 try await Task.sleep(for: .milliseconds(20))
             }
         }
@@ -1378,12 +1393,12 @@ extension WatchController {
         let navigation = UINavigationController(rootViewController: UIViewController())
         navigation.setNavigationBarHidden(true, animated: false)
         window.rootViewController = navigation
-        var page: WatchController! = terminal()
         navigation.pushViewController(page, animated: false)
         try await wait("first screen") { page.composing.connected }
         page.startWriting()
         page.ask(.key(name: "tab", said: "Tab"))
         try await wait("control") { page.composing.controller && page.composing.free }
+        let before = footprint()
         // How long the main thread was ever away from a timer that asks for it every 10 ms.
         var last = ContinuousClock.now, longest = Duration.zero
         let pulse = DispatchSource.makeTimerSource(queue: .main)
@@ -1427,9 +1442,13 @@ extension WatchController {
         page = nil
         try await wait("the screen to go", 3) { isFreed() && navigation.viewControllers.count == 1 }
         let gone = ContinuousClock.now - left
+        let after = footprint()
         try await tell("pass-again")
         guard longest < .milliseconds(500) else { throw Failure(why: "The main thread was away for \(longest)") }
-        fputs("stall: settled after \(settled), Back took \(gone), main thread away for at most \(longest)\n", stderr)
+        func ms(_ time: Duration) -> Int { Int(time / .milliseconds(1)) }
+        fputs(
+            "stall: an answer after \(ms(settled)) ms, Back in \(ms(gone)) ms, main thread away for at most "
+                + "\(ms(longest)) ms, \(Int(before)) MiB before and \(Int(after)) after\n", stderr)
         fputs("stall: passed\n", stderr)
     }
 

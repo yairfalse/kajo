@@ -5263,6 +5263,17 @@ mod ssh_route {
     fn stalls(phone: &str, l: &Lab, ssh: &Sshd) -> R<()> {
         let id = l.cli(&["create", "stalls", l.d.to_str().unwrap()])?;
         let _cleanup = Cleanup(l, &id);
+        // Output that never ends must not be taken for an answer.
+        let flood = bind(l, &id)?;
+        flood.act(serde_json::json!({"act":"control"}))?;
+        while flood.until("role")?["role"] != "controller" {}
+        flood.act(
+            serde_json::json!({"act":"submit","id":11,"text":"yes \"$(seq -s ' ' 1 20)\"\n"}),
+        )?;
+        assert_eq!(flood.until("receipt")?["state"], "written");
+        flood.act(serde_json::json!({"act":"release"}))?;
+        while flood.until("role")?["role"] != "observer" {}
+        drop(flood);
         let proxy = Proxy::to(ssh.port)?;
         let log = l.d.join("stalls.log");
         let mut launch = Command::new("xcrun")
