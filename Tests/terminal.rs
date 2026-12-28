@@ -110,6 +110,35 @@ fn keys(args: &[&str]) {
 /// Keeps the layout and variant to put back.
 struct RussianKeyboard([String; 2]);
 
+/// A keyboard with Escape and Caps Lock swapped, until this is dropped.
+struct SwappedEscape;
+
+impl SwappedEscape {
+    fn new() -> Self {
+        set_options(&["caps:swapescape"]);
+        Self
+    }
+}
+
+impl Drop for SwappedEscape {
+    fn drop(&mut self) {
+        set_options(&[]);
+    }
+}
+
+/// Exactly these options, and none of before.
+fn set_options(options: &[&str]) {
+    let mut set = Command::new("setxkbmap");
+    set.args(["-option", ""]);
+    for option in options {
+        set.args(["-option", option]);
+    }
+    assert!(
+        thread::panicking() || set.status().is_ok_and(|status| status.success()),
+        "could not set {options:?}"
+    );
+}
+
 impl RussianKeyboard {
     fn new() -> Self {
         let guard = Self(keyboard());
@@ -1757,6 +1786,11 @@ fn a_ghostty_shell_takes_keys_beside_a_vte_tab_and_reports_its_directory_title_a
     asked("cyrillic", "1", b"\x1b[99;5u", &|| {
         let _russian = RussianKeyboard::new();
         keys(&["key", "ctrl+54"]);
+    });
+    // Escape is where Caps Lock was, also when it goes up.
+    asked("swapped", "11", b"\x1b[27u\x1b[27;1:3u", &|| {
+        let _swapped = SwappedEscape::new();
+        keys(&["key", "66"]);
     });
     send(
         r#"printf '\033]2;Ghostty title\007'; read answer; print -r -- "$answer" > "$KAJO_TERMINAL_TEST_STATE/answer""#,

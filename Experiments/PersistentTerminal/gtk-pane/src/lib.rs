@@ -245,7 +245,9 @@ enum Input {
 /// A key as it went down or up. The program may have stopped asking for whole keys by the
 /// time this is written; then `otherwise` is sent.
 struct Press {
+    /// The key on the keyboard, and the one that it acts as.
     code: u16,
+    acts_as: u16,
     mods: u16,
     text: String,
     plain: u32,
@@ -438,10 +440,21 @@ impl Inbox {
             return true;
         }
         // A rejected clipboard must never turn a queued Return into a
-        // submission of the incomplete line. Preserve only geometry.
-        let after = self.pending.split_off(at);
-        self.pending
-            .extend(after.into_iter().filter(|i| matches!(i, Input::Resize(..))));
+        // submission of the incomplete line. Preserve geometry, and the end of what
+        // the program saw go down before: nobody will say it again.
+        let mut lost = Vec::new();
+        for input in self.pending.split_off(at) {
+            let key = input.key_or_button();
+            let keep = match &input {
+                Input::Resize(..) => true,
+                input => input.lets_go() && !lost.contains(&key),
+            };
+            if keep {
+                self.pending.push_back(input);
+            } else {
+                lost.push(key);
+            }
+        }
         if let Some((w, h)) = self.resize.take() {
             self.pending.push_back(Input::Resize(w, h));
         }
@@ -597,6 +610,15 @@ impl Input {
     }
 
     /// A button or a key goes up.
+    /// Which key or mouse button this is about.
+    fn key_or_button(&self) -> Option<(bool, u16)> {
+        match self {
+            Self::Press(press) => Some((true, press.code)),
+            Self::Mouse(mouse) => Some((false, (mouse.button & !28).into())),
+            _ => None,
+        }
+    }
+
     fn lets_go(&self) -> bool {
         matches!(
             self,
@@ -634,7 +656,7 @@ struct Viewer {
     /// The view scrolls because the pointer is held above or below the pane.
     pulling: Cell<bool>,
     /// The keys that a program was told are down, and what each types without modifiers.
-    held: RefCell<HashMap<u32, u32>>,
+    held: RefCell<HashMap<u32, (u16, u32)>>,
     #[cfg(feature = "wayland-preview")]
     preview: RefCell<Option<preview::Layer>>,
 }
@@ -698,13 +720,15 @@ impl Viewer {
     /// that is slow. The answer is read as usual, before the clock runs.
     fn type_in(&self, input: Input, hosted: bool) -> bool {
         let down = match &input {
-            Input::Press(press) if press.action == 1 => Some((press.code, press.plain)),
+            Input::Press(press) if press.action == 1 => {
+                Some((press.code, (press.acts_as, press.plain)))
+            }
             _ => None,
         };
         let accepted = self.offer(input);
         // Of a key that was refused, the program hears nothing at all.
-        if let Some((code, plain)) = down.filter(|_| accepted) {
-            self.held.borrow_mut().insert(code.into(), plain);
+        if let Some((code, key)) = down.filter(|_| accepted) {
+            self.held.borrow_mut().insert(code.into(), key);
         }
         if accepted && !hosted {
             self.answered(ECHO);
@@ -734,10 +758,12 @@ impl Viewer {
             }
             (plain, _) => plain,
         };
+        let types = !text.is_empty() || plain.is_some_and(|c| !c.is_control());
         let plain = plain.map_or(0, u32::from);
         let repeated = self.held.borrow().contains_key(&code);
         Input::Press(Press {
             code: code as u16,
+            acts_as: acts_as(event.keyval(), code as u16, types),
             mods: key_modifiers(event.modifier_state()),
             text: text.into(),
             plain,
@@ -749,9 +775,10 @@ impl Viewer {
     /// A key went up. Tells a program that was told it went down and wants to know.
     fn release(&self, code: u32, state: gdk::ModifierType, wanted: bool) {
         let held = self.held.borrow_mut().remove(&code);
-        if let Some(plain) = held.filter(|_| wanted) {
+        if let Some((acts_as, plain)) = held.filter(|_| wanted) {
             self.offer(Input::Press(Press {
                 code: code as u16,
+                acts_as,
                 mods: key_modifiers(state),
                 text: String::new(),
                 plain,
@@ -1023,7 +1050,7 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                         }
                         Some(Input::Press(press)) => {
                             let whole = direct.press_bytes(&Pressed {
-                                code: press.code,
+                                code: press.acts_as,
                                 mods: press.mods,
                                 consumed: if press.text.is_empty() {
                                     0
@@ -1210,6 +1237,65 @@ fn failed_clipboard_reads_cannot_submit_a_partial_line_or_discard_resize() {
 }
 
 #[test]
+fn a_failed_paste_does_not_leave_a_key_or_a_button_down() {
+    let press = |code, action| {
+        Input::Press(Press {
+            code,
+            acts_as: code,
+            mods: 0,
+            text: String::new(),
+            plain: 0,
+            action,
+            otherwise: None,
+        })
+    };
+    let mouse = |button, up| {
+        Input::Mouse(Mouse {
+            button,
+            up,
+            x: 1,
+            y: 1,
+        })
+    };
+    let (viewer, _worker) = Viewer::pair().unwrap();
+    // Key 1 and button 0 are down when the paste begins. Key 2 and button 2 are not.
+    viewer.offer(Input::Paste(Vec::new()));
+    for input in [press(1, 0), press(2, 1), press(2, 0), press(1, 1)] {
+        assert!(viewer.offer(input));
+    }
+    // It went down again, and that is lost.
+    assert!(viewer.offer(press(1, 0)));
+    for (button, up) in [(0, true), (2, false), (2, true)] {
+        assert!(viewer.offer(mouse(button, up)));
+    }
+    assert!(!viewer.update(|q| q.finish_paste(None)));
+    let left: Vec<_> = (viewer.input.lock().unwrap().pending.drain(..))
+        .map(|input| (input.lets_go(), input.key_or_button()))
+        .collect();
+    assert_eq!(left, [(true, Some((true, 1))), (true, Some((false, 0)))]);
+}
+
+#[test]
+fn a_remapped_key_is_what_it_does_and_a_letter_is_its_place() {
+    use gdk::Key;
+    for (key, code, types, known) in [
+        // The Caps Lock key as Escape, and Escape as a grave accent.
+        (Key::Escape, 0x42, false, 0x09),
+        (Key::grave, 0x09, true, u16::MAX),
+        (Key::Escape, 0x09, false, 0x09),
+        (Key::ISO_Left_Tab, 0x17, false, 0x17),
+        (Key::BackSpace, 0x42, false, 0x16),
+        (Key::Down, 0x2c, false, 0x74),
+        // The C key on a Russian keyboard, and the keypad with and without Num Lock.
+        (Key::Cyrillic_es, 0x36, true, 0x36),
+        (Key::KP_7, 0x4f, true, 0x4f),
+        (Key::KP_Home, 0x4f, false, 0x4f),
+    ] {
+        assert_eq!(acts_as(key, code, types), known, "{key:?} at {code:#x}");
+    }
+}
+
+#[test]
 fn a_ready_paste_uses_one_bracket_pair_before_the_following_return() {
     let mut cmd = Command::new("/bin/sh");
     cmd.args(["-c", r"stty raw -echo; printf '\033[?2004h'; timeout --foreground 3 dd bs=1 count=16 status=none | od -An -tx1"]);
@@ -1387,6 +1473,7 @@ fn a_burst_of_whole_keys_preserves_every_one_before_return() {
     let press = |plain, action| {
         Input::Press(Press {
             code: 0,
+            acts_as: 0,
             mods: 0,
             text: String::new(),
             plain,
@@ -4128,6 +4215,48 @@ fn latin(key: gdk::Key, code: u32, state: gdk::ModifierType) -> gdk::Key {
         .unwrap_or(key)
 }
 
+/// The code by which the engine knows a key. A letter goes by its place, so that Ctrl
+/// works on every layout. A key that does something goes by what it does, and not by its
+/// place if it `types` instead: people swap Escape and Caps Lock, for one.
+fn acts_as(key: gdk::Key, code: u16, types: bool) -> u16 {
+    use gdk::Key;
+    const NO_KEY: u16 = u16::MAX;
+    match key {
+        Key::Escape => 0x09,
+        Key::BackSpace => 0x16,
+        Key::Tab | Key::ISO_Left_Tab => 0x17,
+        Key::Return => 0x24,
+        Key::F1 => 0x43,
+        Key::F2 => 0x44,
+        Key::F3 => 0x45,
+        Key::F4 => 0x46,
+        Key::F5 => 0x47,
+        Key::F6 => 0x48,
+        Key::F7 => 0x49,
+        Key::F8 => 0x4a,
+        Key::F9 => 0x4b,
+        Key::F10 => 0x4c,
+        Key::F11 => 0x5f,
+        Key::F12 => 0x60,
+        Key::Home => 0x6e,
+        Key::Up => 0x6f,
+        Key::Page_Up => 0x70,
+        Key::Left => 0x71,
+        Key::Right => 0x72,
+        Key::End => 0x73,
+        Key::Down => 0x74,
+        Key::Page_Down => 0x75,
+        Key::Insert => 0x76,
+        Key::Delete => 0x77,
+        _ if types
+            && matches!(code, 0x09 | 0x16 | 0x17 | 0x24 | 0x43..=0x4c | 0x5f | 0x60 | 0x6e..=0x77) =>
+        {
+            NO_KEY
+        }
+        _ => code,
+    }
+}
+
 /// The modifiers as the engine numbers them.
 fn key_modifiers(state: gdk::ModifierType) -> u16 {
     use gdk::ModifierType as Mods;
@@ -5022,6 +5151,7 @@ fn a_whole_key_counts_as_typing_and_its_release_is_never_lost() {
     let press = |action| {
         Input::Press(Press {
             code: 36,
+            acts_as: 36,
             mods: 1,
             text: String::new(),
             plain: 13,
@@ -5066,6 +5196,7 @@ fn a_key_is_held_from_an_accepted_press_until_it_goes_up_or_the_keyboard_leaves(
     let press = |code| {
         Input::Press(Press {
             code,
+            acts_as: code + 100,
             mods: 0,
             text: String::new(),
             plain: code.into(),
@@ -5077,7 +5208,10 @@ fn a_key_is_held_from_an_accepted_press_until_it_goes_up_or_the_keyboard_leaves(
         let mut inbox = viewer.input.lock().unwrap();
         let mut codes: Vec<_> = (inbox.pending.drain(..))
             .filter_map(|input| match input {
-                Input::Press(press) if press.action == 0 => Some((press.code, press.plain)),
+                Input::Press(press) if press.action == 0 => {
+                    assert_eq!(press.acts_as, press.code + 100);
+                    Some((press.code, press.plain))
+                }
                 _ => None,
             })
             .collect();
@@ -5138,6 +5272,7 @@ fn a_program_that_stopped_asking_for_whole_keys_gets_the_usual_bytes() {
     let press = |code, text: &str, action, otherwise: Option<Input>| {
         viewer.offer(Input::Press(Press {
             code,
+            acts_as: code,
             mods: 0,
             text: text.into(),
             plain: 0,
