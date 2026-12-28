@@ -35,8 +35,9 @@ enum Action {
     /// Rows turned on the wheel in a full-screen program, up when negative.
     Wheel(i32),
     /// Go to the next match of a text, up or down. An empty text ends the search. The
-    /// answer carries the number, so that the viewer knows a late one.
-    Find(String, bool, u32),
+    /// answer carries the number, so that the viewer knows a late one. The last field says
+    /// whether the viewer still waits for an answer: ending the search then goes back.
+    Find(String, bool, u32, bool),
     History(Option<(u64, u32)>),
 }
 
@@ -123,6 +124,7 @@ fn typed(d: &mut Direct, pending: &mut Vec<u8>, bytes: Vec<u8>) -> Result<bool> 
     *pending = bytes;
     if any {
         d.stop_finding();
+        d.seen();
     }
     Ok(any && d.scroll(i32::MAX)?)
 }
@@ -223,16 +225,24 @@ impl Source {
                 }
             },
             Action::Scroll(by) => match self {
-                Self::Local(d) => return d.scroll(by),
+                Self::Local(d) => {
+                    d.seen();
+                    return d.scroll(by);
+                }
                 Self::Remote(_) => (),
             },
             Action::Wheel(rows) => match self {
                 Self::Local(d) => *pending = d.wheel_bytes(rows)?,
                 Self::Remote(_) => (),
             },
-            Action::Find(text, up, _) => {
+            Action::Find(text, up, _, waiting) => {
                 if let Self::Local(d) = self {
                     d.find(&text, up)?;
+                    if !waiting {
+                        d.seen();
+                    } else if text.is_empty() {
+                        d.go_back()?;
+                    }
                 }
                 // The end of a search takes its highlight away.
                 return Ok(true);
@@ -618,7 +628,7 @@ enum StepStart {
 impl Pane {
     fn prepare(&mut self, wake: RawFd, action: Option<Action>) -> Result<StepStart> {
         let interactive = action.is_some() || !self.pending.is_empty() || self.serial == 0;
-        if let Some(Action::Find(_, _, number)) = &action {
+        if let Some(Action::Find(_, _, number, _)) = &action {
             self.asked = *number;
         }
         let source = self.source.as_mut().map_err(|e| bad(&e.to_string()))?;
@@ -1025,6 +1035,52 @@ mod tests {
         producer.set_nonblocking(true)?;
         d.desktop().master = std::os::fd::OwnedFd::from(master).into();
         Ok((d, producer))
+    }
+
+    #[test]
+    fn only_a_view_that_the_user_left_alone_goes_back_from_a_dropped_search() -> Result<()> {
+        // What the user does before the answer shows, and how the view then stays.
+        for (action, scrolled) in [
+            (None, true),
+            (Some(Action::Scroll(-512)), true),
+            (Some(Action::Input("x".into())), false),
+        ] {
+            let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+            d.resize(20, 5)?;
+            d.keep_rows(1000)?;
+            d.desktop().term.feed(b"hit\r\n");
+            d.desktop().term.feed(&b"row\r\n".repeat(60));
+            d.scroll(-2560)?;
+            let start = d.desktop().term.scrolled()?;
+            let mut source = Source::Local(Box::new(d));
+            let mut pending = Vec::new();
+            source.act(Action::Find("hit".into(), true, 1, false), &mut pending)?;
+            let Source::Local(d) = &mut source else {
+                unreachable!()
+            };
+            while d.find_step()?.is_none() {}
+            assert_ne!(
+                d.desktop().term.scrolled()?,
+                start,
+                "the answer moved the view"
+            );
+            let left_alone = action.is_none();
+            if let Some(action) = action {
+                source.act(action, &mut pending)?;
+            }
+            let Source::Local(d) = &mut source else {
+                unreachable!()
+            };
+            let before = d.desktop().term.scrolled()?;
+            source.act(Action::Find(String::new(), true, 2, true), &mut pending)?;
+            let Source::Local(d) = &mut source else {
+                unreachable!()
+            };
+            assert_eq!(d.present()?.scrolled, scrolled);
+            let stays = if left_alone { start } else { before };
+            assert_eq!(d.desktop().term.scrolled()?, stays);
+        }
+        Ok(())
     }
 
     #[test]

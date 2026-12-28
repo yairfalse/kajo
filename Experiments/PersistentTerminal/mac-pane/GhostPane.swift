@@ -341,8 +341,9 @@ final class GhostPane: NSView, NSTextInputClient {
     private var findMatch: GridText.Match?
     /// The selection is the match that the engine's search stands on.
     private var followsFind = false
-    /// Searches are numbered. This is the one whose answer counts.
+    /// Searches are numbered. This is the one whose answer is awaited.
     private var asked: Int?
+    private var searching = false
     private var searches = 0
     /// Hears where a search stands, such as "3 of 120".
     var onFound: ((String) -> Void)?
@@ -423,9 +424,9 @@ final class GhostPane: NSView, NSTextInputClient {
             }
             NSAccessibility.post(element: self, notification: .valueChanged)
         }
-        // For the highlight and the status, only the last question counts, and none after
-        // Find was closed.
+        // Only the last question counts, and none after Find was closed.
         if let answer = event["finds"] as? [Int], answer.count == 4, answer[3] == asked {
+            asked = nil
             followsFind = true
             onFound?(answer[1] == 0 ? "No matches" : "\(answer[0]) of \(answer[1])" + (answer[2] == 0 ? "" : "+"))
         }
@@ -914,16 +915,18 @@ final class GhostPane: NSView, NSTextInputClient {
     func search(_ text: String, up: Bool) -> Bool {
         guard attach == nil, session?.finished == false else { return false }
         searches += 1
+        let action = [text, up, searches, asked != nil] as [Any]
         asked = text.isEmpty ? nil : searches
-        return send("find", [text, up, searches] as [Any])
+        searching = !text.isEmpty
+        return send("find", action)
     }
-    /// End the search and drop its highlight. A search without an answer moves nothing any
-    /// more. One that has an answer, drawn or not, has moved the view to where Return asked
-    /// it to go, and there it stays: as on Linux, only a key goes back to the prompt.
+    /// End the search and drop its highlight. The view stays where an answer moved it, but
+    /// goes back if that answer was never shown here.
     func endSearch() {
         if followsFind { clearSelection() }
         followsFind = false
-        if asked != nil { _ = search("", up: true) }
+        if searching { _ = search("", up: true) }
+        searching = false
     }
     /// A cell, or its word after a double click, or its line after a third.
     private func unit(at place: GridText.Place) -> NSRange {

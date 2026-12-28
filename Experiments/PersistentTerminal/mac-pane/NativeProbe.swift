@@ -1211,11 +1211,15 @@ extension KajoApp {
         try await wait("no highlight for another text") { pane.selection == nil && deck.findStatus.isEmpty }
         deck.find(forward: false)
         try await wait("no match") { deck.findStatus == "No matches" && pane.selection == nil }
-        // Another text before the answer is drawn: the late one is neither shown nor told.
+        // Another text before the answer is drawn: the late one is neither shown nor told, and
+        // the view is at the prompt, where the next output shows. No key brings it there.
+        pane.text("sleep 0.5; printf 'LATE%d\\n' $((40+2))\r")
         deck.findQuery = query
         for _ in 0..<3 { deck.find(forward: false) }
         deck.findQuery = "none of this"
-        try await Task.sleep(for: .milliseconds(150))
+        try await wait("the prompt after a dropped search") {
+            pane.content.contains("LATE42") && pane.cut?.screen.scrolled == false
+        }
         guard pane.selection == nil, deck.findStatus.isEmpty else {
             throw KajoError("A late answer selected \(pane.selection ?? "nothing") or said \(deck.findStatus)")
         }
