@@ -5263,12 +5263,12 @@ mod ssh_route {
     fn stalls(phone: &str, l: &Lab, ssh: &Sshd) -> R<()> {
         let id = l.cli(&["create", "stalls", l.d.to_str().unwrap()])?;
         let _cleanup = Cleanup(l, &id);
-        // Output that never ends must not be taken for an answer.
+        // Output that goes on and on must not be taken for an answer.
         let flood = bind(l, &id)?;
         flood.act(serde_json::json!({"act":"control"}))?;
         while flood.until("role")?["role"] != "controller" {}
         flood.act(
-            serde_json::json!({"act":"submit","id":11,"text":"yes \"$(seq -s ' ' 1 20)\"\n"}),
+            serde_json::json!({"act":"submit","id":11,"text":"while [ ! -e enough ]; do yes kajo-flood-kajo-flood | head -5000; done\n"}),
         )?;
         assert_eq!(flood.until("receipt")?["state"], "written");
         flood.act(serde_json::json!({"act":"release"}))?;
@@ -5304,37 +5304,56 @@ mod ssh_route {
                 Ok(())
             };
             let answer = |word: &str| fs::write(format!("{}.{word}", ssh.key_file), b"ok");
+            let clients = |n: &'static str| {
+                wait_for("the host to hear who is there", || {
+                    observed(l, &id, "clients").is_ok_and(|c| c == n)
+                })
+            };
+            let printed = || -> R<u64> { Ok(observed(l, &id, "bytes")?.parse()?) };
             until("hold")?;
             // The Tab that asked for control is the only thing typed so far.
-            let before = submitted(l, &id)?;
+            let (before, output) = (submitted(l, &id)?, printed()?);
             proxy.up.store(true, Ordering::SeqCst);
             answer("hold")?;
             until("pass")?;
+            let output = printed()? - output;
+            assert!(output > 1 << 20, "only {output} bytes printed meanwhile");
             proxy.up.store(false, Ordering::SeqCst);
             answer("pass")?;
             until("hold-again")?;
-            // The first send may have arrived, whole and once. The refused second never may.
+            // With the first attachment gone, what it sent has arrived, whole and once, or never
+            // will. The refused second send never may.
+            clients("1")?;
             let first = submitted(l, &id)? - before;
             assert!(
                 first == 0 || first == "first".len() as u64,
                 "{first} bytes typed"
             );
+            // Quiet from here: the host drops a viewer that falls behind, and with it the
+            // request that must still arrive after the screen was left.
+            fs::write(l.d.join("enough"), b"")?;
+            let mut seen = 0;
+            wait_for("the output to end", || {
+                thread::sleep(Duration::from_millis(200));
+                let now = printed().unwrap_or(0);
+                std::mem::replace(&mut seen, now) == now && now > 0
+            })?;
             proxy.up.store(true, Ordering::SeqCst);
             answer("hold-again")?;
             until("pass-again")?;
+            // The host still counts the screen that was left: its last words are on the way.
+            assert_eq!(observed(l, &id, "clients")?, "1");
             proxy.up.store(false, Ordering::SeqCst);
-            // Whoever takes control next finds it free, and nothing typed by the screen left.
-            let desk = bind(l, &id)?;
-            assert_eq!(desk.until("role")?["role"], "observer");
-            wait_for("control to come free", || {
-                desk.act(serde_json::json!({"act":"control"})).is_ok()
-                    && desk.until("role").is_ok_and(|e| e["role"] == "controller")
-            })?;
+            clients("0")?;
+            assert_eq!(observed(l, &id, "controller_active")?, "false");
             assert_eq!(
                 submitted(l, &id)?,
                 before + first,
                 "typed after it was left"
             );
+            let desk = bind(l, &id)?;
+            desk.act(serde_json::json!({"act":"control"}))?;
+            while desk.until("role")?["role"] != "controller" {}
             answer("pass-again")?;
             until("passed")?;
             println!(

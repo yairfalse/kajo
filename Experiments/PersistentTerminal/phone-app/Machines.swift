@@ -1370,9 +1370,9 @@ extension WatchController {
         return read == KERN_SUCCESS ? Double(info.phys_footprint) / 1_048_576 : .nan
     }
 
-    /// Beside a program that prints without end: the host stops reading, the next connection
-    /// hangs before its first screen, and the person goes Back while control is asked for.
-    /// The test holds what the app sends when it reads `hold`, and answers each word with a file.
+    /// The host stops reading, the next connection hangs before its first screen, and the
+    /// person goes Back while control is asked for. The test holds what the app sends when it
+    /// reads `hold`, and answers each word with a file.
     private static func checkStalls(
         in window: UIWindow, answers: String, _ terminal: () -> WatchController
     ) async throws {
