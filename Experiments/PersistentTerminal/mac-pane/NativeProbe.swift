@@ -1211,14 +1211,13 @@ extension KajoApp {
         try await wait("no highlight for another text") { pane.selection == nil && deck.findStatus.isEmpty }
         deck.find(forward: false)
         try await wait("no match") { deck.findStatus == "No matches" && pane.selection == nil }
-        // Another text, or the end of Find, before the answer: a late one changes nothing.
+        // Another text before the answer is drawn: the late one is neither shown nor told.
         deck.findQuery = query
         for _ in 0..<3 { deck.find(forward: false) }
         deck.findQuery = "none of this"
-        pane.text("printf 'LATE%d\\n' $((40+2))\r")
-        try await wait("output after an unanswered search") { pane.content.contains("LATE42") }
-        guard pane.selection == nil, deck.findStatus.isEmpty, pane.cut?.screen.scrolled == false else {
-            throw KajoError("A late answer moved the view, selected \(pane.selection ?? "nothing") or said \(deck.findStatus)")
+        try await Task.sleep(for: .milliseconds(150))
+        guard pane.selection == nil, deck.findStatus.isEmpty else {
+            throw KajoError("A late answer selected \(pane.selection ?? "nothing") or said \(deck.findStatus)")
         }
         deck.dismissFind()
         pane.text(" \u{7f}")

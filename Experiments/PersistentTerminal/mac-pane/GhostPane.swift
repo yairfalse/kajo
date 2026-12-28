@@ -423,7 +423,8 @@ final class GhostPane: NSView, NSTextInputClient {
             }
             NSAccessibility.post(element: self, notification: .valueChanged)
         }
-        // Only the last question counts, and none after Find was closed.
+        // For the highlight and the status, only the last question counts, and none after
+        // Find was closed.
         if let answer = event["finds"] as? [Int], answer.count == 4, answer[3] == asked {
             followsFind = true
             onFound?(answer[1] == 0 ? "No matches" : "\(answer[0]) of \(answer[1])" + (answer[2] == 0 ? "" : "+"))
@@ -916,7 +917,9 @@ final class GhostPane: NSView, NSTextInputClient {
         asked = text.isEmpty ? nil : searches
         return send("find", [text, up, searches] as [Any])
     }
-    /// End the search and drop its highlight. The view stays.
+    /// End the search and drop its highlight. A search without an answer moves nothing any
+    /// more. One that has an answer, drawn or not, has moved the view to where Return asked
+    /// it to go, and there it stays: as on Linux, only a key goes back to the prompt.
     func endSearch() {
         if followsFind { clearSelection() }
         followsFind = false
