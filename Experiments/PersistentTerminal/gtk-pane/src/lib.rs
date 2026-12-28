@@ -65,7 +65,9 @@ pub enum Event {
     Ended,
     /// The user asked to leave an attached shell.
     Detach,
-    /// Nothing more will be drawn. Sent once; close the pane for the result.
+    /// The program is gone and its last output is drawn. Sent once, for a local shell after
+    /// `Exited`; close the pane for the result. A local pane still scrolls, searches,
+    /// selects and wraps what is left.
     Finished,
 }
 
@@ -4167,6 +4169,42 @@ impl Drop for Watch {
     }
 }
 
+/// Tell the news, and whether the program is over. Both come from one look: it can end
+/// while the news is told, and then its exit is still to come.
+fn tell_news(input: &Inputs, hears: &Listeners, tell: &dyn Fn(Event)) -> bool {
+    let (mut news, over) = {
+        let mut inbox = input.lock().unwrap();
+        (std::mem::take(&mut inbox.report), inbox.over)
+    };
+    if let (Some(matches), Some(tell)) = (news.found, &*hears.found.borrow()) {
+        tell(matches);
+    }
+    if let Some(tell) = &*hears.copied.borrow() {
+        std::mem::take(&mut news.copied).into_iter().for_each(tell);
+    }
+    news.events().for_each(tell);
+    over
+}
+
+#[test]
+fn a_shell_that_ends_while_the_news_is_told_is_over_only_with_its_exit() {
+    let input = Inputs::default();
+    input.lock().unwrap().report.started = Some(7);
+    let events = RefCell::new(Vec::new());
+    let tell = |event: Event| {
+        if matches!(event, Event::Started(_)) {
+            let mut inbox = input.lock().unwrap();
+            inbox.report.exited = Some(Some(3));
+            inbox.finish();
+        }
+        events.borrow_mut().push(event);
+    };
+    assert!(!tell_news(&input, &Listeners::default(), &tell));
+    assert_eq!(events.take(), [Event::Started(7)]);
+    assert!(tell_news(&input, &Listeners::default(), &tell));
+    assert_eq!(events.take(), [Event::Exited(Some(3))]);
+}
+
 fn watch_frames(
     tell: Rc<dyn Fn(Event)>,
     finish: Rc<dyn Fn()>,
@@ -4210,16 +4248,7 @@ fn watch_frames(
     let view = area.clone();
     let ended = finished.clone();
     let reporter = tx.clone();
-    let report = move || {
-        let mut news = std::mem::take(&mut reporter.input.lock().unwrap().report);
-        if let (Some(matches), Some(tell)) = (news.found, &*hears.found.borrow()) {
-            tell(matches);
-        }
-        if let Some(tell) = &*hears.copied.borrow() {
-            std::mem::take(&mut news.copied).into_iter().for_each(tell);
-        }
-        news.events().for_each(|event| tell(event));
-    };
+    let report = move || tell_news(&reporter.input, &hears, &*tell);
     let source = glib::source::unix_fd_add_local(
         tx.socket.as_raw_fd(),
         glib::IOCondition::IN | glib::IOCondition::HUP | glib::IOCondition::ERR,
@@ -4237,14 +4266,14 @@ fn watch_frames(
             };
             match (&receiver.socket).read(&mut [0]) {
                 Ok(1) => {
-                    report();
+                    let over = report();
                     pending.set(true);
                     view.queue_draw();
                     #[cfg(feature = "wayland-preview")]
                     if let Some(layer) = receiver.preview.borrow_mut().as_mut() {
                         layer.show(&view, &mirror);
                     }
-                    if receiver.input.lock().unwrap().over && !quit_after_draw.get() {
+                    if over && !quit_after_draw.get() {
                         finish();
                     }
                     return glib::ControlFlow::Continue;
