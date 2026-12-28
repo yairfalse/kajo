@@ -128,8 +128,15 @@ struct GridText {
                      length: range.length, rects: rects(range))
     }
 
+    /// Nowhere if this grid has fewer rows than the one it was made in.
     func range(of match: Match) -> NSRange {
-        NSRange(location: cells[match.rows.lowerBound][0].location + match.offset, length: match.length)
+        guard cells.indices.contains(match.rows.lowerBound) else { return NSRange(location: NSNotFound, length: 0) }
+        return NSRange(location: cells[match.rows.lowerBound][0].location + match.offset, length: match.length)
+    }
+
+    /// Whether a match is this text in these cells. A new width can wrap the same text anew.
+    func has(_ match: Match?, at text: NSRange) -> Bool {
+        match.map { range(of: $0) == text && $0.rects == rects(text) } ?? (text.length == 0)
     }
 
     func rects(_ selected: NSRange) -> [NSRect] {
