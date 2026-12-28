@@ -545,13 +545,6 @@ cli: $(CLI)
 
 # The committed tree at HEAD with every crate vendored, for builds without a
 # network (Copr, Launchpad): .build/kajo-$(VERSION).tar.gz.
-# The Mac and iPhone icons, from the approved artwork. Their results are committed.
-.PHONY: icons
-icons:
-	@mkdir -p .build
-	xcrun swiftc -swift-version 5 -warnings-as-errors packaging/icons.swift -o .build/icons
-	.build/icons "$(CURDIR)/$(BRANDING)"
-
 source:
 	mkdir -p .build
 	CARGO="$(CARGO)" packaging/source.sh "$(VERSION)" "$(abspath .build)/kajo-$(VERSION)$(MAC_SUFFIX).tar.gz" $(VENDOR_SYNC)

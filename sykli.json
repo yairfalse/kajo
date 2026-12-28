@@ -234,7 +234,6 @@
         "assets/branding/kajo-square-1024.png",
         "assets/branding/kajo.icns",
         "packaging/cask.sh",
-        "packaging/icons.swift",
         "packaging/source.sh",
         "packaging/debian/changelog",
         "packaging/debian/control",
