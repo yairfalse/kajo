@@ -1388,8 +1388,10 @@ fn slow_draw_coalesces_notices_and_rearms_for_the_final_frame() {
     );
     latest.lock().unwrap().take(); // draw, rearming the slot
     assert!(viewer.offer(Input::Text(vec![13])));
-    join(&viewer, owner).unwrap();
+    viewer.socket.set_nonblocking(false).unwrap();
     viewer.socket.read_exact(&mut [0, 0]).unwrap();
+    viewer.socket.set_nonblocking(true).unwrap();
+    join(&viewer, owner).unwrap();
     assert!(shows(&latest, "FINAL"));
     assert_eq!(
         viewer.socket.read(&mut [0]).unwrap(),
@@ -3501,7 +3503,7 @@ fn check_long_selection(read: impl Fn(gdk::Clipboard) -> Option<Vec<u8>>) {
     let top = number(1);
     pointer("key shift+Page_Up");
     pump("no page up after the end", &|| number(1) < top);
-    pane.tx.offer(Input::Scroll(-200 * ROW));
+    pane.tx.offer(Input::Scroll(-530 * ROW));
     pump("no scrolling after the end", &|| {
         (1001..1100).contains(&number(1))
     });
@@ -6009,9 +6011,13 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
     let finished = Cell::new(false);
     let tell = notify.clone();
     let (view, blinks) = (visible.clone(), Rc::downgrade(&blink));
+    let input = tx.input.clone();
     let finish = Rc::new(move || {
         if !finished.replace(true) {
-            view.borrow_mut().alone();
+            // The engine of a shell that ended stays, and answers.
+            if input.lock().unwrap().gone {
+                view.borrow_mut().alone();
+            }
             if let Some(blink) = blinks.upgrade() {
                 blink.end();
             }
