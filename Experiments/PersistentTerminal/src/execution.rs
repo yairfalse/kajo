@@ -2101,6 +2101,12 @@ fn a_program_chooses_its_cursor_and_gives_the_choice_back() -> Result<()> {
         ("\x1b[6 q", Some(Bar), false),
         // A full reset.
         ("\x1bc", None, true),
+        // The blink alone.
+        ("\x1b[?12l", None, false),
+        ("\x1b[?12h", None, true),
+        ("\x1b[?12l\x1b[4 q\x1b[?12h", Some(Underline), true),
+        ("\x1b[?12l", Some(Underline), false),
+        ("\x1b[0 q", None, true),
     ] {
         d.inner.as_mut().unwrap().term.feed(sent.as_bytes());
         let before = d.surface.shape;
