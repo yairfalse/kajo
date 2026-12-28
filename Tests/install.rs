@@ -33,8 +33,14 @@ fn a_linux_build_has_the_engine_where_it_is_qualified() {
     assert!(build(&["ARCH=aarch64"]) && build(&["ARCH=x86_64"]));
     assert!(!build(&["ARCH=riscv64"]));
     assert!(!build(&["ARCH=aarch64", "KAJO_ENGINE=vte"]));
-    // Without the library it says so before it compiles anything. CARGO would fail otherwise.
-    let missing = ["build", "ARCH=aarch64", "KAJO_VT_LIB_DIR=", "CARGO=false"];
+    // Without the library it says so before it compiles anything, which would fail here.
+    let missing = [
+        "-B",
+        "build",
+        "ARCH=aarch64",
+        "KAJO_VT_LIB_DIR=",
+        "CARGO=false",
+    ];
     let (done, said) = linux(&missing);
     assert!(!done && said.contains("KAJO_ENGINE=vte"), "{said}");
     let (done, said) = linux(&["-n", "build", "ARCH=aarch64", "KAJO_ENGINE=other"]);
