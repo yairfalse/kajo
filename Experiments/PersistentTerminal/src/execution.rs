@@ -1431,6 +1431,45 @@ fn a_program_with_the_screen_or_the_cursor_keys_takes_the_page_keys() -> Result<
     Ok(())
 }
 
+/// It reads single keys in front of the first one, as a program that wants them does.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_shell_inside_a_shell_leaves_the_page_keys() -> Result<()> {
+    let mut cmd = Command::new("/bin/zsh");
+    cmd.args(["-f", "-i"])
+        .env("PS1", "OUTER> ")
+        .env("TERM", "xterm-256color");
+    let mut d = Direct::spawn(cmd)?;
+    d.resize(80, 24)?;
+    // The commands show too, so the quotes keep the words out of them.
+    let mut after = |typed: &str, word: &str| -> Result<(bool, bool)> {
+        d.try_input(typed.as_bytes())?;
+        let end = Instant::now() + Duration::from_secs(8);
+        loop {
+            d.pump(Duration::from_millis(20))?;
+            let shown = d.present()?;
+            let rows = 0..shown.grid.rows.len();
+            if (rows.filter_map(|y| super::view::PaintedRow::at(shown.grid, y)))
+                .any(|row| row.text.contains(word))
+            {
+                break;
+            }
+            assert!(Instant::now() < end, "no {word}");
+        }
+        let fd = d.inner.as_ref().unwrap().master.as_raw_fd();
+        // SAFETY: the master is open.
+        let front = unsafe { libc::tcgetpgrp(fd) } as u32;
+        Ok((front != d.pid(), d.takes_pages()?))
+    };
+    assert_eq!(after("", "OUTER>")?, (false, false));
+    let inner = "PS1='IN''NER> ' /bin/zsh -f\r";
+    assert_eq!(after(inner, "INNER>")?, (true, false));
+    // A program that reads keys there and says nothing about it does want them.
+    let reads = "stty raw; printf 'RE''ADS'; sleep 1; stty sane\r";
+    assert_eq!(after(reads, "READS")?, (true, true));
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn a_dropped_search_goes_back_to_the_view_before_its_unseen_answers() -> Result<()> {
