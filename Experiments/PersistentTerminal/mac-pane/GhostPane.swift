@@ -414,8 +414,10 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     private var copying: (board: NSPasteboard, number: Int)?
     /// The number of the view on screen. The engine knows by it what a place in it means.
     private var view = 0
-    /// Where the pointer is while the button is down, and what scrolls while it is held
-    /// above or below the pane.
+    /// The button is down, and the engine knows where.
+    private var pressed = false
+    /// Where the pointer is if it moved since, and what scrolls while it is held above or
+    /// below the pane.
     private var dragging: NSPoint?
     private var pulling: Timer?
     private var anchor: GridText.Place?
@@ -491,6 +493,8 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         window?.invalidateCursorRects(for: self)
         session?.failure = why
         session?.ended(exitCode, observed: attach == nil && reaped)
+        // Nothing is left that could move the view.
+        hideBar()
         needsDisplay = true
     }
 
@@ -690,7 +694,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         updateFocus(false)
-        dragging = nil
+        (pressed, dragging) = (false, nil)
         pull()
         NSObject.cancelPreviousPerformRequests(withTarget: self)
         bar.isHidden = true
@@ -1107,7 +1111,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     /// A full-screen program has no earlier output. Where a program has the mouse, the
     /// edge of its screen is the program's too.
     private var hasBar: Bool {
-        attach == nil && place.most > 0 && !alternate && (mouseMode == 0 || place.up > 0)
+        attach == nil && session?.finished == false && place.most > 0 && !alternate && (mouseMode == 0 || place.up > 0)
     }
     private func showBar() {
         guard hasBar else { return hideBar() }
@@ -1156,7 +1160,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         let shown: Any = clicks > 1 ? grid.text(ends) : NSNull()
         guard mark(["from": [view, ends, shown] as [Any]]) else { return }
         marking = clicks > 1
-        dragging = point
+        pressed = true
     }
     /// Ask the engine for a change to the selection. False if there is none here to ask.
     private func mark(_ change: Any) -> Bool {
@@ -1239,17 +1243,17 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         }
         let point = convert(event.locationInWindow, from: nil)
         if let anchor { select(unit(at: anchor).union(unit(at: place(point)))) }
-        guard dragging != nil else { return }
+        guard pressed else { return }
         dragging = point
         extend()
         pull()
     }
     override func mouseUp(with event: NSEvent) {
-        let pressed = dragging != nil
         anchor = nil
         dragging = nil
         pull()
         if marking { _ = mark("text") } else if pressed { _ = mark("clear") }
+        pressed = false
         if reportLeft { _ = pointer(event, button: 0, up: true) }
         reportLeft = false
     }
