@@ -344,7 +344,11 @@ final class GhostPane: NSView, NSTextInputClient {
     /// Searches are numbered. This is the one whose answer is awaited.
     private var asked: Int?
     private var searching = false
-    private var searches = 0
+    /// The number of the last end of a search that had no answer yet, and whether a frame
+    /// from before it was left out.
+    private var ended = 0
+    private var skipped = false
+    private(set) var searches = 0
     /// Hears where a search stands, such as "3 of 120".
     var onFound: ((String) -> Void)?
     private var selected: NSRange {
@@ -403,6 +407,21 @@ final class GhostPane: NSView, NSTextInputClient {
     }
 
     func accept(_ next: ScreenFrame, event: [String: Any]) {
+        if attach == nil, let title = event["title"] as? String { session?.onTitle?(title) }
+        if event["bell"] as? Bool == true { session?.onBell?() }
+        // From before the end of a search that had no answer yet. The answer may have moved
+        // the view, and the engine is about to move it back: draw neither.
+        let search = event["search"] as? Int ?? 0
+        if search < ended, next.screen.live {
+            skipped = true
+            return
+        }
+        var event = event
+        if skipped {
+            // Other rows may have changed in the frames that were not drawn.
+            event.removeValue(forKey: "changed")
+            skipped = false
+        }
         let rows = event["changed"] as? [NSNumber]
         let changed = rows?.isEmpty != true
         let prior = cut?.screen.visible
@@ -425,7 +444,7 @@ final class GhostPane: NSView, NSTextInputClient {
             NSAccessibility.post(element: self, notification: .valueChanged)
         }
         // Only the last question counts, and none after Find was closed.
-        if let answer = event["finds"] as? [Int], answer.count == 4, answer[3] == asked {
+        if let answer = event["finds"] as? [Int], answer.count == 3, search == asked {
             asked = nil
             followsFind = true
             onFound?(answer[1] == 0 ? "No matches" : "\(answer[0]) of \(answer[1])" + (answer[2] == 0 ? "" : "+"))
@@ -456,8 +475,6 @@ final class GhostPane: NSView, NSTextInputClient {
         if !probingLaunch || next.text.contains(where: { !$0.allSatisfy(\.isWhitespace) }) {
             session?.receivedOutput()
         }
-        if attach == nil, let title = event["title"] as? String { session?.onTitle?(title) }
-        if event["bell"] as? Bool == true { session?.onBell?() }
         // ScreenFrame validated the delta indices in increasing order.
         // Include both cursor rows, even on a cursor-only hosted frame.
         if let rows, let prior, !hasMarkedText(), prior.below == next.screen.below, prior.part == next.screen.part {
@@ -925,7 +942,8 @@ final class GhostPane: NSView, NSTextInputClient {
     func endSearch() {
         if followsFind { clearSelection() }
         followsFind = false
-        if searching { _ = search("", up: true) }
+        let unseen = asked != nil
+        if searching, search("", up: true), unseen { ended = searches }
         searching = false
     }
     /// A cell, or its word after a double click, or its line after a third.

@@ -1216,7 +1216,36 @@ extension KajoApp {
         pane.text("sleep 0.5; printf 'LATE%d\\n' $((40+2))\r")
         deck.findQuery = query
         for _ in 0..<3 { deck.find(forward: false) }
+        let last = pane.searches
         deck.findQuery = "none of this"
+        // The answer can be on its way here already. Hand over such a frame, and then the
+        // next one, which only knows what changed since the frame that was left out.
+        guard let drawn = pane.cut, pane.searches == last + 1 else { throw KajoError("The search did not end") }
+        let before = pane.content, size = drawn.screen
+        // This also maps the text of the screen, until rows change.
+        pane.selectAll(nil)
+        pane.clearSelection()
+        var late: [String: Any] = [
+            "frame": drawn.id + 1, "columns": size.columns, "rows": size.rows, "cursor": [0, 0], "status": "live",
+            "text": Array(repeating: "late", count: size.rows), "scrolled": true, "search": last,
+            "runs": Array(repeating: [2, 0, "late"] as NSArray, count: size.rows), "finds": [3, 3, 0], "match": [0, 0, 0, 3],
+        ]
+        guard let answer = ScreenFrame(late, over: nil) else { throw KajoError("Bad late frame") }
+        pane.accept(answer, event: late)
+        guard pane.cut?.id == drawn.id, pane.content == before, pane.selection == nil, deck.findStatus.isEmpty else {
+            throw KajoError("The late answer to a dropped search was drawn")
+        }
+        for key in ["finds", "match", "scrolled"] { late.removeValue(forKey: key) }
+        for (key, value) in ["frame": drawn.id + 2, "search": last + 1, "changed": [Int](), "text": [String](),
+                             "runs": [NSArray]()] as [String: Any] { late[key] = value }
+        guard let next = ScreenFrame(late, over: answer) else { throw KajoError("Bad next frame") }
+        pane.accept(next, event: late)
+        pane.selectAll(nil)
+        guard pane.cut?.id == next.id, pane.selection?.hasPrefix("late\n") == true else {
+            throw KajoError("Rows of a frame that was not drawn are missing: \(pane.selection?.prefix(20) ?? "nothing")")
+        }
+        pane.clearSelection()
+        pane.needsDisplay = true
         try await wait("the prompt after a dropped search") {
             pane.content.contains("LATE42") && pane.cut?.screen.scrolled == false
         }

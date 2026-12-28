@@ -34,8 +34,8 @@ enum Action {
     Scroll(i32),
     /// Rows turned on the wheel in a full-screen program, up when negative.
     Wheel(i32),
-    /// Go to the next match of a text, up or down. An empty text ends the search. The
-    /// answer carries the number, so that the viewer knows a late one. The last field says
+    /// Go to the next match of a text, up or down. An empty text ends the search. Frames
+    /// carry the number from then on, so that the viewer knows a late one. The last field says
     /// whether the viewer still waits for an answer: ending the search then goes back.
     Find(String, bool, u32, bool),
     History(Option<(u64, u32)>),
@@ -876,7 +876,10 @@ impl Pane {
             event["match"] = json!([top, left, bottom, right]);
         }
         if let Some(finds) = finds {
-            event["finds"] = json!([finds.at, finds.total, finds.more as u8, self.asked]);
+            event["finds"] = json!([finds.at, finds.total, finds.more as u8]);
+        }
+        if self.asked > 0 {
+            event["search"] = json!(self.asked);
         }
         if let Some(page) = page {
             event["history"] = page;
