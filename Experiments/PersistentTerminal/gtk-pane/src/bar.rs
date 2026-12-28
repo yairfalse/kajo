@@ -76,6 +76,8 @@ impl Bar {
             if let Some(bar) = weak.upgrade() {
                 bar.held.set(held);
                 bar.rest();
+                // Once GTK is done with the event, see if it may stay.
+                glib::idle_add_local_once(move || bar.follow(false));
             }
             glib::Propagation::Proceed
         });
@@ -107,14 +109,9 @@ impl Bar {
             let (Some(bar), Some(area)) = (weak.upgrade(), motion.widget()) else {
                 return;
             };
-            // Where a program has the mouse, the edge is the program's too.
-            let theirs = {
-                let frame = &bar.view.borrow().frame;
-                frame.meta[9] > 0 && !frame.scrolled
-            };
             let near = x >= f64::from(area.width()) - EDGE
                 && !motion.current_event_state().intersects(pressed)
-                && !theirs;
+                && !bar.theirs();
             if bar.near.replace(near) != near {
                 if near { bar.show() } else { bar.rest() }
             }
@@ -134,8 +131,18 @@ impl Bar {
         self.held.get()
     }
 
-    /// Put it where the view is. False if there is no earlier output to go to.
+    /// Where a program has the mouse, the edge of its screen is the program's too.
+    fn theirs(&self) -> bool {
+        let frame = &self.view.borrow().frame;
+        frame.meta[9] > 0 && !frame.scrolled
+    }
+
+    /// Put it where the view is. False if it has no place there. The pointer can keep hold
+    /// of it on the way to the end and back.
     fn set(&self) -> bool {
+        if self.theirs() && !self.held.get() {
+            return false;
+        }
         let (top, most, rows) = {
             let frame = &self.view.borrow().frame;
             let (up, most) = frame.place;

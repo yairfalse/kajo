@@ -36,9 +36,24 @@ impl Blink {
     /// Something happened to the cursor or around it. It is whole again.
     pub(crate) fn wake(self: &Rc<Self>) {
         self.still.set(Instant::now());
+        self.show(true);
         if !self.waiting.get() {
             self.turn();
         }
+    }
+
+    /// A key brings it back too, also where the program shows nothing for it.
+    pub(crate) fn hear_keys(self: &Rc<Self>, area: &gtk::DrawingArea) {
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let blink = Rc::downgrade(self);
+        keys.connect_key_pressed(move |_, _, _, _| {
+            if let Some(blink) = blink.upgrade() {
+                blink.wake();
+            }
+            glib::Propagation::Proceed
+        });
+        area.add_controller(keys);
     }
 
     /// The program ended.

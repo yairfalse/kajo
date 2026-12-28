@@ -390,7 +390,7 @@ run: build
 	open $(MAC_DIR)/Kajo.app
 
 test: .build/kajo-tests typecheck-swift
-	$(CARGO) test --locked --lib --test git_plugin --test contract --test plugin_host
+	$(CARGO) test --locked --lib --test git_plugin --test contract --test plugin_host --test install
 	.build/kajo-tests
 
 # Type-check every app source; the harness above compiles only the bridge.
@@ -450,7 +450,12 @@ install: build
 	# kajo open takes the app beside itself first, so one there would hide this one.
 	@if test "$(APPLICATIONS)" != "$(PREFIX)/bin" && test -e "$(PREFIX)/bin/Kajo.app"; then \
 		echo 'Move $(PREFIX)/bin/Kajo.app aside, or set APPLICATIONS="$(PREFIX)/bin" to install there.' >&2; exit 2; fi
-ifneq ($(KAJO_ENGINE),ghostty)
+ifeq ($(KAJO_ENGINE),ghostty)
+	# PREFIX used to hold this app too, beside the usual one. Now one there would replace
+	# that, or be opened in place of the one in /Applications. Never do either unasked.
+	@if test "$(origin APPLICATIONS)" = file && test "$(PREFIX)" != "$(HOME)/.local"; then \
+		echo 'Say where the app goes too: APPLICATIONS="$(PREFIX)/bin" for one beside yours, or APPLICATIONS="$(APPLICATIONS)" for the usual place.' >&2; exit 2; fi
+else
 	# The Ghostty app has more files; copying over it would leave them behind.
 	@if test -e "$(APPLICATIONS)/Kajo.app/Contents/MacOS/kajo-host"; then \
 		echo 'Move the existing Ghostty build aside before rolling back.' >&2; exit 2; fi
@@ -465,9 +470,11 @@ package: build
 		COPYFILE_DISABLE=1 tar --no-xattrs -czf "$$archive" -C $(MAC_DIR) Kajo.app $(MAC_TOOLS); \
 		mv "$$archive" ".build/kajo-$(VERSION)-macos-$(ARCH)$(MAC_SUFFIX).tar.gz"
 
-.build/kajo-tests: $(CORE_SOURCES) Tests/main.swift include/kajo.h include/module.modulemap $(RUST_CORE) $(GIT_PLUGIN) Makefile
+# The pane's text and places need no window.
+GRID_SOURCES = $(PANE_DIR)/GridText.swift Experiments/PersistentTerminal/client-app/Screen.swift
+.build/kajo-tests: $(CORE_SOURCES) $(GRID_SOURCES) Tests/main.swift include/kajo.h include/module.modulemap $(RUST_CORE) $(GIT_PLUGIN) Makefile
 	mkdir -p .build
-	xcrun swiftc -target $(TARGET) -warnings-as-errors -I include $(CORE_SOURCES) Tests/main.swift "$(RUST_CORE)" -o $@
+	xcrun swiftc -target $(TARGET) -warnings-as-errors -I include $(CORE_SOURCES) $(GRID_SOURCES) Tests/main.swift "$(RUST_CORE)" -o $@
 endif
 
 cli: $(CLI)
