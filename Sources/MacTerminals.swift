@@ -292,6 +292,9 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
         }
         environment["TERM"] = "xterm-256color"
         environment["COLORTERM"] = "truecolor"
+        // Else a program sees the terminal that Kajo was started from.
+        environment["TERM_PROGRAM"] = "Kajo"
+        environment["TERM_PROGRAM_VERSION"] = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         environment["KAJO_ATTENTION_TOKEN"] = token
         environment["KAJO_PANE_TOKEN"] = paneToken
 #if KAJO_NATIVE
@@ -339,7 +342,8 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
             let size = Self.clampedFontSize(CGFloat(preferences.fontSize) + offset)
             terminal.font = preferences.font(at: size)
         }
-        if preferences.scrollbackLines != baseline.scrollbackLines {
+        // SwiftTerm starts with fewer lines than the default.
+        if previous == nil || preferences.scrollbackLines != baseline.scrollbackLines {
             terminal.changeScrollback(preferences.scrollbackLines == 0 ? nil : Int(preferences.scrollbackLines))
         }
         if preferences.lineSpacing != baseline.lineSpacing {

@@ -105,9 +105,10 @@ pub struct Pane {
 }
 
 impl Pane {
-    /// GTK must be initialized. The worker starts at once.
-    pub fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Self> {
-        open(source, notify)
+    /// GTK must be initialized. The worker starts at once, so a program that asks for the
+    /// colors gets those of `look`.
+    pub fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<Self> {
+        open(source, look, notify)
     }
 
     pub fn widget(&self) -> &gtk::Widget {
@@ -157,6 +158,8 @@ impl Pane {
         if self.visible.borrow().look == look {
             return;
         }
+        self.tx
+            .offer(Input::Theme([look.text, look.ground, look.cursor]));
         self.visible.borrow_mut().look = look;
         #[cfg(feature = "wayland-preview")]
         self.tx.preview.borrow_mut().take();
@@ -247,6 +250,8 @@ enum Input {
     Find(String, bool),
     /// How many rows to keep above the screen.
     Keep(u32),
+    /// The view's text, ground and cursor, for programs that ask.
+    Theme([[u8; 3]; 3]),
     /// A change to the selection, with its number.
     Mark(u32, Mark),
     /// Tell the selected text for the clipboard, or for the primary one, and which copy it is.
@@ -402,6 +407,7 @@ struct Inbox {
     scroll: Option<i32>,
     place: Option<i64>,
     keep: Option<u32>,
+    theme: Option<[[u8; 3]; 3]>,
     /// Only the last text counts, and every step for it.
     find: VecDeque<(String, bool)>,
     /// Changes to the selection and requests for its text, in order.
@@ -424,6 +430,7 @@ struct Inbox {
 impl Inbox {
     fn ready(&self) -> bool {
         self.keep.is_some()
+            || self.theme.is_some()
             || !self.find.is_empty()
             || !self.marks.is_empty()
             || self.scroll.is_some()
@@ -561,6 +568,10 @@ impl Inbox {
     fn accept(&mut self, input: Input) -> bool {
         if let Input::Keep(rows) = input {
             self.keep = Some(rows);
+            return true;
+        }
+        if let Input::Theme(colors) = input {
+            self.theme = Some(colors);
             return true;
         }
         if let Input::Find(text, up) = input {
@@ -896,6 +907,8 @@ impl Inbox {
         }
         let next = if let Some(rows) = self.keep.take() {
             Some(Input::Keep(rows))
+        } else if let Some(colors) = self.theme.take() {
+            Some(Input::Theme(colors))
         } else if let Some((text, up)) = self.find.pop_front() {
             Some(Input::Find(text, up))
         } else if let Some(mark) = self.marks.pop_front() {
@@ -971,7 +984,8 @@ fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStrea
                 Some(Input::Paste(text)) => host.paste(&text)?,
                 Some(Input::Text(text)) => host.text(&text)?,
                 // The host keeps the scrollback. Its view cannot move yet.
-                Some(Input::Scroll(_) | Input::Place(_) | Input::Keep(_)) | None => (),
+                Some(Input::Scroll(_) | Input::Place(_) | Input::Keep(_) | Input::Theme(_))
+                | None => (),
                 // The pane does not offer these for a host yet.
                 Some(Input::Press(_) | Input::Mouse(_) | Input::Wheel(_) | Input::Find(..)) => (),
                 // Its frames have no number, so nothing asks.
@@ -1023,6 +1037,11 @@ fn drive(cmd: Command, rx: Inputs, latest: Latest, socket: UnixStream) -> Result
 fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream) -> Result<()> {
     // Sent with the first frame, which always wakes the viewer.
     rx.lock().unwrap().report.started = Some(direct.pid());
+    // Before its first output is read: a program can ask at once.
+    let theme = rx.lock().unwrap().theme;
+    if let Some(colors) = theme {
+        direct.show_in(colors)?;
+    }
     let mut title = String::new();
     let mut exited = false;
     let mut frame = Frame::default();
@@ -1065,6 +1084,9 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
         if let Some(Input::Keep(rows)) = next {
             direct.keep_rows(rows as usize)?;
             dirty = true;
+        }
+        if let Some(Input::Theme(colors)) = next {
+            direct.show_in(colors)?;
         }
         if let Some(Input::Find(text, up)) = &next {
             direct.find(text, *up)?;
@@ -1159,6 +1181,7 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                             | Input::Scroll(_)
                             | Input::Place(_)
                             | Input::Keep(_)
+                            | Input::Theme(_)
                             | Input::Find(..)
                             | Input::Mark(..)
                             | Input::Copy { .. },
@@ -3255,7 +3278,7 @@ fn check_two_panes_in_one_window() {
     let events = Rc::new(RefCell::new(Vec::new()));
     let open = |name: &'static str, script: &str| {
         let events = events.clone();
-        Pane::open(shell(script), move |event| {
+        Pane::open(shell(script), Look::default(), move |event| {
             events.borrow_mut().push((name, event))
         })
         .unwrap()
@@ -3501,7 +3524,7 @@ fn check_long_selection(read: impl Fn(gdk::Clipboard) -> Option<Vec<u8>>) {
     let mut cmd = Command::new("/bin/sh");
     let script = r"stty -echo; seq 1001 1300; printf 'key \033[8msecret\033[m\nREADY'; read a; seq 2001 2300; printf THERE; read a; printf '\033[?1000h'";
     cmd.args(["-c", script]);
-    let pane = Pane::open(Source::Shell(cmd), |_| ()).unwrap();
+    let pane = Pane::open(Source::Shell(cmd), Look::default(), |_| ()).unwrap();
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
     // Room above the pane for the pointer.
     let head = gtk::Label::new(None);
@@ -3712,7 +3735,7 @@ fn check_scroll_bar() {
     let mut cmd = Command::new("/bin/sh");
     let script = r"stty -echo; seq 1001 1300; printf READY; read a; printf '\033[?1000hMOUSE'; read a; printf '\033[?1000l\033[?1049hFULL'; read a; printf '\033[?1049l'; read a";
     cmd.args(["-c", script]);
-    let pane = Pane::open(Source::Shell(cmd), |_| ()).unwrap();
+    let pane = Pane::open(Source::Shell(cmd), Look::default(), |_| ()).unwrap();
     let window = gtk::Window::builder()
         .title("KajoScrollBar")
         .decorated(false)
@@ -3904,7 +3927,7 @@ fn check_blinking() {
     let mut cmd = Command::new("/bin/sh");
     let script = r"stty -echo; printf READY; read a; printf '\033[2 qSTEADY'; read a; printf '\033[5 qBAR'; read a; printf MORE; read a";
     cmd.args(["-c", script]);
-    let pane = Pane::open(Source::Shell(cmd), |_| ()).unwrap();
+    let pane = Pane::open(Source::Shell(cmd), Look::default(), |_| ()).unwrap();
     let window = gtk::Window::builder()
         .title("KajoBlinking")
         .child(pane.widget())
@@ -5822,6 +5845,70 @@ fn typing_stops_a_glide() {
 }
 
 #[test]
+fn a_program_that_asks_gets_the_colours_of_the_pane() {
+    let mut cmd = Command::new("/bin/sh");
+    let ask = "printf '\\033]11;?\\007'; head -c 24 | tail -c 20 | head -c 19";
+    cmd.arg("-c").arg(format!(
+        "stty raw -echo; {ask}; printf ,; head -c 1 >/dev/null; {ask}; printf ,"
+    ));
+    let (viewer, socket) = Viewer::pair().unwrap();
+    let latest = Latest::default();
+    let (rx, output) = (viewer.input.clone(), latest.clone());
+    // As a pane does at once, and again for every other theme.
+    assert!(viewer.offer(Input::Theme([[1; 3], [0x19, 0x18, 0x16], [2; 3]])));
+    let worker = std::thread::spawn(move || drive(cmd, rx, output, socket));
+    let wait = |wanted: &str| {
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let shown =
+                (latest.lock().unwrap().as_ref()).map_or(String::new(), |f| f.rows[0].text.clone());
+            if shown.trim_end() == wanted {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "{shown:?}, not {wanted:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let ink = ";rgb:1919/1818/1616,";
+    wait(ink);
+    assert!(viewer.offer(Input::Theme([[1; 3], [0xf2, 0xe8, 0xd5], [2; 3]])));
+    assert!(viewer.offer(Input::Text(b"x".to_vec())));
+    wait(&format!("{ink};rgb:f2f2/e8e8/d5d5,"));
+    drop(viewer);
+    worker.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_program_that_asks_at_once_gets_the_theme_of_the_settings() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c").arg(
+        "stty raw -echo; printf '\\033]11;?\\007'; head -c 24 | tail -c 20 | head -c 19; printf ,",
+    );
+    let (viewer, socket) = Viewer::pair().unwrap();
+    let latest = Latest::default();
+    let (rx, output) = (viewer.input.clone(), latest.clone());
+    assert!(viewer.offer(Input::Theme([[1; 3], [0xf2, 0xe8, 0xd5], [2; 3]])));
+    let worker = std::thread::spawn(move || {
+        let direct = Direct::spawn(cmd)?;
+        // The question is there before the worker looks for the first time.
+        std::thread::sleep(Duration::from_millis(200));
+        serve(direct, rx, output, socket)
+    });
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    let shown =
+        || (latest.lock().unwrap().as_ref()).map_or(String::new(), |f| f.rows[0].text.clone());
+    while shown().trim_end() != ";rgb:f2f2/e8e8/d5d5," {
+        assert!(std::time::Instant::now() < until, "{:?}", shown());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(viewer);
+    worker.join().unwrap().unwrap();
+}
+
+#[test]
 fn the_number_of_rows_to_keep_can_change_while_a_shell_runs() {
     let mut cmd = Command::new("/bin/sh");
     cmd.args([
@@ -6129,7 +6216,7 @@ fn keys_send_what_xterm_sends() {
     }
 }
 
-fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
+fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<Pane> {
     let hosted = matches!(source, Source::Attached(_));
     let closed = Rc::new(Cell::new(false));
     let silent = closed.clone();
@@ -6153,7 +6240,11 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
     let layers = gtk::Overlay::new();
     layers.set_child(Some(&area));
     content.append(&layers);
-    let mut view = Viewport::default();
+    let theme = Input::Theme([look.text, look.ground, look.cursor]);
+    let mut view = Viewport {
+        look,
+        ..Viewport::default()
+    };
     let cell: Size = Rc::new(Cell::new(view.face.measure(&area, 1.)));
     let visible = Rc::new(RefCell::new(view));
     let latest = Latest::default();
@@ -6165,6 +6256,7 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
         let mut inbox = rx.lock().unwrap();
         (inbox.access, inbox.hosted) = (Access::Connecting, true);
     }
+    tx.offer(theme);
     let owner = std::thread::spawn(move || run(source, rx, output, socket));
     let sender = tx.clone();
     let limit = if hosted { HOSTED_LIMIT } else { LOCAL_LIMIT };

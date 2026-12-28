@@ -880,6 +880,11 @@ impl Direct {
         let key = e.key_bytes(if rows < 0 { b"A" } else { b"B" })?;
         Ok(key.repeat(rows.unsigned_abs().min(60) as usize))
     }
+    /// Tell programs that ask what the view's text, ground and cursor look like.
+    pub fn show_in(&mut self, colors: [[u8; 3]; 3]) -> Result<()> {
+        self.inner.as_mut().unwrap().term.show_in(colors)
+    }
+
     /// Keep at least this many rows above the screen. Many fewer than before
     /// drops the oldest at once.
     pub fn keep_rows(&mut self, rows: usize) -> Result<()> {

@@ -1553,6 +1553,8 @@ mod palette {
     /// The foreground of each cell of the first row after `bytes`.
     fn foregrounds(bytes: &[u8]) -> Vec<Option<[u8; 3]>> {
         let mut t = terminal().unwrap();
+        // Text without a colour of its own says so, whatever the view looks like.
+        t.show_in([[1, 2, 3], [4, 5, 6], [7, 8, 9]]).unwrap();
         t.feed(bytes);
         let rows = t.rows(true, 0, append_cell).unwrap();
         let mut fg = vec![];
@@ -1589,6 +1591,35 @@ mod palette {
             Some([0, 0, 255])
         );
     }
+    #[test]
+    fn a_program_that_asks_gets_the_views_colours_and_hears_when_it_turns_light() {
+        let ink = [[0xF2, 0xE8, 0xD5], [0x19, 0x18, 0x16], [0xE8, 0x3B, 0x18]];
+        let paper = [ink[1], ink[0], ink[2]];
+        let mut e = terminal().unwrap();
+        let told = |e: &mut Engine, bytes: &[u8]| {
+            e.feed(bytes);
+            String::from_utf8(e.take_replies()).unwrap()
+        };
+        let ask = b"\x1b]10;?\x07\x1b]11;?\x1b\\\x1b]12;?\x07\x1b[?996n";
+        // A host has no view of its own, so its engine does not make one up.
+        assert_eq!(told(&mut e, ask), "");
+        e.show_in(ink).unwrap();
+        assert_eq!(
+            told(&mut e, ask),
+            "\x1b]10;rgb:f2f2/e8e8/d5d5\x07\x1b]11;rgb:1919/1818/1616\x1b\\\
+             \x1b]12;rgb:e8e8/3b3b/1818\x07\x1b[?997;1n"
+        );
+        // Only a program that wants to know hears of it, and only of a change.
+        e.show_in(paper).unwrap();
+        assert_eq!(told(&mut e, b""), "");
+        assert_eq!(told(&mut e, b"\x1b[?996n"), "\x1b[?997;2n");
+        assert_eq!(told(&mut e, b"\x1b[?2031h"), "");
+        e.show_in(paper).unwrap();
+        assert_eq!(told(&mut e, b""), "");
+        e.show_in(ink).unwrap();
+        assert_eq!(told(&mut e, b""), "\x1b[?997;1n");
+    }
+
     #[test]
     fn the_hosts_sixteen_colours_are_those_of_kajo_ink_in_the_shared_theme() {
         // Read at run time from the repository root above the current directory, so only

@@ -1670,18 +1670,18 @@ fn a_ghostty_shell_takes_keys_beside_a_vte_tab_and_reports_its_directory_title_a
     // Which engine a shell runs in, by what its environment says.
     let engine = |marker: &str| {
         send(&format!(
-            r#"print -r -- "${{VTE_VERSION:-ghostty}} $COLORTERM $#KAJO_PANE_TOKEN" > "$KAJO_TERMINAL_TEST_STATE/{marker}""#
+            r#"print -r -- "${{VTE_VERSION:-ghostty}} $COLORTERM $TERM_PROGRAM $#KAJO_PANE_TOKEN" > "$KAJO_TERMINAL_TEST_STATE/{marker}""#
         ));
         observed(&fixture.0, marker)
     };
-    assert_eq!(engine("first"), "ghostty truecolor 32");
+    assert_eq!(engine("first"), "ghostty truecolor Kajo 32");
 
     // A new shell is a Ghostty one too, in the active shell's directory.
     send(&format!("cd '{}'", place.display()));
     await_answer(&fixture.0, "ctrl+g");
     keys(&["key", "ctrl+shift+t"]);
     assert_eq!(opened(2), place.to_str().unwrap());
-    assert_eq!(engine("second"), "ghostty truecolor 32");
+    assert_eq!(engine("second"), "ghostty truecolor Kajo 32");
     // Ctrl+C from a key without a Latin letter.
     send(
         r#"stty raw -echo; print on > "$KAJO_TERMINAL_TEST_STATE/raw"; head -c 1 > "$KAJO_TERMINAL_TEST_STATE/byte"; stty sane"#,
@@ -1818,7 +1818,11 @@ fn a_ghostty_shell_takes_keys_beside_a_vte_tab_and_reports_its_directory_title_a
     keys(&["key", "ctrl+shift+k"]);
     send("New VTE Shell");
     assert_eq!(opened(3), "/");
-    assert_ne!(engine("third"), "ghostty truecolor 32");
+    // VTE has its own version there, and both say that this is Kajo.
+    let third = engine("third");
+    let (version, rest) = third.split_once(' ').unwrap();
+    assert!(version.parse::<u32>().is_ok(), "{third}");
+    assert_eq!(rest, "truecolor Kajo 32");
     let grid = |marker: &str| {
         send(&format!(
             r#"stty size > "$KAJO_TERMINAL_TEST_STATE/{marker}""#
@@ -1830,7 +1834,7 @@ fn a_ghostty_shell_takes_keys_beside_a_vte_tab_and_reports_its_directory_title_a
     let vte = grid("vte-grid");
     keys(&["key", "ctrl+shift+Page_Up"]);
     await_answer(&fixture.0, "ctrl+g");
-    assert_eq!(engine("back"), "ghostty truecolor 32");
+    assert_eq!(engine("back"), "ghostty truecolor Kajo 32");
 
     // Zoom changes the grid its shell sees, and Ctrl+0 brings it back.
     let before = grid("grid");
@@ -1856,7 +1860,7 @@ fn a_ghostty_shell_takes_keys_beside_a_vte_tab_and_reports_its_directory_title_a
     });
     keys(&["key", "ctrl+shift+w"]);
     await_answer(&fixture.0, "ctrl+g");
-    assert_ne!(engine("last"), "ghostty truecolor 32");
+    assert_ne!(engine("last"), "ghostty truecolor Kajo 32");
 }
 
 /// A dialog over `window`. Some have no title to look for, and GTK keeps

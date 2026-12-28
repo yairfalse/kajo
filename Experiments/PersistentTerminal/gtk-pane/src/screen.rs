@@ -233,7 +233,7 @@ async fn read_a_terminal() {
     let script = "printf '\\033[8msecret\\033[0m.\\r\\none two\\r\\n$ '; read a; \
                   seq 1 200; printf READY; read a; printf 'more\\r\\nlast'; read a";
     cmd.args(["-c", script]);
-    let pane = Pane::open(Source::Shell(cmd), |_| ()).unwrap();
+    let pane = Pane::open(Source::Shell(cmd), crate::Look::default(), |_| ()).unwrap();
     let window = gtk::Window::builder()
         .default_width(400)
         .default_height(200)

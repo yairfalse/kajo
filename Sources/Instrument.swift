@@ -1008,7 +1008,7 @@ struct TerminalPreferences: Codable, Equatable, Sendable {
     var colors: TerminalColors? = nil
     var lineSpacing: Double = 1
 
-    static let defaults = Self(fontFamily: nil, fontSize: 13, theme: .kajo, scrollbackLines: 500, shell: nil)
+    static let defaults = Self(fontFamily: nil, fontSize: 13, theme: .kajo, scrollbackLines: 10_000, shell: nil)
 
     private enum CodingKeys: String, CodingKey {
         case theme, shell, cursor, colors

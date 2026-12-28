@@ -69,6 +69,8 @@ struct Replies {
     omitted: u64,
     /// The bell rang since it was last read.
     rang: bool,
+    /// Whether the view has a dark ground, once it is known.
+    dark: Option<bool>,
 }
 
 // All four frees accept null, so the same path unwinds partial construction.
@@ -205,6 +207,23 @@ unsafe extern "C" fn bell(_: H, user: H) {
     }
 }
 
+unsafe extern "C" fn scheme(_: H, user: H, told: *mut i32) -> bool {
+    if user.is_null() || told.is_null() {
+        return false;
+    }
+    let Some(dark) = unsafe { &*user.cast::<RefCell<Replies>>() }.borrow().dark else {
+        return false;
+    };
+    unsafe {
+        *told = if dark {
+            COLOR_SCHEME_DARK
+        } else {
+            COLOR_SCHEME_LIGHT
+        }
+    };
+    true
+}
+
 fn check(code: i32) -> Result<()> {
     match code {
         0 => Ok(()),
@@ -246,6 +265,7 @@ impl Engine {
                 limit: c.reply_bytes,
                 omitted: 0,
                 rang: false,
+                dark: None,
             })),
         };
         unsafe {
@@ -300,6 +320,13 @@ impl Engine {
                 check(ghostty_terminal_set(
                     h,
                     TERMINAL_OPT_BELL,
+                    callback as *const c_void,
+                ))?;
+                // And GhosttyTerminalColorSchemeFn.
+                let callback: unsafe extern "C" fn(H, H, *mut i32) -> bool = scheme;
+                check(ghostty_terminal_set(
+                    h,
+                    TERMINAL_OPT_COLOR_SCHEME,
                     callback as *const c_void,
                 ))?;
             }
@@ -533,6 +560,40 @@ impl Engine {
     #[cfg(target_os = "macos")]
     pub fn focus_reporting(&self) -> Result<bool> {
         self.mode(1004)
+    }
+
+    /// The view's text, ground and cursor, for a program that asks. One that wants to know
+    /// hears it when a light view turns dark or the other way round. Cells do not change:
+    /// they still say when they have no colour of their own.
+    pub fn show_in(&mut self, colors: [[u8; 3]; 3]) -> Result<()> {
+        let keys = [
+            TERMINAL_OPT_COLOR_FOREGROUND,
+            TERMINAL_OPT_COLOR_BACKGROUND,
+            TERMINAL_OPT_COLOR_CURSOR,
+        ];
+        for (key, color) in keys.into_iter().zip(&colors) {
+            check(unsafe { ghostty_terminal_set(self.term, key, val(color)) })?;
+        }
+        // About how bright the ground is to the eye.
+        let [r, g, b] = colors[1].map(u32::from);
+        let dark = 2 * r + 5 * g + b < 8 * 128;
+        let changed = self.replies.borrow_mut().dark.replace(dark) != Some(dark);
+        if changed && self.mode(2031)? {
+            let report: &[u8] = if dark {
+                b"\x1b[?997;1n"
+            } else {
+                b"\x1b[?997;2n"
+            };
+            unsafe {
+                response(
+                    self.term,
+                    Rc::as_ptr(&self.replies).cast_mut().cast(),
+                    report.as_ptr(),
+                    report.len(),
+                )
+            };
+        }
+        Ok(())
     }
 
     /// Keep at least this many rows above the screen, instead of a number of
@@ -1309,6 +1370,10 @@ mod abi {
         TERMINAL_OPT_USERDATA = 1;
         TERMINAL_OPT_WRITE_PTY = 2;
         TERMINAL_OPT_BELL = 3;
+        TERMINAL_OPT_COLOR_SCHEME = 8;
+        TERMINAL_OPT_COLOR_FOREGROUND = 12;
+        TERMINAL_OPT_COLOR_BACKGROUND = 13;
+        TERMINAL_OPT_COLOR_CURSOR = 14;
         TERMINAL_OPT_COLOR_PALETTE = 15;
         TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT = 16;
         TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE = 17;
@@ -1339,6 +1404,8 @@ mod abi {
         RENDER_STATE_DATA_ROW_ITERATOR = 4;
         RENDER_STATE_DATA_CURSOR_VISUAL_STYLE = 10;
         RENDER_STATE_DATA_CURSOR_BLINKING = 12;
+        COLOR_SCHEME_LIGHT = 0;
+        COLOR_SCHEME_DARK = 1;
         CURSOR_STYLE_BAR = 0;
         CURSOR_STYLE_BLOCK = 1;
         CURSOR_STYLE_UNDERLINE = 2;
@@ -1423,6 +1490,7 @@ mod abi {
         layout!([u8; 3], GhosttyColorRgb);
         layout!(u64, GhosttyCell);
         layout!(i32, GhosttyCellWide);
+        layout!(i32, GhosttyColorScheme);
         layout!(i32, GhosttyCursorStyle);
         layout!(i32, GhosttyTerminalScreen);
         layout!(i32, GhosttyResult);
@@ -1433,7 +1501,7 @@ mod abi {
             "_Static_assert(offsetof(GhosttyPointCoordinate, y) == {}, \"coordinate.y\");\n",
             offset_of!(Coordinate, y)
         );
-        c += "void reply(GhosttyTerminal, void *, const uint8_t *, size_t);\nGhosttyTerminalWritePtyFn callback = reply;\nvoid ring(GhosttyTerminal, void *);\nGhosttyTerminalBellFn bell = ring;\n";
+        c += "void reply(GhosttyTerminal, void *, const uint8_t *, size_t);\nGhosttyTerminalWritePtyFn callback = reply;\nvoid ring(GhosttyTerminal, void *);\nGhosttyTerminalBellFn bell = ring;\nbool scheme(GhosttyTerminal, void *, GhosttyColorScheme *);\nGhosttyTerminalColorSchemeFn colors = scheme;\n";
         let mut cc = Command::new("cc")
             .args(["-std=c11", "-Werror", "-fsyntax-only", "-x", "c", "-I"])
             .arg(std::env::var_os("KAJO_VT_HEADERS").expect("set KAJO_VT_HEADERS"))

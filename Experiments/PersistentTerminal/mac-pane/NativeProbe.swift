@@ -1382,6 +1382,7 @@ extension KajoApp {
         pane.pasteText(from: board)
         try await wait("paste echo") { pane.content.contains(draft) }
         try await checkLongPaste(pane, board)
+        try await checkColorAnswers(pane)
         pane.text("\u{15}printf '\\033]22;pointer\\007'\r")
         try await wait("OSC 22") { pane.shape == 3 }
         pane.text("printf '\\033]22;text\\007'\r")
@@ -1781,6 +1782,27 @@ extension KajoApp {
             throw KajoError("Disjoint patches not combined")
         }
         return (base.frame.screen, last)
+    }
+
+    /// A program that asks gets the theme's ground, and one that listens hears that it changed.
+    private func checkColorAnswers(_ pane: GhostPane) async throws {
+        var light = TerminalPreferences.defaults
+        light.theme = .light
+        let themes = [CorePalette.resolve(.defaults), CorePalette.resolve(light)]
+        defer { pane.configure(.defaults, themes[0]) }
+        // Escape cannot be read back from the screen, so only what follows it.
+        let ask = "printf '\\033]11;?\\007'; head -c 24 | tail -c 20 | head -c 19"
+        pane.text("\u{15}stty raw -echo; printf \"$TERM_PROGRAM,\"; \(ask); printf ',\\033[?2031h'; head -c 9 | tail -c 7; "
+            + "printf ,; \(ask); printf ',\\033[?2031l'; stty sane; echo\r")
+        func ground(_ theme: CorePalette) -> String {
+            let parts = [16, 8, 0].map { String(format: "%02x", (theme.background >> $0) & 255) }
+            return ";rgb:" + parts.map { $0 + $0 }.joined(separator: "/")
+        }
+        let first = "Kajo,\(ground(themes[0])),"
+        try await wait("the first answer") { pane.content.contains(first) }
+        pane.configure(light, themes[1])
+        try await wait("news of the light theme") { pane.content.contains(first + "?997;2n,\(ground(themes[1])),") }
+        print("PASS a program that asks gets the theme's colours and the name Kajo, and hears when a light theme comes")
     }
 
     /// More than fits in one request to a host, with an escape sequence in it.

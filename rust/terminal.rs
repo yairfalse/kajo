@@ -849,7 +849,13 @@ impl Deck {
             }
         });
         let program = argv[0].clone();
-        let assignments = tokens.map(|(name, value)| format!("{name}={value}"));
+        let [first, second] = tokens.map(|(name, value)| format!("{name}={value}"));
+        let assignments = [
+            &first,
+            &second,
+            "TERM_PROGRAM=Kajo",
+            concat!("TERM_PROGRAM_VERSION=", env!("CARGO_PKG_VERSION")),
+        ];
         let launched_at = seconds_now();
         let deck = self.downgrade();
         let terminal_ref = terminal.downgrade();
@@ -857,7 +863,7 @@ impl Deck {
             vte::PtyFlags::DEFAULT,
             Some(&cwd),
             &argv.iter().map(String::as_str).collect::<Vec<_>>(),
-            &assignments.each_ref().map(String::as_str),
+            &assignments,
             glib::SpawnFlags::SEARCH_PATH,
             || {},
             5_000,
@@ -950,12 +956,16 @@ impl Deck {
             .env("PWD", &run.cwd)
             .env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
+            // Else a program sees the terminal that Kajo was started from.
+            .env("TERM_PROGRAM", "Kajo")
+            .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"))
             .env_remove("VTE_VERSION")
             .envs(run.tokens);
         let deck = self.downgrade();
         let (id, program) = (run.id, run.argv[0].clone());
         let launched_at = seconds_now().filter(|_| run.is_agent);
-        let pane = Pane::open(Source::Shell(command), move |event| {
+        let look = terminal_settings::look(&self.preferences.borrow());
+        let pane = Pane::open(Source::Shell(command), look, move |event| {
             let Some(deck) = deck.upgrade() else {
                 return;
             };
@@ -1004,7 +1014,8 @@ impl Deck {
         let id = run.id;
         let connected = Cell::new(false);
         let source = Source::Attached(handle.clone());
-        let pane = Pane::open(source, move |event| {
+        let look = terminal_settings::look(&self.preferences.borrow());
+        let pane = Pane::open(source, look, move |event| {
             let Some(deck) = deck.upgrade() else {
                 return;
             };
