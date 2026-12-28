@@ -406,20 +406,25 @@ impl Inbox {
         false
     }
 
-    /// Add to the report. True if the viewer needs waking to read it: an
-    /// unread report already has a notice on its way.
-    /// The program is gone. Nothing can be typed, and only the size still matters.
-    fn finish(&mut self) {
+    /// The program is gone. Nothing can be typed. Of what was, only the last size still
+    /// matters. The worker, who calls this, gets it at once: left here behind a paste that
+    /// waited, it would have to be told by a byte that nobody sent.
+    fn finish(&mut self) -> Option<(u16, u16)> {
         let woken = self.ready();
         (self.access, self.over) = (Access::Ended, true);
-        self.pending
-            .retain(|input| matches!(input, Input::Resize(..)));
+        let size = self.pending.drain(..).rev().find_map(|input| match input {
+            Input::Resize(w, h) => Some((w, h)),
+            _ => None,
+        });
         if woken && !self.ready() {
             // The worker was told that there is something to read.
             self.scroll = Some(0);
         }
+        self.resize.take().or(size)
     }
 
+    /// Add to the report. True if the viewer needs waking to read it: an
+    /// unread report already has a notice on its way.
     fn tell(&mut self, change: impl FnOnce(&mut Report)) -> bool {
         let empty = self.report.is_empty();
         change(&mut self.report);
@@ -957,15 +962,16 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
         };
         dirty |= moved;
         interactive |= moved;
+        // Also without the shell: others may use its terminal, or what it left wraps anew.
+        if let Some(Input::Resize(w, h)) = next {
+            direct.resize(w, h)?;
+            dirty = true;
+            interactive = true;
+        }
         if !draining && !direct.ended() {
             let input = (|| -> Result<()> {
                 if offset == suffix.len() {
                     match next {
-                        Some(Input::Resize(w, h)) => {
-                            direct.resize(w, h)?;
-                            dirty = true;
-                            interactive = true;
-                        }
                         Some(Input::Key(key)) => {
                             suffix = direct.cursor_bytes(key)?;
                             offset = 0;
@@ -1008,7 +1014,8 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                             offset = 0;
                         }
                         Some(
-                            Input::Scroll(_)
+                            Input::Resize(..)
+                            | Input::Scroll(_)
                             | Input::Place(_)
                             | Input::Keep(_)
                             | Input::Find(..)
@@ -1025,16 +1032,13 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                 Ok(())
             })();
             if let Err(error) = input {
-                // A resize or write can race the leader exiting. Its
+                // A write can race the leader exiting. Its
                 // descendants can still have a live PTY and output.
                 if direct.status()?.is_none() {
                     return Err(error);
                 }
                 draining = true;
             }
-        } else if over && let Some(Input::Resize(w, h)) = next {
-            direct.resize(w, h)?;
-            dirty = true;
         }
         if let Some(cut) = direct.present_if_due(dirty, interactive)? {
             #[cfg(test)]
@@ -1086,13 +1090,17 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
             suffix.clear();
             // Whatever it left switched on, a program that is gone wants no mouse.
             (over, last, offset) = (true, frame.meta[9] != 0, 0);
-            {
+            let size = {
                 let mut inbox = rx.lock().unwrap();
                 if !exited && let Some(status) = direct.status()? {
                     exited = true;
                     inbox.report.exited = Some(code(status));
                 }
-                inbox.finish();
+                inbox.finish()
+            };
+            if let Some((w, h)) = size {
+                direct.resize(w, h)?;
+                last = true;
             }
             if !wake(&mut socket)? {
                 return Ok(());
@@ -1486,6 +1494,26 @@ fn a_shells_exit_is_reported_while_a_program_it_left_behind_still_draws() {
     join(&viewer, worker).unwrap();
     assert!(shows(&latest, "LATER"));
 }
+#[test]
+fn the_end_leaves_the_last_size_and_nothing_to_wait_for() {
+    // Behind a paste that waits, and with more than there is room for.
+    for front in [b"".to_vec(), b"late".to_vec()] {
+        let (viewer, mut worker) = Viewer::pair().unwrap();
+        worker.set_nonblocking(true).unwrap();
+        assert!(viewer.offer(Input::Paste(front)));
+        assert!(viewer.offer(Input::Resize(50, 10)));
+        assert!(viewer.offer(Input::Resize(60, 11)));
+        let mut inbox = viewer.input.lock().unwrap();
+        inbox.resize = Some((70, 12));
+        assert_eq!(inbox.finish(), Some((70, 12)));
+        assert!(inbox.pop(&mut worker).is_ok(), "it would wait for ever");
+        assert!(inbox.pop(&mut worker).unwrap().is_none());
+        inbox.pending.push_back(Input::Resize(50, 10));
+        inbox.pending.push_back(Input::Resize(60, 11));
+        assert_eq!(inbox.finish(), Some((60, 11)));
+    }
+}
+
 /// It leaves its terminal and lives on. Then nobody can see or stop it.
 #[test]
 fn a_program_without_its_terminal_is_stopped_at_the_end() {
@@ -1528,7 +1556,7 @@ fn keys_that_came_too_late_leave_no_wakeup_behind() {
     let (viewer, mut worker) = Viewer::pair().unwrap();
     worker.set_nonblocking(true).unwrap();
     assert!(viewer.offer(Input::Text(b"late".to_vec())));
-    viewer.input.lock().unwrap().finish();
+    assert_eq!(viewer.input.lock().unwrap().finish(), None);
     // The worker reads what it was woken with, and gets no key.
     let mut take = || {
         let next = viewer.input.lock().unwrap().pop(&mut worker).unwrap();
@@ -1546,11 +1574,13 @@ fn keys_that_came_too_late_leave_no_wakeup_behind() {
 
 #[test]
 fn resize_and_typing_after_leader_exit_do_not_discard_descendant_output() {
-    for event in [Input::Resize(91, 27), Input::Text(vec![b'x'])] {
+    let (typed, size) = (|| Input::Text(vec![b'x']), || Input::Resize(91, 27));
+    for events in [vec![size()], vec![typed()], vec![typed(), size()]] {
+        let resized = matches!(events.last(), Some(Input::Resize(..)));
         let mut cmd = Command::new("/bin/sh");
         cmd.args([
             "-c",
-            "trap '' HUP; (sleep .2; echo DRAINING; sleep .4; echo FINAL) & exit",
+            "trap '' HUP; (sleep .2; echo DRAINING; sleep .4; stty size <&1; echo FINAL) & exit",
         ]);
         let latest = Latest::default();
         let output = latest.clone();
@@ -1558,10 +1588,66 @@ fn resize_and_typing_after_leader_exit_do_not_discard_descendant_output() {
         let rx = tx.input.clone();
         let worker = std::thread::spawn(move || drive(cmd, rx, output, socket));
         wait_for(&latest, "DRAINING");
-        assert!(tx.offer(event));
+        for event in events {
+            assert!(tx.offer(event));
+        }
         join(&tx, worker).unwrap();
         assert!(shows(&latest, "FINAL"), "lost the final child output");
+        if resized {
+            assert_eq!(grid(&latest), (91, 27));
+            assert!(shows(&latest, "27 91"), "the program was not told");
+        }
     }
+}
+
+#[cfg(test)]
+fn grid(latest: &Latest) -> (u16, u16) {
+    let latest = latest.lock().unwrap();
+    let meta = &latest.as_ref().unwrap().meta;
+    (meta[0], meta[1])
+}
+
+#[test]
+fn a_size_that_comes_with_the_end_still_counts() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "printf LAST"]);
+    let mut direct = Direct::spawn(cmd).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while direct.status().unwrap().is_none() {
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // The first turn of the worker finds the end, and this.
+    let latest = Latest::default();
+    let (tx, worker) = Viewer::pair().unwrap();
+    assert!(tx.offer(Input::Resize(91, 27)));
+    close_at_the_end(&tx);
+    serve(direct, tx.input.clone(), latest.clone(), worker).unwrap();
+    assert!(shows(&latest, "LAST"));
+    assert_eq!(grid(&latest), (91, 27));
+}
+
+#[test]
+fn a_paste_that_waits_for_the_clipboard_at_the_end_holds_up_nothing() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "printf LAST; sleep .3"]);
+    let latest = Latest::default();
+    let (tx, socket) = Viewer::pair().unwrap();
+    let (rx, output) = (tx.input.clone(), latest.clone());
+    let worker = std::thread::spawn(move || drive(cmd, rx, output, socket));
+    assert!(tx.offer(Input::Paste(Vec::new())));
+    assert!(tx.offer(Input::Resize(91, 27)));
+    // The window takes the same lock, so it would stand still with the worker.
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while !(tx.input.try_lock()).is_ok_and(|inbox| inbox.over) {
+        if std::time::Instant::now() > until {
+            let _ = tx.socket.shutdown(Shutdown::Both);
+            panic!("the worker keeps the inbox to itself");
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    join(&tx, worker).unwrap();
+    assert_eq!(grid(&latest), (91, 27));
 }
 
 #[test]
@@ -3159,6 +3245,9 @@ fn check_long_selection(read: impl Fn(gdk::Clipboard) -> Option<Vec<u8>>) {
         assert_eq!(pane.selected_text().as_deref(), Some(line.as_str()));
     };
     [1, 2, 3].into_iter().for_each(select);
+    let top = number(1);
+    pointer("key shift+Page_Up");
+    pump("no page up after the end", &|| number(1) < top);
     pane.tx.offer(Input::Scroll(-200 * ROW));
     pump("no scrolling after the end", &|| {
         (1001..1100).contains(&number(1))
@@ -5388,6 +5477,19 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
             tell(Event::Detach);
             return glib::Propagation::Stop;
         }
+        // Also after the end.
+        if !hosted && let Some(rows) = scroll_rows(key, state, screen.borrow().frame.meta[1]) {
+            match controller.widget() {
+                Some(area) if rows.abs_diff(0) < u32::from(u16::MAX) => {
+                    glide(&area, &sender, |glide| glide.rest += f64::from(rows));
+                }
+                _ => {
+                    sender.glide.set(Glide::default());
+                    sender.offer(Input::Scroll(rows));
+                }
+            }
+            return glib::Propagation::Stop;
+        }
         if sender.input.lock().unwrap().access != Access::Writable {
             return glib::Propagation::Stop;
         }
@@ -5401,18 +5503,6 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
                 resume.set_visible(false);
                 return glib::Propagation::Stop;
             }
-        }
-        if !hosted && let Some(rows) = scroll_rows(key, state, screen.borrow().frame.meta[1]) {
-            match controller.widget() {
-                Some(area) if rows.abs_diff(0) < u32::from(u16::MAX) => {
-                    glide(&area, &sender, |glide| glide.rest += f64::from(rows));
-                }
-                _ => {
-                    sender.glide.set(Glide::default());
-                    sender.offer(Input::Scroll(rows));
-                }
-            }
-            return glib::Propagation::Stop;
         }
         let Some(mut input) = keystroke(key, state) else {
             return glib::Propagation::Proceed;
