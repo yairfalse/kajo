@@ -607,7 +607,41 @@ extension KajoApp {
         try expect("outline", "of a pane without the keyboard")
         window.makeFirstResponder(pane)
         try expect("underline", "of a pane with the keyboard back")
+        try await checkBlinking(pane, window)
         print("PASS the cursor has the shape a program asks for, else the one in the settings, and is an outline while keys go elsewhere")
+    }
+
+    /// A cursor that is still blinks, unless a program or Reduce Motion wants it steady. That
+    /// draws nothing: the cells without the cursor lie over it, and Core Animation shows them.
+    private func checkBlinking(_ pane: GhostPane, _ window: NSWindow) async throws {
+        let moves = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        for (index, asked) in [(1, true), (2, false), (5, true), (6, false), (0, true)].enumerated() {
+            pane.text("printf '\\033[\(asked.0) qBLINK\(index)%d\\n' $((40+2))\r")
+            try await wait("cursor \(asked.0)") { pane.content.contains("BLINK\(index)42") }
+            guard !pane.cover.blinking else { throw KajoError("The cursor blinks while output arrives") }
+            try await Task.sleep(for: .milliseconds(800))
+            guard pane.cover.blinking == (asked.1 && moves) else {
+                throw KajoError("Cursor \(asked.0) \(pane.cover.blinking ? "blinks" : "is steady")")
+            }
+        }
+        if moves {
+            pane.displayIfNeeded()
+            let (draws, cover) = (pane.traceCount, pane.cover)
+            guard cover.frame.contains(pane.cursor), cover.hitTest(.zero) == nil,
+                  let image = cover.bitmapImageRepForCachingDisplay(in: cover.bounds) else { throw KajoError("Nothing covers the cursor") }
+            cover.cacheDisplay(in: cover.bounds, to: image)
+            for x in 0..<image.pixelsWide {
+                guard let color = image.colorAt(x: x, y: image.pixelsHigh / 2)?.usingColorSpace(.sRGB), color.redComponent < 0.6
+                else { throw KajoError("The cursor is in the picture that hides it") }
+            }
+            try await Task.sleep(for: .milliseconds(1200))
+            guard cover.blinking, pane.traceCount == draws else { throw KajoError("A blink drew the pane \(pane.traceCount - draws) times") }
+            window.makeFirstResponder(nil)
+            try await Task.sleep(for: .milliseconds(800))
+            guard !cover.blinking else { throw KajoError("The cursor blinks while keys go elsewhere") }
+            window.makeFirstResponder(pane)
+            try await wait("a blinking cursor with the keyboard back") { cover.blinking }
+        }
     }
 
     /// Keys for a program that asks for the Kitty keyboard protocol, as agents do, and

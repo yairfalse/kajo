@@ -257,6 +257,8 @@ pub struct Presentation<'a> {
     pub found: Option<Found>,
     /// The cursor a program asked for. None is for the viewer to choose.
     pub shape: Option<super::Shape>,
+    /// That cursor, or the viewer's own, is to blink.
+    pub blinks: bool,
     /// The number of this view, for [`Mark`]. It stays until other rows are on top.
     pub view: u32,
     /// What this view shows of the selection.
@@ -322,6 +324,7 @@ struct Surface {
     below: Option<super::wire::View>,
     found: Option<Found>,
     shape: Option<super::Shape>,
+    blinks: bool,
     marks: super::marks::Marks,
     view: u32,
     marked: Option<super::Marked>,
@@ -363,6 +366,7 @@ impl Surface {
             return Err(bad("incomplete viewport"));
         }
         let shape = term.cursor_shape()?;
+        self.blinks = term.cursor_blinks()?;
         let changed = self.grid.apply_rows(meta, rows).map_err(bad)?;
         if full {
             self.damage = RowSet::first(meta[1]);
@@ -405,6 +409,7 @@ impl Surface {
             part: self.part,
             below: self.below.as_ref(),
             shape: self.shape,
+            blinks: self.blinks,
             view: self.view,
             marked: self.marked,
             found: self.found.and_then(|[from, to]| {
@@ -1739,24 +1744,25 @@ fn a_program_chooses_its_cursor_and_gives_the_choice_back() -> Result<()> {
     use super::Shape::{Bar, Block, Underline};
     let mut d = Direct::spawn(Command::new("/bin/cat"))?;
     d.resize(20, 5)?;
-    assert_eq!(d.present()?.shape, None);
-    for (sent, shape) in [
-        ("\x1b[6 q", Some(Bar)),
-        ("\x1b[4 q", Some(Underline)),
-        ("\x1b[2 q", Some(Block)),
-        ("\x1b[5 q", Some(Bar)),
-        ("\x1b[0 q", None),
-        ("\x1b[3 q", Some(Underline)),
-        ("\x1b[1 q", Some(Block)),
-        ("\x1b[ q", None),
-        ("\x1b[6 q", Some(Bar)),
+    let own = d.present()?;
+    assert_eq!((own.shape, own.blinks), (None, true));
+    for (sent, shape, blinks) in [
+        ("\x1b[6 q", Some(Bar), false),
+        ("\x1b[4 q", Some(Underline), false),
+        ("\x1b[2 q", Some(Block), false),
+        ("\x1b[5 q", Some(Bar), true),
+        ("\x1b[0 q", None, true),
+        ("\x1b[3 q", Some(Underline), true),
+        ("\x1b[1 q", Some(Block), true),
+        ("\x1b[ q", None, true),
+        ("\x1b[6 q", Some(Bar), false),
         // A full reset.
-        ("\x1bc", None),
+        ("\x1bc", None, true),
     ] {
         d.inner.as_mut().unwrap().term.feed(sent.as_bytes());
         let before = d.surface.shape;
         let cut = d.present()?;
-        assert_eq!(cut.shape, shape, "{sent:?}");
+        assert_eq!((cut.shape, cut.blinks), (shape, blinks), "{sent:?}");
         // A viewer that repaints only what changed must draw it anew.
         assert_eq!(cut.repaint().any(|y| y == 0), before != shape, "{sent:?}");
     }

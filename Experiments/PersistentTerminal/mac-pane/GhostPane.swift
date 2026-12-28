@@ -229,6 +229,35 @@ final class HistoryReader: NSObject {
     }
 }
 
+/// The cells around the cursor without it. Core Animation shows and hides them, so a cursor
+/// that blinks wakes nothing here and draws no frame.
+final class CursorCover: NSView {
+    var paint: ((CGContext) -> Void)?
+    var blinking: Bool { !isHidden && layer?.animation(forKey: "blink") != nil }
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func draw(_ dirtyRect: NSRect) {
+        if let context = NSGraphicsContext.current?.cgContext { paint?(context) }
+    }
+    func blink(over rect: NSRect) {
+        frame = rect
+        needsDisplay = true
+        isHidden = false
+        let turns = CAKeyframeAnimation(keyPath: "opacity")
+        turns.values = [1, 0]
+        turns.keyTimes = [0, 0.5, 1]
+        turns.calculationMode = .discrete
+        turns.duration = 1
+        turns.repeatCount = .infinity
+        layer?.add(turns, forKey: "blink")
+    }
+    func stop() {
+        guard !isHidden else { return }
+        layer?.removeAnimation(forKey: "blink")
+        isHidden = true
+    }
+}
+
 /// A scroll bar over the right edge of a pane.
 final class ScrollBar: NSScroller {
     static let width = NSScroller.scrollerWidth(for: .regular, scrollerStyle: .overlay)
@@ -387,6 +416,11 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     private var dragging: NSPoint?
     private var pulling: Timer?
     private var anchor: GridText.Place?
+    let cover = CursorCover()
+    /// The cursor is one that blinks, once it has been still for half a second.
+    private var blinks = true
+    private var stillSince = DispatchTime.now()
+    private var settling = false
     /// Over the text, and only for a moment after the view moved or under the pointer.
     let bar = ScrollBar()
     /// How many rows the view is above the running screen, and how many it can be.
@@ -417,6 +451,11 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         setAccessibilityElement(true)
         setAccessibilityRole(.textArea)
         setAccessibilityLabel(attach == nil ? "Terminal" : "Hosted terminal")
+        cover.wantsLayer = true
+        cover.alphaValue = 0
+        cover.isHidden = true
+        cover.paint = { [weak self] in self?.paintCover($0) }
+        addSubview(cover)
         guard attach == nil else { return }
         bar.scrollerStyle = .overlay
         bar.frame = NSRect(x: bounds.width - ScrollBar.width, y: 0, width: ScrollBar.width, height: bounds.height)
@@ -442,6 +481,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
 
     func finish(_ why: String?, exitCode: Int32? = nil, reaped: Bool = false) {
         history?.ended()
+        cover.stop()
         worker.close()
         pid = 0
         shape = 8
@@ -488,6 +528,8 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
             }
             NSAccessibility.post(element: self, notification: .valueChanged)
         }
+        blinks = event["cursor_blinks"] as? Bool ?? true
+        showCursor()
         let seen = view
         view = event["view"] as? Int ?? 0
         if marking, event["mark"] as? Int == marks { showMarked(event) }
@@ -591,7 +633,47 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
                           spacing: spacing)
         painted = nil
         needsDisplay = true
+        showCursor()
         resizeOwner()
+    }
+
+    /// Whole while anything happens to it or around it, and then it blinks.
+    private func showCursor() {
+        cover.stop()
+        stillSince = .now()
+        guard !settling, blinks, typing else { return }
+        settling = true
+        perform(#selector(blinkCursor), with: nil, afterDelay: 0.5, inModes: [.common])
+    }
+    @objc private func blinkCursor() {
+        let still = Double(DispatchTime.now().uptimeNanoseconds - stillSince.uptimeNanoseconds) / 1e9
+        if still < 0.49 {
+            // Something happened since. One call at a time, however much output there is.
+            perform(#selector(blinkCursor), with: nil, afterDelay: 0.5 - still, inModes: [.common])
+            return
+        }
+        settling = false
+        guard blinks, typing, marked.isEmpty, session?.finished == false, let screen = cut?.screen, screen.live, screen.cursorVisible,
+              screen.below == nil, screen.cursorY < screen.rows,
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        // A wide character has a cell more on either side.
+        cover.blink(over: cursor.insetBy(dx: -painter.cell.width, dy: 0))
+    }
+    private func paintCover(_ ctx: CGContext) {
+        guard var screen = cut?.screen else { return }
+        screen.cursorVisible = false
+        ctx.clip(to: cover.bounds)
+        ctx.translateBy(x: -cover.frame.minX, y: -cover.frame.minY)
+        ctx.setFillColor(painter.theme.ground.cg)
+        ctx.fill(cover.frame)
+        painter.paint(screen, role: .controller, in: ctx, over: painted, redrawing: cover.frame)
+        paintSelection()
+    }
+    private func paintSelection() {
+        guard selectionRange.length > 0 else { return }
+        NSColor(rgb: palette.selection).withAlphaComponent(0.55).setFill()
+        let scale = CGAffineTransform(a: painter.cell.width, b: 0, c: 0, d: painter.cell.height, tx: 0, ty: -shift)
+        for rect in findMatch?.rects ?? grid.rects(selected) { rect.applying(scale).fill() }
     }
 
     override func viewDidChangeBackingProperties() {
@@ -605,6 +687,8 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         pull()
         NSObject.cancelPreviousPerformRequests(withTarget: self)
         bar.isHidden = true
+        settling = false
+        cover.stop()
         NotificationCenter.default.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: window)
         NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
         super.viewWillMove(toWindow: newWindow)
@@ -673,11 +757,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         }
         painted = screen
         let prepared = traceReply == nil ? 0 : DispatchTime.now().uptimeNanoseconds
-        if selectionRange.length > 0 {
-            NSColor(rgb: palette.selection).withAlphaComponent(0.55).setFill()
-            let scale = CGAffineTransform(a: painter.cell.width, b: 0, c: 0, d: painter.cell.height, tx: 0, ty: -shift)
-            for rect in findMatch?.rects ?? grid.rects(selected) { rect.applying(scale).fill() }
-        }
+        paintSelection()
         if !marked.isEmpty {
             (marked as NSString).draw(at: cursor.origin, withAttributes: [
                 .font: font, .foregroundColor: NSColor(rgb: palette.foreground),
@@ -740,6 +820,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     private func updateFocus(_ value: Bool) {
         // The whole row: a wide character's cursor covers two cells.
         setNeedsDisplay(NSRect(x: 0, y: cursor.minY, width: bounds.width, height: cursor.height))
+        showCursor()
         guard attach == nil, focused != value, session?.finished == false else { return }
         if send("focus", value) { focused = value }
     }
@@ -901,6 +982,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         marked = text
         insertion = selectedRange
         needsDisplay = true
+        showCursor()
     }
     func hasMarkedText() -> Bool { !marked.isEmpty }
     func unmarkText() {
@@ -909,6 +991,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         guard hasMarkedText() else { return }
         marked = ""
         needsDisplay = true
+        showCursor()
     }
     func markedRange() -> NSRange {
         NSRange(location: marked.isEmpty ? NSNotFound : 0, length: marked.utf16.count)
@@ -1180,6 +1263,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     private func select(_ range: NSRange, query: String? = nil) {
         findMatch = grid.match(query ?? "", range)
         selectionRange = range
+        showCursor()
         needsDisplay = true
         NSAccessibility.post(element: self, notification: .selectedTextChanged)
     }
