@@ -53,7 +53,9 @@ final class PaneWorker: @unchecked Sendable {
     private var stats = ProbeStats()
     var probeStats: ProbeStats { lock.withLock { stats } }
     func beginProbe() { lock.withLock { stats = ProbeStats() } }
+    /// The program is gone. Its output may still be here.
     var finished: Bool { lock.withLock { done } }
+    var closed: Bool { lock.withLock { stopped } }
     var hasQueuedText: Bool { lock.withLock { queue.contains(where: \.isText) } }
 
     func close() {
@@ -140,10 +142,17 @@ final class PaneWorker: @unchecked Sendable {
         Thread.detachNewThread { [self, weak view] in
             let fd = wake.fileHandleForReading.fileDescriptor
             let handle = kajo_pane_open(config)
-            defer {
-                kajo_pane_close(handle)
+            var over = false
+            // The app waits for programs when it quits, not for what they left.
+            func ended() {
+                guard !over else { return }
+                over = true
                 lock.withLock { done = true }
                 Self.exits.leave()
+            }
+            defer {
+                kajo_pane_close(handle)
+                ended()
             }
             var last: ScreenFrame?
             while true {
@@ -202,6 +211,8 @@ final class PaneWorker: @unchecked Sendable {
                             writing: kajo_pane_pending(handle), replaced: &replaced) {
                         return true
                     }
+                    // The engine let go of the program before it said so.
+                    if direct, frame?.screen.live == false { ended() }
                     return DispatchQueue.main.sync {
                         guard let view, !self.lock.withLock({ stopped }) else { return false }
                         guard let frame else {
@@ -211,7 +222,9 @@ final class PaneWorker: @unchecked Sendable {
                         if tracing { view.traceReply = (returned, decoded, DispatchTime.now().uptimeNanoseconds) }
                         view.accept(frame, event: event)
                         if let page = event["history"] as? [String: Any] { view.receiveHistory(page) }
-                        return frame.screen.live
+                        // What a program here left can be scrolled, searched and copied until
+                        // the pane closes.
+                        return direct || frame.screen.live
                     }
                 }
                 if !keep { break }
