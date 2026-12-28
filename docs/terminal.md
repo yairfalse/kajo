@@ -12,13 +12,13 @@ contain is a decision of its own. An earlier version of this page, and a comment
 [#107](https://github.com/yairfalse/kajo/issues/107), said the owner had decided against a
 switch. That was recorded wrongly.
 
-This describes the default branch at `33aa1ed`. The timings below are older and name their
+This describes the default branch at `7cba555`. The timings below are older and name their
 commit. It releases nothing.
 
 | Target | Default | What is left to do |
 |---|---|---|
 | macOS arm64 | **Ghostty**, in builds from source. The released 0.2.1 has SwiftTerm | Before a release: a day of real use by a person, the first with scrolling, Find and Option keys in a Ghostty pane. Also memory after output explained; an input method and VoiceOver tried by a person; an install on a Mac without developer tools |
-| Linux arm64 and x86_64 | **Ghostty**, in builds from source. The packages have VTE | A package that contains the engine; the work since #225 and a screen reader tried by a person, on x86_64 and under Wayland; key echo on x86_64 timed again under X11, after #207; timings on a real screen |
+| Linux arm64 and x86_64 | **Ghostty**, in builds from source. The packages have VTE | A decision on packages that contain the engine; an archive with it works on arm64; the work since #225 and a screen reader tried by a person, on x86_64 and under Wayland; key echo on x86_64 timed again under X11, after #207; timings on a real screen |
 | Intel Mac | SwiftTerm only | An engine qualified for it. The build refuses the Apple silicon library |
 | iPhone | Experimental | A real iPhone and an independently powered host ([#103](https://github.com/yairfalse/kajo/issues/103), [#105](https://github.com/yairfalse/kajo/issues/105)). Everything so far ran in the simulator |
 
@@ -49,7 +49,7 @@ commit. It releases nothing.
 | Screen reader | SwiftTerm's | Text and ranges, by probe only | VTE's | Text, words, lines, caret, selection and what changed, by a test only | Not tested |
 | Agent panes | Yes | Yes | Yes | Yes | — |
 | Shift+Return and other keys that programs can ask for | Yes | Yes, but not in a hosted shell | Not checked | Yes, but not Ctrl with a digit | — |
-| In a package | Yes | Yes | Yes | — | — |
+| In a package | Yes | Yes | Yes | Only in an archive made with `KAJO_ENGINE=ghostty` | The same |
 
 Kajo turned Ghostty's images off. A direct Ghostty pane supports the
 [Kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) for a
@@ -136,6 +136,15 @@ stops the build. The pinned library
 content on macOS and on Linux arm64. On x86_64 it is not rebuilt, but the
 ready-made one gives the same replay (#201). [Going back](install.md#ghostty-desktop-build)
 means opening the other build: settings and workspaces are shared, live shells do not move.
+
+The Linux archive with the engine, `make KAJO_ENGINE=ghostty package`, was tried on
+28 December in a new Ubuntu 24.04 arm64 VM with GTK 4 and VTE from its packages, and no
+compiler or engine library. Extracted under `~/.local` it found its own engine, ran a shell
+and showed published JSON. Without the library, or with a file that is none, the app does not
+start and says so in a terminal. Going back to the VTE archive and to Ghostty again worked. Both
+read the same settings file, and a lasting shell ran on through both changes. The VM had a private X11 display
+and no person; saved workspaces and x86_64 were not part of it
+([steps](https://github.com/yairfalse/kajo/issues/106#issuecomment-8151637676)).
 
 ## Ghostty desktop on macOS
 
