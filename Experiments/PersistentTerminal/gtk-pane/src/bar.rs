@@ -129,6 +129,11 @@ impl Bar {
         bar
     }
 
+    #[cfg(test)]
+    pub(crate) fn holds(&self) -> bool {
+        self.held.get()
+    }
+
     /// Put it where the view is. False if there is no earlier output to go to.
     fn set(&self) -> bool {
         let (top, most, rows) = {
@@ -152,10 +157,20 @@ impl Bar {
     }
 
     fn show(self: &Rc<Self>) {
-        let useful = self.set();
-        self.widget.set_visible(useful);
-        if useful {
+        if self.set() {
+            self.widget.set_visible(true);
             self.rest();
+        } else {
+            self.hide();
+        }
+    }
+
+    /// GTK does not say that the pointer left or let go of a bar that is hidden under it.
+    fn hide(&self) {
+        self.widget.set_visible(false);
+        self.widget.remove_css_class("hovering");
+        for pointer in [&self.over, &self.held, &self.near] {
+            pointer.set(false);
         }
     }
 
@@ -164,7 +179,7 @@ impl Bar {
         if moved {
             self.show();
         } else if self.widget.is_visible() && !self.set() {
-            self.widget.set_visible(false);
+            self.hide();
         }
     }
 
@@ -194,7 +209,7 @@ impl Bar {
             // Without overlay scrolling it stays until the view is back at the end.
             let overlay = bar.widget.settings().is_gtk_overlay_scrolling();
             if overlay || bar.view.borrow().frame.place.0 == 0 {
-                bar.widget.set_visible(false);
+                bar.hide();
             }
         });
     }

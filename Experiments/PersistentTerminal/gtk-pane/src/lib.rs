@@ -3033,8 +3033,7 @@ fn check_long_selection(read: impl Fn(gdk::Clipboard) -> Option<Vec<u8>>) {
 #[cfg(test)]
 fn check_scroll_bar() {
     let mut cmd = Command::new("/bin/sh");
-    let script =
-        r"stty -echo; seq 1001 1300; printf READY; read a; printf '\033[?1000hMOUSE'; read a";
+    let script = r"stty -echo; seq 1001 1300; printf READY; read a; printf '\033[?1000hMOUSE'; read a; printf '\033[?1000l\033[?1049hFULL'; read a; printf '\033[?1049l'; read a";
     cmd.args(["-c", script]);
     let pane = Pane::open(Source::Shell(cmd), |_| ()).unwrap();
     let window = gtk::Window::builder()
@@ -3143,6 +3142,33 @@ fn check_scroll_bar() {
         !bar.widget.is_visible(),
         "the bar took the edge from a program"
     );
+
+    // A program takes the whole screen while the pointer holds the bar.
+    pane.tx.offer(Input::Scroll(-5 * ROW));
+    pump("no bar to hold", &|| bar.widget.is_visible());
+    // GTK gives it a place with the next frame.
+    turn(Duration::from_millis(100), &|| false);
+    let knob = height * 9 / 10;
+    to(width - 3, knob);
+    to(width - 4, knob);
+    pump("GTK missed the bar to hold", &|| {
+        bar.widget.has_css_class("hovering")
+    });
+    pointer("mousedown 1");
+    pump("not held", &|| bar.holds());
+    pane.tx.offer(Input::Text(b"\n".to_vec()));
+    pump("the bar stays", &|| {
+        shows("FULL") && !bar.widget.is_visible()
+    });
+    pointer("mouseup 1");
+    to(100, 100);
+    turn(Duration::from_millis(100), &|| false);
+    pane.tx.offer(Input::Text(b"\n".to_vec()));
+    pump("not back", &|| shows("MOUSE"));
+    pane.tx.offer(Input::Scroll(-5 * ROW));
+    pump("no bar after a full screen", &|| bar.widget.is_visible());
+    pump("the bar is stuck", &|| bar.at.value() == bottom() - 5.);
+    pump("the bar stays for good", &|| !bar.widget.is_visible());
     window.destroy();
 }
 
