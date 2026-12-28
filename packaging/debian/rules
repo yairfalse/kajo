@@ -1,5 +1,5 @@
 #!/usr/bin/make -f
-# Built by Launchpad from the source archive `make source` writes: its
+# Built by Launchpad from the source archive `make KAJO_ENGINE=vte source` writes: its
 # vendored crates let Ubuntu's packaged Rust build it without a network.
 export CARGO = cargo-1.97
 export RUSTC = rustc-1.97
@@ -11,10 +11,10 @@ export CARGO_TARGET_DIR = $(CURDIR)/target
 	dh $@
 
 override_dh_auto_build:
-	$(MAKE) build
+	$(MAKE) build KAJO_ENGINE=vte
 
 override_dh_auto_install:
-	$(MAKE) install PREFIX=$(CURDIR)/debian/kajo/usr
+	$(MAKE) install KAJO_ENGINE=vte PREFIX=$(CURDIR)/debian/kajo/usr
 
 # The tests need a graphical session and a Git checkout; the release is
 # proven before its source archive is made.

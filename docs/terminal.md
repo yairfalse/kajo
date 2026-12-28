@@ -1,14 +1,14 @@
 # Terminal integration decision
 
-Kajo is moving to one terminal engine, libghostty-vt. A build from source on an Apple silicon Mac uses it for every pane. SwiftTerm is the engine on an Intel Mac and the way back on Apple silicon, and the released 0.2.1 still uses it. Linux uses VTE GTK 4 until its Ghostty tabs take over. SwiftTerm and VTE each own the PTY, terminal state, and rendering. Kajo supplies the explicit shell or agent command and starting directory; workspace loading and Git inspection are separate from terminal I/O. SwiftTerm is pinned in `Package.swift` and `Package.resolved` and builds with the macOS Command Line Tools. For now it comes from the `kajo-2` branch of the fork yairfalse/SwiftTerm: upstream's main at 00ff034 plus the curly underline fix proposed upstream as migueldeicaza/SwiftTerm#899, and nothing else; it is the head of #899 at the time. The fork's `kajo` branch holds what Kajo pinned before (upstream b3066961 plus the same fix). These branches are the only thing that keeps the pinned commits fetchable, so they are never rewritten or deleted, even if #899 changes. Once #899 is merged, Kajo goes back to upstream. Upstream's newer SwiftTerm lets a program in the terminal set the mouse pointer over it (OSC 22), as Ghostty 1.4.0 does, and Kajo takes that (the owner's choice, 2026-12-14). A shape stays until the program sets another, leaves the alternate screen, the terminal is reset, or the pane's shell exits. Kajo refuses one shape, `none`, which would hide the pointer: SwiftTerm hides it over the whole terminal view, Kajo's find bar and palette included, which sit on top of it, and Ghostty has no such shape either. `--terminal-probe` checks that a program can set the pointer and put it back, but not hide it.
+Kajo is moving to one terminal engine, libghostty-vt. A build from source uses it for every new pane, on an Apple silicon Mac and on Linux. SwiftTerm is the engine on an Intel Mac and the way back on Apple silicon; VTE GTK 4 is the way back on Linux. The released 0.2.1 still uses those two, and so do the Linux packages for now. SwiftTerm and VTE each own the PTY, terminal state, and rendering. Kajo supplies the explicit shell or agent command and starting directory; workspace loading and Git inspection are separate from terminal I/O. SwiftTerm is pinned in `Package.swift` and `Package.resolved` and builds with the macOS Command Line Tools. For now it comes from the `kajo-2` branch of the fork yairfalse/SwiftTerm: upstream's main at 00ff034 plus the curly underline fix proposed upstream as migueldeicaza/SwiftTerm#899, and nothing else; it is the head of #899 at the time. The fork's `kajo` branch holds what Kajo pinned before (upstream b3066961 plus the same fix). These branches are the only thing that keeps the pinned commits fetchable, so they are never rewritten or deleted, even if #899 changes. Once #899 is merged, Kajo goes back to upstream. Upstream's newer SwiftTerm lets a program in the terminal set the mouse pointer over it (OSC 22), as Ghostty 1.4.0 does, and Kajo takes that (the owner's choice, 2026-12-14). A shape stays until the program sets another, leaves the alternate screen, the terminal is reset, or the pane's shell exits. Kajo refuses one shape, `none`, which would hide the pointer: SwiftTerm hides it over the whole terminal view, Kajo's find bar and palette included, which sit on top of it, and Ghostty has no such shape either. `--terminal-probe` checks that a program can set the pointer and put it back, but not hide it.
 
 ## Where Salomoniko stands — 28 December 2026
 
 **Decision, by the owner: Ghostty's engine becomes the default.** On Apple silicon a build
-from source uses it for every pane since [#219](https://github.com/yairfalse/kajo/pull/219).
-Linux is next: its Ghostty build opens every new pane with the engine
-([#228](https://github.com/yairfalse/kajo/pull/228)), but `make build`, `install` and
-`package` still use VTE. An earlier version of this page, and a comment on
+from source uses it for every pane since [#219](https://github.com/yairfalse/kajo/pull/219),
+and on Linux, on arm64 and x86_64, `make build`, `run` and `install` do the same now.
+`make package` and the Debian and Fedora recipes still use VTE there: what a package may
+contain is a decision of its own. An earlier version of this page, and a comment on
 [#107](https://github.com/yairfalse/kajo/issues/107), said the owner had decided against a
 switch. That was recorded wrongly.
 
@@ -18,7 +18,7 @@ commit. It releases nothing.
 | Target | Default | What is left to do |
 |---|---|---|
 | macOS arm64 | **Ghostty**, in builds from source. The released 0.2.1 has SwiftTerm | Before a release: a day of real use by a person, the first with scrolling, Find and Option keys in a Ghostty pane. Also memory after output explained; an input method and VoiceOver tried by a person; an install on a Mac without developer tools |
-| Linux arm64 and x86_64 | VTE, until Ghostty takes over | A package that contains the pane; the work since #225 and a screen reader tried by a person, on x86_64 and under Wayland; key echo on x86_64 timed again under X11, after #207; timings on a real screen |
+| Linux arm64 and x86_64 | **Ghostty**, in builds from source. The packages have VTE | A package that contains the engine; the work since #225 and a screen reader tried by a person, on x86_64 and under Wayland; key echo on x86_64 timed again under X11, after #207; timings on a real screen |
 | Intel Mac | SwiftTerm only | An engine qualified for it. The build refuses the Apple silicon library |
 | iPhone | Experimental | A real iPhone and an independently powered host ([#103](https://github.com/yairfalse/kajo/issues/103), [#105](https://github.com/yairfalse/kajo/issues/105)). Everything so far ran in the simulator |
 
@@ -288,44 +288,32 @@ while a key waits to be read.
 Run `make test-desktop test-terminal`
 separately to check the shipping app.
 
-## Standalone GTK pane (experimental, Linux arm64)
+## Ghostty desktop on Linux
 
-The [GTK prototype](../Experiments/PersistentTerminal/gtk-pane/src/standalone.rs)
-uses the same direct shell and hosted attachment code as the Mac pane.
-A worker sends complete screens
-with shared unchanged rows. GTK draws Pango glyphs at host cell positions,
-never through VTE. This is a separate executable, not the desktop deck.
-Build only with the [qualified library](persistent-v0/validation.md#reproduce)
-and development files of GTK 4.14 or later. From the repository root, with
-`KAJO_VT_LIB_DIR` set to the absolute library directory:
+This is the default build on arm64 and x86_64. Provision the pinned library,
+`libghostty-vt.so`, per the
+[qualification notes](persistent-v0/validation.md#qualification-and-rollback), in
+`.build/persistent-vt` or in a folder that `KAJO_VT_LIB_DIR` names. **The qualified Linux
+files are not published yet**, and the build refuses any other, also one built from the
+same source. Without them, use `make KAJO_ENGINE=vte build`. With them, the normal commands
+build the app:
 
 ```sh
-export CARGO_TARGET_DIR="$PWD/.build/gtk-candidate"
-cargo build --locked --manifest-path Experiments/PersistentTerminal/gtk-pane/Cargo.toml
-cargo build --locked --manifest-path Experiments/PersistentTerminal/Cargo.toml --bin kajo-host
-runtime=$(mktemp -d "$CARGO_TARGET_DIR/runtime.XXXXXXXX") &&
-cp "$KAJO_VT_LIB_DIR/libghostty-vt.so" "$runtime/libghostty-vt.so.1" &&
-echo "549e7781f81375a07ba811a78b472a82bd7f339464aead165da13077017e286e  $runtime/libghostty-vt.so.1" | sha256sum -c - &&
-LD_LIBRARY_PATH="$runtime" "$CARGO_TARGET_DIR/debug/kajo-gtk-pane"
+make build
+make run
+make install PREFIX="$HOME/.local"
 ```
 
-The pinned ELF object requests the SONAME with **.1** at runtime. Merely
-linking the verified build input did not satisfy that dependency on the VM.
-Cargo tests now get a copy of the exact verified link input under that
-name in the host build's private output directory. With no loader override,
-`make test-gtk-pane` passed on Linux arm64: build, Clippy and a PTY test
-that paused reads for two seconds and checked application-mode Up after
-64 KiB of text. The standalone binary outside Cargo still needs the
-private runtime above.
-Do not install this copy system-wide. Use the standard VTE app for normal work.
+`make KAJO_ENGINE=vte build` builds the VTE app instead, without that library. The two do
+not mix in one place: `make install` refuses to put VTE over the engine's files. The
+app, its command line and `kajo-host` are in `.build/ghostty-linux`, with the library
+beside them. Installed, the library is in `lib/kajo` and nothing else uses it.
+`make package` builds the VTE archive unless `KAJO_ENGINE=ghostty` asks for the other,
+whose name ends in `-ghostty`. `make run-ghostty` runs the app with a profile of its own
+under `.build/ghostty-linux`, to try it beside the one you use.
 
-### In the Linux app
-
-`make run-ghostty` builds the Linux app with Ghostty and runs it with its own
-profile under `.build/ghostty-linux`. Set `KAJO_VT_LIB_DIR` first. Every new pane
-is a Ghostty one there: a first shell, a split, a pane of a saved workspace and an
-agent. **New VTE Shell** opens one as in the released app. `make build`, `install`
-and `package` still use VTE alone.
+Every new pane is a Ghostty one: a first shell, a split, a pane of a saved workspace and
+an agent. **New VTE Shell** opens one as in the released app.
 
 A Ghostty tab follows its shell's directory, title and exit, and the app's
 shortcuts work from it, as do commands that act on selected text. Lines and
@@ -368,9 +356,16 @@ highlight stays on its words while you scroll. A plus after the number means
 there may be older matches that it has not looked for yet. Lasting tabs cannot
 be searched yet.
 
+The view glides: it follows fingers on a touchpad and rolls on after a flick,
+and the wheel and the page keys end on a whole row. With animations turned off
+in the desktop settings, it moves at once. New output leaves the view where it
+is, and typing returns to the running screen. Once the limit is reached, new
+output drops the oldest rows, also under a view that shows them.
+Full-screen programs keep no earlier output. A hosted pane does not scroll.
+
 ### Lasting shells in the Linux app
 
-`make run-ghostty` also adds **New Lasting Shell**. Its program keeps running
+The Ghostty build also has **New Lasting Shell**. Its program keeps running
 when you close the tab or Kajo, and when Kajo crashes. **Open Lasting Shell**
 lists the ones still there and opens one with its screen as it is now. Kajo
 says when it starts if any are waiting. Closing Kajo does not ask about them,
@@ -391,13 +386,36 @@ yet. Its shell starts with a clean environment, so `kajo attention` and
 `rust/lasting.rs` starts, lists and forgets lasting shells for either desktop.
 The macOS app does not use it yet.
 
-The view glides: it follows fingers on a touchpad and rolls on after a flick,
-and the wheel and the page keys end on a whole row. With animations turned off
-in the desktop settings, it moves at once. New output leaves the view where it
-is, and typing returns to the running screen. Once the limit is reached, new
-output drops the oldest rows, also under a view that shows them.
-Full-screen programs keep no earlier output, and the wheel does not reach
-them yet. A hosted pane does not scroll.
+## Standalone GTK pane (experimental, Linux arm64)
+
+The [GTK prototype](../Experiments/PersistentTerminal/gtk-pane/src/standalone.rs)
+uses the same direct shell and hosted attachment code as the Mac pane.
+A worker sends complete screens
+with shared unchanged rows. GTK draws Pango glyphs at host cell positions,
+never through VTE. This is a separate executable, not the desktop deck.
+Build only with the [qualified library](persistent-v0/validation.md#reproduce)
+and development files of GTK 4.14 or later. From the repository root, with
+`KAJO_VT_LIB_DIR` set to the absolute library directory:
+
+```sh
+export CARGO_TARGET_DIR="$PWD/.build/gtk-candidate"
+cargo build --locked --manifest-path Experiments/PersistentTerminal/gtk-pane/Cargo.toml
+cargo build --locked --manifest-path Experiments/PersistentTerminal/Cargo.toml --bin kajo-host
+runtime=$(mktemp -d "$CARGO_TARGET_DIR/runtime.XXXXXXXX") &&
+cp "$KAJO_VT_LIB_DIR/libghostty-vt.so" "$runtime/libghostty-vt.so.1" &&
+echo "549e7781f81375a07ba811a78b472a82bd7f339464aead165da13077017e286e  $runtime/libghostty-vt.so.1" | sha256sum -c - &&
+LD_LIBRARY_PATH="$runtime" "$CARGO_TARGET_DIR/debug/kajo-gtk-pane"
+```
+
+The pinned ELF object requests the SONAME with **.1** at runtime. Merely
+linking the verified build input did not satisfy that dependency on the VM.
+Cargo tests now get a copy of the exact verified link input under that
+name in the host build's private output directory. With no loader override,
+`make test-gtk-pane` passed on Linux arm64: build, Clippy and a PTY test
+that paused reads for two seconds and checked application-mode Up after
+64 KiB of text. The standalone binary outside Cargo still needs the
+private runtime above.
+Do not install this copy system-wide. The [Linux app](#ghostty-desktop-on-linux) brings its own.
 
 ### Optional Wayland frame preview
 
