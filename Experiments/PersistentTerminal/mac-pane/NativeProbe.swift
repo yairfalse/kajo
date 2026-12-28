@@ -191,8 +191,8 @@ extension KajoApp {
             guard let event = NSEvent(cgEvent: turn), event.hasPreciseScrollingDeltas else { throw KajoError("No touchpad event") }
             pane.scrollWheel(with: event)
         }
-        func press(_ code: UInt16) throws {
-            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .shift,
+        func press(_ code: UInt16, _ flags: NSEvent.ModifierFlags = .shift) throws {
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
                 characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code) else { throw KajoError("No key") }
             pane.keyDown(with: event)
@@ -267,6 +267,11 @@ extension KajoApp {
         try await wait("two rows down") { pane.content != oldest }
         try press(119)
         try await wait("the newest line") { pane.cut?.screen.scrolled == false && pane.content.contains("new5") }
+        // Without Shift too, as long as a shell has the keyboard.
+        try press(116, [])
+        try await wait("Page Up in a shell") { pane.cut?.screen.scrolled == true }
+        try press(121, [])
+        try await wait("Page Down in a shell") { pane.cut?.screen.scrolled == false }
         // A key ends the momentum of a flick, until the fingers move again.
         guard let letter = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
             windowNumber: window.windowNumber, context: nil, characters: "a", charactersIgnoringModifiers: "a",
@@ -285,9 +290,77 @@ extension KajoApp {
         try await wait("less") { pane.content.contains("KAJO-WHEEL") && top() == 1 }
         try wheel(-3)
         try await wait("three lines down in less") { top() == 4 }
+        try press(121, [])
+        try await wait("Page Down in less") { top() > rows && pane.cut?.screen.scrolled == false }
         pane.text("q")
-        try await wait("less exit") { !pane.content.contains("\n20\n") }
-        print("PASS earlier output scrolls in place by parts of a row, stays under new output, and a key returns to the prompt; less gets the wheel")
+        // Only the shell's screen shows the command.
+        try await wait("less exit") { pane.content.contains("less -P 'KAJO-WHEEL'") }
+        // It can also read keys without a screen of its own or a word about it.
+        pane.text("clear; seq 1 300 | less -X --no-keypad\r")
+        try await wait("less in the shell's screen") { top() == 1 && pane.content.contains("\n20\n") }
+        try press(121, [])
+        try await wait("Page Down in that less") { !pane.content.contains("\n20\n") && pane.cut?.screen.scrolled == false }
+        pane.text("q")
+        try await wait("the prompt after that less") { pane.content.contains("K>") }
+        // A program that only prints does not take the keys.
+        pane.text("printf 'BUILD%d' $((40+2)); sleep 1\r")
+        try await wait("a program that runs") { pane.content.contains("BUILD42") }
+        try press(116, [])
+        try await wait("Page Up while it runs") { pane.cut?.screen.scrolled == true }
+        pane.text("\r")
+        try await wait("the prompt after it") { pane.cut?.screen.scrolled == false }
+        // Another shell in front of this one reads single keys, but scrolls like it.
+        // The quotes keep the prompt out of the command, which shows before that shell runs. No
+        // clear: that takes the earlier output too, and nothing is left to scroll.
+        pane.text("PS1='IN''NER> ' /bin/zsh -f\r")
+        try await wait("the inner shell") { pane.content.contains("INNER>") }
+        try press(116, [])
+        try await wait("Page Up in the inner shell") { pane.cut?.screen.scrolled == true }
+        pane.text("exit\r")
+        // Its prompt is above too. This one is the last thing on the screen.
+        try await wait("the outer shell") {
+            pane.cut?.screen.scrolled == false
+                && pane.content.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("K>")
+        }
+        print("PASS earlier output scrolls in place by parts of a row, stays under new output, and a key returns to the prompt; less gets the wheel and the page keys")
+    }
+
+    /// A program that follows the mouse gets the middle and the right button. Copy is
+    /// offered only with a selection.
+    private func checkButtons(_ pane: GhostPane) async throws {
+        func mouse(_ type: CGEventType, _ button: CGMouseButton, _ column: Int) throws -> NSEvent {
+            let at = pane.convert(NSPoint(x: (CGFloat(column) + 0.5) * pane.painter.cell.width, y: 2), to: nil)
+            // An event made here has no window: what it calls its place in one is a place on the screen.
+            let height = NSScreen.screens[0].frame.height
+            guard let made = CGEvent(mouseEventSource: nil, mouseType: type,
+                                     mouseCursorPosition: CGPoint(x: at.x, y: height - at.y), mouseButton: button)
+            else { throw KajoError("No mouse event") }
+            guard let event = NSEvent(cgEvent: made), event.window == nil else { throw KajoError("No event") }
+            return event
+        }
+        let sent = "\u{1b}[<1;1;1M\u{1b}[<33;3;1M\u{1b}[<1;3;1m\u{1b}[<2;1;1M\u{1b}[<34;3;1M\u{1b}[<2;3;1m"
+        pane.text("stty raw -echo; printf '\\033[?1002h\\033[?1006hMOUSE%d' $((40+2)); head -c \(sent.utf8.count) | od -An -v -tx1; printf '\\033[?1002l\\033[?1006l'; stty sane\r")
+        try await wait("a program that follows the mouse") { pane.content.contains("MOUSE42") && pane.mouseMode == 2 }
+        pane.otherMouseDown(with: try mouse(.otherMouseDown, .center, 0))
+        pane.otherMouseDragged(with: try mouse(.otherMouseDragged, .center, 2))
+        pane.otherMouseUp(with: try mouse(.otherMouseUp, .center, 2))
+        pane.rightMouseDown(with: try mouse(.rightMouseDown, .right, 0))
+        pane.rightMouseDragged(with: try mouse(.rightMouseDragged, .right, 2))
+        pane.rightMouseUp(with: try mouse(.rightMouseUp, .right, 2))
+        let expected = sent.utf8.map { String(format: "%02x", $0) }.joined(separator: " ")
+        do {
+            try await wait("the middle and the right button") {
+                pane.content.split(whereSeparator: \.isWhitespace).joined(separator: " ").contains(expected)
+            }
+        } catch { throw KajoError("\(error.localizedDescription) Expected \(expected), the pane shows \(pane.content.suffix(400))") }
+        try await wait("the mouse back") { pane.mouseMode == 0 }
+        let copy = NSMenuItem(title: "Copy", action: #selector(GhostPane.copy(_:)), keyEquivalent: "")
+        pane.clearSelection()
+        guard !pane.validateUserInterfaceItem(copy) else { throw KajoError("Copy is offered without a selection") }
+        pane.selectAll(nil)
+        guard pane.validateUserInterfaceItem(copy) else { throw KajoError("Copy is not offered for a selection") }
+        pane.clearSelection()
+        print("PASS the middle and the right button reach a program that follows the mouse; Copy needs a selection")
     }
 
     /// Words and lines, and a selection that outlives output elsewhere on the screen.
@@ -453,6 +526,19 @@ extension KajoApp {
             ("a plain program", 0, { [try shiftReturn(), try key(.keyDown, 96, "\u{F708}"),
                                       try key(.keyDown, 122, "\u{F704}", .shift)] },
              "\r\u{1b}[15~\u{1b}[1;2P"),
+            // b, a dead key, a space, a Hebrew key, and [ as a German layout types it.
+            ("a plain program that gets Option", 0, { [
+                try key(.keyDown, 11, "∫", plain: "b", .option), try key(.keyDown, 14, "", plain: "e", .option),
+                try key(.keyDown, 49, "\u{a0}", plain: " ", .option), try key(.keyDown, 8, "", plain: "ב", .option),
+                try key(.keyDown, 23, "[", plain: "5", .option), try key(.keyDown, 36, "\r", .option),
+                try key(.keyDown, 123, "\u{F702}", .option), try key(.keyDown, 124, "\u{F703}", .option),
+                try key(.keyDown, 126, up, .option), try key(.keyDown, 124, "\u{F703}", [.option, .shift])] },
+             "\u{1b}b\u{1b}e\u{1b} \u{1b}c[\u{1b}\r\u{1b}b\u{1b}f\u{1b}[A\u{1b}[1;4C"),
+            ("Claude Code's mode with Option", 5, { [
+                try key(.keyDown, 11, "∫", plain: "b", .option), try key(.keyDown, 8, "", plain: "ב", .option),
+                try key(.keyDown, 23, "[", plain: "5", .option), try key(.keyDown, 36, "\r", .option),
+                try key(.keyDown, 123, "\u{F702}", .option)] },
+             "\u{1b}[98;3u\u{1b}[99;3u[\u{1b}[13;3u\u{1b}[1;3D"),
             // Ctrl-C from a Hebrew key is Ctrl-C to it too.
             ("Claude Code's mode", 5, { [try shiftReturn(), try key(.keyDown, 36, "\r"),
                                          try key(.keyDown, 8, "\u{3}", plain: "ב", .control)] },
@@ -479,7 +565,7 @@ extension KajoApp {
             } catch { throw KajoError("\(error.localizedDescription) Expected \(expected), the pane shows \(pane.content.suffix(300))") }
             try await wait("\(round.name) to give the keyboard back") { pane.keyboard == 0 }
         }
-        print("PASS a program that asks for them gets Shift+Return, Ctrl-C from a Hebrew key and releases; any other gets the same bytes as before, and F1 to F12")
+        print("PASS a program that asks for them gets Shift+Return, Ctrl-C from a Hebrew key, Option as Meta and releases; any other gets the same bytes as before, and F1 to F12")
     }
 
     private func checkWraps(_ pane: GhostPane, _ board: NSPasteboard) async throws {
@@ -1060,6 +1146,7 @@ extension KajoApp {
         guard paired else { throw KajoError("Shift changed mouse gesture owner") }
         print("PASS SGR left and right buttons keep their owner across Shift changes")
         try await checkProgramKeys(pane, window)
+        try await checkButtons(pane)
         try await checkCursor(pane, window)
         try await checkSettings(pane)
         try await checkScrolling(pane, window)

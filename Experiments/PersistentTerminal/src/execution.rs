@@ -449,6 +449,31 @@ pub struct Direct {
     remaining: usize,
 }
 
+/// Whether nothing but shells runs in this process group, as at a prompt. A pager in a
+/// pipeline, in a script or in the place of a shell is something else.
+#[cfg(target_os = "macos")]
+fn only_shells(group: libc::pid_t) -> bool {
+    let mut members = [0 as libc::pid_t; 256];
+    let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: both calls write no more than they are told there is room for.
+    let count = unsafe {
+        let size = size_of_val(&members) as i32;
+        libc::proc_listpgrppids(group, members.as_mut_ptr().cast(), size)
+    };
+    let count = usize::try_from(count).unwrap_or(0).min(members.len());
+    members[..count].iter().all(|&pid| {
+        let length =
+            unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+        // One that is gone by now does not count.
+        let path = &path[..usize::try_from(length).unwrap_or(0)];
+        let name = path.rsplit(|&b| b == b'/').next().unwrap_or_default();
+        // Some are installed as zsh-5.9.
+        let name = name.split(|&b| b == b'-').next().unwrap_or_default();
+        let shells = "sh bash zsh fish ksh dash tcsh csh nu";
+        path.is_empty() || shells.split(' ').any(|shell| shell.as_bytes() == name)
+    })
+}
+
 impl Direct {
     #[cfg(target_os = "macos")]
     pub(super) fn desktop(&mut self) -> &mut Execution {
@@ -470,6 +495,26 @@ impl Direct {
     }
     pub fn pid(&self) -> u32 {
         self.inner.as_ref().unwrap().child.id()
+    }
+    /// A program may want Page Up and Page Down: one with the full screen or the cursor
+    /// keys for itself, or one that reads single keys. A shell at its prompt does that too,
+    /// but wants to be scrolled. So does one over ssh, which only its request for bracketed
+    /// paste gives away, and any program that asks for that and leaves the screen to all.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn takes_pages(&self) -> Result<bool> {
+        let e = self.inner.as_ref().unwrap();
+        if e.term.screen()?.alternate || e.term.application_cursor()? {
+            return Ok(true);
+        }
+        let fd = e.master.as_raw_fd();
+        // SAFETY: the master is open, and both calls only read.
+        let (known, mode, front) = unsafe {
+            let mut mode: libc::termios = std::mem::zeroed();
+            let known = libc::tcgetattr(fd, &mut mode) == 0;
+            (known, mode, libc::tcgetpgrp(fd))
+        };
+        let reads_keys = known && mode.c_lflag & libc::ICANON == 0;
+        Ok(reads_keys && !e.term.paste()? && !only_shells(front))
     }
     /// The title the running program last set, empty until it sets one.
     pub fn title(&self) -> Result<std::borrow::Cow<'_, str>> {
@@ -1394,6 +1439,91 @@ fn a_shell_never_keeps_fewer_rows_than_were_asked_for() -> Result<()> {
     let term = &mut d.inner.as_mut().unwrap().term;
     term.feed(&b"line\r\n".repeat(100));
     assert_eq!(term.screen()?.history, 0);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_program_with_the_screen_or_the_cursor_keys_takes_the_page_keys() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    assert!(!d.takes_pages()?);
+    for mode in [1049, 1] {
+        for (change, takes) in [('h', true), ('l', false)] {
+            let bytes = format!("\x1b[?{mode}{change}");
+            d.desktop().term.feed(bytes.as_bytes());
+            assert_eq!(d.takes_pages()?, takes, "{mode}{change}");
+        }
+    }
+    Ok(())
+}
+
+/// They read single keys, as a program that wants them does.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_shell_inside_a_shell_leaves_the_page_keys() -> Result<()> {
+    let mut cmd = Command::new("/bin/zsh");
+    cmd.args(["-f", "-i"])
+        .env("PS1", "OUTER> ")
+        .env("TERM", "xterm-256color");
+    let mut d = Direct::spawn(cmd)?;
+    d.resize(80, 24)?;
+    // The commands show too, so the quotes keep the words out of them.
+    fn after(d: &mut Direct, typed: &str, word: &str) -> Result<(bool, bool)> {
+        d.try_input(typed.as_bytes())?;
+        let end = Instant::now() + Duration::from_secs(8);
+        loop {
+            d.pump(Duration::from_millis(20))?;
+            let shown = d.present()?;
+            let rows = (0..shown.grid.rows.len())
+                .filter_map(|y| super::view::PaintedRow::at(shown.grid, y))
+                .map(|row| row.text.trim_end().to_owned())
+                .collect::<Vec<_>>();
+            if rows.iter().any(|row| row.contains(word)) {
+                break;
+            }
+            assert!(Instant::now() < end, "no {word} in {rows:#?}");
+        }
+        let fd = d.inner.as_ref().unwrap().master.as_raw_fd();
+        // SAFETY: the master is open.
+        let front = unsafe { libc::tcgetpgrp(fd) } as u32;
+        Ok((front != d.pid(), d.takes_pages()?))
+    }
+    // It reads keys and says nothing about it. Leave it at once, or it eats what comes next.
+    fn less(d: &mut Direct, command: &str, word: &str) -> Result<()> {
+        let less = "LESS= less -X --no-keypad";
+        let typed = command.replace("less", less) + "\r";
+        assert_eq!(after(d, &typed, word)?, (true, true), "{command}");
+        d.try_input(b"q")?;
+        let end = Instant::now() + Duration::from_secs(8);
+        while d.takes_pages()? {
+            d.pump(Duration::from_millis(20))?;
+            assert!(Instant::now() < end, "{command} stays");
+        }
+        Ok(())
+    }
+    assert_eq!(after(&mut d, "", "OUTER>")?, (false, false));
+    let zsh = "PS1='IN''NER> ' /bin/zsh -f\r";
+    assert_eq!(after(&mut d, zsh, "INNER>")?, (true, false));
+    less(&mut d, "print 'ON''E' | less", "ONE")?;
+    // A shell feeds it here, and runs it there.
+    less(&mut d, "{ print 'TW''O'; sleep .2 } | less", "TWO")?;
+    less(
+        &mut d,
+        "/bin/sh -c \"echo 'THR''EE' | less; true\"",
+        "THREE",
+    )?;
+    // This shell says nothing about pasting.
+    let bash = "PS1='BA''SH> ' /bin/bash --norc --noprofile\r";
+    assert_eq!(after(&mut d, bash, "BASH>")?, (true, false));
+    less(&mut d, "echo 'FO''UR' | less", "FOUR")?;
+    // Over ssh a program is in front too, but the prompt behind it asks for pasting.
+    let ssh = "printf '\\033[?2004h'; echo 'FI''VE' | LESS= less -X --no-keypad\r";
+    assert_eq!(after(&mut d, ssh, "FIVE")?, (true, false));
+    assert_eq!(after(&mut d, "q", "BASH> ")?, (true, false));
+    // It can also take the place of the first shell.
+    assert!(!after(&mut d, "exit\rexit\rprint 'BA''CK'\r", "BACK")?.0);
+    let exec = "exec env LESS= less -X --no-keypad /etc/shells\r";
+    assert_eq!(after(&mut d, exec, "acceptable")?, (false, true));
     Ok(())
 }
 
