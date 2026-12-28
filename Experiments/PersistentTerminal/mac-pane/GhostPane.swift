@@ -230,7 +230,7 @@ final class HistoryReader: NSObject {
 }
 
 /// AppKit owns interaction; only the execution owner interprets VT output.
-final class GhostPane: NSView, NSTextInputClient {
+final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     static var attachment: String? = {
         let args = CommandLine.arguments
         return args.count == 3 && args[1] == "--attach" ? args[2] : nil
@@ -360,7 +360,8 @@ final class GhostPane: NSView, NSTextInputClient {
     /// What the drag selects by: cells, words or lines.
     private var clicks = 1
     private var reportLeft = false
-    private var reportRight = false
+    /// The other buttons, 1 in the middle and 2 on the right, whose press a program got.
+    private var reported: Set<Int> = []
     private(set) var echoDraws = EchoDraws()
     private var paintFailed = false
     private var marked = ""
@@ -466,7 +467,7 @@ final class GhostPane: NSView, NSTextInputClient {
         historyAvailable = event["history_available"] as? Bool == true
         revision = (event["history_sequence"] as? NSNumber)?.uint64Value
         alternate = event["alternate"] as? Bool ?? false
-        if mouseMode == 0 { reportLeft = false; reportRight = false }
+        if mouseMode == 0 { reportLeft = false; reported = [] }
         let pointer = event["pointer"] as? Int ?? 8
         if pointer != shape {
             shape = pointer
@@ -705,9 +706,9 @@ final class GhostPane: NSView, NSTextInputClient {
     }
 
     /// A key for a program that asked for more than its bytes. `input` or `cursor` is
-    /// what every other program gets.
+    /// what every other program gets. A shell's `page` scrolls the view instead.
     @discardableResult
-    private func press(_ event: NSEvent, input: String = "", cursor: String? = nil) -> Bool {
+    private func press(_ event: NSEvent, input: String = "", cursor: String? = nil, page: Int? = nil) -> Bool {
         let flags = event.modifierFlags
         let mods = modifiers(flags)
         let control = input.unicodeScalars.contains { $0.value < 32 || $0.value == 127 }
@@ -718,10 +719,13 @@ final class GhostPane: NSView, NSTextInputClient {
         // Ctrl with a Hebrew or Russian letter: programs know it by the Latin one.
         if flags.contains(.control), plain > 127, let made = input.unicodeScalars.last?.value,
            (1...26).contains(made) { plain = made + 96 }
+        if !flags.contains(.control), flags.contains(.option), plain > 127, input.utf8.count == 2, input.first == "\u{1b}",
+           let made = input.lowercased().unicodeScalars.last?.value, made > 32, made < 127 { plain = made }
         var key: [String: Any] = ["code": event.keyCode, "mods": mods, "consumed": text.isEmpty ? 0 : mods & 5,
                                   "text": text, "plain": plain, "input": input,
                                   "action": event.isARepeat ? 2 : 1]
         key["cursor"] = cursor
+        key["page"] = page
         guard send("press", key) else { return false }
         held[event.keyCode] = key
         return true
@@ -738,6 +742,7 @@ final class GhostPane: NSView, NSTextInputClient {
               session?.finished == false else { return }
         key.merge(["action": 0, "mods": modifiers(event.modifierFlags), "consumed": 0, "text": "", "input": ""]) { $1 }
         key["cursor"] = nil
+        key["page"] = nil
         send("press", key)
     }
 
@@ -756,8 +761,18 @@ final class GhostPane: NSView, NSTextInputClient {
         defer { pressing = nil }
         let modifier = 1 + (flags.contains(.shift) ? 1 : 0) + (flags.contains(.option) ? 2 : 0)
             + (flags.contains(.control) ? 4 : 0)
+        let option = flags.contains(.option) ? "\u{1b}" : ""
+        if modifier == 3, let word = [123:"b",124:"f"][Int(event.keyCode)] {
+            // Back and forward by a word, as the Mac's shells expect.
+            type(option + word)
+            return
+        }
         if let key = [126:"A",125:"B",124:"C",123:"D",115:"H",119:"F"][Int(event.keyCode)] {
-            if modifier == 1 { press(event, cursor: key) } else { type("\u{1b}[1;\(modifier)\(key)") }
+            if modifier == 1 || modifier == 3 && "AB".contains(key) { press(event, cursor: key) } else { type("\u{1b}[1;\(modifier)\(key)") }
+            return
+        }
+        if modifier == 1, let (key, way) = [116:(5, -1),121:(6, 1)][Int(event.keyCode)], let rows = cut?.screen.rows {
+            press(event, input: "\u{1b}[\(key)~", page: way * rows * 256)
             return
         }
         if let key = [116:5,121:6,117:3,114:2][Int(event.keyCode)] {
@@ -774,21 +789,35 @@ final class GhostPane: NSView, NSTextInputClient {
             return
         }
         switch event.keyCode {
-        case 36, 76: type("\r")
-        case 48: type(flags.contains(.shift) ? "\u{1b}[Z" : "\t")
-        case 51: type(flags.contains(.option) ? "\u{1b}\u{7f}" : "\u{7f}")
-        case 53: type("\u{1b}")
+        case 36, 76: type(option + "\r")
+        case 48: type(flags.contains(.shift) ? "\u{1b}[Z" : option + "\t")
+        case 51: type(option + "\u{7f}")
+        case 53: type(option + "\u{1b}")
         default:
             if flags.contains(.control), let char = event.charactersIgnoringModifiers?.uppercased().utf8.first,
                (64...95).contains(char) || char == 32 {
-                type((flags.contains(.option) ? "\u{1b}" : "") + String(UnicodeScalar(char & 31)))
+                type(option + String(UnicodeScalar(char & 31)))
             } else if flags.contains(.control), let made = event.characters, made.utf8.count == 1, made.utf8.first! < 32 {
                 // A Hebrew or Russian key has no Latin letter; macOS says which control character it makes.
-                type((flags.contains(.option) ? "\u{1b}" : "") + made)
+                type(option + made)
+            } else if flags.contains(.option), let key = meta(event) {
+                type(option + key)
             } else {
                 interpretKeyEvents([event])
             }
         }
+    }
+
+    /// What Option with a character key sends after Escape. Nil if it is how this keyboard
+    /// layout types an ASCII character, such as [ on a German one.
+    private func meta(_ event: NSEvent) -> String? {
+        func ascii(_ text: String?) -> String? {
+            text.flatMap { $0.utf8.count == 1 && (32..<127).contains($0.utf8.first!) ? $0 : nil }
+        }
+        guard ascii(event.characters) == nil else { return nil }
+        // A Hebrew or Russian key: the Latin letter it has with Command.
+        return ascii(event.charactersIgnoringModifiers)
+            ?? ascii(event.characters(byApplyingModifiers: event.modifierFlags.intersection(.shift).union(.command)))
     }
 
     private func plain(_ value: Any) -> String {
@@ -965,12 +994,20 @@ final class GhostPane: NSView, NSTextInputClient {
         if reportLeft { _ = pointer(event, button: 0, up: true) }
         reportLeft = false
     }
-    override func rightMouseDown(with event: NSEvent) {
-        reportRight = !event.modifierFlags.contains(.shift) && pointer(event, button: 2)
+    override func rightMouseDown(with event: NSEvent) { down(event, 2) }
+    override func rightMouseDragged(with event: NSEvent) { moved(event, 2) }
+    override func rightMouseUp(with event: NSEvent) { up(event, 2) }
+    override func otherMouseDown(with event: NSEvent) { if event.buttonNumber == 2 { down(event, 1) } }
+    override func otherMouseDragged(with event: NSEvent) { if event.buttonNumber == 2 { moved(event, 1) } }
+    override func otherMouseUp(with event: NSEvent) { if event.buttonNumber == 2 { up(event, 1) } }
+    private func down(_ event: NSEvent, _ button: Int) {
+        if !event.modifierFlags.contains(.shift), pointer(event, button: button) { reported.insert(button) }
     }
-    override func rightMouseUp(with event: NSEvent) {
-        if reportRight { _ = pointer(event, button: 2, up: true) }
-        reportRight = false
+    private func moved(_ event: NSEvent, _ button: Int) {
+        if mouseMode >= 2, reported.contains(button) { _ = pointer(event, button: 32 + button) }
+    }
+    private func up(_ event: NSEvent, _ button: Int) {
+        if reported.remove(button) != nil { _ = pointer(event, button: button, up: true) }
     }
 
     private func select(_ range: NSRange, query: String? = nil) {
@@ -985,6 +1022,9 @@ final class GhostPane: NSView, NSTextInputClient {
     var selection: String? {
         guard selected.length > 0, let r = Range(selected, in: grid.text) else { return nil }
         return String(grid.text[r])
+    }
+    func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+        item.action != #selector(copy(_:)) || selection?.isEmpty == false
     }
     @objc func copy(_ sender: Any?) { copySelection(to: .general) }
     func copySelection(to board: NSPasteboard) {

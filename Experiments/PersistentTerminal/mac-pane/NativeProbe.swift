@@ -453,6 +453,19 @@ extension KajoApp {
             ("a plain program", 0, { [try shiftReturn(), try key(.keyDown, 96, "\u{F708}"),
                                       try key(.keyDown, 122, "\u{F704}", .shift)] },
              "\r\u{1b}[15~\u{1b}[1;2P"),
+            // b, a dead key, a space, a Hebrew key, and [ as a German layout types it.
+            ("a plain program that gets Option", 0, { [
+                try key(.keyDown, 11, "∫", plain: "b", .option), try key(.keyDown, 14, "", plain: "e", .option),
+                try key(.keyDown, 49, "\u{a0}", plain: " ", .option), try key(.keyDown, 8, "", plain: "ב", .option),
+                try key(.keyDown, 23, "[", plain: "5", .option), try key(.keyDown, 36, "\r", .option),
+                try key(.keyDown, 123, "\u{F702}", .option), try key(.keyDown, 124, "\u{F703}", .option),
+                try key(.keyDown, 126, up, .option), try key(.keyDown, 124, "\u{F703}", [.option, .shift])] },
+             "\u{1b}b\u{1b}e\u{1b} \u{1b}c[\u{1b}\r\u{1b}b\u{1b}f\u{1b}[A\u{1b}[1;4C"),
+            ("Claude Code's mode with Option", 5, { [
+                try key(.keyDown, 11, "∫", plain: "b", .option), try key(.keyDown, 8, "", plain: "ב", .option),
+                try key(.keyDown, 23, "[", plain: "5", .option), try key(.keyDown, 36, "\r", .option),
+                try key(.keyDown, 123, "\u{F702}", .option)] },
+             "\u{1b}[98;3u\u{1b}[99;3u[\u{1b}[13;3u\u{1b}[1;3D"),
             // Ctrl-C from a Hebrew key is Ctrl-C to it too.
             ("Claude Code's mode", 5, { [try shiftReturn(), try key(.keyDown, 36, "\r"),
                                          try key(.keyDown, 8, "\u{3}", plain: "ב", .control)] },
@@ -479,7 +492,7 @@ extension KajoApp {
             } catch { throw KajoError("\(error.localizedDescription) Expected \(expected), the pane shows \(pane.content.suffix(300))") }
             try await wait("\(round.name) to give the keyboard back") { pane.keyboard == 0 }
         }
-        print("PASS a program that asks for them gets Shift+Return, Ctrl-C from a Hebrew key and releases; any other gets the same bytes as before, and F1 to F12")
+        print("PASS a program that asks for them gets Shift+Return, Ctrl-C from a Hebrew key, Option as Meta and releases; any other gets the same bytes as before, and F1 to F12")
     }
 
     private func checkWraps(_ pane: GhostPane, _ board: NSPasteboard) async throws {

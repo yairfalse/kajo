@@ -52,6 +52,8 @@ struct Press {
     plain: u32,
     action: i32,
     cursor: Option<String>,
+    /// Page Up or Page Down: what it scrolls by, unless the program takes these keys.
+    page: Option<i32>,
     input: String,
 }
 
@@ -273,6 +275,12 @@ impl Source {
                         return Ok(false);
                     }
                     return typed(d, pending, bytes);
+                } else if let (Some(page), Self::Local(d)) = (p.page, &mut *self)
+                    && !d.desktop().term.screen()?.alternate
+                    && !d.desktop().term.application_cursor()?
+                {
+                    d.seen();
+                    return d.scroll(page);
                 } else if let Some(cursor) = p.cursor {
                     return self.act(Action::Key(cursor), pending);
                 } else if !p.input.is_empty() {
