@@ -1205,25 +1205,22 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
 
         // The bar stays above the keyboard while the page scrolls under it, so over
         // a draft it names the terminal the text goes to. Its mode, which is never
-        // shortened, says who has control.
-        if composing.needsDeliveryReview {
-            bar.set("Check", firstOf: writing
-                ? Self.targets(called, on: machine.address, warning: "Uncertain · ") : ["Delivery uncertain"], attention: true)
+        // shortened, says who has control, also after a send that may not have arrived.
+        let uncertain = composing.needsDeliveryReview
+        let mode = composing.ended ? "Ended" : old ? "Not live" : !live ? "Wait"
+            : composing.controller ? "Write" : writing ? "Read only" : "Live"
+        let words: [String]
+        if writing && (live || uncertain) {
+            words = Self.targets(called, on: machine.address, warning: uncertain ? "Uncertain · " : "",
+                                 role: composing.controller ? " · you have control" : "")
+        } else if uncertain {
+            words = ["Delivery uncertain"]
         } else if live {
-            if writing {
-                bar.set(composing.controller ? "Write" : "Read only", firstOf: Self.targets(
-                    called, on: machine.address, role: composing.controller ? " · you have control" : ""))
-            } else {
-                bar.set(composing.controller ? "Write" : "Live",
-                        size + (composing.controller ? " · you have control" : " · read only"))
-            }
-        } else if composing.ended {
-            bar.set("Ended", "Final screen · read only")
-        } else if old {
-            bar.set("Not live", composing.status, attention: true)
+            words = [size + (composing.controller ? " · you have control" : " · read only")]
         } else {
-            bar.set("Wait", composing.status)
+            words = [composing.ended ? "Final screen · read only" : composing.status]
         }
+        bar.set(mode, firstOf: words, attention: uncertain || old)
     }
 
     /// Ways to say where the draft goes, from the fullest to the shortest. The
@@ -1241,12 +1238,14 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     }
 
     /// Keep the start of a new receipt in view through keyboard and rotation
-    /// layout changes. A pan returns control to the reader.
+    /// layout changes, or the end of what was said after a warning. A pan returns
+    /// control to the reader.
     private func revealOutcome() {
         guard !outcome.text.isEmpty, scroll.bounds.height > 0 else { return }
         scroll.layoutIfNeeded()
         let rect = outcome.convert(outcome.bounds, to: scroll)
-        let y = max(0, min(rect.minY, rect.maxY - scroll.bounds.height))
+        let end = rect.maxY - scroll.bounds.height
+        let y = max(0, composing.addsToWarning ? end : min(rect.minY, end))
         if !scroll.bounds.contains(rect), abs(y - scroll.contentOffset.y) > 0.5 {
             scroll.setContentOffset(CGPoint(x: 0, y: y), animated: false)
         }
@@ -1577,8 +1576,16 @@ extension WatchController {
         func hear() { if outcomes.last != page.composing.outcome { outcomes.append(page.composing.outcome) } }
         try await wait("an outcome", 15) { hear(); return page.composing.sending == nil }
         let settled = ContinuousClock.now - sent
+        // The bar stays in sight. An uncertain send must not hide whether there is control.
+        func bar(says mode: String) throws {
+            guard page.bar.shown.mode == mode, page.bar.shown.text.hasPrefix("Uncertain · To Cursor") else {
+                throw Failure(why: "\(page.composing.status), after an uncertain send, the bar says \(page.bar.shown)")
+            }
+        }
         try await wait("a new connection") { hear(); return page.composing.status == "Reconnecting…" }
+        try bar(says: "NOT LIVE")
         try await wait("it to give up", 15) { hear(); return page.composing.again != nil }
+        guard !page.composing.status.contains("open:") else { throw Failure(why: page.composing.status) }
         try await tell("pass")
         try await wait("a live screen", 20) { hear(); return page.composing.connected }
         guard outcomes.count == 2, outcomes[0] == "Sending…", outcomes[1].hasPrefix("May have been sent: “first”.") else {
@@ -1587,6 +1594,17 @@ extension WatchController {
         guard page.draft.text == "first, then edited", page.composing.free, !page.composing.controller else {
             throw Failure(why: "After the stall: draft \(page.draft.text ?? ""), \(page.composing.status)")
         }
+        try bar(says: "READ ONLY")
+        // Where the warning and what was just said do not both fit, the end of them shows.
+        page.additionalSafeAreaInsets.top = page.scroll.bounds.height - 40
+        page.view.layoutIfNeeded()
+        page.stoppedListening(Dictation.Refusal(why: "The microphone is off for Kajo. Turn it on in Settings."))
+        page.view.layoutIfNeeded()
+        let note = page.outcome.convert(page.outcome.bounds, to: page.scroll)
+        guard page.scroll.bounds.height < note.height, page.scroll.bounds.maxY >= note.maxY - 1 else {
+            throw Failure(why: "Dictation refusal offscreen: \(note), viewport \(page.scroll.bounds)")
+        }
+        page.additionalSafeAreaInsets = .zero
 
         try await tell("hold-again")
         page.ask(.text("late"))
@@ -1713,14 +1731,13 @@ extension WatchController {
         try outcomeInView("Control refusal")
         try await rotate(landscape: false)
         let address = String(repeating: "m", count: 60)
-        for (letter, mode, warning) in [("w", "Read only", ""), ("w", "Check", "Uncertain · "),
-                                        ("名", "Read only", ""), ("名", "Check", "Uncertain · ")] {
+        for (letter, warning) in [("w", ""), ("w", "Uncertain · "), ("名", ""), ("名", "Uncertain · ")] {
             let name = String(repeating: letter, count: 60)
             // As when the phone is turned: only the width changes after the words are set.
             let line = StatusLine()
             line.frame = CGRect(x: 0, y: 0, width: 900, height: 40)
             line.layoutIfNeeded()
-            line.set(mode, firstOf: Self.targets(name, on: address, warning: warning),
+            line.set("Read only", firstOf: Self.targets(name, on: address, warning: warning),
                      attention: !warning.isEmpty)
             guard line.shown.text.contains(" on m") else { throw Failure(why: "A wide status bar hides the machine") }
             // 320 is an iPhone SE with Display Zoom.

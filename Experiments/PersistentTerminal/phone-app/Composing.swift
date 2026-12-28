@@ -220,6 +220,8 @@ struct Composing {
     private var message = ""
     private var offlineDraft = false
     private var dictationNote: String?
+    /// Whether the newest words in `outcome` come after a warning that stays.
+    var addsToWarning: Bool { unresolved != nil && dictationNote != nil }
     var outcome: String {
         if offlineDraft && unresolved == nil { return "Offline · Draft not sent." }
         guard let unresolved else { return message }

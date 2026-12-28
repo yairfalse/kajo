@@ -31,7 +31,7 @@ final class Session {
         let request = json(route.merging(["handle": handle]) { _, new in new })
         let reply = request.withCString { answer(kajo_client_open($0)) }
         guard let id = (reply["session"] as? NSNumber)?.uint64Value else {
-            throw Failure(why: "open: \(reply["error"] ?? reply)", retry: SessionEvent(reply).retry)
+            throw Failure(why: "\(reply["error"] ?? reply)", retry: SessionEvent(reply).retry)
         }
         self.id = id
     }
