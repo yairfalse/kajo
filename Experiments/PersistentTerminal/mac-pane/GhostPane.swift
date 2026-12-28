@@ -873,9 +873,9 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
 
     private func type(_ text: String, paste: Bool = false) {
         guard !text.isEmpty else { return }
-        guard text.utf8.count <= (paste ? 8186 : 8192), !paste || text.unicodeScalars.allSatisfy({
-            $0.properties.generalCategory != .control || "\n\r\t".unicodeScalars.contains($0)
-        }) else { NSSound.beep(); return }
+        // A shell here takes as long a paste as on Linux (LOCAL_PASTE), a host what one request
+        // holds. The engine makes a space of what would act as a key.
+        guard text.utf8.count <= (!paste ? 8192 : attach == nil ? 16 << 20 : 8186) else { NSSound.beep(); return }
         let queued = if !paste, let pressing {
             press(pressing, input: text)
         } else {

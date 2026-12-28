@@ -815,8 +815,9 @@ fn direct_program_reads_the_terminal_reply_before_mode_encoded_input() -> R<()> 
     let mut d = kajo_host::Direct::spawn(cmd)?;
     local_frame(&mut d, "ready")?;
     d.key(b"A")?;
-    assert!(d.paste_bytes(b"x\x1b[201~").is_err());
-    assert!(d.paste_bytes(b"\xc2\x9b201~").is_err());
+    // Neither spelling of the closing marker can end the paste early.
+    assert_eq!(d.paste_bytes(b"x\x1b[201~")?, b"\x1b[200~x [201~\x1b[201~");
+    assert_eq!(d.paste_bytes(b"\xc2\x9b201~")?, b"\x1b[200~ 201~\x1b[201~");
     let paste = d.paste_bytes(b"x")?;
     send_local(&mut d, &paste)?;
     d.mouse(0, false, 2, 3)?;
