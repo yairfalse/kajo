@@ -6,6 +6,7 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, VecDeque},
+    hash::{DefaultHasher, Hash, Hasher},
     io::Result,
 };
 
@@ -37,12 +38,25 @@ struct On {
     anchor: [Tracked; 2],
     /// None while the button is down and nothing is selected yet.
     ends: Option<[Tracked; 2]>,
-    /// The selected rows in the last view, by their distance from the anchor.
-    rows: BTreeMap<isize, Vec<u8>>,
+    /// What each selected row looked like when it was last in view, by its distance from
+    /// the anchor.
+    rows: BTreeMap<isize, u64>,
 }
 
 impl Marks {
     const VIEWS: usize = 8;
+
+    /// Cells of one screen mean nothing on the other. Output can switch between them long
+    /// before the next view, so whatever uses a selection asks first.
+    fn turn(&mut self, term: &Engine) -> Result<()> {
+        let alternate = term.screen()?.alternate;
+        if alternate != self.alternate {
+            self.alternate = alternate;
+            self.on = None;
+            self.views.clear();
+        }
+        Ok(())
+    }
 
     /// Begin at two cells of a view, the first and the last of a word or a line. Unless
     /// it `shows`, nothing is selected until it extends.
@@ -62,6 +76,7 @@ impl Marks {
 
     /// Select from where it began through two cells of a view, in either direction.
     pub fn extend(&mut self, term: &Engine, view: u32, at: [Cell; 2]) -> Result<()> {
+        self.turn(term)?;
         let Some([first, last]) = self.find(term, view, at)? else {
             return Ok(());
         };
@@ -79,6 +94,7 @@ impl Marks {
 
     /// Select everything there is.
     pub fn all(&mut self, term: &Engine) -> Result<()> {
+        self.turn(term)?;
         let screen = term.screen()?;
         let last = term.scrolled()?.1 + usize::from(screen.rows) - 1;
         let ends = [(0, 0), (last, usize::from(screen.cols) - 1)];
@@ -96,7 +112,8 @@ impl Marks {
     }
 
     /// The selected text, with wrapped lines in one piece.
-    pub fn text(&self, term: &Engine) -> Result<Option<String>> {
+    pub fn text(&mut self, term: &Engine) -> Result<Option<String>> {
+        self.turn(term)?;
         match self.on.as_ref().and_then(|on| on.ends.as_ref()) {
             Some([from, to]) => term.text(from, to),
             None => Ok(None),
@@ -111,16 +128,14 @@ impl Marks {
         grid: &View,
         below: Option<&View>,
     ) -> Result<(u32, Option<Marked>)> {
+        self.turn(term)?;
         let (up, most) = term.scrolled()?;
         let top = most - up;
-        let (columns, alternate) = (grid.meta[0], grid.meta[4] != 0);
+        let columns = grid.meta[0];
         let wrapped = columns != self.columns;
-        if alternate != self.alternate {
-            self.on = None;
-        }
-        if wrapped || alternate != self.alternate {
+        if wrapped {
             self.views.clear();
-            (self.columns, self.alternate) = (columns, alternate);
+            self.columns = columns;
         }
         let same = match self.views.back() {
             Some((_, first)) => term.tracked(first)? == Some((top, 0)),
@@ -166,19 +181,24 @@ impl Marks {
             .rows
             .iter()
             .chain(below.and_then(|view| view.rows.first()));
-        let mut rows = BTreeMap::new();
+        let key = |y: usize| y as isize - anchor.0 as isize;
+        let (first, end) = (key(from.0), key(to.0));
+        if wrapped {
+            on.rows.clear();
+        }
+        on.rows.retain(|row, _| (first..=end).contains(row));
         let mut last = top;
         for (y, line) in (top..).zip(lines) {
             last = y;
             if (from.0..=to.0).contains(&y) {
-                let key = y as isize - anchor.0 as isize;
-                if !wrapped && on.rows.get(&key).is_some_and(|before| before != line) {
+                let mut now = DefaultHasher::new();
+                line.hash(&mut now);
+                let now = now.finish();
+                if on.rows.insert(key(y), now).is_some_and(|old| old != now) {
                     return Ok(None);
                 }
-                rows.insert(key, line.clone());
             }
         }
-        on.rows = rows;
         let at = (from.0 <= last && to.0 >= top).then(|| {
             let end = (last - top, usize::from(grid.meta[0]) - 1);
             let start = if from.0 < top {
@@ -350,6 +370,33 @@ mod tests {
         begin(&mut d)?;
         write(&mut d, "\x1b[3;1Hmine\x1b[5;1H\r\nnext");
         assert_eq!(see(&mut d)?.1, None);
+        // Changed while the view was elsewhere.
+        for (row, kept) in [(5, true), (3, false)] {
+            begin(&mut d)?;
+            d.scroll(-20 * ROW)?;
+            assert!(see(&mut d)?.1.is_some());
+            write(&mut d, &format!("\x1b[{row};1Hlate"));
+            assert!(see(&mut d)?.1.is_some());
+            d.scroll(i32::MAX)?;
+            assert_eq!(see(&mut d)?.1.is_some(), kept, "row {row}");
+        }
+        // Rows that were selected for a moment only can change.
+        begin(&mut d)?;
+        let (view, _) = see(&mut d)?;
+        for last in [4, 2] {
+            d.mark(Mark::To {
+                view,
+                at: [(last, 6); 2],
+            })?;
+            see(&mut d)?;
+        }
+        write(&mut d, "\x1b[5;1Hfree");
+        see(&mut d)?;
+        d.mark(Mark::To {
+            view,
+            at: [(4, 6); 2],
+        })?;
+        assert!(see(&mut d)?.1.is_some());
         // The other screen has text of its own.
         begin(&mut d)?;
         write(&mut d, "\x1b[?1049h");
@@ -397,6 +444,78 @@ mod tests {
         let text = d.marked_text()?.unwrap();
         let shown = "key        end\ngrey      end\n[8m stays\n\nend";
         assert_eq!(text, format!("\nline 0\nline 1\nline 2\n{shown}"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_copy_has_what_the_cells_show_and_nothing_else() -> Result<()> {
+        // Tabs and cursor moves leave cells that nothing was written to.
+        for (written, copied) in [
+            ("\tmodified:   foo", "        modified:   foo"),
+            ("\tnew file:   x", "        new file:   x"),
+            (
+                "a\x1b[1;30Hb\x1b[2;4Hc",
+                &format!("a{}b\n   c", " ".repeat(28)),
+            ),
+            ("\x1b[31mred\x1b[0m\tplain", "red     plain"),
+            // A background with no text on it, to the end of the line and before text.
+            ("\x1b[44mbar\x1b[K\x1b[0m\r\nnext", "bar\nnext"),
+            ("\x1b[44m\x1b[K\x1b[1;9Hbar\x1b[0m", "        bar"),
+            // Links, one of them with a target that is no text.
+            (
+                "see \x1b]8;;https://example.com/a\x1b\\this\x1b]8;;\x1b\\ now",
+                "see this now",
+            ),
+            ("\x1b]8;id=1;m[0m\x07\tlink\x1b]8;;\x07.", "        link."),
+            // What looks like a style is text here, so the rest stays concealed.
+            ("\x1b[8mkey\t;0;28mkey\x1b[0m end", "                  end"),
+            ("a\r\n\r\n\r\nb", "a\n\n\nb"),
+        ] {
+            let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+            d.resize(40, 5)?;
+            write(&mut d, written);
+            d.mark(Mark::All)?;
+            assert_eq!(d.marked_text()?.unwrap().trim_end(), copied, "{written:?}");
+        }
+        let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+        d.resize(40, 5)?;
+        d.engine()
+            .feed(b"a \x1b]8;;http://x/\xff\xfe\x1b\\link\x1b]8;;\x1b\\ b");
+        d.mark(Mark::All)?;
+        assert_eq!(d.marked_text()?.unwrap().trim_end(), "a link b");
+        Ok(())
+    }
+
+    #[test]
+    fn the_other_screen_has_nothing_of_a_selection_even_before_it_is_shown() -> Result<()> {
+        let mut d = lines(0..90)?;
+        for (there, back) in [("\x1b[?1049h", "\x1b[?1049l"), ("\x1b[?47h", "\x1b[?47l")] {
+            d.mark(Mark::All)?;
+            assert!(d.marked_text()?.is_some());
+            write(&mut d, there);
+            assert_eq!(d.marked_text()?, None);
+            write(&mut d, back);
+            // A drag that began there, with its button still down.
+            let (view, _) = see(&mut d)?;
+            let at = [(3, 0); 2];
+            let shows = true;
+            d.mark(Mark::From { view, at, shows })?;
+            write(&mut d, there);
+            d.mark(Mark::To { view, at })?;
+            assert_eq!(d.marked_text()?, None);
+            d.mark(Mark::From { view, at, shows })?;
+            assert_eq!(d.marked_text()?, None);
+            // Everything, before the other screen is shown.
+            write(&mut d, back);
+            see(&mut d)?;
+            write(&mut d, there);
+            write(&mut d, "full");
+            d.mark(Mark::All)?;
+            assert!(d.marked_text()?.is_some());
+            write(&mut d, back);
+            assert_eq!(d.marked_text()?, None);
+            see(&mut d)?;
+        }
         Ok(())
     }
 

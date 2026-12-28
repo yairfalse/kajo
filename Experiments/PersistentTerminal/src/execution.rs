@@ -834,7 +834,7 @@ impl Direct {
     }
 
     /// The selected text, with what is not in view.
-    pub fn marked_text(&self) -> Result<Option<String>> {
+    pub fn marked_text(&mut self) -> Result<Option<String>> {
         let term = &self.inner.as_ref().unwrap().term;
         self.surface.marks.text(term)
     }
