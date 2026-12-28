@@ -155,13 +155,11 @@ impl Page {
         &self.text[self.rows[y]..end]
     }
 
-    /// What turns this text into the next, from the top down. Rows that stayed or only moved
-    /// are not told again, unless that leaves so many pieces that it is a new page.
+    /// What turns this text into the next, from the top down. It tells the least: rows that
+    /// stayed or only moved are not told again, unless that leaves so many pieces that it is
+    /// a new page.
     pub fn changes(&self, next: &Page) -> Vec<Change> {
-        let mut kept = vec![];
-        let (old, new) = (self.lines(), next.lines());
-        keep((0, &old), (0, &new), &mut kept);
-        let pieces = self.apart(next, &kept);
+        let pieces = self.apart(next, &pairs(&self.lines(), &next.lines()));
         if pieces.len() > PIECES {
             return self.apart(next, &[]);
         }
@@ -177,32 +175,29 @@ impl Page {
             .collect()
     }
 
-    /// What differs between rows that were kept, given as pairs from the top down.
-    fn apart(&self, next: &Page, kept: &[(usize, usize)]) -> Vec<Change> {
+    /// What differs if these rows became each other, given from the top down.
+    fn apart(&self, next: &Page, pairs: &[(usize, usize)]) -> Vec<Change> {
+        // What stays: the start and the end of each pair, and those of the text.
+        let same = pairs.iter().flat_map(|&(a, b)| {
+            let (old, new) = (self.row(a), next.row(b));
+            let (front, back) = ends(old, new);
+            let (a, b) = (self.rows[a], next.rows[b]);
+            let last = (a + old.len() - back, b + new.len() - back, back);
+            [(a, b, front), last]
+        });
+        let same = same.filter(|&(_, _, count)| count > 0);
         let mut changes = vec![];
         let (mut old, mut new) = (0, 0);
-        let mut differs = |old: Range<usize>, new: Range<usize>| {
-            let (gone, came) = (&self.text[old], &next.text[new.clone()]);
-            let front = gone.iter().zip(came).take_while(|(a, b)| a == b).count();
-            let (gone, came) = (&gone[front..], &came[front..]);
-            let ends = gone.iter().rev().zip(came.iter().rev());
-            let back = ends.take_while(|(a, b)| a == b).count();
-            let change = Change {
-                at: new.start + front,
-                gone: gone.len() - back,
-                new: came[..came.len() - back].to_vec(),
-            };
-            if change.gone > 0 || !change.new.is_empty() {
-                changes.push(change);
+        for (a, b, count) in same.chain([(self.len(), next.len(), 0)]) {
+            if old < a || new < b {
+                changes.push(Change {
+                    at: new,
+                    gone: a - old,
+                    new: next.text[new..b].to_vec(),
+                });
             }
-        };
-        for &(a, b) in kept {
-            differs(old..self.rows[a], new..next.rows[b]);
-            let same = self.row(a).iter().zip(next.row(b));
-            let same = same.take_while(|(a, b)| a == b).count();
-            (old, new) = (self.rows[a] + same, next.rows[b] + same);
+            (old, new) = (a + count, b + count);
         }
-        differs(old..self.len(), new..next.len());
         changes
     }
 }
@@ -210,38 +205,72 @@ impl Page {
 /// More changes than this at once are a new page.
 const PIECES: usize = 8;
 
-/// Find the rows that are in both, in one order: those at the top, then the run with the most
-/// text, and the same above and below it. The numbers count the rows before these.
-fn keep(old: (usize, &[&[char]]), new: (usize, &[&[char]]), kept: &mut Vec<(usize, usize)>) {
-    let ((first, old), (start, new)) = (old, new);
+/// How many characters are the same at the start, and then at the end.
+fn ends(old: &[char], new: &[char]) -> (usize, usize) {
+    // Similar rows are long and many, so first many characters at a time.
+    const STEP: usize = 16;
+    let steps = old.chunks_exact(STEP).zip(new.chunks_exact(STEP));
+    let front = steps.take_while(|(a, b)| a == b).count() * STEP;
+    let rest = old[front..].iter().zip(&new[front..]);
+    let front = front + rest.take_while(|(a, b)| a == b).count();
+    let (old, new) = (&old[front..], &new[front..]);
+    let steps = old.rchunks_exact(STEP).zip(new.rchunks_exact(STEP));
+    let back = steps.take_while(|(a, b)| a == b).count() * STEP;
+    let (old, new) = (&old[..old.len() - back], &new[..new.len() - back]);
+    let rest = old.iter().rev().zip(new.iter().rev());
+    (front, back + rest.take_while(|(a, b)| a == b).count())
+}
+
+/// What must be told if one row became the other. It only grew or shrank, or at least half
+/// of it stayed: else what differs would make no sense alone.
+fn between(old: &[char], new: &[char]) -> Option<usize> {
+    let (front, back) = ends(old, new);
+    let (same, long) = (front + back, old.len().max(new.len()));
+    let told = old.len() + new.len() - 2 * same;
+    (same + told == long || 2 * same >= long).then_some(told)
+}
+
+/// Which rows became each other, so that the least is told of all others and of what differs
+/// in these.
+fn pairs(old: &[&[char]], new: &[&[char]]) -> Vec<(usize, usize)> {
+    // Most frames change one row. The equal ones around it need no search.
     let top = old.iter().zip(new).take_while(|(a, b)| a == b).count();
-    kept.extend((0..top).map(|y| (first + y, start + y)));
-    let (first, old) = (first + top, &old[top..]);
-    let (start, new) = (start + top, &new[top..]);
-    let mut best = (0, 0, 0, 0);
-    for a in 0..old.len() {
-        for b in 0..new.len() {
-            // Within a run, another cannot be longer.
-            if old[a] != new[b] || (a > 0 && b > 0 && old[a - 1] == new[b - 1]) {
-                continue;
-            }
-            let run = old[a..].iter().zip(&new[b..]);
-            let run = run.take_while(|(a, b)| a == b);
-            let (rows, text) = run.fold((0, 0), |(rows, text), (row, _)| {
-                (rows + 1, text + row.len())
-            });
-            if text > best.0 {
-                best = (text, a, b, rows);
-            }
+    let (gone, came) = (&old[top..], &new[top..]);
+    let end = gone.iter().rev().zip(came.iter().rev());
+    let end = end.take_while(|(a, b)| a == b).count();
+    let (gone, came) = (&gone[..gone.len() - end], &came[..came.len() - end]);
+
+    // The least from each pair of rows on. A row that goes or comes has a line break too.
+    let wide = came.len() + 1;
+    let mut least = vec![0; (gone.len() + 1) * wide];
+    for a in (0..=gone.len()).rev() {
+        for b in (0..=came.len()).rev() {
+            let (row, other) = (gone.get(a), came.get(b));
+            let becomes = row.zip(other).and_then(|(old, new)| between(old, new));
+            let ways = [
+                row.map(|row| row.len() + 1 + least[(a + 1) * wide + b]),
+                other.map(|row| row.len() + 1 + least[a * wide + b + 1]),
+                becomes.map(|told| told + least[(a + 1) * wide + b + 1]),
+            ];
+            least[a * wide + b] = ways.into_iter().flatten().min().unwrap_or(0);
         }
     }
-    let (_, a, b, rows) = best;
-    if rows > 0 {
-        keep((first, &old[..a]), (start, &new[..b]), kept);
-        kept.extend((0..rows).map(|y| (first + a + y, start + b + y)));
-        let (a, b) = (a + rows, b + rows);
-        keep((first + a, &old[a..]), (start + b, &new[b..]), kept);
+    let mut pairs: Vec<_> = (0..top).map(|y| (y, y)).collect();
+    let (mut a, mut b) = (0, 0);
+    while a < gone.len() && b < came.len() {
+        let here = least[a * wide + b];
+        // Of equals, whole rows that go or come are the fewest pieces.
+        if gone[a].len() + 1 + least[(a + 1) * wide + b] == here {
+            a += 1;
+        } else if came[b].len() + 1 + least[a * wide + b + 1] == here {
+            b += 1;
+        } else {
+            pairs.push((top + a, top + b));
+            (a, b) = (a + 1, b + 1);
+        }
     }
+    pairs.extend((1..=end).rev().map(|y| (old.len() - y, new.len() - y)));
+    pairs
 }
 
 #[cfg(test)]
@@ -333,7 +362,37 @@ mod tests {
         assert_eq!(told(&old, &new), ["-1", "+2", "+s"]);
         // Also if the rows between them move up.
         let new = page(&["12:02", "", "two", "$ l", "$"], (4, 2));
-        assert_eq!(told(&old, &new), ["-1\none", "+2", "+\n$ "]);
+        assert_eq!(told(&old, &new), ["-1", "+2", "-one\n", "+\n$ "]);
+        // Rows that are alike are not taken for ones that moved.
+        let (old, new) = (page(&["10%", "20%"], (1, 3)), page(&["20%", "20%"], (1, 3)));
+        assert_eq!(told(&old, &new), ["-1", "+2"]);
+        let (old, new) = (
+            page(&["a 1", "b 1", "b 1"], (0, 0)),
+            page(&["a 1", "b 2", "b 1"], (0, 0)),
+        );
+        assert_eq!(told(&old, &new), ["-1", "+2"]);
+    }
+
+    #[test]
+    fn a_row_that_became_another_is_told_whole_unless_half_of_it_stayed() {
+        let old = page(&["one", "the cat", "two"], (0, 0));
+        let new = page(&["one!", "then dog", "two!"], (0, 0));
+        assert_eq!(told(&old, &new), ["+!", "-the cat\n", "+then dog\n", "+!"]);
+        let new = page(&["one!", "the car", "two!"], (0, 0));
+        assert_eq!(told(&old, &new), ["+!", "-t", "+r", "+!"]);
+        let new = page(&["one", "the", "two and some more"], (0, 0));
+        assert_eq!(told(&old, &new), ["- cat", "+ and some more"]);
+    }
+
+    #[test]
+    fn long_rows_are_compared_to_the_letter() {
+        let row =
+            |at: usize| -> Vec<char> { (0..50).map(|x| if x == at { 'x' } else { '.' }).collect() };
+        for at in 0..50 {
+            assert_eq!(ends(&row(at), &row(99)), (at, 49 - at));
+            assert_eq!(ends(&row(at)[..=at], &row(99)), (at, 0));
+        }
+        assert_eq!(ends(&row(99), &row(99)[..33]), (33, 0));
     }
 
     #[test]
