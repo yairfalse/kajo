@@ -200,6 +200,8 @@ pub struct PaneFrame {
     pub found: Option<crate::Found>,
     /// The cursor a program asked for. Hosts do not pass it on yet.
     pub shape: Option<crate::Shape>,
+    /// That cursor, or the viewer's own, is to blink.
+    pub blinks: bool,
     /// Counts the searches that ended, so the same match can show again.
     pub finds: u32,
     /// The number of this view, for [`crate::Mark`], or 0 if a host has the selection's text.
@@ -252,6 +254,7 @@ impl Hosted {
             marks: 0,
             marked: None,
             shape: None,
+            blinks: true,
             read_only: !self.controls(),
             notice,
         }))

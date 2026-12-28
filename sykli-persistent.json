@@ -14,6 +14,7 @@
         "Experiments/PersistentTerminal/gtk-pane/Cargo.lock",
         "Experiments/PersistentTerminal/gtk-pane/Cargo.toml",
         "Experiments/PersistentTerminal/gtk-pane/src/bar.rs",
+        "Experiments/PersistentTerminal/gtk-pane/src/blink.rs",
         "Experiments/PersistentTerminal/gtk-pane/src/boxes.rs",
         "Experiments/PersistentTerminal/gtk-pane/src/lib.rs",
         "Experiments/PersistentTerminal/gtk-pane/src/preview.rs",

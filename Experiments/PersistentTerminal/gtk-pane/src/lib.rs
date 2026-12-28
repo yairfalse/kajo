@@ -6,8 +6,10 @@ use kajo_client_core::wire::{HOSTED_LIMIT, LOCAL_LIMIT};
 use kajo_host::{Direct, Hosted, KAJO_ANSI, Key as Pressed, Mark, PaneFrame as Frame, ROW};
 pub use kajo_host::{Matches, Shape};
 mod bar;
+mod blink;
 mod boxes;
 use bar::Bar;
+use blink::Blink;
 #[cfg(feature = "wayland-preview")]
 mod preview;
 use std::{
@@ -91,6 +93,7 @@ pub struct Pane {
     hosted: bool,
     hears: Rc<Listeners>,
     _bar: Rc<Bar>,
+    _blink: Rc<Blink>,
     watch: Option<Watch>,
     owner: Option<std::thread::JoinHandle<Result<()>>>,
 }
@@ -1155,7 +1158,7 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                 }
             }
             (frame.scrolled, frame.part, frame.found) = (cut.scrolled, cut.part, cut.found);
-            frame.place = cut.place;
+            (frame.place, frame.blinks) = (cut.place, cut.blinks);
             (frame.shape, frame.view, frame.marked) = (cut.shape, cut.view, cut.marked);
             if let Some(below) = cut.below {
                 if below.meta[5] == 1 {
@@ -1736,6 +1739,8 @@ struct Viewport {
     dragging: Option<(f64, f64)>,
     /// Outline the cursor: keys typed now would not reach this terminal.
     hollow: bool,
+    /// The cursor blinks, and is not there now.
+    off: bool,
 }
 
 impl Viewport {
@@ -2540,7 +2545,7 @@ impl<'a> Pen<'a> {
 
     fn cursor(&self, view: &Viewport) {
         let meta = &view.frame.meta;
-        if meta[5] != 1 {
+        if meta[5] != 1 || view.off {
             return;
         }
         let (at, y) = (usize::from(meta[2]), usize::from(meta[3]));
@@ -2770,6 +2775,9 @@ fn check_styles(area: &gtk::DrawingArea) {
         assert!(wide[2][0] == CURSOR && wide[3][W - 1] == CURSOR);
         assert_eq!(ink(&wide[1]) + ink(&wide[4]), 0);
     }
+    let off = paint(vec![run(0, "H", None, 0)], Some(0), &|v| v.off = true);
+    assert!(!has(&off[0], CURSOR), "a cursor that blinks is still there");
+    assert!(has(&off[0], TEXT), "the letter went with the cursor");
     let hollow = paint(vec![run(0, "H", None, 0)], Some(0), &|v| v.hollow = true);
     assert_eq!(hollow[0][0], CURSOR);
     assert_eq!(hollow[0][W + 1], GROUND, "the outline is not filled");
@@ -3128,6 +3136,7 @@ fn gtk_private_clipboards() {
     check_clipboard_controls(area, read);
     check_long_selection(read);
     check_scroll_bar();
+    check_blinking();
 }
 
 /// The clipboard as another app has it. Only an empty one is nothing to paste.
@@ -3584,6 +3593,147 @@ fn check_scroll_bar() {
     pump("no bar after a full screen", &|| bar.widget.is_visible());
     pump("the bar is stuck", &|| bar.at.value() == bottom() - 5.);
     pump("the bar stays for good", &|| !bar.widget.is_visible());
+    window.destroy();
+}
+
+/// The cursor blinks as the desktop says, unless a program wants it steady or keys go
+/// elsewhere, and after a while nothing wakes the pane any more.
+#[cfg(test)]
+fn check_blinking() {
+    let mut cmd = Command::new("/bin/sh");
+    let script = r"stty -echo; printf READY; read a; printf '\033[2 qSTEADY'; read a; printf '\033[5 qBAR'; read a; printf MORE; read a";
+    cmd.args(["-c", script]);
+    let pane = Pane::open(Source::Shell(cmd), |_| ()).unwrap();
+    let window = gtk::Window::builder()
+        .title("KajoBlinking")
+        .child(pane.widget())
+        .build();
+    let settings = pane.area.settings();
+    settings.set_gtk_cursor_blink(true);
+    settings.set_gtk_cursor_blink_time(200);
+    settings.set_gtk_cursor_blink_timeout(1);
+    window.present();
+    pane.grab_focus();
+    // How often the cursor came or went in this time.
+    let turns = |time: u64| {
+        let start = std::time::Instant::now();
+        let (mut last, mut turns) = (pane.visible.borrow().off, 0);
+        while start.elapsed() < Duration::from_millis(time) {
+            glib::MainContext::default().iteration(false);
+            let off = pane.visible.borrow().off;
+            turns += usize::from(off != last);
+            last = off;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        turns
+    };
+    let shows = |text: &str| {
+        let start = std::time::Instant::now();
+        while !(pane.visible.borrow().frame.rows.iter()).any(|row| row.text.contains(text)) {
+            assert!(start.elapsed() < Duration::from_secs(8), "no {text}");
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let resting = || !pane._blink.waiting.get() && !pane.visible.borrow().off;
+    let enter = || assert!(pane.tx.offer(Input::Text(b"\n".to_vec())));
+    shows("READY");
+    let count = turns(700);
+    assert!((4..=8).contains(&count), "{count} turns in 0.7 s");
+    turns(700);
+    assert!(resting(), "it blinks on after its time");
+    assert_eq!(turns(400), 0);
+    enter();
+    shows("STEADY");
+    assert_eq!(turns(400), 0, "a steady cursor blinks");
+    assert!(resting(), "a steady cursor keeps a timer");
+    enter();
+    shows("BAR");
+    assert!(turns(400) > 0, "a program's blinking cursor is steady");
+    // Output brings it back at once, not at its next turn.
+    settings.set_gtk_cursor_blink_time(2000);
+    settings.set_gtk_cursor_blink_timeout(4);
+    let hidden = || {
+        let start = std::time::Instant::now();
+        while !pane.visible.borrow().off {
+            assert!(start.elapsed() < Duration::from_secs(8), "it never hides");
+            turns(5);
+        }
+    };
+    let xdotool = |args: &str| {
+        gdk::Display::default().unwrap().sync();
+        let status = Command::new("xdotool")
+            .args(["search", "--onlyvisible", "--name", "^KajoBlinking$"])
+            .args(args.split_ascii_whitespace())
+            .status();
+        assert!(status.unwrap().success());
+    };
+    turns(300);
+    // So does a key that shows nothing.
+    xdotool("windowfocus");
+    turns(100);
+    hidden();
+    xdotool("key x");
+    assert_eq!(turns(200), 1, "a key leaves the cursor hidden");
+    // And the keyboard that leaves, for an outline.
+    hidden();
+    GtkWindowExt::set_focus(&window, None::<&gtk::Widget>);
+    turns(20);
+    let (hollow, off) = {
+        let view = pane.visible.borrow();
+        (view.hollow, view.off)
+    };
+    assert!(hollow && !off, "no outline without the keyboard");
+    pane.grab_focus();
+    hidden();
+    enter();
+    shows("MORE");
+    assert!(!pane.visible.borrow().off, "the cursor is late");
+    settings.set_gtk_cursor_blink_time(200);
+    settings.set_gtk_cursor_blink_timeout(1);
+    turns(1100);
+    // However much output there is, one timer.
+    let runs = pane._blink.runs.get();
+    for _ in 0..50 {
+        pane._blink.wake();
+    }
+    turns(400);
+    let runs = pane._blink.runs.get() - runs;
+    assert!(runs <= 6, "woke {runs} times in 0.4 s");
+    // Its time ends in the middle of a turn, and it does not wait for the next one.
+    settings.set_gtk_cursor_blink_time(1800);
+    pane._blink.wake();
+    hidden();
+    let start = std::time::Instant::now();
+    while pane.visible.borrow().off {
+        turns(5);
+    }
+    let late = start.elapsed();
+    assert!(late < Duration::from_millis(500), "it hid for {late:?}");
+    settings.set_gtk_cursor_blink_time(200);
+    // Without the keyboard it is an outline, and stays.
+    GtkWindowExt::set_focus(&window, None::<&gtk::Widget>);
+    turns(150);
+    assert_eq!(turns(300), 0, "it blinks without the keyboard");
+    assert!(resting(), "it keeps a timer without the keyboard");
+    pane.grab_focus();
+    assert!(turns(400) > 0, "it stays steady with the keyboard back");
+    settings.set_gtk_cursor_blink(false);
+    turns(150);
+    assert_eq!(turns(300), 0, "it blinks against the desktop's setting");
+    settings.set_gtk_cursor_blink(true);
+    assert!(turns(400) > 0, "it waits for a key to blink again");
+    enter();
+    let start = std::time::Instant::now();
+    while !pane.watch.as_ref().unwrap().finished.get() {
+        assert!(
+            start.elapsed() < Duration::from_secs(8),
+            "the shell is still there"
+        );
+        glib::MainContext::default().iteration(false);
+    }
+    turns(150);
+    assert!(resting(), "the cursor of a finished shell blinks");
     window.destroy();
 }
 
@@ -5682,11 +5832,16 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
         sender.fit((width, height), size.get(), limit);
     });
     let (keys, im) = clipboard_controls(&area, &visible, &tx, &resume, &cell);
-    let view = visible.clone();
+    let blink = Blink::new(&area, &visible);
+    blink.hear_keys(&area);
+    let (view, blinks) = (visible.clone(), Rc::downgrade(&blink));
     let input = tx.input.clone();
     area.connect_has_focus_notify(move |area| {
         let writable = input.lock().unwrap().access == Access::Writable;
         view.borrow_mut().hollow = !(writable && area.has_focus());
+        if let Some(blink) = blinks.upgrade() {
+            blink.wake();
+        }
         area.queue_draw();
     });
     let bar = Bar::new(&area, &visible, &tx);
@@ -5798,10 +5953,13 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
     area.add_controller(focus);
     let finished = Cell::new(false);
     let tell = notify.clone();
-    let view = visible.clone();
+    let (view, blinks) = (visible.clone(), Rc::downgrade(&blink));
     let finish = Rc::new(move || {
         if !finished.replace(true) {
             view.borrow_mut().alone();
+            if let Some(blink) = blinks.upgrade() {
+                blink.end();
+            }
             tell(Event::Finished);
         }
     });
@@ -5817,6 +5975,7 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
         view.borrow_mut().hear(copied);
     })));
     let (sender, moves) = (tx.clone(), Rc::downgrade(&bar));
+    let blinks = Rc::downgrade(&blink);
     let watch = watch_frames(
         notify.clone(),
         finish,
@@ -5826,6 +5985,7 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
         hears.clone(),
         move |area, cr, cut, painted| {
             let (w, h) = size.get();
+            let fresh = cut.is_some();
             if let Some(cut) = cut {
                 if hosted {
                     let mut queue = input.lock().unwrap();
@@ -5842,6 +6002,7 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
                 let mut view = visible.borrow_mut();
                 let (before, was, part) = (view.frame.view, view.frame.place.0, view.frame.part);
                 view.accept(cut);
+                view.off = false;
                 let elsewhere = view.frame.view != before;
                 let moved = view.frame.place.0 + was > 0 && (elsewhere || view.frame.part != part);
                 if let Some(bar) = moves
@@ -5861,6 +6022,9 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
                 visible.borrow_mut().hollow = !(writable && area.has_focus());
                 draw(area, cr, &visible.borrow(), w, h);
             }
+            if let Some(blink) = blinks.upgrade().filter(|_| fresh) {
+                blink.wake();
+            }
         },
     );
     Ok(Pane {
@@ -5875,6 +6039,7 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
         hosted,
         hears,
         _bar: bar,
+        _blink: blink,
         watch: Some(watch),
         owner: Some(owner),
     })
