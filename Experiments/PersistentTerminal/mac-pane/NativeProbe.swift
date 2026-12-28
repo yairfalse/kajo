@@ -743,7 +743,10 @@ extension KajoApp {
             let (draws, cover) = (pane.traceCount, pane.cover)
             guard cover.frame.contains(pane.cursor), cover.hitTest(.zero) == nil,
                   let image = cover.bitmapImageRepForCachingDisplay(in: cover.bounds) else { throw KajoError("Nothing covers the cursor") }
+            // Between its turns it is clear, and then the image would be empty.
+            cover.alphaValue = 1
             cover.cacheDisplay(in: cover.bounds, to: image)
+            cover.alphaValue = 0
             // Every row of it: the cursor can be a line at the bottom.
             for y in 0..<image.pixelsHigh {
                 for x in 0..<image.pixelsWide {
