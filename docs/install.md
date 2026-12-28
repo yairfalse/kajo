@@ -77,7 +77,10 @@ executables to a directory on your `PATH`, such as `~/.local/bin`. `make
 install` uses those locations by default. On Apple silicon there is a fourth
 executable, `kajo-host`; keep it beside the others.
 On Linux, extract the archive relative to the prefix (usually `~/.local`),
-or run `make install PREFIX="$HOME/.local"`. The desktop session must have
+or run `make install PREFIX="$HOME/.local"`. The two differ for now: a build has
+[Ghostty's engine](terminal.md#ghostty-desktop-on-linux), an archive has VTE.
+To go back to a VTE build, move `bin/kajo-host` and `lib/kajo` aside in that prefix,
+then run `make KAJO_ENGINE=vte install`. Settings and workspaces are shared. The desktop session must have
 that prefix's `bin` directory on `PATH` for the menu entry to appear.
 
 `packaging/` builds the distribution packages from the source archive:
