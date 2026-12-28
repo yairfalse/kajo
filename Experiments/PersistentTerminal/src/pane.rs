@@ -50,8 +50,8 @@ enum Action {
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Marking {
-    /// Begin here. If the last field is false, nothing is selected until it extends.
-    From(u32, [usize; 4], bool),
+    /// Begin here. The last field is the text there, if it is selected at once.
+    From(u32, [usize; 4], Option<String>),
     To(u32, [usize; 4]),
     All,
     Clear,
@@ -280,10 +280,10 @@ impl Source {
                 let cells = |[top, left, bottom, right]: [usize; 4]| [(top, left), (bottom, right)];
                 if let Self::Local(d) = self {
                     match marking {
-                        Marking::From(view, at, shows) => d.mark(Mark::From {
+                        Marking::From(view, at, text) => d.mark(Mark::From {
                             view,
                             at: cells(at),
-                            shows,
+                            text,
                         })?,
                         Marking::To(view, at) => d.mark(Mark::To {
                             view,
@@ -977,7 +977,8 @@ impl Pane {
             event["beyond"] = json!(marked.cut);
         }
         if let Some(text) = told {
-            event["marked_text"] = json!(text);
+            // With the number of the request, as it can come with a later view.
+            event["marked_text"] = json!((self.marks, text));
         }
         if let Some(page) = page {
             event["history"] = page;
@@ -1480,7 +1481,7 @@ mod tests {
         assert!(rows.iter().any(|row| row == "line 140"), "{rows:?}");
         p.step(fd, Some(Action::Mark(1, Marking::All)))?;
         let told = p.step(fd, Some(Action::Mark(2, Marking::Text)))?.unwrap();
-        let text = told["marked_text"].as_str().unwrap();
+        let text = told["marked_text"][1].as_str().unwrap();
         assert!(text.starts_with("line 1\nline 2\n") && text.ends_with("line 200\nlast"));
         // A narrower window wraps it anew.
         let size = p.step(fd, Some(Action::Size(10, 30)))?.unwrap();
@@ -1528,6 +1529,42 @@ mod tests {
         assert_eq!(end["status"], "ended");
         // While input waits, the pane listens to nothing else.
         assert!(p.pending.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_size_told_the_moment_the_shell_ends_still_counts() -> Result<()> {
+        for unread in [false, true] {
+            // A socket has no size, as a terminal without programs may not.
+            let (mut p, _far, _real) = wired("sleep .3")?;
+            let Ok(Source::Local(d)) = &mut p.source else {
+                unreachable!()
+            };
+            if unread {
+                let last = (0..100).map(|_| d.try_input(&[b'x'; 5000]).unwrap());
+                let last = last.into_iter().find(|written| *written < 5000);
+                assert!(last.is_some_and(|written| written > 0), "{last:?}");
+            }
+            // It ended, and nobody has asked yet.
+            let mut info = unsafe { std::mem::zeroed() };
+            let ended = libc::WEXITED | libc::WNOWAIT;
+            let pid = d.desktop().child.id();
+            assert_eq!(
+                unsafe { libc::waitid(libc::P_PID, pid, &mut info, ended) },
+                0
+            );
+            assert!(d.desktop().status.is_none());
+            for (columns, rows) in [(50, 30), (40, 20)] {
+                d.resize(columns, rows)?;
+                assert_eq!(d.present()?.grid.meta[..2], [columns, rows]);
+            }
+        }
+        // One that did not end needs a terminal.
+        let (mut p, _far, _real) = wired("exec sleep 60")?;
+        let Ok(Source::Local(d)) = &mut p.source else {
+            unreachable!()
+        };
+        assert!(d.resize(50, 30).is_err());
         Ok(())
     }
 

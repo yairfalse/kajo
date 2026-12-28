@@ -37,6 +37,10 @@ name = "contract"
 path = "Tests/contract.rs"
 
 [[test]]
+name = "install"
+path = "Tests/install.rs"
+
+[[test]]
 name = "plugin_host"
 path = "Tests/plugin_host.rs"
 
