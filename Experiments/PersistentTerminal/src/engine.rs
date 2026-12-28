@@ -1219,6 +1219,9 @@ mod abi {
         layout!(Selection, GhosttySelection, start, end, rectangle);
         layout!(Place, GhosttyPointCoordinate, x, y);
         layout!(i32, GhosttySearchStatus);
+        layout!(i32, GhosttyFormatterFormat);
+        layout!(i32, GhosttyFormatterOption);
+        layout!(u32, GhosttyFormatterExtras);
         layout!(i32, GhosttyPointTag);
         {
             layout!(Scroll, GhosttyTerminalScrollViewport, tag, value);
