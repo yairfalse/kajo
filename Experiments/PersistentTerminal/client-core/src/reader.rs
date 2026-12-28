@@ -221,9 +221,9 @@ fn ends(old: &[char], new: &[char]) -> (usize, usize) {
     (front, back + rest.take_while(|(a, b)| a == b).count())
 }
 
-/// What it costs if one row became the other: the characters that must be told, and half of
-/// those that stay. So a few counters that tick are told as such, but more rows that all
-/// look like the next one have moved up. It is a guess, as 1, 2, 3 that became 2, 3, 4 may be
+/// What it costs if one row became the other: the characters that must be told, and those
+/// that stay. So a counter that ticks is told as such, also twice on a page, but rows that
+/// each look like the next one have moved up. It is a guess, as 1, 2 that became 2, 3 may be
 /// either. What is told makes the next page both ways.
 ///
 /// The row only grew or shrank, or at least half of it stayed: else what differs would make
@@ -232,7 +232,7 @@ fn between(old: &[char], new: &[char]) -> Option<usize> {
     let (front, back) = ends(old, new);
     let (same, long) = (front + back, old.len().max(new.len()));
     let told = old.len() + new.len() - 2 * same;
-    let cost = if told == 0 { 0 } else { told + same / 2 };
+    let cost = if told == 0 { 0 } else { told + same };
     (same + told == long || 2 * same >= long).then_some(cost)
 }
 
@@ -413,7 +413,7 @@ mod tests {
 
     #[test]
     fn numbered_lines_that_move_up_are_not_new_digits() {
-        for count in [4, 9, 30] {
+        for count in [2, 4, 9, 30] {
             let line = |at: usize| format!("processing item {at:02}");
             let show = |from: usize| {
                 let lines: Vec<_> = (from..from + count).map(line).collect();
@@ -460,7 +460,7 @@ mod tests {
 
     /// Numbers that look random and are the same in each run.
     #[test]
-    fn what_is_told_makes_the_next_page_and_is_never_more_than_one_new_piece() {
+    fn what_is_told_makes_the_next_page_and_no_more_than_the_rows_that_differ() {
         let mut seed = 7_u32;
         let mut pick = |below: usize| {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
@@ -486,6 +486,23 @@ mod tests {
             let each = changes.iter().map(|change| change.gone + change.new.len());
             each.sum()
         };
+        // From the first row that differs to the last.
+        let between = |old: &Page, new: &Page| {
+            let rows = |page: &Page| -> Vec<Vec<char>> {
+                let rows = 0..page.rows.len();
+                rows.map(|y| page.row(y).to_vec()).collect()
+            };
+            let (mut old, mut new) = (rows(old), rows(new));
+            for _ in 0..2 {
+                while !old.is_empty() && old.last() == new.last() {
+                    old.pop();
+                    new.pop();
+                }
+                old.reverse();
+                new.reverse();
+            }
+            old.iter().chain(&new).map(Vec::len).sum::<usize>()
+        };
         let mut rows = vec![""; 6];
         let mut old = page(&rows, (0, 0));
         for _ in 0..40_000 {
@@ -499,8 +516,7 @@ mod tests {
             }
             let new = page(&rows, (pick(6), pick(4)));
             let said = told(&old, &new);
-            let least = size(&old.apart(&new, &[]));
-            assert!(size(&old.changes(&new)) <= least, "{said:?}");
+            assert!(size(&old.changes(&new)) <= between(&old, &new), "{said:?}");
             old = new;
         }
     }
