@@ -162,6 +162,7 @@ impl Look {
         }
     }
 
+    #[allow(deprecated)]
     pub fn apply(&self, preferences: &Preferences) {
         let chrome = Palette::resolve(preferences).chrome;
         // Native widgets (dialogs, menus, entries) follow the theme's lightness.

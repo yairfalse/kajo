@@ -474,6 +474,7 @@ impl Pane {
         });
     }
 
+    #[allow(deprecated)]
     fn clear(self: &Rc<Self>) {
         let Some(window) = self.window.upgrade() else {
             return;
@@ -503,6 +504,7 @@ impl Pane {
         });
     }
 
+    #[allow(deprecated)]
     fn edit_note(self: &Rc<Self>, note: Option<(u64, RecordKind, String)>) {
         let Some(window) = self.window.upgrade() else {
             return;

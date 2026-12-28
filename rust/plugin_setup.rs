@@ -47,6 +47,7 @@ async fn background<T: Send + 'static>(
         .map_err(|_| Error::new("Plugin setup did not finish."))?
 }
 
+#[allow(deprecated)]
 fn dialog(parent: &gtk::ApplicationWindow, title: &str, accept: &str) -> gtk::Dialog {
     let dialog = gtk::Dialog::builder()
         .title(title)
@@ -83,6 +84,7 @@ fn field(content: &gtk::Box, label: &str) -> gtk::Entry {
     entry
 }
 
+#[allow(deprecated)]
 async fn add(parent: &gtk::ApplicationWindow) -> Result<Option<String>> {
     let dialog = dialog(parent, "Add Command", "Add Command");
     let content = dialog.content_area();
@@ -200,6 +202,7 @@ async fn register(manifest: Manifest) -> Result<String> {
     .await
 }
 
+#[allow(deprecated)]
 async fn import(parent: &gtk::ApplicationWindow) -> Result<Option<String>> {
     let chooser = gtk::FileChooserNative::new(
         Some("Choose Plugin Manifest"),
@@ -250,6 +253,7 @@ async fn import(parent: &gtk::ApplicationWindow) -> Result<Option<String>> {
     }
 }
 
+#[allow(deprecated)]
 async fn manage(parent: &gtk::ApplicationWindow) -> Result<Option<String>> {
     let users = background(|| plugin::registered_plugins(&Locations::resolve()?.data)).await?;
     let dialog = dialog(parent, "Manage Plugins", "Remove…");
