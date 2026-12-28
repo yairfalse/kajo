@@ -411,11 +411,6 @@ impl FrameClock {
 
 /// Where the selected match is in the view, cut to its first row.
 fn found(term: &mut Engine) -> Result<Option<Found>> {
-    if term.search_count()?.0 == 0 {
-        return Ok(None);
-    }
-    // The terminal may have changed since the search last saw it.
-    term.search_feed()?;
     let Some([from, to]) = term.searched()? else {
         return Ok(None);
     };
@@ -801,6 +796,7 @@ impl Direct {
     pub fn find(&mut self, text: &str, up: bool) -> Result<()> {
         self.inner.as_mut().unwrap().term.search(text)?;
         if self.sought.0 != text {
+            self.inner.as_mut().unwrap().term.search_anew();
             self.sought = (text.to_owned(), false);
             self.finding.clear();
         }
@@ -1586,6 +1582,61 @@ fn searching_again_finds_what_arrived_after_there_was_no_match() -> Result<()> {
     feed(&mut d, b"gone\r\n");
     feed(&mut d, &b"fine\r\n".repeat(15_000));
     assert_eq!(found_text(&mut d, "gone", true)?, (1, 1, "gone".into()));
+    Ok(())
+}
+
+/// The engine keeps rows in pages, and the end of one can be anywhere on the screen.
+#[test]
+fn matches_are_in_order_wherever_the_engine_cuts_its_pages() -> Result<()> {
+    // Wide rows make for short pages, so the last screen lies on more than two.
+    for (size, most) in [((80, 24), 700), ((512, 256), 40)] {
+        for before in (0..most).step_by(7) {
+            let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+            d.resize(size.0, size.1)?;
+            d.keep_rows(20_000)?;
+            let mut text = "hit 9\r\n".to_owned() + &"row\r\n".repeat(before);
+            for n in (0..9).rev() {
+                text += &format!("hit {n}\r\n");
+                text += &"row\r\n".repeat(usize::from(size.1) / 5);
+            }
+            d.inner.as_mut().unwrap().term.feed(text.as_bytes());
+            let mut go = |up| -> Result<(usize, String)> {
+                let (at, total, _) = found_text(&mut d, "hit", up)?;
+                assert_eq!(total, 10);
+                let cut = d.present()?;
+                let row = cut.found.expect("the match is in view")[0].0;
+                let row = super::view::PaintedRow::at(cut.grid, row).unwrap();
+                Ok((at, row.text.trim_end().to_owned()))
+            };
+            for n in (0..10).chain([0]) {
+                assert_eq!(go(true)?, (n + 1, format!("hit {n}")), "{before}, {size:?}");
+            }
+            for n in (0..10).rev() {
+                assert_eq!(
+                    go(false)?,
+                    (n + 1, format!("hit {n}")),
+                    "{before}, {size:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_match_whose_text_is_gone_is_not_shown_and_the_next_one_is_the_newest() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.resize(20, 5)?;
+    let feed = |d: &mut Direct, bytes: &[u8]| d.inner.as_mut().unwrap().term.feed(bytes);
+    feed(&mut d, b"hit 2\r\nhit 1\r\nhit 0");
+    for at in 1..=2 {
+        assert_eq!(found_text(&mut d, "hit", true)?, (at, 3, "hit".into()));
+    }
+    // Another program draws over it.
+    feed(&mut d, b"\x1b[2;1Hrow");
+    assert_eq!(d.present()?.found, None);
+    assert_eq!(found_text(&mut d, "hit", true)?, (1, 2, "hit".into()));
+    assert_eq!(d.present()?.found, Some([(2, 0), (2, 2)]));
     Ok(())
 }
 
