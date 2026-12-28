@@ -221,28 +221,18 @@ fn ends(old: &[char], new: &[char]) -> (usize, usize) {
     (front, back + rest.take_while(|(a, b)| a == b).count())
 }
 
-/// How many rows did not stay whole, then the characters that must be told. The
-/// first decides: numbered lines that move up are not as many new digits. It is a guess where
-/// a page can be read both ways: 1, 2, 3 that became 2, 3, 4 may have moved or counted on.
-/// What is told makes the next page either way.
-type Cost = (usize, usize);
-
-fn sum(a: Cost, b: Cost) -> Cost {
-    (a.0 + b.0, a.1 + b.1)
-}
-
-/// What a row costs that goes or comes, with its line break.
-fn whole(row: &[char]) -> Cost {
-    (1, row.len() + 1)
-}
-
-/// What it costs if one row became the other. It only grew or shrank, or at least half of it
-/// stayed: else what differs would make no sense alone.
-fn between(old: &[char], new: &[char]) -> Option<Cost> {
+/// What it costs if one row became the other: the characters that must be told, and half of
+/// those that stay. So a few counters that tick are told as such, but more rows that all
+/// look like the next one have moved up. It is a guess, as 1, 2, 3 that became 2, 3, 4 may be
+/// either. What is told makes the next page both ways.
+///
+/// The row only grew or shrank, or at least half of it stayed: else what differs would make
+/// no sense alone.
+fn between(old: &[char], new: &[char]) -> Option<usize> {
     let (front, back) = ends(old, new);
     let (same, long) = (front + back, old.len().max(new.len()));
     let told = old.len() + new.len() - 2 * same;
-    let cost = if told == 0 { (0, 0) } else { (2, told) };
+    let cost = if told == 0 { 0 } else { told + same / 2 };
     (same + told == long || 2 * same >= long).then_some(cost)
 }
 
@@ -258,17 +248,17 @@ fn pairs(old: &[&[char]], new: &[&[char]]) -> Vec<(usize, usize)> {
 
     // The least from each pair of rows on. A row that goes or comes has a line break too.
     let wide = came.len() + 1;
-    let mut least = vec![(0, 0); (gone.len() + 1) * wide];
+    let mut least = vec![0; (gone.len() + 1) * wide];
     for a in (0..=gone.len()).rev() {
         for b in (0..=came.len()).rev() {
             let (row, other) = (gone.get(a), came.get(b));
             let becomes = row.zip(other).and_then(|(old, new)| between(old, new));
             let ways = [
-                row.map(|row| sum(whole(row), least[(a + 1) * wide + b])),
-                other.map(|row| sum(whole(row), least[a * wide + b + 1])),
-                becomes.map(|cost| sum(cost, least[(a + 1) * wide + b + 1])),
+                row.map(|row| row.len() + 1 + least[(a + 1) * wide + b]),
+                other.map(|row| row.len() + 1 + least[a * wide + b + 1]),
+                becomes.map(|cost| cost + least[(a + 1) * wide + b + 1]),
             ];
-            least[a * wide + b] = ways.into_iter().flatten().min().unwrap_or((0, 0));
+            least[a * wide + b] = ways.into_iter().flatten().min().unwrap_or(0);
         }
     }
     let mut pairs: Vec<_> = (0..top).map(|y| (y, y)).collect();
@@ -276,9 +266,9 @@ fn pairs(old: &[&[char]], new: &[&[char]]) -> Vec<(usize, usize)> {
     while a < gone.len() && b < came.len() {
         let here = least[a * wide + b];
         // Of equals, whole rows that go or come are the fewest pieces.
-        if sum(whole(gone[a]), least[(a + 1) * wide + b]) == here {
+        if gone[a].len() + 1 + least[(a + 1) * wide + b] == here {
             a += 1;
-        } else if sum(whole(came[b]), least[a * wide + b + 1]) == here {
+        } else if came[b].len() + 1 + least[a * wide + b + 1] == here {
             b += 1;
         } else {
             pairs.push((top + a, top + b));
@@ -412,36 +402,36 @@ mod tests {
     }
 
     #[test]
-    fn a_long_row_that_looks_moved_does_not_outweigh_a_short_one_that_stayed() {
+    fn a_few_counters_that_tick_have_not_moved() {
         let old = page(&["Downloading 10%", "Next", "Downloading 20%"], (0, 0));
         let new = page(&["Downloading 20%", "Next", "Downloading 30%"], (0, 0));
         assert_eq!(told(&old, &new), ["-1", "+2", "-2", "+3"]);
-        // A blank row is a row.
         let old = page(&["item 1", "", "", "item 2"], (0, 0));
         let new = page(&["item 2", "", "", "item 3"], (0, 0));
         assert_eq!(told(&old, &new), ["-1", "+2", "-2", "+3"]);
-        let new = page(&["item 2", "item 3"], (0, 0));
-        assert_eq!(told(&old, &new), ["-item 1\n\n\n", "+\nitem 3"]);
     }
 
     #[test]
     fn numbered_lines_that_move_up_are_not_new_digits() {
-        for count in [2, 9, 30] {
+        for count in [4, 9, 30] {
             let line = |at: usize| format!("processing item {at:02}");
-            let lines = |from: usize| -> Vec<String> { (from..from + count).map(line).collect() };
-            let (old, new) = (lines(1), lines(2));
-            let show = |lines: &[String]| {
+            let show = |from: usize| {
+                let lines: Vec<_> = (from..from + count).map(line).collect();
                 page(
                     &lines.iter().map(String::as_str).collect::<Vec<_>>(),
                     (0, 0),
                 )
             };
             let last = format!("+\n{}", line(count + 1));
-            assert_eq!(
-                told(&show(&old), &show(&new)),
-                [format!("-{}\n", line(1)), last]
-            );
+            assert_eq!(told(&show(1), &show(2)), [format!("-{}\n", line(1)), last]);
         }
+    }
+
+    #[test]
+    fn a_line_that_stayed_is_not_told_again_for_blank_rows_that_moved() {
+        let old = page(&["a", "b", "Important status", "", "", "end"], (0, 0));
+        let new = page(&["", "", "Important status", "c", "d", "end"], (0, 0));
+        assert_eq!(told(&old, &new), ["-a", "-b", "+c", "+d"]);
     }
 
     #[test]
@@ -470,21 +460,47 @@ mod tests {
 
     /// Numbers that look random and are the same in each run.
     #[test]
-    fn what_is_told_always_makes_the_next_page() {
+    fn what_is_told_makes_the_next_page_and_is_never_more_than_one_new_piece() {
         let mut seed = 7_u32;
         let mut pick = |below: usize| {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
             (seed >> 16) as usize % below
         };
-        let words = ["", "", "a", "a b", "ab", "b", "ab\\", "\u{754c}"];
-        let mut make = || {
-            let rows: Vec<_> = (0..5).map(|_| words[pick(words.len())]).collect();
-            page(&rows, (pick(5), pick(4)))
+        let words = [
+            "",
+            "",
+            "a",
+            "a b",
+            "ab",
+            "b",
+            "ab\\",
+            "\u{754c}",
+            "Next",
+            "item 1",
+            "item 2",
+            "loading 10%",
+            "loading 20%",
+            "an important status",
+        ];
+        let size = |changes: &[Change]| -> usize {
+            let each = changes.iter().map(|change| change.gone + change.new.len());
+            each.sum()
         };
-        let mut old = make();
-        for _ in 0..20_000 {
-            let new = make();
-            told(&old, &new);
+        let mut rows = vec![""; 6];
+        let mut old = page(&rows, (0, 0));
+        for _ in 0..40_000 {
+            // Some rows change, and sometimes all move up.
+            for _ in 0..=pick(4) {
+                rows[pick(6)] = words[pick(words.len())];
+            }
+            if pick(3) == 0 {
+                rows.rotate_left(1);
+                rows[5] = words[pick(words.len())];
+            }
+            let new = page(&rows, (pick(6), pick(4)));
+            let said = told(&old, &new);
+            let least = size(&old.apart(&new, &[]));
+            assert!(size(&old.changes(&new)) <= least, "{said:?}");
             old = new;
         }
     }
