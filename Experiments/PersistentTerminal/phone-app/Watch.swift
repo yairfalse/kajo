@@ -849,6 +849,13 @@ extension WatchController {
         let gone = ContinuousClock.now - left
         let after = footprint()
         try await tell("pass-again")
+        // A screen that goes without Back does not live on in its session thread.
+        page = terminal()
+        page.loadViewIfNeeded()
+        try await wait("a screen that is not shown to attach") { page.composing.connected }
+        let isDropped = { [weak page] in page == nil }
+        page = nil
+        try await wait("a screen dropped without Back to go", 3) { isDropped() }
         guard longest < .milliseconds(500) else { throw Failure(why: "The main thread was away for \(longest)") }
         func ms(_ time: Duration) -> Int { Int(time / .milliseconds(1)) }
         fputs(
