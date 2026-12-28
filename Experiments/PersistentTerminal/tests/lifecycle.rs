@@ -5253,7 +5253,91 @@ mod ssh_route {
             report["submit_to_screen_ms"],
             report["warm_ms"]
         );
-        watch_cursor(&phone, &l, &s)
+        watch_cursor(&phone, &l, &s)?;
+        stalls(&phone, &l, &s)
+    }
+
+    /// The app's own terminal screen while what it sends is held on the way: nothing it says
+    /// is untrue, nothing is typed twice or after it was left, and control comes free.
+    #[cfg(target_os = "macos")]
+    fn stalls(phone: &str, l: &Lab, ssh: &Sshd) -> R<()> {
+        let id = l.cli(&["create", "stalls", l.d.to_str().unwrap()])?;
+        let _cleanup = Cleanup(l, &id);
+        let proxy = Proxy::to(ssh.port)?;
+        let log = l.d.join("stalls.log");
+        let mut launch = Command::new("xcrun")
+            .args([
+                "simctl",
+                "launch",
+                "--console",
+                "--terminate-running-process",
+            ])
+            .args([phone, "app.kajo.phone", "--stall-probe", &id])
+            .arg(format!("127.0.0.1:{}", proxy.port))
+            .args([&ssh.user, &ssh.key_file, &ssh.host_key])
+            .arg(relay_command(l))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&log)?)
+            .spawn()?;
+        let said = || fs::read_to_string(&log).unwrap_or_default();
+        let check = (|| -> R<()> {
+            let mut until = |word: &str| -> R<()> {
+                let line = format!("stall: {word}\n");
+                wait_up_to(word, Duration::from_secs(60), || {
+                    said().contains(&line) || matches!(launch.try_wait(), Ok(Some(_)))
+                })?;
+                if !said().contains(&line) {
+                    return Err(format!("expected {word}: {}", said()).into());
+                }
+                Ok(())
+            };
+            let answer = |word: &str| fs::write(format!("{}.{word}", ssh.key_file), b"ok");
+            until("hold")?;
+            // The Tab that asked for control is the only thing typed so far.
+            let before = submitted(l, &id)?;
+            proxy.up.store(true, Ordering::SeqCst);
+            answer("hold")?;
+            until("pass")?;
+            proxy.up.store(false, Ordering::SeqCst);
+            answer("pass")?;
+            until("hold-again")?;
+            // The first send may have arrived, whole and once. The refused second never may.
+            let first = submitted(l, &id)? - before;
+            assert!(
+                first == 0 || first == "first".len() as u64,
+                "{first} bytes typed"
+            );
+            proxy.up.store(true, Ordering::SeqCst);
+            answer("hold-again")?;
+            until("pass-again")?;
+            proxy.up.store(false, Ordering::SeqCst);
+            // Whoever takes control next finds it free, and nothing typed by the screen left.
+            let desk = bind(l, &id)?;
+            assert_eq!(desk.until("role")?["role"], "observer");
+            wait_for("control to come free", || {
+                desk.act(serde_json::json!({"act":"control"})).is_ok()
+                    && desk.until("role").is_ok_and(|e| e["role"] == "controller")
+            })?;
+            assert_eq!(
+                submitted(l, &id)?,
+                before + first,
+                "typed after it was left"
+            );
+            answer("pass-again")?;
+            until("passed")?;
+            println!(
+                "{} ({first} of 5 held bytes were typed)",
+                said().lines().rev().nth(1).unwrap_or("")
+            );
+            Ok(())
+        })();
+        if check.is_err() {
+            within(Command::new("xcrun").args(["simctl", "terminate", phone, "app.kajo.phone"]));
+            let _ = launch.kill();
+        }
+        let _ = launch.wait();
+        check
     }
 
     /// Exercise WatchController, not the self-test presenter. No echo and no
