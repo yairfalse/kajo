@@ -724,7 +724,10 @@ impl Direct {
         self.live()
     }
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
-        self.idle()?.resize(cols, rows, LOCAL_LIMIT)
+        self.idle()?.resize(cols, rows, LOCAL_LIMIT)?;
+        // The engine begins its search again, once it is shown the new size.
+        self.sought.1 = false;
+        self.inner.as_mut().unwrap().term.search_feed()
     }
     /// One nonblocking input attempt. Advance only by the returned count.
     /// On a short write (including zero), pump output and retry just the
@@ -908,7 +911,7 @@ impl Direct {
         let start = Instant::now();
         loop {
             let (at, total) = term.search_count()?;
-            if total - at > AHEAD.max(self.finding.len()) {
+            if at.is_some_and(|at| total - at > AHEAD.max(self.finding.len())) {
                 break;
             }
             if term.search_step()? {
@@ -926,7 +929,7 @@ impl Direct {
         for up in std::mem::take(&mut self.finding) {
             // Down from the newest match goes around to the oldest. Until the
             // search is complete, nobody knows which that is: stay.
-            if up || self.sought.1 || term.search_count()?.0 != 1 {
+            if up || self.sought.1 || term.search_count()?.0 != Some(1) {
                 // This also looks at what arrived since, so do it with no match too.
                 moved |= term.search_select(up)?;
             }
@@ -943,7 +946,7 @@ impl Direct {
             }
         }
         let (at, total) = term.search_count()?;
-        let more = !self.sought.1;
+        let (at, more) = (at.unwrap_or(0), !self.sought.1);
         Ok(Some(Matches { at, total, more }))
     }
 
@@ -1705,6 +1708,76 @@ fn a_match_whose_text_is_gone_is_not_shown_and_the_next_one_is_the_newest() -> R
     assert_eq!(d.present()?.found, None);
     assert_eq!(found_text(&mut d, "hit", true)?, (1, 2, "hit".into()));
     assert_eq!(d.present()?.found, Some([(2, 0), (2, 2)]));
+    Ok(())
+}
+
+#[test]
+fn a_new_width_keeps_the_place_among_the_matches() -> Result<()> {
+    for (at, scrolled) in [(1, false), (3, true)] {
+        let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+        d.resize(20, 5)?;
+        d.keep_rows(20_000)?;
+        let mut text = String::new();
+        for n in (0..6).rev() {
+            text += &format!("a long row, hit {n}\r\n{}", "row\r\n".repeat(700 * n));
+        }
+        d.inner.as_mut().unwrap().term.feed(text.as_bytes());
+        let shown = |d: &mut Direct| -> Result<String> {
+            let cut = d.present()?;
+            let row = cut.found.expect("the match is in view")[1].0;
+            let row = super::view::PaintedRow::at(cut.grid, row).unwrap();
+            Ok(row.text.trim_end().to_owned())
+        };
+        for n in 1..=at {
+            assert_eq!(found_text(&mut d, "hit", true)?.0, n);
+        }
+        assert_eq!(d.present()?.scrolled, scrolled);
+        // Each long row takes two now, and the engine begins its search again.
+        d.resize(12, 5)?;
+        if !scrolled {
+            assert_eq!(shown(&mut d)?, format!("hit {}", at - 1));
+        }
+        let (now, total, _) = found_text(&mut d, "hit", true)?;
+        assert_eq!((now, total), (at + 1, 6));
+        assert_eq!(shown(&mut d)?, format!("hit {at}"));
+        // Around the newest one to the oldest, which it has to look for first.
+        for n in (1..=at).rev() {
+            assert_eq!(found_text(&mut d, "hit", false)?.0, n);
+        }
+        d.resize(20, 5)?;
+        for n in [6, 5] {
+            assert_eq!(found_text(&mut d, "hit", false)?.0, n);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_width_searches_as_far_as_the_place_and_no_further() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.resize(80, 24)?;
+    d.keep_rows(20_000)?;
+    let lines = "e\r\n".repeat(AHEAD * 5 / 2);
+    d.inner.as_mut().unwrap().term.feed(lines.as_bytes());
+    let step = |d: &mut Direct, ways: &[bool]| -> Result<(usize, bool)> {
+        for up in ways {
+            d.find("e", *up)?;
+        }
+        loop {
+            if let Some(found) = d.find_step()? {
+                return Ok((found.at, found.more));
+            }
+        }
+    };
+    let far = AHEAD * 2;
+    assert_eq!(step(&mut d, &vec![true; far])?, (far, true));
+    assert_eq!(step(&mut d, &[true])?, (far + 1, false));
+    d.resize(79, 24)?;
+    assert_eq!(step(&mut d, &[true])?, (far + 2, false));
+    assert_eq!(step(&mut d, &vec![false; far + 1])?, (1, false));
+    // It knew the oldest one, and has to look for it again.
+    d.resize(80, 24)?;
+    assert_eq!(step(&mut d, &[false])?, (1, true));
     Ok(())
 }
 

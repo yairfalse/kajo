@@ -616,8 +616,11 @@ impl Engine {
         Ok(status == SEARCH_STATUS_COMPLETE)
     }
 
-    /// Show the terminal as it is now to the search.
-    fn search_feed(&mut self) -> Result<()> {
+    /// Show the terminal as it is now to the search, if there is one.
+    pub fn search_feed(&mut self) -> Result<()> {
+        if self.search.is_null() {
+            return Ok(());
+        }
         unsafe { check(ghostty_search_feed(self.search)) }
     }
 
@@ -631,7 +634,9 @@ impl Engine {
             self.chosen = None;
             return Ok(false);
         };
-        let at = match self.chosen_of(&all)? {
+        let now = self.chosen()?;
+        let now = now.and_then(|now| all.iter().position(|found| *found == now));
+        let at = match now {
             None => 0,
             Some(at) if up => (at + 1) % all.len(),
             Some(at) => at.checked_sub(1).unwrap_or(last),
@@ -676,8 +681,19 @@ impl Engine {
         (list.ptr, list.cap) = (all.as_mut_ptr(), all.len());
         check(get(&mut list))?;
         all.truncate(list.len);
-        // The running screen can lie on more than one of the engine's pages. It lists what is
-        // on those from the oldest page to the newest, and only what is above them in order.
+        // The engine lists what is on the running screen's pages from the oldest page to the
+        // newest, and only what is above them in order.
+        let pages = self.pages()?;
+        let page = |found: &Selection| pages.iter().rposition(|page| *page == found.start.node);
+        let end = all.iter().position(|found| page(found).is_none());
+        let end = end.unwrap_or(all.len());
+        all[..end].sort_by_key(|found| std::cmp::Reverse(page(found)));
+        Ok(all)
+    }
+
+    /// The engine's pages that the running screen lies on, from the top. Text on the others
+    /// does not change.
+    fn pages(&self) -> Result<Vec<H>> {
         let mut pages = Vec::new();
         for y in 0..self.screen()?.rows.into() {
             let at = Point {
@@ -694,34 +710,37 @@ impl Engine {
                 pages.push(cell.node);
             }
         }
-        let page = |found: &Selection| pages.iter().rposition(|page| *page == found.start.node);
-        let end = all.iter().position(|found| page(found).is_none());
-        let end = end.unwrap_or(all.len());
-        all[..end].sort_by_key(|found| std::cmp::Reverse(page(found)));
-        Ok(all)
+        Ok(pages)
     }
 
-    /// Which of these is the one that was gone to. None if other text is there now.
-    fn chosen_of(&self, all: &[Selection]) -> Result<Option<usize>> {
-        let Some(chosen) = &self.chosen else {
+    /// Where the match that was gone to is now.
+    fn chosen(&self) -> Result<Option<Selection>> {
+        let Some([from, to]) = &self.chosen else {
             return Ok(None);
         };
-        let mut now = [GridRef::default(), GridRef::default()];
-        for (cell, now) in chosen.iter().zip(&mut now) {
-            match unsafe { ghostty_tracked_grid_ref_snapshot(cell.0, now) } {
+        let mut now = Selection::default();
+        for (cell, end) in [(from, &mut now.start), (to, &mut now.end)] {
+            match unsafe { ghostty_tracked_grid_ref_snapshot(cell.0, end) } {
                 NO_VALUE => return Ok(None),
                 code => check(code)?,
             }
         }
-        Ok(all
-            .iter()
-            .position(|found| found.start == now[0] && found.end == now[1]))
+        Ok(Some(now))
     }
 
-    /// Which match was gone to, counted from the newest, and how many there are.
-    pub fn search_count(&self) -> Result<(usize, usize)> {
+    /// Which match was gone to, counted from the newest, and how many there are so far.
+    /// 0 if there is none or other text is there now, and None if the search, which begins
+    /// again with a new width, has yet to come to it.
+    pub fn search_count(&self) -> Result<(Option<usize>, usize)> {
         let all = self.matches()?;
-        Ok((self.chosen_of(&all)?.map_or(0, |at| at + 1), all.len()))
+        let at = match self.chosen()? {
+            None => Some(0),
+            Some(now) => match all.iter().position(|found| *found == now) {
+                None if self.pages()?.contains(&now.start.node) => Some(0),
+                at => at.map(|at| at + 1),
+            },
+        };
+        Ok((at, all.len()))
     }
 
     /// The first and last cell of the match that was gone to, as row and column. Rows
@@ -731,7 +750,10 @@ impl Engine {
             return Ok(None);
         }
         self.search_feed()?;
-        if self.chosen_of(&self.matches()?)?.is_none() {
+        let Some(now) = self.chosen()? else {
+            return Ok(None);
+        };
+        if self.pages()?.contains(&now.start.node) && !self.matches()?.contains(&now) {
             return Ok(None);
         }
         let [from, to] = self.chosen.as_ref().unwrap();
@@ -1367,7 +1389,7 @@ mod abi {
         y: u16,
     }
     #[repr(C)]
-    #[derive(Default)]
+    #[derive(Default, PartialEq)]
     pub(super) struct Selection {
         pub start: GridRef,
         pub end: GridRef,
