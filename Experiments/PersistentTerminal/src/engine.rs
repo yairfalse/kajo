@@ -736,7 +736,8 @@ impl Engine {
         let needle = self.needle.trim_end_matches(' ');
         let mut gone = Vec::new();
         for (i, found) in all.iter().enumerate() {
-            if found.start.node != found.end.node && !self.read(found)?.eq_ignore_ascii_case(needle)
+            if found.start.node != found.end.node
+                && !self.read(found, true)?.eq_ignore_ascii_case(needle)
             {
                 gone.push(i);
             }
@@ -836,10 +837,42 @@ impl Engine {
                 code => check(code)?,
             }
         }
-        self.read(&range).map(Some)
+        self.read(&range, true).map(Some)
     }
 
-    fn read(&self, range: &Selection) -> Result<String> {
+    /// The text of each of these rows, counted from the oldest one kept.
+    pub fn lines(&self, first: usize, count: usize) -> Result<Vec<String>> {
+        let screen = self.screen()?;
+        let end = self.scrolled()?.1 + usize::from(screen.rows);
+        let mut lines = Vec::with_capacity(count);
+        if first < end && count > 0 {
+            let mut range = Selection::default();
+            let last = (first + count).min(end) - 1;
+            for (y, x, cell) in [
+                (first, 0, &mut range.start),
+                (last, screen.cols - 1, &mut range.end),
+            ] {
+                let value = Coordinate {
+                    x,
+                    y: y as u32,
+                    reserved: 0,
+                };
+                let at = Point {
+                    tag: POINT_TAG_SCREEN,
+                    value,
+                };
+                check(unsafe { ghostty_terminal_grid_ref(self.term, at, cell) })?;
+            }
+            let text = self.read(&range, false)?;
+            lines.extend(text.lines().map(str::to_owned));
+        }
+        // Empty rows at the end are left out.
+        lines.resize(count, String::new());
+        Ok(lines)
+    }
+
+    /// The text in a range, with a wrapped line `joined` or as the rows that it takes.
+    fn read(&self, range: &Selection, joined: bool) -> Result<String> {
         struct Formatter(H);
         impl Drop for Formatter {
             fn drop(&mut self) {
@@ -848,7 +881,7 @@ impl Engine {
         }
         let mut made = Formatter(null_mut());
         // Plain output would have the concealed text in it, without a sign of that.
-        let (joined, styled, mut size) = (true, FORMATTER_FORMAT_VT, 0);
+        let (styled, mut size) = (FORMATTER_FORMAT_VT, 0);
         let extras = 0u32;
         unsafe {
             check(ghostty_formatter_terminal_new(

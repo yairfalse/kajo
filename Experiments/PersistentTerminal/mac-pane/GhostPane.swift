@@ -356,6 +356,22 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         if let match = findMatch { return grid.range(of: match) }
         return selectionRange
     }
+    /// A direct shell's engine holds the selection, also what is above or below the view.
+    private var marking = false
+    /// Every change that this pane asked of it has a number, from 1.
+    private var marks = 0
+    /// Some of it is not in view. Then the engine says what the text is.
+    private var beyond = false
+    private var markedText: String?
+    /// Copy was chosen before the engine told the text. The answer with that number goes
+    /// there, whatever is selected by then.
+    private var copying: (board: NSPasteboard, number: Int)?
+    /// The number of the view on screen. The engine knows by it what a place in it means.
+    private var view = 0
+    /// Where the pointer is while the button is down, and what scrolls while it is held
+    /// above or below the pane.
+    private var dragging: NSPoint?
+    private var pulling: Timer?
     private var anchor: GridText.Place?
     /// What the drag selects by: cells, words or lines.
     private var clicks = 1
@@ -411,6 +427,10 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     func accept(_ next: ScreenFrame, event: [String: Any]) {
         if attach == nil, let title = event["title"] as? String { session?.onTitle?(title) }
         if event["bell"] as? Bool == true { session?.onBell?() }
+        if let copying, let told = event["marked_text"] as? [Any], told.first as? Int == copying.number {
+            self.copying = nil
+            if let text = told.last as? String { put(text, on: copying.board) }
+        }
         // From before the end of a search that had no answer yet. The answer may have moved
         // the view, and the engine is about to move it back: draw neither.
         let search = event["search"] as? Int ?? 0
@@ -440,11 +460,16 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
                 || !shown.lines.indices.contains(at) || old[at] != shown.lines[at] { anchor = nil }
             // Rebase the text range lazily on copy, accessibility or Find
             // Next. Painting can reuse the same cells even during a flood.
-            if moved || findMatch?.survives(from: prior, to: shown) != true {
+            if !marking && (moved || findMatch?.survives(from: prior, to: shown) != true) {
                 clearSelection()
             }
             NSAccessibility.post(element: self, notification: .valueChanged)
         }
+        let seen = view
+        view = event["view"] as? Int ?? 0
+        if marking, event["mark"] as? Int == marks { showMarked(event) }
+        // Under a pointer that is held still there is other text now.
+        if seen != view, dragging != nil { extend() }
         if searching, let answer = event["finds"] as? [Int], answer.count == 3 {
             // One answer is for every press of Return that the engine knew of.
             if search == searches { waiting = false }
@@ -455,7 +480,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         if followsFind {
             if let at = event["match"] as? [Int], at.count == 4 {
                 let range = grid.cell(.init(row: at[0], column: at[1])).union(grid.cell(.init(row: at[2], column: at[3])))
-                if range != selected { select(range) }
+                if !grid.has(findMatch, at: range) { select(range) }
             } else {
                 clearSelection()
             }
@@ -544,6 +569,8 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         updateFocus(false)
+        dragging = nil
+        pull()
         NotificationCenter.default.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: window)
         NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
         super.viewWillMove(toWindow: newWindow)
@@ -947,11 +974,64 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         // Shift chooses selection at mouse-down, never mid-gesture.
         reportLeft = !event.modifierFlags.contains(.shift) && pointer(event, button: 0)
         guard !reportLeft else { anchor = nil; return }
-        let place = place(convert(event.locationInWindow, from: nil))
+        let point = convert(event.locationInWindow, from: nil)
+        let place = place(point)
         followsFind = false
+        clearSelection()
         anchor = place
         clicks = event.clickCount
-        select(clicks > 1 ? unit(at: place) : NSRange(location: grid.cell(place).location, length: 0))
+        let hit = unit(at: place)
+        select(clicks > 1 ? hit : NSRange(location: grid.cell(place).location, length: 0))
+        let ends = grid.ends(of: hit, at: place)
+        let shown: Any = clicks > 1 ? grid.text(ends) : NSNull()
+        guard mark(["from": [view, ends, shown] as [Any]]) else { return }
+        marking = clicks > 1
+        dragging = point
+    }
+    /// Ask the engine for a change to the selection. False if there is none here to ask.
+    private func mark(_ change: Any) -> Bool {
+        guard attach == nil, session?.finished == false else { return false }
+        marks += 1
+        return send("mark", [marks, change] as [Any])
+    }
+    /// Select from where the button went down to where the pointer is.
+    private func extend() {
+        guard let dragging else { return }
+        var place = place(dragging)
+        // Past an edge, everything up to it.
+        if dragging.y < 0 { place = .init(row: 0, column: 0) }
+        if dragging.y >= bounds.height { place = .init(row: place.row, column: (cut?.screen.columns ?? 1) - 1) }
+        markedText = nil
+        if mark(["to": [view, grid.ends(of: unit(at: place), at: place)] as [Any]]) { marking = true }
+    }
+    /// The engine's answer to the last change, or what a new view shows of the selection.
+    private func showMarked(_ event: [String: Any]) {
+        guard let at = event["marked"] as? [Int] else { marking = false; clearSelection(); return }
+        beyond = event["beyond"] as? Bool == true
+        if let told = event["marked_text"] as? [Any], told.first as? Int == marks { markedText = told.last as? String }
+        var range = NSRange(location: NSNotFound, length: 0)
+        if at.count == 4 {
+            range = grid.cell(.init(row: at[0], column: at[1])).union(grid.cell(.init(row: at[2], column: at[3])))
+        }
+        if !grid.has(findMatch, at: range) { select(range) }
+    }
+    /// Scroll while the pointer is held above or below the pane, faster further away.
+    private func pull() {
+        guard let y = dragging?.y, y < 0 || y >= bounds.height else {
+            pulling?.invalidate()
+            pulling = nil
+            return
+        }
+        guard pulling == nil else { return }
+        let timer = Timer(timeInterval: 0.03, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self, let y = self.dragging?.y, self.session?.finished == false else { return timer.invalidate() }
+                let rows = min(20, 1 + Int((y < 0 ? -y : y - self.bounds.height) / self.painter.cell.height))
+                self.scroll((y < 0 ? -rows : rows) * 256)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        pulling = timer
     }
     private func place(_ point: NSPoint) -> GridText.Place {
         .init(row: min(max(0, Int((point.y + shift) / painter.cell.height)), (cut?.screen.visible.rows ?? 1) - 1),
@@ -961,6 +1041,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     /// there is no engine here to ask: with a host, or after the end.
     func search(_ text: String, up: Bool) -> Bool {
         guard attach == nil, session?.finished == false else { return false }
+        if !text.isEmpty { clearSelection() }
         searches += 1
         let action = [text, up, searches, waiting] as [Any]
         searching = !text.isEmpty
@@ -986,11 +1067,19 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
             if mouseMode >= 2 { _ = pointer(event, button: 32) }
             return
         }
-        guard let anchor else { return }
-        select(unit(at: anchor).union(unit(at: place(convert(event.locationInWindow, from: nil)))))
+        let point = convert(event.locationInWindow, from: nil)
+        if let anchor { select(unit(at: anchor).union(unit(at: place(point)))) }
+        guard dragging != nil else { return }
+        dragging = point
+        extend()
+        pull()
     }
     override func mouseUp(with event: NSEvent) {
+        let pressed = dragging != nil
         anchor = nil
+        dragging = nil
+        pull()
+        if marking { _ = mark("text") } else if pressed { _ = mark("clear") }
         if reportLeft { _ = pointer(event, button: 0, up: true) }
         reportLeft = false
     }
@@ -1017,26 +1106,40 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         NSAccessibility.post(element: self, notification: .selectedTextChanged)
     }
     func clearSelection() {
+        if marking { marking = false; _ = mark("clear") }
+        (beyond, markedText) = (false, nil)
         if selectionRange.location != NSNotFound { select(NSRange(location: NSNotFound, length: 0)) }
     }
     var selection: String? {
+        if marking && beyond { return markedText }
         guard selected.length > 0, let r = Range(selected, in: grid.text) else { return nil }
         return String(grid.text[r])
     }
     func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
-        item.action != #selector(copy(_:)) || selection?.isEmpty == false
+        item.action != #selector(copy(_:)) || (marking && markedText == nil) || (markedText ?? selection)?.isEmpty == false
     }
     @objc func copy(_ sender: Any?) { copySelection(to: .general) }
     func copySelection(to board: NSPasteboard) {
-        guard let selection else { return }
+        // The text can be longer than what is in view, and the engine has not told it yet.
+        if marking, markedText == nil, mark("text") { copying = (board, marks); return }
+        if let text = markedText ?? selection { put(text, on: board) }
+    }
+    /// Nothing to copy leaves what was copied before.
+    private func put(_ text: String, on board: NSPasteboard) {
+        guard !text.isEmpty else { return }
         board.clearContents()
-        board.setString(selection, forType: .string)
+        board.setString(text, forType: .string)
     }
     @objc func paste(_ sender: Any?) { pasteText(from: .general) }
     func pasteText(from board: NSPasteboard) {
         if let text = board.string(forType: .string) { type(text, paste: true) }
     }
-    override func selectAll(_ sender: Any?) { followsFind = false; select(NSRange(location: 0, length: grid.text.utf16.count)) }
+    override func selectAll(_ sender: Any?) {
+        followsFind = false
+        clearSelection()
+        select(NSRange(location: 0, length: grid.text.utf16.count))
+        if mark("all"), mark("text") { marking = true }
+    }
     func find(_ query: String, forward: Bool, wrap: Bool = true) -> Bool {
         let text = grid.text as NSString
         let all = NSRange(location: 0, length: text.length)
@@ -1050,7 +1153,8 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         }
         var result = text.range(of: query, options: options, range: range)
         if wrap && result.location == NSNotFound { result = text.range(of: query, options: options, range: all) }
-        guard result.location != NSNotFound else { clearSelection(); return false }
+        clearSelection()
+        guard result.location != NSNotFound else { return false }
         select(text.rangeOfComposedCharacterSequences(for: result), query: query)
         return true
     }

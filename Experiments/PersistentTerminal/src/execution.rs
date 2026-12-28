@@ -255,6 +255,32 @@ pub struct Presentation<'a> {
     pub found: Option<Found>,
     /// The cursor a program asked for. None is for the viewer to choose.
     pub shape: Option<super::Shape>,
+    /// The number of this view, for [`Mark`]. It stays until other rows are on top.
+    pub view: u32,
+    /// What this view shows of the selection.
+    pub marked: Option<super::Marked>,
+}
+
+/// A change to the selection. Cells are a row and a column in the view with that number.
+/// Of a view that was not among the last few, they select nothing.
+#[derive(Clone, Debug)]
+pub enum Mark {
+    /// Begin at a cell, where nothing is selected until it extends. Or at the first and last
+    /// one of a word or a line, with its text in that view. If other text is there by now,
+    /// nothing is selected.
+    From {
+        view: u32,
+        at: Found,
+        text: Option<String>,
+    },
+    /// Select from there through these cells.
+    To {
+        view: u32,
+        at: Found,
+    },
+    /// Select everything, with all the earlier output.
+    All,
+    Clear,
 }
 
 /// Where a search stands. Zeros if it found nothing.
@@ -294,6 +320,9 @@ struct Surface {
     below: Option<super::wire::View>,
     found: Option<Found>,
     shape: Option<super::Shape>,
+    marks: super::marks::Marks,
+    view: u32,
+    marked: Option<super::Marked>,
 }
 
 impl Surface {
@@ -360,6 +389,7 @@ impl Surface {
                 self.below = Some(below);
             }
         }
+        (self.view, self.marked) = self.marks.show(term, &self.grid, self.below.as_ref())?;
         Ok(())
     }
 
@@ -371,6 +401,8 @@ impl Surface {
             part: self.part,
             below: self.below.as_ref(),
             shape: self.shape,
+            view: self.view,
+            marked: self.marked,
             found: self.found.and_then(|[from, to]| {
                 let last = self.grid.rows.len() - usize::from(self.below.is_none());
                 let edge = (last, usize::from(self.grid.meta[0]) - 1);
@@ -470,6 +502,11 @@ fn only_shells(group: libc::pid_t) -> bool {
 }
 
 impl Direct {
+    #[cfg(test)]
+    pub(crate) fn engine(&mut self) -> &mut Engine {
+        &mut self.inner.as_mut().unwrap().term
+    }
+
     #[cfg(target_os = "macos")]
     pub(super) fn desktop(&mut self) -> &mut Execution {
         self.inner.as_mut().unwrap()
@@ -690,7 +727,11 @@ impl Direct {
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
         // The engine begins its search again.
         self.sought.1 = false;
-        self.idle()?.resize(cols, rows, LOCAL_LIMIT)
+        self.idle()?;
+        let (marks, e) = (&mut self.surface.marks, self.inner.as_mut().unwrap());
+        marks.end_if_changed(&e.term)?;
+        e.resize(cols, rows, LOCAL_LIMIT)?;
+        marks.resized(&e.term)
     }
     /// One nonblocking input attempt. Advance only by the returned count.
     /// On a short write (including zero), pump output and retry just the
@@ -790,6 +831,26 @@ impl Direct {
         // Every row may show another line now.
         self.surface.valid &= to == from;
         Ok(to != from)
+    }
+
+    /// Change what is selected. The next view shows it.
+    pub fn mark(&mut self, mark: Mark) -> Result<()> {
+        let (marks, term) = (&mut self.surface.marks, &self.inner.as_ref().unwrap().term);
+        match mark {
+            Mark::From { view, at, text } => marks.begin(term, view, at, text.as_deref()),
+            Mark::To { view, at } => marks.extend(term, view, at),
+            Mark::All => marks.all(term),
+            Mark::Clear => {
+                marks.clear();
+                Ok(())
+            }
+        }
+    }
+
+    /// The selected text, with what is not in view.
+    pub fn marked_text(&mut self) -> Result<Option<String>> {
+        let term = &self.inner.as_ref().unwrap().term;
+        self.surface.marks.text(term)
     }
 
     /// Go to the next match of `text`, up or down, once `find_step` has looked

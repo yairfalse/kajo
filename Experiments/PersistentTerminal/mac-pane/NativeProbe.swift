@@ -419,6 +419,115 @@ extension KajoApp {
         print("PASS double and triple clicks select words and lines, and a selection outlives output elsewhere")
     }
 
+    /// A drag past the top edge scrolls and selects what comes into view. The selection
+    /// stays with its text when the view moves away, and Copy takes all of it.
+    private func checkLongSelection(_ pane: GhostPane, _ window: NSWindow) async throws {
+        func mouse(_ type: NSEvent.EventType, _ column: Int, _ row: CGFloat, clicks: Int = 1) throws {
+            let cell = pane.painter.cell
+            let point = NSPoint(x: (CGFloat(column) + 0.5) * cell.width, y: (row + 0.5) * cell.height)
+            guard let event = NSEvent.mouseEvent(with: type, location: pane.convert(point, to: nil), modifierFlags: [],
+                timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: clicks, pressure: 1)
+            else { throw KajoError("No mouse event") }
+            switch type {
+            case .leftMouseDown: pane.mouseDown(with: event)
+            case .leftMouseUp: pane.mouseUp(with: event)
+            default: pane.mouseDragged(with: event)
+            }
+        }
+        func number(_ row: Int) -> Int {
+            Int(pane.cut.flatMap { $0.text.indices.contains(row) ? $0.text[row].trimmingCharacters(in: .whitespaces) : nil } ?? "") ?? -1
+        }
+        let board = NSPasteboard(name: .init("com.falsesystems.kajo.long-selection-probe"))
+        defer { board.releaseGlobally() }
+        func copied(_ text: String, _ what: String) async throws {
+            board.clearContents()
+            pane.copySelection(to: board)
+            try await wait(what) { board.string(forType: .string) != nil }
+            let got = board.string(forType: .string) ?? ""
+            guard got == text else { throw KajoError("\(what) copied \(got.count) characters, not \(text.count): \(got.prefix(60).debugDescription)") }
+        }
+        func lines(_ range: ClosedRange<Int>) -> String { range.map(String.init).joined(separator: "\n") }
+        pane.text("clear; seq 1001 1300; printf 'LONG%d' $((40+2)); read -r reply; printf 'later%d\\n' 1 2 3; printf 'MORE%d' $((40+2)); read -r reply\r")
+        try await wait("300 numbered lines") { pane.content.contains("LONG42") && number(3) > 1000 }
+        let last = number(3)
+        try mouse(.leftMouseDown, 3, 3)
+        try mouse(.leftMouseDragged, 3, -3)
+        // The pointer does not move again. The view goes on by itself.
+        try await wait("scrolling under a held pointer") { number(1) > 1000 && number(1) < last - 100 }
+        try mouse(.leftMouseDragged, 0, 1)
+        try mouse(.leftMouseUp, 0, 1)
+        // Copy comes before the engine can have answered.
+        let from = number(1)
+        let all = lines(from...last)
+        try await copied(all, "Copy right after a long drag")
+        let held = number(1)
+        try await Task.sleep(for: .milliseconds(120))
+        guard held == number(1), from == held else { throw KajoError("The view went on scrolling after the button was up") }
+        guard pane.selection == all else { throw KajoError("The selection is \(pane.selection?.count ?? 0) characters, not \(all.count)") }
+        guard let end = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .shift, timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "",
+            isARepeat: false, keyCode: 119) else { throw KajoError("No key") }
+        pane.keyDown(with: end)
+        try await wait("the running screen") { pane.cut?.screen.scrolled == false }
+        guard pane.selection == all else { throw KajoError("Scrolling away lost the selection") }
+        try await copied(all, "Copy after scrolling away")
+        // Keys go back to the running screen and leave the selection alone, as output does.
+        pane.text("\r")
+        try await wait("output after the selection") { pane.content.contains("MORE42") }
+        try await copied(all, "Copy after more output")
+        pane.selectAll(nil)
+        board.clearContents()
+        pane.copySelection(to: board)
+        try await wait("Copy after Select All") { board.string(forType: .string)?.contains(lines(1001...1300) + "\nLONG42") == true }
+        // A click right after Copy, before the engine can have answered.
+        board.clearContents()
+        pane.selectAll(nil)
+        pane.copySelection(to: board)
+        try mouse(.leftMouseDown, 0, 0)
+        try mouse(.leftMouseUp, 0, 0)
+        guard pane.selection == nil else { throw KajoError("A click left \(pane.selection?.count ?? 0) characters selected") }
+        try await wait("Copy before a click") { board.string(forType: .string)?.contains(lines(1001...1300) + "\nLONG42") == true }
+        // There is nothing to copy where nothing was written.
+        board.clearContents()
+        board.setString("from before", forType: .string)
+        try mouse(.leftMouseDown, 40, 1, clicks: 2)
+        try mouse(.leftMouseUp, 40, 1, clicks: 2)
+        pane.copySelection(to: board)
+        let item = NSMenuItem(title: "Copy", action: #selector(GhostPane.copy(_:)), keyEquivalent: "")
+        try await wait("Copy to be off for an empty cell") { !pane.validateUserInterfaceItem(item) }
+        pane.copySelection(to: board)
+        guard board.string(forType: .string) == "from before" else { throw KajoError("Copy of an empty cell replaced what was copied before") }
+        // The rows that are selected are below the pane once it is smaller.
+        let size = window.frame
+        let rows = pane.cut?.screen.rows ?? 0
+        try mouse(.leftMouseDown, 0, CGFloat(rows - 3))
+        try mouse(.leftMouseDragged, 3, CGFloat(rows - 2))
+        try mouse(.leftMouseUp, 3, CGFloat(rows - 2))
+        guard let before = pane.selection else { throw KajoError("Nothing is selected at the bottom") }
+        window.setFrame(NSRect(x: size.minX, y: size.minY, width: size.width * 0.7, height: size.height * 0.5), display: true)
+        try await wait("a smaller pane") { (pane.cut?.screen.rows ?? rows) < rows }
+        _ = (pane.selection, pane.selectedRange(), pane.accessibilitySelectedText())
+        window.setFrame(size, display: true)
+        try await wait("the old size") { pane.cut?.screen.rows == rows }
+        try await wait("the selection after two new sizes") { pane.selection == before }
+        try mouse(.leftMouseDown, 0, 0)
+        try mouse(.leftMouseUp, 0, 0)
+        // The engine selects a clicked line only if it has the text that the pane shows.
+        let columns = pane.cut?.screen.columns ?? 0
+        pane.text("\r")
+        pane.text("clear; printf '\\tone  two\\nkey \\033[8msecret\\033[0m end\\n\\033[44mbar\\033[K\\033[0m\\n界 é end\\n%0*d\\nODD%d' \(columns + 5) 7 $((40+2)); read -r reply\r")
+        try await wait("lines with more than text in them") { pane.content.contains("ODD42") }
+        for (row, text) in ["        one  two", "key        end", "bar", "界 é end", String(repeating: "0", count: columns + 4) + "7"].enumerated() {
+            try mouse(.leftMouseDown, 1, CGFloat(row), clicks: 3)
+            try mouse(.leftMouseUp, 1, CGFloat(row), clicks: 3)
+            try await copied(text, "Copy of clicked line \(row)")
+        }
+        try mouse(.leftMouseDown, 0, 0)
+        try mouse(.leftMouseUp, 0, 0)
+        pane.text("\r")
+        print("PASS a drag past the edge scrolls and selects, and Copy takes everything selected above and below the view")
+    }
+
     /// Line spacing and the kept history follow the settings while the shell runs, and a
     /// text size chosen in the pane outlives a change of another setting.
     private func checkSettings(_ pane: GhostPane) async throws {
@@ -1151,6 +1260,7 @@ extension KajoApp {
         try await checkSettings(pane)
         try await checkScrolling(pane, window)
         try await checkSelecting(pane, window)
+        try await checkLongSelection(pane, window)
 
         let initialColumns = pane.cut?.screen.columns
         model.kind = .json
@@ -1283,13 +1393,17 @@ extension KajoApp {
     /// Leaves the sheet open on the match above the screen.
     private func checkFindInPlace(_ pane: GhostPane, _ query: String) async throws {
         let deck = model.terminals
+        // Else a match can look misplaced that is not.
+        guard pane.cut?.screen.scrolled == false else { throw KajoError("The view was not at the end before Find") }
         // All the output kept here, from the newest match up. The third is above the screen.
         var places: [Int] = []
         for (step, status) in ["1 of 3", "2 of 3", "3 of 3"].enumerated() {
             deck.find(forward: false)
             try await wait("match \(status)") { deck.findStatus == status && pane.selection == query }
             places.append(pane.selectedRange().location)
-            guard pane.cut?.screen.scrolled == (step == 2) else { throw KajoError("Match \(status) is not where it was printed") }
+            guard pane.cut?.screen.scrolled == (step == 2) else {
+                throw KajoError("Match \(status) is not where it was printed, at \(pane.selectedRange().location) of \(pane.content.debugDescription)")
+            }
         }
         guard places[0] > places[1], pane.history == nil else { throw KajoError("Find went down, or opened a sheet") }
         deck.find(forward: true)

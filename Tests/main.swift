@@ -305,7 +305,59 @@ func verifyRemainingBridgeCalls(in dir: URL) throws {
     print("PASS every remaining Swift bridge call decodes under the core's strict request keys")
 }
 
+/// A selection in the pane, when the rows under it change.
+func verifyGrid() throws {
+    func grid(_ rows: [String], units: [String] = [], wrapped: Bool = false) -> GridText {
+        var screen = Screen()
+        screen.rows = rows.count
+        screen.columns = rows.map(\.count).max() ?? 0
+        screen.lines = rows.map { text in
+            var run = Run(x: 0, text: text)
+            if wrapped { run.flags = 1 << 15 }
+            return units.isEmpty ? [run] : units.enumerated().map { Run(x: $0, text: $1, span: 1) }
+        }
+        return GridText(screen)
+    }
+    let tall = grid(["one", "two", "three"])
+    let whole = NSRange(location: 4, length: 9)
+    guard let match = tall.match("", whole) else { throw KajoError("No match for two rows") }
+    try require(tall.range(of: match) == whole && tall.has(match, at: whole), "A selection is not where it was made")
+    for rows in [["one"], ["one", "two"], []] {
+        try require(grid(rows).range(of: match).location == NSNotFound, "\(rows.count) rows still have a selection of three")
+    }
+    // The same text at the same place in it, in other cells.
+    let wide = grid(["abcdefgh"], wrapped: true)
+    let narrow = grid(["abcd", "efgh"], wrapped: true)
+    let part = NSRange(location: 2, length: 4)
+    try require(wide.text == narrow.text, "A wrapped row is two lines")
+    try require(wide.has(wide.match("", part), at: part), "A selection is not where it was made")
+    try require(!narrow.has(wide.match("", part), at: part), "A new width left the highlight where it was")
+    print("PASS a selection in fewer rows is gone, and a new width moves its highlight")
+
+    // The engine compares a clicked word or line with its own text, which has a space for
+    // each concealed character and for each blank cell before a wrap.
+    let wrap = 1 << 15, hidden = 1 << 5
+    for (lines, text) in [
+        ([[Run(x: 0, text: "a"), Run(x: 1, text: "界", span: 2, flags: hidden), Run(x: 3, text: "xy", flags: hidden), Run(x: 5, text: "b")]], "a   b"),
+        ([[Run(x: 0, text: "a"), Run(x: 1, text: "e\u{301}", span: 1, flags: hidden), Run(x: 2, text: "b")]], "a  b"),
+        ([[Run(x: 0, text: "one", flags: wrap)], [Run(x: 0, text: "two")]], "one     two"),
+        ([[Run(x: 0, text: "seven c", flags: wrap)], [Run(x: 0, text: "界", span: 2)]], "seven c界"),
+    ] {
+        var screen = Screen()
+        (screen.rows, screen.columns, screen.lines) = (lines.count, 8, lines)
+        let grid = GridText(screen)
+        let ends = grid.ends(of: grid.line(grid.cell(.init(row: 0, column: 0))), at: .init(row: 0, column: 0))
+        try require(grid.text(ends) == text, "A line reads \(grid.text(ends).debugDescription), not \(text.debugDescription)")
+    }
+    // Part of a cell is no word of its own.
+    let joined = grid(["x"], units: ["x\u{200b}"])
+    let word = joined.word(joined.cell(.init(row: 0, column: 0)))
+    try require(joined.text(joined.ends(of: word, at: .init(row: 0, column: 0))) == "x\u{200b}", "A word has a part of a cell")
+    print("PASS a clicked line has the text that the engine has for it")
+}
+
 func verify(in dir: URL, coreOnly: Bool) throws {
+    try verifyGrid()
     let previous = ProcessInfo.processInfo.environment["KAJO_DATA_DIR"]
     func resolveDirectory(_ path: String) throws -> URL {
         setenv("KAJO_DATA_DIR", path, 1)
