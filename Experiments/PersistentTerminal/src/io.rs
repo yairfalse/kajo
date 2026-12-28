@@ -183,14 +183,45 @@ pub fn shell(dir: &Path) -> io::Result<Command> {
     }
     Ok(cmd)
 }
+
+/// macOS can refuse a new PTY when another program opens one at the same moment: a few
+/// times in ten thousand, with a number that only its kernel uses, EREDRIVEOPEN.
+fn again<T>(mut open: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for _ in 0..100 {
+        match open() {
+            Err(e) if e.raw_os_error() == Some(-6) => std::thread::yield_now(),
+            result => return result,
+        }
+    }
+    open()
+}
+
+#[test]
+fn a_new_pty_is_asked_for_again_only_when_the_kernel_says_so() {
+    let mut answers = vec![Ok(7), Err(-6), Err(-6)];
+    let open = || answers.pop().unwrap().map_err(io::Error::from_raw_os_error);
+    assert_eq!(again(open).unwrap(), 7);
+    for (code, times) in [(libc::EACCES, 1), (-6, 101)] {
+        let mut asked = 0;
+        let result = again(|| {
+            asked += 1;
+            Err::<(), _>(io::Error::from_raw_os_error(code))
+        });
+        let code_then = result.unwrap_err().raw_os_error();
+        assert_eq!((code_then, asked), (Some(code), times));
+    }
+}
+
 // openpty followed by fcntl leaves a window where an unrelated plugin
 // launch can inherit the master or slave across exec and suppress EOF/HUP.
 fn open_pair() -> io::Result<(File, File)> {
-    let master = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open("/dev/ptmx")?;
+    let master = again(|| {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open("/dev/ptmx")
+    })?;
     let fd = master.as_raw_fd();
     // SAFETY: fd is a live PTY master, borrowed until its peer is open.
     if unsafe { libc::grantpt(fd) < 0 || libc::unlockpt(fd) < 0 } {
