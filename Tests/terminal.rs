@@ -110,35 +110,6 @@ fn keys(args: &[&str]) {
 /// Keeps the layout and variant to put back.
 struct RussianKeyboard([String; 2]);
 
-/// A keyboard with Escape and Caps Lock swapped, until this is dropped.
-struct SwappedEscape;
-
-impl SwappedEscape {
-    fn new() -> Self {
-        set_options(&["caps:swapescape"]);
-        Self
-    }
-}
-
-impl Drop for SwappedEscape {
-    fn drop(&mut self) {
-        set_options(&[]);
-    }
-}
-
-/// Exactly these options, and none of before.
-fn set_options(options: &[&str]) {
-    let mut set = Command::new("setxkbmap");
-    set.args(["-option", ""]);
-    for option in options {
-        set.args(["-option", option]);
-    }
-    assert!(
-        thread::panicking() || set.status().is_ok_and(|status| status.success()),
-        "could not set {options:?}"
-    );
-}
-
 impl RussianKeyboard {
     fn new() -> Self {
         let guard = Self(keyboard());
@@ -156,12 +127,14 @@ impl Drop for RussianKeyboard {
 }
 
 fn keyboard() -> [String; 2] {
+    ["layout:", "variant:"].map(keyboard_setting)
+}
+
+fn keyboard_setting(name: &str) -> String {
     let query = Command::new("setxkbmap").arg("-query").output();
     let text = String::from_utf8(query.expect("install setxkbmap").stdout).unwrap();
-    ["layout:", "variant:"].map(|name| {
-        let value = text.lines().find_map(|line| line.strip_prefix(name));
-        value.unwrap_or_default().trim().to_owned()
-    })
+    let value = text.lines().find_map(|line| line.strip_prefix(name));
+    value.unwrap_or_default().trim().to_owned()
 }
 
 fn set_keyboard([layout, variant]: [&str; 2]) {
@@ -1787,6 +1760,38 @@ fn a_ghostty_shell_takes_keys_beside_a_vte_tab_and_reports_its_directory_title_a
         let _russian = RussianKeyboard::new();
         keys(&["key", "ctrl+54"]);
     });
+    /// A keyboard with Escape and Caps Lock swapped, until this is dropped. Keeps the
+    /// options to put back.
+    struct SwappedEscape(String);
+
+    impl SwappedEscape {
+        fn new() -> Self {
+            let guard = Self(keyboard_setting("options:"));
+            set_options("caps:swapescape");
+            assert_eq!(keyboard_setting("options:"), "caps:swapescape");
+            guard
+        }
+    }
+
+    impl Drop for SwappedEscape {
+        fn drop(&mut self) {
+            set_options(&self.0);
+        }
+    }
+
+    /// Exactly these options, with commas between them.
+    fn set_options(options: &str) {
+        let mut set = Command::new("setxkbmap");
+        set.args(["-option", ""]);
+        for option in options.split(',').filter(|option| !option.is_empty()) {
+            set.args(["-option", option]);
+        }
+        let set = set.status();
+        assert!(
+            thread::panicking() || set.is_ok_and(|status| status.success()),
+            "could not set {options}"
+        );
+    }
     // Escape is where Caps Lock was, also when it goes up.
     asked("swapped", "11", b"\x1b[27u\x1b[27;1:3u", &|| {
         let _swapped = SwappedEscape::new();

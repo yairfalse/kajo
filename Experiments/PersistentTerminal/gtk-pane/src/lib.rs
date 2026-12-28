@@ -10,7 +10,7 @@ mod boxes;
 mod preview;
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::{Error, ErrorKind, Read, Result, Write},
     net::Shutdown,
     os::{
@@ -397,6 +397,8 @@ struct Inbox {
     /// The parts of the Kitty keyboard protocol that the program asked for. Always 0 for
     /// a shell of a host, which does not say.
     keyboard: u8,
+    /// The keys and buttons that are down as far as the program knows.
+    down: HashSet<(bool, u16)>,
     report: Report,
 }
 
@@ -420,6 +422,23 @@ impl Inbox {
         self.pending.len() - keys + keys / KEYS >= SLOTS
     }
 
+    /// What the program is told of a key or button. A failed paste can lose that one went
+    /// down. Then it goes down with its first repeat, and never goes up before that.
+    fn told(&mut self, mut input: Input) -> Option<Input> {
+        let Some(key) = input.key_or_button() else {
+            return Some(input);
+        };
+        if input.lets_go() {
+            return self.down.remove(&key).then_some(input);
+        }
+        if self.down.insert(key)
+            && let Input::Press(press) = &mut input
+        {
+            press.action = 1;
+        }
+        Some(input)
+    }
+
     fn finish_paste(&mut self, bytes: Option<Vec<u8>>) -> bool {
         if self.access != Access::Writable {
             // Keep the unresolved slot and its suffix for detach accounting.
@@ -440,21 +459,11 @@ impl Inbox {
             return true;
         }
         // A rejected clipboard must never turn a queued Return into a
-        // submission of the incomplete line. Preserve geometry, and the end of what
-        // the program saw go down before: nobody will say it again.
-        let mut lost = Vec::new();
-        for input in self.pending.split_off(at) {
-            let key = input.key_or_button();
-            let keep = match &input {
-                Input::Resize(..) => true,
-                input => input.lets_go() && !lost.contains(&key),
-            };
-            if keep {
-                self.pending.push_back(input);
-            } else {
-                lost.push(key);
-            }
-        }
+        // submission of the incomplete line. Preserve geometry, and that keys and
+        // buttons went up: nobody will say it again.
+        let after = self.pending.split_off(at);
+        (self.pending)
+            .extend((after.into_iter()).filter(|i| i.lets_go() || matches!(i, Input::Resize(..))));
         if let Some((w, h)) = self.resize.take() {
             self.pending.push_back(Input::Resize(w, h));
         }
@@ -610,11 +619,14 @@ impl Input {
     }
 
     /// A button or a key goes up.
-    /// Which key or mouse button this is about.
+    /// Which key or mouse button goes down or up here.
     fn key_or_button(&self) -> Option<(bool, u16)> {
         match self {
             Self::Press(press) => Some((true, press.code)),
-            Self::Mouse(mouse) => Some((false, (mouse.button & !28).into())),
+            // Without the modifiers. 32 is a movement.
+            Self::Mouse(mouse) if mouse.button & 32 == 0 => {
+                Some((false, (mouse.button & !28).into()))
+            }
             _ => None,
         }
     }
@@ -844,7 +856,10 @@ impl Inbox {
         } else if blocked {
             return Ok((home, None));
         } else {
-            let next = self.pending.pop_front();
+            let mut next = None;
+            while next.is_none() && self.ready_to_send() {
+                next = self.pending.pop_front().and_then(|input| self.told(input));
+            }
             if let Some((w, h)) = self.resize.take() {
                 self.pending.push_back(Input::Resize(w, h));
             }
@@ -1257,22 +1272,37 @@ fn a_failed_paste_does_not_leave_a_key_or_a_button_down() {
             y: 1,
         })
     };
-    let (viewer, _worker) = Viewer::pair().unwrap();
-    // Key 1 and button 0 are down when the paste begins. Key 2 and button 2 are not.
-    viewer.offer(Input::Paste(Vec::new()));
-    for input in [press(1, 0), press(2, 1), press(2, 0), press(1, 1)] {
-        assert!(viewer.offer(input));
-    }
-    // It went down again, and that is lost.
-    assert!(viewer.offer(press(1, 0)));
-    for (button, up) in [(0, true), (2, false), (2, true)] {
-        assert!(viewer.offer(mouse(button, up)));
-    }
+    let (viewer, mut worker) = Viewer::pair().unwrap();
+    worker.set_nonblocking(true).unwrap();
+    let told = |worker: &mut UnixStream| {
+        std::iter::from_fn(|| viewer.input.lock().unwrap().pop(worker).unwrap())
+            .map(|input| match input {
+                Input::Press(press) => ("key", press.code, press.action),
+                Input::Mouse(mouse) => ("button", mouse.button.into(), i32::from(!mouse.up)),
+                _ => panic!("something else"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let offer = |inputs: Vec<Input>| {
+        for input in inputs {
+            assert!(viewer.offer(input));
+        }
+    };
+    offer(vec![press(1, 1), mouse(0, false), mouse(32, false)]);
+    let before = [("key", 1, 1), ("button", 0, 1), ("button", 32, 1)];
+    assert_eq!(told(&mut worker), before);
+    offer(vec![Input::Paste(Vec::new())]);
+    // What was down repeats and goes up. Another key and button go down and up.
+    offer(vec![press(1, 2), press(1, 0), press(2, 1), press(2, 0)]);
+    offer(vec![mouse(4, true), mouse(2, false), mouse(2, true)]);
+    // These two stay down.
+    offer(vec![press(3, 1), press(5, 1)]);
     assert!(!viewer.update(|q| q.finish_paste(None)));
-    let left: Vec<_> = (viewer.input.lock().unwrap().pending.drain(..))
-        .map(|input| (input.lets_go(), input.key_or_button()))
-        .collect();
-    assert_eq!(left, [(true, Some((true, 1))), (true, Some((false, 0)))]);
+    assert_eq!(told(&mut worker), [("key", 1, 0), ("button", 4, 0)]);
+    viewer.input.lock().unwrap().paused = false;
+    offer(vec![press(3, 2), press(3, 2), press(3, 0), press(5, 0)]);
+    let after = [("key", 3, 1), ("key", 3, 2), ("key", 3, 0)];
+    assert_eq!(told(&mut worker), after);
 }
 
 #[test]
