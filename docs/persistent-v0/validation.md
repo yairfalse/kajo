@@ -816,7 +816,8 @@ rustc --edition 2024 -O "$lab/desktop.rs" -o "$out/desktop"
 For SSH, compile `remote-fixture.rs` **on the guest**, using only an empty private scratch directory containing guest kajo-host, kajo and the fixture executable; use a separate existing scratch worktree for JOBDIR. Build `remote.rs` on the client with the same rustc flags; invoke `remote LOCAL_KAJO SSH_CONFIG ALIAS ABS_REMOTE_FIXTURE JOBDIR`. The fixture never enrolls a key or loosens host-key checking. Reproduce client-power loss separately on an independently powered host, not via this VM.
 
 ```sh
-# On Linux, with GTK/VTE, X11 development libraries, libXtst, Xvfb, xdotool and tmux:
+# On Linux, with GTK/VTE, X11 development libraries, libXtst, Xvfb, xdotool and tmux.
+# .build/kajo-desktop is the VTE app: make KAJO_ENGINE=vte build
 rustc --edition 2024 -O "$lab/xframe.rs" -o "$out/xframe"
 export FRAME_PRIVATE_XVFB=1 KPT_BINARY="$PWD/.build/kajo-host"
 dbus-run-session -- xvfb-run -a "$out/xframe" "$PWD/.build/kajo-desktop" "$out/x11" > "$out/x11.raw"

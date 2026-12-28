@@ -276,7 +276,7 @@ runtime directory, build on target and use a **new** trial directory each
 time. Never point XTest at a personal display.
 
 ```sh
-make build
+make KAJO_ENGINE=vte build   # the app these numbers are of
 v=Experiments/PersistentTerminal/validation
 rustc --edition 2024 -O "$v/xframe.rs" -o .build/xframe
 rustc --edition 2024 "$v/quantiles.rs" -o .build/quantiles

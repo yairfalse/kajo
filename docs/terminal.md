@@ -359,8 +359,7 @@ and the wheel and the page keys end on a whole row. With animations turned off
 in the desktop settings, it moves at once. New output leaves the view where it
 is, and typing returns to the running screen. Once the limit is reached, new
 output drops the oldest rows, also under a view that shows them.
-Full-screen programs keep no earlier output, and the wheel does not reach
-them yet. A hosted pane does not scroll.
+Full-screen programs keep no earlier output. A hosted pane does not scroll.
 
 ### Lasting shells in the Linux app
 
