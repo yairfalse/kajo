@@ -3,14 +3,14 @@
 use gtk::{gdk, glib, pango, prelude::*};
 use kajo_client_core::view::PaintedRow;
 use kajo_client_core::wire::{HOSTED_LIMIT, LOCAL_LIMIT};
-use kajo_host::{Direct, Hosted, KAJO_ANSI, Mark, PaneFrame as Frame, ROW};
+use kajo_host::{Direct, Hosted, KAJO_ANSI, Key as Pressed, Mark, PaneFrame as Frame, ROW};
 pub use kajo_host::{Matches, Shape};
 mod boxes;
 #[cfg(feature = "wayland-preview")]
 mod preview;
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::{Error, ErrorKind, Read, Result, Write},
     net::Shutdown,
     os::{
@@ -221,6 +221,8 @@ enum Input {
     // Empty while GTK reads the clipboard. Later keys cannot pass this slot.
     Paste(Vec<u8>),
     Key(u8),
+    /// A whole key, for a program that asked for the Kitty keyboard protocol.
+    Press(Press),
     Resize(u16, u16),
     Mouse(Mouse),
     /// Rows turned on the wheel in a full-screen program, up when negative.
@@ -240,6 +242,20 @@ enum Input {
     },
 }
 
+/// A key as it went down or up. The program may have stopped asking for whole keys by the
+/// time this is written; then `otherwise` is sent.
+struct Press {
+    /// The key on the keyboard, and the one that it acts as.
+    code: u16,
+    acts_as: u16,
+    mods: u16,
+    text: String,
+    plain: u32,
+    /// Released 0, pressed 1, repeated 2.
+    action: i32,
+    otherwise: Option<Box<Input>>,
+}
+
 /// A pointer event for the program, in xterm's button codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Mouse {
@@ -254,6 +270,8 @@ struct Mouse {
 const CHUNK: usize = 8192;
 const MAX_PASTE: usize = CHUNK - b"paste:".len();
 const SLOTS: usize = 32;
+/// Whole keys that share a slot, as the letters of a text do.
+const KEYS: usize = 32;
 
 #[derive(Default, PartialEq)]
 enum Access {
@@ -376,6 +394,11 @@ struct Inbox {
     /// Something was typed, so the view goes back to the running screen. Not when the
     /// keys are sent: a search or the wheel may have moved the view since.
     home: bool,
+    /// The parts of the Kitty keyboard protocol that the program asked for. Always 0 for
+    /// a shell of a host, which does not say.
+    keyboard: u8,
+    /// The keys and buttons that are down as far as the program knows.
+    down: HashSet<(bool, u16)>,
     report: Report,
 }
 
@@ -390,6 +413,30 @@ impl Inbox {
 
     fn ready_to_send(&self) -> bool {
         self.pending.front().is_some_and(|event| !event.waiting())
+    }
+
+    fn full(&self) -> bool {
+        let keys = (self.pending.iter())
+            .filter(|input| matches!(input, Input::Press(_)))
+            .count();
+        self.pending.len() - keys + keys / KEYS >= SLOTS
+    }
+
+    /// What the program is told of a key or button. A failed paste can lose that one went
+    /// down. Then it goes down with its first repeat, and never goes up before that.
+    fn told(&mut self, mut input: Input) -> Option<Input> {
+        let Some(key) = input.key_or_button() else {
+            return Some(input);
+        };
+        if input.lets_go() {
+            return self.down.remove(&key).then_some(input);
+        }
+        if self.down.insert(key)
+            && let Input::Press(press) = &mut input
+        {
+            press.action = 1;
+        }
+        Some(input)
     }
 
     fn finish_paste(&mut self, bytes: Option<Vec<u8>>) -> bool {
@@ -412,10 +459,11 @@ impl Inbox {
             return true;
         }
         // A rejected clipboard must never turn a queued Return into a
-        // submission of the incomplete line. Preserve only geometry.
+        // submission of the incomplete line. Preserve geometry, and that keys and
+        // buttons went up: nobody will say it again.
         let after = self.pending.split_off(at);
-        self.pending
-            .extend(after.into_iter().filter(|i| matches!(i, Input::Resize(..))));
+        (self.pending)
+            .extend((after.into_iter()).filter(|i| i.lets_go() || matches!(i, Input::Resize(..))));
         if let Some((w, h)) = self.resize.take() {
             self.pending.push_back(Input::Resize(w, h));
         }
@@ -449,7 +497,7 @@ impl Inbox {
     }
 
     fn offer(&mut self, input: Input) -> bool {
-        let typed = matches!(input, Input::Text(_) | Input::Paste(_) | Input::Key(_));
+        let typed = input.typed();
         let accepted = self.accept(input);
         if typed && accepted {
             // What moved the view before is over. Only a search's end still counts.
@@ -502,12 +550,12 @@ impl Inbox {
             return true;
         }
         if matches!(self.access, Access::ReadOnly | Access::Ended)
-            || ((self.access == Access::Connecting || self.paused)
-                && !matches!(input, Input::Resize(..)))
+            || (self.access == Access::Connecting && !matches!(input, Input::Resize(..)))
+            || (self.paused && !matches!(input, Input::Resize(..)) && !input.lets_go())
         {
             return false;
         }
-        let full = self.pending.len() >= SLOTS;
+        let full = self.full();
         match (&input, self.pending.back_mut()) {
             // Only the newest place matters, and only the sum of the turns.
             (Input::Mouse(new), Some(Input::Mouse(old)))
@@ -525,7 +573,7 @@ impl Inbox {
             (Input::Mouse(Mouse { up: false, .. }) | Input::Wheel(_), _) if full => {
                 return false;
             }
-            (Input::Mouse(Mouse { up: true, .. }), _) => {
+            _ if input.lets_go() => {
                 self.pending.push_back(input);
                 return true;
             }
@@ -548,7 +596,7 @@ impl Inbox {
                 return true;
             }
         }
-        if self.pending.len() >= SLOTS {
+        if self.full() {
             // GTK may not send another resize. Reserve the latest geometry
             // for the next free slot, ahead of any later keyboard input.
             if let Input::Resize(w, h) = input {
@@ -569,6 +617,37 @@ impl Input {
     fn waiting(&self) -> bool {
         matches!(self, Self::Paste(bytes) if bytes.is_empty())
     }
+
+    /// A button or a key goes up.
+    /// Which key or mouse button goes down or up here.
+    fn key_or_button(&self) -> Option<(bool, u16)> {
+        match self {
+            Self::Press(press) => Some((true, press.code)),
+            // Without the modifiers.
+            Self::Mouse(mouse) => Some((false, (mouse.button & !28).into())),
+            _ => None,
+        }
+    }
+
+    fn lets_go(&self) -> bool {
+        matches!(
+            self,
+            Self::Mouse(Mouse { up: true, .. }) | Self::Press(Press { action: 0, .. })
+        )
+    }
+
+    fn typed(&self) -> bool {
+        match self {
+            Self::Text(_) | Self::Paste(_) | Self::Key(_) => true,
+            Self::Press(press) => press.action != 0,
+            _ => false,
+        }
+    }
+}
+
+/// Whether `text` is what this key types by itself.
+fn types(key: gdk::Key, text: &str) -> bool {
+    key.to_unicode().is_some_and(|own| text.chars().eq([own]))
 }
 
 /// How long typing may hold the window for its answer.
@@ -586,6 +665,8 @@ struct Viewer {
     grid: Cell<(u16, u16)>,
     /// The view scrolls because the pointer is held above or below the pane.
     pulling: Cell<bool>,
+    /// The keys that a program was told are down, and what each types without modifiers.
+    held: RefCell<HashMap<u32, (u16, u32)>>,
     #[cfg(feature = "wayland-preview")]
     preview: RefCell<Option<preview::Layer>>,
 }
@@ -602,6 +683,7 @@ impl Viewer {
                 over: Cell::default(),
                 grid: Cell::default(),
                 pulling: Cell::default(),
+                held: RefCell::default(),
                 #[cfg(feature = "wayland-preview")]
                 preview: RefCell::default(),
             },
@@ -625,11 +707,11 @@ impl Viewer {
 
     fn offer(&self, input: Input) -> bool {
         // Typing returns to the running screen. Nothing may carry on from there.
-        if matches!(input, Input::Key(_) | Input::Text(_) | Input::Paste(_)) {
+        if input.typed() {
             self.glide.set(Glide::default());
         }
         #[cfg(feature = "wayland-preview")]
-        let key = matches!(input, Input::Key(_) | Input::Text(_));
+        let key = input.typed() && !matches!(input, Input::Paste(_));
         let accepted = self.update(|inbox| inbox.offer(input));
         #[cfg(feature = "wayland-preview")]
         if accepted
@@ -647,11 +729,81 @@ impl Viewer {
     /// 25 ms to be drawn. Give it a moment, but do not hold the window for one
     /// that is slow. The answer is read as usual, before the clock runs.
     fn type_in(&self, input: Input, hosted: bool) -> bool {
+        let down = match &input {
+            Input::Press(press) if press.action == 1 => {
+                Some((press.code, (press.acts_as, press.plain)))
+            }
+            _ => None,
+        };
         let accepted = self.offer(input);
+        // Of a key that was refused, the program hears nothing at all.
+        if let Some((code, key)) = down.filter(|_| accepted) {
+            self.held.borrow_mut().insert(code.into(), key);
+        }
         if accepted && !hosted {
             self.answered(ECHO);
         }
         accepted
+    }
+
+    fn keyboard(&self) -> u8 {
+        self.input.lock().unwrap().keyboard
+    }
+
+    /// The key of `event` for a program that wants whole keys: the `text` it types, or
+    /// what it sends to any other program.
+    fn whole(&self, event: &gdk::KeyEvent, key: gdk::Key, text: &str, input: Input) -> Input {
+        let code = event.keycode();
+        let plain = event
+            .display()
+            .and_then(|display| {
+                let bare = gdk::ModifierType::empty();
+                display.translate_key(code, bare, event.layout() as i32)
+            })
+            .and_then(|(plain, ..)| plain.to_unicode());
+        // Ctrl with a Hebrew or Russian letter: programs know it by the Latin one.
+        let plain = match (plain, key.to_unicode()) {
+            (Some(plain), Some(key)) if !plain.is_ascii() && key.is_ascii() => {
+                Some(key.to_ascii_lowercase())
+            }
+            (plain, _) => plain,
+        };
+        let types = !text.is_empty() || plain.is_some_and(|c| !c.is_control());
+        let plain = plain.map_or(0, u32::from);
+        let repeated = self.held.borrow().contains_key(&code);
+        Input::Press(Press {
+            code: code as u16,
+            acts_as: acts_as(event.keyval(), code as u16, types),
+            mods: key_modifiers(event.modifier_state()),
+            text: text.into(),
+            plain,
+            action: if repeated { 2 } else { 1 },
+            otherwise: Some(Box::new(input)),
+        })
+    }
+
+    /// A key went up. The engine knows whether the program wants to hear of it.
+    fn release(&self, code: u32, state: gdk::ModifierType) {
+        let held = self.held.borrow_mut().remove(&code);
+        if let Some((acts_as, plain)) = held {
+            self.offer(Input::Press(Press {
+                code: code as u16,
+                acts_as,
+                mods: key_modifiers(state),
+                text: String::new(),
+                plain,
+                action: 0,
+                otherwise: None,
+            }));
+        }
+    }
+
+    /// Nobody will say here when the keys that are down go up, so they go up now.
+    fn let_go(&self) {
+        let codes: Vec<_> = self.held.borrow().keys().copied().collect();
+        for code in codes {
+            self.release(code, gdk::ModifierType::empty());
+        }
     }
 
     /// Whether the worker has news, waiting for it at most this long.
@@ -701,7 +853,10 @@ impl Inbox {
         } else if blocked {
             return Ok((home, None));
         } else {
-            let next = self.pending.pop_front();
+            let mut next = None;
+            while next.is_none() && self.ready_to_send() {
+                next = self.pending.pop_front().and_then(|input| self.told(input));
+            }
             if let Some((w, h)) = self.resize.take() {
                 self.pending.push_back(Input::Resize(w, h));
             }
@@ -764,7 +919,7 @@ fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStrea
                 // The host keeps the scrollback. Its view cannot move yet.
                 Some(Input::Scroll(_) | Input::Keep(_)) | None => (),
                 // The pane does not offer these for a host yet.
-                Some(Input::Mouse(_) | Input::Wheel(_) | Input::Find(..)) => (),
+                Some(Input::Press(_) | Input::Mouse(_) | Input::Wheel(_) | Input::Find(..)) => (),
                 // Its frames have no number, so nothing asks.
                 Some(Input::Mark(..) | Input::Copy { .. }) => (),
             }
@@ -828,6 +983,8 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
         let mut interactive = std::mem::take(&mut initial);
         let mut report = false;
         if dirty {
+            // Before the viewer can see anything of this output, its title included.
+            rx.lock().unwrap().keyboard = direct.keyboard()?;
             let now = direct.title()?;
             if now != title {
                 title = now.into_owned();
@@ -901,6 +1058,27 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                         }
                         Some(Input::Key(key)) => {
                             suffix = direct.cursor_bytes(key)?;
+                            offset = 0;
+                        }
+                        Some(Input::Press(press)) => {
+                            let whole = direct.press_bytes(&Pressed {
+                                code: press.acts_as,
+                                mods: press.mods,
+                                consumed: if press.text.is_empty() {
+                                    0
+                                } else {
+                                    press.mods & 1
+                                },
+                                text: &press.text,
+                                plain: press.plain,
+                                action: press.action,
+                            })?;
+                            suffix = match (whole, press.otherwise.map(|input| *input)) {
+                                (Some(whole), _) => whole,
+                                (None, Some(Input::Key(key))) => direct.cursor_bytes(key)?,
+                                (None, Some(Input::Text(text))) => text,
+                                (None, _) => Vec::new(),
+                            };
                             offset = 0;
                         }
                         Some(Input::Mouse(Mouse { button, up, x, y })) => {
@@ -1071,6 +1249,80 @@ fn failed_clipboard_reads_cannot_submit_a_partial_line_or_discard_resize() {
 }
 
 #[test]
+fn a_failed_paste_does_not_leave_a_key_or_a_button_down() {
+    let press = |code, action| {
+        Input::Press(Press {
+            code,
+            acts_as: code,
+            mods: 0,
+            text: String::new(),
+            plain: 0,
+            action,
+            otherwise: None,
+        })
+    };
+    let mouse = |button, up| {
+        Input::Mouse(Mouse {
+            button,
+            up,
+            x: 1,
+            y: 1,
+        })
+    };
+    let (viewer, mut worker) = Viewer::pair().unwrap();
+    worker.set_nonblocking(true).unwrap();
+    let told = |worker: &mut UnixStream| {
+        std::iter::from_fn(|| viewer.input.lock().unwrap().pop(worker).unwrap())
+            .map(|input| match input {
+                Input::Press(press) => ("key", press.code, press.action),
+                Input::Mouse(mouse) => ("button", mouse.button.into(), i32::from(!mouse.up)),
+                _ => panic!("something else"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let offer = |inputs: Vec<Input>| {
+        for input in inputs {
+            assert!(viewer.offer(input));
+        }
+    };
+    offer(vec![press(1, 1), mouse(0, false), mouse(32, false)]);
+    let before = [("key", 1, 1), ("button", 0, 1), ("button", 32, 1)];
+    assert_eq!(told(&mut worker), before);
+    offer(vec![Input::Paste(Vec::new())]);
+    // What was down repeats and goes up. Another key and button go down and up.
+    offer(vec![press(1, 2), press(1, 0), press(2, 1), press(2, 0)]);
+    offer(vec![mouse(4, true), mouse(2, false), mouse(2, true)]);
+    // These two stay down.
+    offer(vec![press(3, 1), press(5, 1)]);
+    assert!(!viewer.update(|q| q.finish_paste(None)));
+    assert_eq!(told(&mut worker), [("key", 1, 0), ("button", 4, 0)]);
+    viewer.input.lock().unwrap().paused = false;
+    offer(vec![press(3, 2), press(3, 2), press(3, 0), press(5, 0)]);
+    let after = [("key", 3, 1), ("key", 3, 2), ("key", 3, 0)];
+    assert_eq!(told(&mut worker), after);
+}
+
+#[test]
+fn a_remapped_key_is_what_it_does_and_a_letter_is_its_place() {
+    use gdk::Key;
+    for (key, code, types, known) in [
+        // The Caps Lock key as Escape, and Escape as a grave accent.
+        (Key::Escape, 0x42, false, 0x09),
+        (Key::grave, 0x09, true, u16::MAX),
+        (Key::Escape, 0x09, false, 0x09),
+        (Key::ISO_Left_Tab, 0x17, false, 0x17),
+        (Key::BackSpace, 0x42, false, 0x16),
+        (Key::Down, 0x2c, false, 0x74),
+        // The C key on a Russian keyboard, and the keypad with and without Num Lock.
+        (Key::Cyrillic_es, 0x36, true, 0x36),
+        (Key::KP_7, 0x4f, true, 0x4f),
+        (Key::KP_Home, 0x4f, false, 0x4f),
+    ] {
+        assert_eq!(acts_as(key, code, types), known, "{key:?} at {code:#x}");
+    }
+}
+
+#[test]
 fn a_ready_paste_uses_one_bracket_pair_before_the_following_return() {
     let mut cmd = Command::new("/bin/sh");
     cmd.args(["-c", r"stty raw -echo; printf '\033[?2004h'; timeout --foreground 3 dd bs=1 count=16 status=none | od -An -tx1"]);
@@ -1236,6 +1488,44 @@ fn a_burst_of_character_commits_preserves_every_byte_before_return() {
         bytes.extend(chunk);
     }
     assert_eq!(bytes, [vec![b'x'; 256], vec![13]].concat());
+}
+
+/// A program that wants whole keys gets one at a time, however fast they are typed.
+#[test]
+fn a_burst_of_whole_keys_preserves_every_one_before_return() {
+    let mut inbox = Inbox {
+        access: Access::Writable,
+        ..Default::default()
+    };
+    let press = |plain, action| {
+        Input::Press(Press {
+            code: 0,
+            acts_as: 0,
+            mods: 0,
+            text: String::new(),
+            plain,
+            action,
+            otherwise: None,
+        })
+    };
+    let mut typed = vec![];
+    for key in 100..356 {
+        for action in [1, 0] {
+            assert!(inbox.offer(press(key, action)), "key {key}");
+            typed.push((key, action));
+        }
+    }
+    // What needs a slot of its own still has one.
+    assert!(inbox.offer(Input::Text(vec![b'x'])));
+    assert!(inbox.offer(press(13, 1)));
+    typed.extend([(0, 0), (13, 1)]);
+    let sent: Vec<_> = (inbox.pending.iter())
+        .map(|input| match input {
+            Input::Press(press) => (press.plain, press.action),
+            _ => (0, 0),
+        })
+        .collect();
+    assert_eq!(sent, typed);
 }
 
 #[test]
@@ -3952,6 +4242,63 @@ fn latin(key: gdk::Key, code: u32, state: gdk::ModifierType) -> gdk::Key {
         .unwrap_or(key)
 }
 
+/// The code by which the engine knows a key. A letter goes by its place, so that Ctrl
+/// works on every layout. A key that does something goes by what it does, and not by its
+/// place if it `types` instead: people swap Escape and Caps Lock, for one.
+fn acts_as(key: gdk::Key, code: u16, types: bool) -> u16 {
+    use gdk::Key;
+    const NO_KEY: u16 = u16::MAX;
+    match key {
+        Key::Escape => 0x09,
+        Key::BackSpace => 0x16,
+        Key::Tab | Key::ISO_Left_Tab => 0x17,
+        Key::Return => 0x24,
+        Key::F1 => 0x43,
+        Key::F2 => 0x44,
+        Key::F3 => 0x45,
+        Key::F4 => 0x46,
+        Key::F5 => 0x47,
+        Key::F6 => 0x48,
+        Key::F7 => 0x49,
+        Key::F8 => 0x4a,
+        Key::F9 => 0x4b,
+        Key::F10 => 0x4c,
+        Key::F11 => 0x5f,
+        Key::F12 => 0x60,
+        Key::Home => 0x6e,
+        Key::Up => 0x6f,
+        Key::Page_Up => 0x70,
+        Key::Left => 0x71,
+        Key::Right => 0x72,
+        Key::End => 0x73,
+        Key::Down => 0x74,
+        Key::Page_Down => 0x75,
+        Key::Insert => 0x76,
+        Key::Delete => 0x77,
+        _ if types
+            && matches!(code, 0x09 | 0x16 | 0x17 | 0x24 | 0x43..=0x4c | 0x5f | 0x60 | 0x6e..=0x77) =>
+        {
+            NO_KEY
+        }
+        _ => code,
+    }
+}
+
+/// The modifiers as the engine numbers them.
+fn key_modifiers(state: gdk::ModifierType) -> u16 {
+    use gdk::ModifierType as Mods;
+    [
+        (Mods::SHIFT_MASK, 1),
+        (Mods::CONTROL_MASK, 2),
+        (Mods::ALT_MASK, 4),
+        (Mods::LOCK_MASK, 16),
+    ]
+    .into_iter()
+    .filter(|(mask, _)| state.contains(*mask))
+    .map(|(_, number)| number)
+    .sum()
+}
+
 /// What a pressed key sends, in xterm's encoding. `None` leaves the key to
 /// the window. Plain text arrives through the input method instead.
 fn keystroke(key: gdk::Key, state: gdk::ModifierType) -> Option<Input> {
@@ -4809,6 +5156,165 @@ fn a_bell_is_reported_but_not_the_one_that_ends_a_title() {
 }
 
 #[test]
+fn composed_text_belongs_to_no_key() {
+    use gdk::Key;
+    for (key, text, own) in [
+        (Key::a, "a", true),
+        (Key::A, "A", true),
+        (Key::hebrew_shin, "ש", true),
+        (Key::space, " ", true),
+        // What a dead key and Compose made, and a word that Ctrl+J ended.
+        (Key::e, "é", false),
+        (Key::j, "한", false),
+        (Key::a, "aa", false),
+        (Key::Return, "n", false),
+    ] {
+        assert_eq!(types(key, text), own, "{key:?} {text}");
+    }
+}
+
+#[test]
+fn a_whole_key_counts_as_typing_and_its_release_is_never_lost() {
+    let press = |action| {
+        Input::Press(Press {
+            code: 36,
+            acts_as: 36,
+            mods: 1,
+            text: String::new(),
+            plain: 13,
+            action,
+            otherwise: None,
+        })
+    };
+    let mut inbox = Inbox {
+        access: Access::Writable,
+        ..Default::default()
+    };
+    // Typing returns to the running screen. Letting go of a key does not.
+    inbox.offer(press(0));
+    assert!(!inbox.home);
+    inbox.offer(press(1));
+    assert!(inbox.home);
+    while !inbox.full() {
+        assert!(inbox.offer(press(1)));
+    }
+    assert_eq!(inbox.pending.len(), SLOTS * KEYS);
+    assert!(inbox.offer(press(0)) && !inbox.paused);
+    assert_eq!(inbox.pending.len(), SLOTS * KEYS + 1);
+    assert!(!inbox.offer(press(1)) && inbox.paused);
+    // Typing waits now, but what went down before still goes up.
+    assert!(inbox.offer(press(0)));
+    let mouse = |up| {
+        Input::Mouse(Mouse {
+            button: 0,
+            up,
+            x: 1,
+            y: 1,
+        })
+    };
+    assert!(inbox.offer(mouse(true)) && !inbox.offer(mouse(false)));
+    assert!(!inbox.offer(press(2)) && !inbox.offer(Input::Text(b"x".to_vec())));
+    assert_eq!(inbox.pending.len(), SLOTS * KEYS + 3);
+}
+
+#[test]
+fn a_key_is_held_from_an_accepted_press_until_it_goes_up_or_the_keyboard_leaves() {
+    let (viewer, _socket) = Viewer::pair().unwrap();
+    let press = |code| {
+        Input::Press(Press {
+            code,
+            acts_as: code + 100,
+            mods: 0,
+            text: String::new(),
+            plain: code.into(),
+            action: 1,
+            otherwise: None,
+        })
+    };
+    let ups = || {
+        let mut inbox = viewer.input.lock().unwrap();
+        let mut codes: Vec<_> = (inbox.pending.drain(..))
+            .filter_map(|input| match input {
+                Input::Press(press) if press.action == 0 => {
+                    assert_eq!(press.acts_as, press.code + 100);
+                    Some((press.code, press.plain))
+                }
+                _ => None,
+            })
+            .collect();
+        codes.sort_unstable();
+        codes
+    };
+    {
+        let mut inbox = viewer.input.lock().unwrap();
+        inbox.access = Access::Writable;
+        inbox.paused = true;
+    }
+    // Its press was refused, so there is nothing to let go of.
+    assert!(!viewer.type_in(press(9), true));
+    viewer.let_go();
+    assert_eq!(ups(), []);
+    viewer.input.lock().unwrap().paused = false;
+    assert!(viewer.type_in(press(1), true) && viewer.type_in(press(2), true));
+    assert!(viewer.type_in(press(3), true));
+    viewer.release(1, gdk::ModifierType::empty());
+    assert_eq!(ups(), [(1, 1)]);
+    viewer.let_go();
+    assert_eq!(ups(), [(2, 2), (3, 3)]);
+    viewer.let_go();
+    assert_eq!(ups(), []);
+    // The queue hears of it also while no program asks: one that does may come.
+    assert!(viewer.type_in(press(4), true));
+    viewer.input.lock().unwrap().keyboard = 0;
+    viewer.let_go();
+    assert_eq!(ups(), [(4, 4)]);
+    assert!(viewer.held.borrow().is_empty());
+}
+
+#[test]
+fn a_program_that_stopped_asking_for_whole_keys_gets_the_usual_bytes() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        "stty raw -echo; printf READY; head -c 4 | od -An -tx1; read end",
+    ]);
+    let (viewer, socket) = Viewer::pair().unwrap();
+    let latest = Latest::default();
+    let (rx, output) = (viewer.input.clone(), latest.clone());
+    let worker = std::thread::spawn(move || drive(cmd, rx, output, socket));
+    let shows = |text: &str| {
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let frame = latest.lock().unwrap().clone().unwrap_or_default();
+            if frame.rows.iter().any(|row| row.text.contains(text)) {
+                return;
+            }
+            assert!(std::time::Instant::now() < until, "no {text}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    shows("READY");
+    // As sent while the last frame still said that a program wants them.
+    let press = |code, text: &str, action, otherwise: Option<Input>| {
+        viewer.offer(Input::Press(Press {
+            code,
+            acts_as: code,
+            mods: 0,
+            text: text.into(),
+            plain: 0,
+            action,
+            otherwise: otherwise.map(Box::new),
+        }))
+    };
+    assert!(press(53, "x", 1, Some(Input::Text(b"x".to_vec()))));
+    assert!(press(53, "", 0, None));
+    assert!(press(111, "", 1, Some(Input::Key(b'A'))));
+    shows("78 1b 5b 41");
+    assert!(viewer.offer(Input::Text(b"\n".to_vec())));
+    worker.join().unwrap().unwrap();
+}
+
+#[test]
 fn keys_send_what_xterm_sends() {
     use gdk::{Key, ModifierType as Mods};
     let none = Mods::empty();
@@ -4950,6 +5456,7 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
     });
     let sender = tx.clone();
     let banner = resume.clone();
+    let typing = keys.downgrade();
     im.connect_commit(move |_, s| {
         if sender.input.lock().unwrap().access != Access::Writable {
             gdk::Display::default().unwrap().beep();
@@ -4959,7 +5466,20 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
             sender.input.lock().unwrap().paused = true;
             false
         } else {
-            sender.type_in(Input::Text(s.as_bytes().to_vec()), hosted)
+            let mut input = Input::Text(s.as_bytes().to_vec());
+            // An input method that answers later has no key to tell of. Nor has text
+            // that it made from several keys, whichever one ended it.
+            let event = typing.upgrade().and_then(|keys| keys.current_event());
+            if let Some(event) = event
+                .as_ref()
+                .and_then(|e| e.downcast_ref::<gdk::KeyEvent>())
+                && event.event_type() == gdk::EventType::KeyPress
+                && types(event.keyval(), s)
+                && sender.keyboard() != 0
+            {
+                input = sender.whole(event, gdk::Key::VoidSymbol, s, input);
+            }
+            sender.type_in(input, hosted)
         };
         if !accepted {
             banner.set_visible(true);
@@ -5005,15 +5525,31 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
             }
             return glib::Propagation::Stop;
         }
-        let Some(input) = keystroke(key, state) else {
+        let Some(mut input) = keystroke(key, state) else {
             return glib::Propagation::Proceed;
         };
+        let event = controller.current_event();
+        if let Some(event) = event
+            .as_ref()
+            .and_then(|e| e.downcast_ref::<gdk::KeyEvent>())
+            && sender.keyboard() != 0
+        {
+            input = sender.whole(event, key, "", input);
+        }
         if !sender.type_in(input, hosted) {
             resume.set_visible(true);
             gdk::Display::default().unwrap().beep();
         }
         glib::Propagation::Stop
     });
+    let sender = tx.clone();
+    keys.connect_key_released(move |_, _, code, state| {
+        sender.release(code, state);
+    });
+    let sender = tx.clone();
+    let focus = gtk::EventControllerFocus::new();
+    focus.connect_leave(move |_| sender.let_go());
+    area.add_controller(focus);
     let finished = Cell::new(false);
     let tell = notify.clone();
     let view = visible.clone();

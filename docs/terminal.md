@@ -49,14 +49,15 @@ switch. That was recorded wrongly. This replaces the page of 19 December for
 | Follows directory and title | Yes | Yes | Yes | Yes | — |
 | Screen reader | SwiftTerm's | Text and ranges, by probe only | VTE's | — | — |
 | Agent panes | Yes | Yes | Yes | Yes | — |
-| Shift+Return and other keys that programs can ask for | Yes | Yes, but not in a hosted shell | Not checked | — | — |
+| Shift+Return and other keys that programs can ask for | Yes | Yes, but not in a hosted shell | Not checked | Yes, but not Ctrl with a digit | — |
 | In a package | Yes | Yes | Yes | — | — |
 
-Kajo turned Ghostty's images off. On the Mac a direct Ghostty pane supports the
+Kajo turned Ghostty's images off. A direct Ghostty pane supports the
 [Kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) for a
 program that switches it on, as Claude Code and Codex do: Shift+Return is a key of its
-own, and releases and repeats are told. The Linux tabs do not support it yet, and
-neither do hosted shells.
+own, and releases and repeats are told. Hosted shells do not support it yet. On
+Linux a key that has no bytes of its own, such as Ctrl with a digit, still goes to
+the window and its shortcuts.
 
 In a Mac Ghostty pane, Option with a letter sends Escape and the letter, and Option with
 Left or Right goes back or forward by a word. A keyboard layout that needs Option for
@@ -545,8 +546,9 @@ Page Down and F1–F12, with Shift, Alt and Ctrl. Alt with a character sends
 Escape first. Cursor keys, Home and End without modifiers follow the mode the
 program asked for. Shift with Home, End, Page Up, Page Down or Insert is not
 sent, because VTE scrolls or pastes with them. A direct pane scrolls too;
-pasting with Shift+Insert is still missing. Keyboard protocols that programs
-can switch on are not supported.
+pasting with Shift+Insert is still missing. In a direct pane a program can ask
+for whole keys with the Kitty protocol. Then Shift+Return, for example, is not
+Return, and text that takes several keys arrives as text.
 
 On arm64 Xvfb, `wc -c` received 257 bytes (256 characters and Return)
 both paced and in a burst. After 200 rapid cursor keys, Return stayed

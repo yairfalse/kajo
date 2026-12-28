@@ -562,6 +562,10 @@ impl Direct {
     pub fn title(&self) -> Result<std::borrow::Cow<'_, str>> {
         self.inner.as_ref().unwrap().term.title()
     }
+    /// The parts of the Kitty keyboard protocol that the program asked for, 0 if none.
+    pub fn keyboard(&self) -> Result<u8> {
+        self.inner.as_ref().unwrap().term.keyboard()
+    }
     /// Whether the terminal bell rang since the last call.
     pub fn take_bell(&mut self) -> bool {
         self.inner.as_mut().unwrap().term.take_bell()
@@ -816,6 +820,16 @@ impl Direct {
     /// as text. Never re-encode partially written keys after a mode change.
     pub fn cursor_bytes(&mut self, key: u8) -> Result<Vec<u8>> {
         self.idle()?.key_bytes(&[key])
+    }
+
+    /// What a key sends to a program that asked for the Kitty keyboard protocol, or
+    /// `None` if the program in front did not.
+    pub fn press_bytes(&mut self, key: &super::Key) -> Result<Option<Vec<u8>>> {
+        let term = &self.idle()?.term;
+        if term.keyboard()? == 0 {
+            return Ok(None);
+        }
+        term.key(key).map(Some)
     }
 
     /// A cursor key (A/B/C/D/H/F).
