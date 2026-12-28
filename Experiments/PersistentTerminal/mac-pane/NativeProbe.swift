@@ -747,8 +747,8 @@ extension KajoApp {
             // Every row of it: the cursor can be a line at the bottom.
             for y in 0..<image.pixelsHigh {
                 for x in 0..<image.pixelsWide {
-                    guard let color = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), color.redComponent < 0.6
-                    else { throw KajoError("The cursor is in the picture that hides it") }
+                    guard let color = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), color.alphaComponent > 0.99, color.redComponent < 0.6
+                    else { throw KajoError("The picture that hides the cursor shows it, or lets it through") }
                 }
             }
             // What is on the glass changes, though nothing is drawn.

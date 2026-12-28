@@ -773,6 +773,9 @@ impl Direct {
     /// After the end: let go of the terminal and of its program, and keep what it left to
     /// scroll, search and copy.
     pub fn retire(&mut self) -> Result<()> {
+        if !self.ended() {
+            return Err(bad("the terminal has not ended"));
+        }
         let e = self.inner.as_mut().unwrap();
         e.master = File::open("/dev/null")?;
         end(&mut e.child);
