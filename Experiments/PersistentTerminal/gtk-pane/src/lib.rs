@@ -2800,8 +2800,9 @@ fn gtk_private_clipboards() {
     let primary = area.primary_clipboard();
     let regular = area.clipboard();
     let read = |clipboard| {
+        let read = clipboard_text(clipboard);
         glib::MainContext::default().block_on(async {
-            glib::future_with_timeout(Duration::from_secs(3), clipboard_text(clipboard))
+            glib::future_with_timeout(Duration::from_secs(3), read)
                 .await
                 .expect("clipboard timed out")
         })
@@ -2813,10 +2814,57 @@ fn gtk_private_clipboards() {
     regular.set_text(&"x".repeat(MAX_PASTE));
     assert_eq!(read(regular.clone()).unwrap().len(), MAX_PASTE);
     regular.set_text(&"x".repeat(MAX_PASTE + 1));
-    assert!(read(regular).is_none());
+    assert!(read(regular.clone()).is_none());
+    check_other_owners(&regular, &read);
     check_late_copies(area.upcast_ref(), &read);
     check_clipboard_controls(area, read);
     check_long_selection(read);
+}
+
+/// The clipboard as another app has it. Only an empty one is nothing to paste.
+#[cfg(test)]
+fn check_other_owners(
+    clipboard: &gdk::Clipboard,
+    read: &impl Fn(gdk::Clipboard) -> Option<Vec<u8>>,
+) {
+    let app = gdk::Display::open(None::<&str>).unwrap();
+    let theirs = app.clipboard();
+    let hear = |local: bool| {
+        app.sync();
+        let start = std::time::Instant::now();
+        while clipboard.is_local() != local || start.elapsed() < Duration::from_millis(50) {
+            assert!(start.elapsed() < Duration::from_secs(3), "no new owner");
+            glib::MainContext::default().iteration(false);
+        }
+    };
+    let bytes = |kind: &str, text: &str| {
+        let bytes = glib::Bytes::from_owned(text.to_owned());
+        gdk::ContentProvider::for_bytes(kind, &bytes)
+    };
+    let text = |text: &str| bytes("text/plain;charset=utf-8", text);
+    theirs.set_content(Some(&text("theirs"))).unwrap();
+    hear(false);
+    assert_eq!(read(clipboard.clone()).unwrap(), b"theirs");
+    let long = "x".repeat(MAX_PASTE + 1);
+    theirs.set_content(Some(&text(&long))).unwrap();
+    hear(false);
+    assert_eq!(read(clipboard.clone()), None, "too long");
+    theirs
+        .set_content(Some(&bytes("image/png", "no text")))
+        .unwrap();
+    hear(false);
+    assert_eq!(read(clipboard.clone()), None, "a picture");
+    theirs.set_content(None::<&gdk::ContentProvider>).unwrap();
+    hear(false);
+    assert_eq!(read(clipboard.clone()).as_deref(), Some(&[][..]), "empty");
+    // There was something, but it is gone by the time we ask for it.
+    theirs.set_content(Some(&text("gone"))).unwrap();
+    hear(false);
+    assert!(!is_empty(clipboard));
+    theirs.set_content(None::<&gdk::ContentProvider>).unwrap();
+    app.sync();
+    assert_eq!(read(clipboard.clone()), None, "gone");
+    app.close();
 }
 
 /// Answers of the engine come in the order they were asked for in each pane, but other
@@ -3319,34 +3367,47 @@ fn only_geometry_can_wait_for_control_and_no_input_survives_end() {
 }
 
 // Read one byte past the limit to distinguish an exact fit from a prefix.
-async fn clipboard_text(clipboard: gdk::Clipboard) -> Option<Vec<u8>> {
-    let priority = glib::Priority::DEFAULT;
-    let (stream, _) = clipboard
-        .read_future(&["text/plain;charset=utf-8", "text/plain"], priority)
-        .await
-        .ok()?;
-    let mut bytes = Vec::new();
-    while bytes.len() <= MAX_PASTE {
-        let chunk = stream
-            .read_bytes_future(MAX_PASTE + 1 - bytes.len(), priority)
-            .await
-            .ok()?;
-        if chunk.is_empty() {
-            return Some(bytes);
+/// The text to paste. None if there is some that cannot be pasted: then the paste failed,
+/// and what is typed after it has to wait.
+fn clipboard_text(clipboard: gdk::Clipboard) -> impl Future<Output = Option<Vec<u8>>> {
+    // Nothing to paste is not a failed paste. Only the answer tells: until the owner of an X11
+    // clipboard gives one, a full one looks empty too. GTK also reads nothing, without an
+    // error, from a picture or from an owner that has just left. So look now, and not when
+    // the future first runs.
+    let had = !is_empty(&clipboard);
+    async move {
+        let priority = glib::Priority::DEFAULT;
+        let nothing = || (!had && is_empty(&clipboard)).then(Vec::new);
+        let types = ["text/plain;charset=utf-8", "text/plain"];
+        let Ok((stream, _)) = clipboard.read_future(&types, priority).await else {
+            return nothing();
+        };
+        let mut bytes = Vec::new();
+        while bytes.len() <= MAX_PASTE {
+            let chunk = stream
+                .read_bytes_future(MAX_PASTE + 1 - bytes.len(), priority)
+                .await
+                .ok()?;
+            if chunk.is_empty() {
+                return if bytes.is_empty() {
+                    nothing()
+                } else {
+                    Some(bytes)
+                };
+            }
+            bytes.extend_from_slice(&chunk);
         }
-        bytes.extend_from_slice(&chunk);
+        None
     }
-    None
+}
+
+fn is_empty(clipboard: &gdk::Clipboard) -> bool {
+    let formats = clipboard.formats();
+    formats.types().is_empty() && formats.mime_types().is_empty()
 }
 
 fn paste(clipboard: gdk::Clipboard, sender: &Rc<Viewer>, banner: &gtk::Button) {
     if sender.input.lock().unwrap().access != Access::Writable {
-        return;
-    }
-    // Nothing to paste is not a failed paste, and must not pause typing.
-    // Something other than text still is one.
-    let formats = clipboard.formats();
-    if formats.types().is_empty() && formats.mime_types().is_empty() {
         return;
     }
     if !sender.offer(Input::Paste(Vec::new())) {
@@ -3356,11 +3417,10 @@ fn paste(clipboard: gdk::Clipboard, sender: &Rc<Viewer>, banner: &gtk::Button) {
     }
     let sender = sender.clone();
     let banner = banner.clone();
+    let read = clipboard_text(clipboard);
     glib::spawn_future_local(async move {
-        let text = glib::future_with_timeout(Duration::from_secs(3), clipboard_text(clipboard))
-            .await
-            .ok()
-            .flatten();
+        let text = glib::future_with_timeout(Duration::from_secs(3), read).await;
+        let text = text.ok().flatten();
         if !sender.update(|queue| queue.finish_paste(text))
             && sender.input.lock().unwrap().access == Access::Writable
         {
