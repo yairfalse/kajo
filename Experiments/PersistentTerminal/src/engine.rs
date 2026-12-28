@@ -737,7 +737,9 @@ impl Engine {
         let mut gone = Vec::new();
         for (i, found) in all.iter().enumerate() {
             if found.start.node != found.end.node
-                && !self.read(found, true)?.eq_ignore_ascii_case(needle)
+                && !self
+                    .read(found, true, FORMATTER_FORMAT_VT)?
+                    .eq_ignore_ascii_case(needle)
             {
                 gone.push(i);
             }
@@ -837,7 +839,18 @@ impl Engine {
                 code => check(code)?,
             }
         }
-        self.read(&range, true).map(Some)
+        self.read(&range, true, FORMATTER_FORMAT_VT).map(Some)
+    }
+
+    /// Whether this text is there. Spaces only separate words: a viewer has some where
+    /// nothing was written. It has concealed text too.
+    pub fn says(&self, from: &Tracked, to: &Tracked, text: &str) -> Result<bool> {
+        let mut range = Selection::default();
+        for (cell, end) in [(from, &mut range.start), (to, &mut range.end)] {
+            check(unsafe { ghostty_tracked_grid_ref_snapshot(cell.0, end) })?;
+        }
+        let now = self.read(&range, true, FORMATTER_FORMAT_PLAIN)?;
+        Ok(now.split_whitespace().eq(text.split_whitespace()))
     }
 
     /// The text of each of these rows, counted from the oldest one kept.
@@ -863,7 +876,8 @@ impl Engine {
                 };
                 check(unsafe { ghostty_terminal_grid_ref(self.term, at, cell) })?;
             }
-            lines.extend(self.read(&range, false)?.lines().map(str::to_owned));
+            let text = self.read(&range, false, FORMATTER_FORMAT_VT)?;
+            lines.extend(text.lines().map(str::to_owned));
         }
         // Empty rows at the end are left out.
         lines.resize(count, String::new());
@@ -871,7 +885,8 @@ impl Engine {
     }
 
     /// The text in a range, with a wrapped line `joined` or as the rows that it takes.
-    fn read(&self, range: &Selection, joined: bool) -> Result<String> {
+    /// Plain output has concealed text in it, without a sign of that.
+    fn read(&self, range: &Selection, joined: bool, format: i32) -> Result<String> {
         struct Formatter(H);
         impl Drop for Formatter {
             fn drop(&mut self) {
@@ -879,8 +894,7 @@ impl Engine {
             }
         }
         let mut made = Formatter(null_mut());
-        // Plain output would have the concealed text in it, without a sign of that.
-        let (styled, mut size) = (FORMATTER_FORMAT_VT, 0);
+        let mut size = 0;
         let extras = 0u32;
         unsafe {
             check(ghostty_formatter_terminal_new(
@@ -896,7 +910,7 @@ impl Engine {
             check(ghostty_formatter_set(
                 made.0,
                 FORMATTER_OPT_EMIT,
-                (&raw const styled).cast(),
+                (&raw const format).cast(),
             ))?;
             check(ghostty_formatter_set(
                 made.0,
@@ -920,7 +934,11 @@ impl Engine {
                 &mut size,
             ))?;
             text.truncate(size);
-            Ok(unstyled(&text))
+            Ok(if format == FORMATTER_FORMAT_PLAIN {
+                String::from_utf8_lossy(&text).into_owned()
+            } else {
+                unstyled(&text)
+            })
         }
     }
 
@@ -1341,6 +1359,7 @@ mod abi {
         SEARCH_DATA_TOTAL_MATCHES = 3;
         SEARCH_DATA_MATCHES = 6;
         TERMINAL_SCROLL_VIEWPORT_DELTA = 2;
+        FORMATTER_FORMAT_PLAIN = 0;
         FORMATTER_FORMAT_VT = 1;
         FORMATTER_OPT_EMIT = 1;
         FORMATTER_OPT_UNWRAP = 2;

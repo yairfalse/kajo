@@ -1069,7 +1069,8 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         clicks = event.clickCount
         let hit = unit(at: place)
         select(clicks > 1 ? hit : NSRange(location: grid.cell(place).location, length: 0))
-        guard mark(["from": [view, grid.ends(of: hit, at: place), clicks > 1] as [Any]]) else { return }
+        let shown: Any = clicks > 1 ? (grid.text as NSString).substring(with: hit) : NSNull()
+        guard mark(["from": [view, grid.ends(of: hit, at: place), shown] as [Any]]) else { return }
         marking = clicks > 1
         dragging = point
     }
@@ -1160,10 +1161,11 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         pull()
     }
     override func mouseUp(with event: NSEvent) {
+        let pressed = dragging != nil
         anchor = nil
         dragging = nil
         pull()
-        if marking { _ = mark("text") }
+        if marking { _ = mark("text") } else if pressed { _ = mark("clear") }
         if reportLeft { _ = pointer(event, button: 0, up: true) }
         reportLeft = false
     }
