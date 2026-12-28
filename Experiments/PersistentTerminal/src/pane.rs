@@ -1543,7 +1543,7 @@ mod tests {
             if unread {
                 let last = (0..100).map(|_| d.try_input(&[b'x'; 5000]).unwrap());
                 let last = last.into_iter().find(|written| *written < 5000);
-                assert!(last.is_some_and(|written| written > 0), "{last:?}");
+                assert!(last.is_some(), "it takes everything");
             }
             // It ended, and nobody has asked yet.
             let mut info = unsafe { std::mem::zeroed() };

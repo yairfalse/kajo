@@ -1490,6 +1490,7 @@ extension KajoApp {
         print("PASS no new frames during one idle second")
         try await checkHandoff(pane)
         try await checkStartupHandoff(origin)
+        let room = pane.frame.height
         // Programs leave such modes on when they die.
         pane.text("printf '\\033[?1002h\\033]22;pointer\\007'; seq -f 'end-%.0f' 1 200; printf 'exit-%d\\n' 42; exit 7\r")
         try await wait("last rows and direct child cleanup") {
@@ -1499,11 +1500,11 @@ extension KajoApp {
             throw KajoError("Direct terminal lost its final state")
         }
         print("PASS final screen retained after direct exit")
-        try await checkFinished(pane)
+        try await checkFinished(pane, room)
     }
 
     /// What a shell left can be scrolled, selected, searched and copied like that of a running one.
-    private func checkFinished(_ pane: GhostPane) async throws {
+    private func checkFinished(_ pane: GhostPane, _ room: CGFloat) async throws {
         guard let window = pane.window else { throw KajoError("No window") }
         func press(_ code: UInt16) throws {
             guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
@@ -1512,10 +1513,8 @@ extension KajoApp {
             pane.keyDown(with: event)
         }
         // The window says below the pane that the shell ended, and takes the room from it.
-        var (height, since) = (pane.frame.height, ContinuousClock.now)
         try await wait("room for the notice") {
-            if pane.frame.height != height { (height, since) = (pane.frame.height, .now) }
-            return since.duration(to: .now) > .milliseconds(500)
+            pane.frame.height < room && pane.cut?.screen.rows == Int(pane.bounds.height / pane.painter.cell.height)
         }
         pane.mouseMoved(with: try moveToEdge(pane))
         guard !pane.bar.isHidden else { throw KajoError("No scroll bar after the end") }
