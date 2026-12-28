@@ -35,7 +35,7 @@ switch. That was recorded wrongly. This replaces the page of 19 December for
 | Keeps running when Kajo closes | — | Only a hosted shell opened with `--attach` | — | — | Yes, until a restart; logging out may end it |
 | Earlier output | Yes | Yes, in place; for a hosted shell in a sheet | Yes | Yes | — |
 | Select words and lines, and through output elsewhere | Yes | Yes | Yes | Yes | Yes |
-| Select more than one screen | Yes | Yes, but not in a hosted shell | Yes | — | — |
+| Select more than one screen | Yes | Yes, but not in a hosted shell | Yes | Yes | — |
 | Find | Yes | Yes | Yes | Yes | — |
 | Scroll bar | Yes | Yes, but not in a hosted shell | — | — | — |
 | Mouse in programs | Yes | Yes | Yes | Yes | — |
@@ -506,8 +506,6 @@ screen pixels: letters that fit are no longer softened by the clip there.
 
 ### Selection and clipboard
 
-This is experimental. Live GTK clipboard and pointer checks are still pending.
-
 Double-click selects a word and triple-click selects a line, through soft
 wraps.
 
@@ -517,9 +515,15 @@ copies the highlight to the regular clipboard; **Ctrl+Shift+V** pastes
 from it. Plain Ctrl+C still goes to the terminal. Copy works on a
 read-only or ended hosted pane, but paste requires a writable shell.
 
+In a local shell, hold the button above or below the pane to scroll and
+select more than one screen. The selection stays with its text when the view
+scrolls, output pushes it up or the window gets another width, and both
+clipboards get all of it.
+
 Copy keeps wide and combined characters together, joins soft wraps,
 keeps explicit line breaks and omits concealed text. Changing the selected
-rows, grid size, history depth or active screen clears the highlight.
+rows or the active screen clears the highlight. In a hosted pane, so does
+another grid size or history depth.
 The primary selection keeps the text from the last completed selection.
 
 Paste accepts up to 8,186 bytes of UTF-8 text. Newlines can execute

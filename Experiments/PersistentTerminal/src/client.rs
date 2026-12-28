@@ -200,6 +200,12 @@ pub struct PaneFrame {
     pub shape: Option<crate::Shape>,
     /// Counts the searches that ended, so the same match can show again.
     pub finds: u32,
+    /// The number of this view, for [`crate::Mark`], or 0 if a host has the selection's text.
+    pub view: u32,
+    /// The number of the last change to the selection that this frame knows of, and what
+    /// it shows of the selection.
+    pub marks: u32,
+    pub marked: Option<crate::Marked>,
     pub ended: bool,
     pub read_only: bool,
     pub notice: Option<String>,
@@ -239,6 +245,9 @@ impl Hosted {
             part: 0,
             found: None,
             finds: 0,
+            view: 0,
+            marks: 0,
+            marked: None,
             shape: None,
             read_only: !self.controls(),
             notice,

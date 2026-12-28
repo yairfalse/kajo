@@ -525,6 +525,85 @@ mod tests {
         Ok(())
     }
 
+    /// The two are compared when a line or a word is clicked.
+    #[test]
+    fn a_viewer_has_the_same_text_as_the_engine() -> Result<()> {
+        const PIECES: [&str; 28] = [
+            "one",
+            "two",
+            " ",
+            "  ",
+            "\t",
+            "\r\n",
+            "\r\n",
+            "界",
+            "界界",
+            "é",
+            "e\u{301}",
+            "👩\u{200d}💻",
+            "🇫🇮",
+            "x\u{200b}y",
+            "\u{a0}",
+            "a longer piece of text here",
+            "\x1b[8m",
+            "\x1b[8m",
+            "\x1b[0m",
+            "\x1b[0m",
+            "\x1b[44m",
+            "\x1b[K",
+            "\x1b[7C",
+            "\x1b[3D",
+            "\x1b[4X",
+            "\x1b[A",
+            "\x1b[2P",
+            "\x1b[3@",
+        ];
+        let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+        d.resize(20, 6)?;
+        let mut seed = 7u64;
+        let mut any = |n: usize| {
+            for (left, by) in [(true, 13), (false, 7), (true, 17)] {
+                seed ^= if left { seed << by } else { seed >> by };
+            }
+            (seed % n as u64) as usize
+        };
+        let mut same = 0;
+        for _ in 0..1000 {
+            let count = 3 + any(28);
+            let screen: String = (0..count).map(|_| PIECES[any(PIECES.len())]).collect();
+            write(&mut d, "\x1bc");
+            write(&mut d, &screen);
+            let grid = d.present()?.grid;
+            let rows: Vec<_> = (0..6)
+                .map(|y| crate::view::PaintedRow::at(grid, y).unwrap())
+                .collect();
+            let mut top = 0;
+            for last in 0..rows.len() {
+                if rows[last].wraps() && last + 1 < rows.len() {
+                    continue;
+                }
+                let copy = |y: usize| rows[y].copy_columns(0..20, y != last);
+                let here: String = (top..=last).map(copy).collect();
+                let term = d.engine();
+                let first = term.scrolled()?.1;
+                let ends = [
+                    term.track((first + top, 0))?,
+                    term.track((first + last, 19))?,
+                ];
+                let there = term.text(&ends[0], &ends[1])?.unwrap();
+                // To the engine a blank row that wraps is a line of its own.
+                let blank = |y: usize| rows[y].copy_columns(0..20, false).is_empty();
+                if !(top..last).any(blank) {
+                    assert_eq!(here.trim_end_matches(' '), there, "{screen:?}");
+                    same += 1;
+                }
+                top = last + 1;
+            }
+        }
+        assert!(same > 4000, "{same}");
+        Ok(())
+    }
+
     #[test]
     fn a_new_size_does_not_hide_a_change() -> Result<()> {
         for (columns, rows) in [(14, 5), (30, 5), (20, 8), (20, 3)] {
