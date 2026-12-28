@@ -462,9 +462,10 @@ final class GhostPane: NSView, NSTextInputClient {
     func configure(_ preferences: TerminalPreferences, _ colors: CorePalette) {
         font = preferences.font(at: TerminalSession.clampedFontSize(CGFloat(preferences.fontSize) + zoomed))
         spacing = CGFloat(preferences.lineSpacing)
-        if keep != preferences.scrollbackLines {
+        let telling = started && attach == nil && session?.finished == false
+        // A full queue refuses it. Then the next change of a setting tries again.
+        if keep != preferences.scrollbackLines, !telling || send("keep", preferences.scrollbackLines) {
             keep = preferences.scrollbackLines
-            if started, attach == nil, session?.finished == false { send("keep", preferences.scrollbackLines) }
         }
         palette = colors
         caret = switch preferences.cursor {
