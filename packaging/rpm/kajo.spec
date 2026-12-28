@@ -29,10 +29,10 @@ Git and Workflow come with it.
 %autosetup -n kajo-%{version}
 
 %build
-make build CARGO_TARGET_DIR=%{_builddir}/kajo-%{version}/target
+make build KAJO_ENGINE=vte CARGO_TARGET_DIR=%{_builddir}/kajo-%{version}/target
 
 %install
-make install PREFIX=%{buildroot}%{_prefix} CARGO_TARGET_DIR=%{_builddir}/kajo-%{version}/target
+make install KAJO_ENGINE=vte PREFIX=%{buildroot}%{_prefix} CARGO_TARGET_DIR=%{_builddir}/kajo-%{version}/target
 
 %files
 %license LICENSE

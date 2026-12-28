@@ -1,9 +1,93 @@
-//! `make install` never replaces an app that the caller did not name.
-#![cfg(target_os = "macos")]
+//! `make install` never replaces an app that the caller did not name, and a build uses the
+//! engine that was decided on. Both systems' rules are tried on either one.
 
 use std::{fs, path::Path, process::Command};
 
+/// Run make as on Linux. With `-n` it only prints.
+fn linux(settings: &[&str]) -> (bool, String) {
+    let output = Command::new("make")
+        .args(["OS=Linux"])
+        .args(settings)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        // From a make that runs this test.
+        .env_remove("MAKEFLAGS")
+        .env_remove("KAJO_ENGINE")
+        .env_remove("KAJO_VT_LIB_DIR")
+        .output()
+        .unwrap();
+    let said = [output.stdout, output.stderr].concat();
+    let said = String::from_utf8_lossy(&said).into_owned();
+    (output.status.success(), said)
+}
+
+#[test]
+fn a_linux_build_has_the_engine_where_it_is_qualified() {
+    let build = |settings: &[&str]| {
+        let (done, said) =
+            linux(&[&["-nB", "build", "KAJO_VT_LIB_DIR=/engine"], settings].concat());
+        assert!(done, "{said}");
+        let (engine, vte) = ("--features ghostty-pane", "--features linux-desktop");
+        assert!(said.contains(engine) != said.contains(vte), "{said}");
+        said.contains(engine)
+    };
+    assert!(build(&["ARCH=aarch64"]) && build(&["ARCH=x86_64"]));
+    assert!(!build(&["ARCH=riscv64"]));
+    assert!(!build(&["ARCH=aarch64", "KAJO_ENGINE=vte"]));
+    let (done, said) = linux(&["-n", "build", "ARCH=aarch64", "KAJO_ENGINE=other"]);
+    assert!(!done && said.contains("vte or ghostty"), "{said}");
+}
+
+#[test]
+fn a_linux_install_puts_the_engine_where_its_app_looks() {
+    let home = std::env::temp_dir().join(format!("kajo-linux-install-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    let build = home.join("build");
+    fs::create_dir_all(&build).unwrap();
+    for file in [
+        "kajo",
+        "kajo-git",
+        "kajo-workflow",
+        "kajo-desktop",
+        "kajo-host",
+    ] {
+        fs::write(build.join(file), "").unwrap();
+    }
+    fs::write(build.join("libghostty-vt.so.1"), "").unwrap();
+    let install = |engine: &str, there: &Path| {
+        let engine = format!("KAJO_ENGINE={engine}");
+        let build = format!("LINUX_DIR={}", build.display());
+        let there = format!("PREFIX={}", there.display());
+        linux(&[
+            "-o",
+            "build",
+            "install",
+            "ARCH=aarch64",
+            &engine,
+            &build,
+            &there,
+        ])
+    };
+
+    let (there, vte) = (home.join("ghostty"), home.join("vte"));
+    let (done, said) = install("ghostty", &there);
+    assert!(done, "{said}");
+    assert!(there.join("bin/kajo-host").exists());
+    assert!(there.join("lib/kajo/libghostty-vt.so.1").exists());
+    assert!(there.join("share/doc/kajo/Ghostty-LICENSE").exists());
+
+    // VTE beside the engine's files would leave a host of another build in use.
+    let (done, said) = install("vte", &there);
+    assert!(!done && said.contains("aside"), "{said}");
+
+    let (done, said) = install("vte", &vte);
+    assert!(done, "{said}");
+    assert!(vte.join("bin/kajo-desktop").exists() && !vte.join("bin/kajo-host").exists());
+    assert!(!vte.join("lib").exists());
+    fs::remove_dir_all(&home).unwrap();
+}
+
 /// Install a made-up build into a made-up home, with these settings.
+#[cfg(target_os = "macos")]
 fn install(home: &Path, settings: &[&str]) -> (bool, String) {
     let build = home.join("build");
     fs::create_dir_all(build.join("Kajo.app")).unwrap();
@@ -32,6 +116,7 @@ fn install(home: &Path, settings: &[&str]) -> (bool, String) {
     (output.status.success(), error)
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn a_build_beside_the_installed_one_leaves_it_alone() {
     let home = std::env::temp_dir().join(format!("kajo-install-{}", std::process::id()));

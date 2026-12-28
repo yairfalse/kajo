@@ -247,28 +247,43 @@ GHOSTTY_RESOURCES ?= $(abspath $(GHOSTTY_SRC)/zig-out/share/ghostty)
 GHOSTTY_PROBE = Experiments/GhosttySurface/main.swift
 
 ifeq ($(OS),Linux)
-ifneq ($(KAJO_ENGINE),)
-ifneq ($(KAJO_ENGINE),vte)
-$(error Linux desktop currently requires KAJO_ENGINE=vte)
-endif
-endif
+# Ghostty's engine is the default where it is qualified, as on the Mac. The VTE app stays
+# independently buildable, without the VT library, as the way back.
+QUALIFIED_ENGINE := $(if $(filter aarch64 x86_64,$(ARCH)),ghostty,vte)
+KAJO_ENGINE ?= $(QUALIFIED_ENGINE)
+LINUX_TOOLS = kajo kajo-git kajo-workflow kajo-desktop
+ifeq ($(KAJO_ENGINE),ghostty)
+LINUX_DIR = $(abspath .build)/ghostty-linux
+LINUX_TOOLS += kajo-host
+DESKTOP_FEATURE = ghostty-pane
+# Cargo's own copy of the app, for the tests, does not know where the library is.
+DESKTOP_TEST = LD_LIBRARY_PATH="$(LINUX_DIR)" $(CARGO) test
+build: ghostty-desktop
+else ifeq ($(KAJO_ENGINE),vte)
+LINUX_DIR = $(abspath .build)
+DESKTOP_FEATURE = linux-desktop
+DESKTOP_TEST = $(CARGO) test
 build: $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN) .build/kajo-desktop
+else
+$(error Set KAJO_ENGINE to vte or ghostty)
+endif
 
 .build/kajo-desktop: $(RUST_SOURCES) Makefile
 	$(CARGO) build --locked --release --features linux-desktop --bin kajo-desktop
 	install -m 755 "$(CARGO_TARGET_DIR)/release/kajo-desktop" $@
 
 run: build
-	.build/kajo-desktop
+	"$(LINUX_DIR)/kajo-desktop"
 
-# Experimental: the same app with Ghostty and lasting shells. It has its own
-# folder and profile, and is never installed or packaged.
+# The app finds the library beside itself, or in lib/kajo once it is installed.
+# run-ghostty gives it a profile of its own, to try it beside the installed app.
 .PHONY: ghostty-desktop run-ghostty
 GHOSTTY_DESKTOP = $(abspath .build)/ghostty-linux
+GHOSTTY_RPATH = -C 'link-arg=-Wl,-rpath,$$ORIGIN:$$ORIGIN/../lib/kajo'
 ghostty-desktop: $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN)
-	@test -n "$(KAJO_VT_LIB_DIR)" || { echo 'Set KAJO_VT_LIB_DIR to the pinned library directory (see docs/terminal.md).' >&2; exit 2; }
-	$(CARGO) rustc --locked --release --features ghostty-pane --bin kajo-desktop -- -C 'link-arg=-Wl,-rpath,$$ORIGIN'
-	$(CARGO) rustc --locked --release --manifest-path Experiments/PersistentTerminal/Cargo.toml --bin kajo-host -- -C 'link-arg=-Wl,-rpath,$$ORIGIN'
+	@test -n "$(KAJO_VT_LIB_DIR)" || { echo 'Set KAJO_VT_LIB_DIR to the pinned library directory (see docs/terminal.md). KAJO_ENGINE=vte builds without it.' >&2; exit 2; }
+	$(CARGO) rustc --locked --release --features ghostty-pane --bin kajo-desktop -- $(GHOSTTY_RPATH)
+	$(CARGO) rustc --locked --release --manifest-path Experiments/PersistentTerminal/Cargo.toml --bin kajo-host -- $(GHOSTTY_RPATH)
 	install -d "$(GHOSTTY_DESKTOP)"
 	install -m 755 "$(CARGO_TARGET_DIR)/release/kajo-desktop" "$(CARGO_TARGET_DIR)/release/kajo-host" $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN) "$(GHOSTTY_DESKTOP)/"
 	install -m 755 "$(KAJO_VT_LIB_DIR)/libghostty-vt.so" "$(GHOSTTY_DESKTOP)/libghostty-vt.so.1"
@@ -278,8 +293,18 @@ run-ghostty: ghostty-desktop
 	KAJO_DATA_DIR="$(GHOSTTY_DESKTOP)/profile" "$(GHOSTTY_DESKTOP)/kajo-desktop"
 
 install: build
+ifeq ($(KAJO_ENGINE),vte)
+	# The Ghostty build has more files; copying over it would leave them behind.
+	@if test -e "$(PREFIX)/lib/kajo/libghostty-vt.so.1"; then \
+		echo 'Move $(PREFIX)/bin/kajo-host and $(PREFIX)/lib/kajo aside before going back to VTE.' >&2; exit 2; fi
+endif
 	install -d "$(PREFIX)/bin" "$(PREFIX)/share/applications" "$(PREFIX)/share/doc/kajo"
-	install -m 755 $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN) .build/kajo-desktop "$(PREFIX)/bin/"
+	install -m 755 $(addprefix "$(LINUX_DIR)"/,$(LINUX_TOOLS)) "$(PREFIX)/bin/"
+ifeq ($(KAJO_ENGINE),ghostty)
+	install -d "$(PREFIX)/lib/kajo"
+	install -m 755 "$(LINUX_DIR)/libghostty-vt.so.1" "$(PREFIX)/lib/kajo/"
+	install -m 644 packaging/Ghostty-LICENSE "$(PREFIX)/share/doc/kajo/"
+endif
 	install -m 644 packaging/app.kajo.instrument.desktop "$(PREFIX)/share/applications/"
 	set -e; for size in 16 32 48 64 128 256 512; do \
 		dir="$(PREFIX)/share/icons/hicolor/$${size}x$${size}/apps"; \
@@ -288,29 +313,36 @@ install: build
 	done
 	install -m 644 LICENSE "$(PREFIX)/share/doc/kajo/"
 
+# What is released has VTE until a package with the engine in it is approved (#106).
+# Ask for one by name: make KAJO_ENGINE=ghostty package.
+ifeq ($(origin KAJO_ENGINE),file)
+package:
+	$(MAKE) KAJO_ENGINE=vte package
+else
 package: build
 	@set -e; stage=$$(mktemp -d "$(abspath .build)/package.XXXXXX"); \
 		trap 'rm -rf "$$stage"' EXIT; \
 		$(MAKE) install PREFIX="$$stage"; \
-		tar -czf "$$stage/kajo.tar.gz" -C "$$stage" bin share; \
-		mv "$$stage/kajo.tar.gz" ".build/kajo-$(VERSION)-linux-$(ARCH).tar.gz"
+		tar -czf "$$stage/kajo.tar.gz" -C "$$stage" bin share $(if $(filter ghostty,$(KAJO_ENGINE)),lib); \
+		mv "$$stage/kajo.tar.gz" ".build/kajo-$(VERSION)-linux-$(ARCH)$(if $(filter ghostty,$(KAJO_ENGINE)),-ghostty).tar.gz"
+endif
 
 test-core test:
 	$(CARGO) test --locked --lib --test git_plugin --test contract --test plugin_host
 
 test-desktop: build
-	$(CARGO) test --locked --release --features linux-desktop --test desktop
+	$(DESKTOP_TEST) --locked --release --features $(DESKTOP_FEATURE) --test desktop
 
 test-terminal: build
-	$(CARGO) test --locked --release --features linux-desktop --bin kajo-desktop --test terminal
+	$(DESKTOP_TEST) --locked --release --features $(DESKTOP_FEATURE) --bin kajo-desktop --test terminal
 
 GHOSTTY ?= ghostty
 .PHONY: compare-terminal probe-typing probe-views
 compare-terminal: build
-	python3 Tests/wayland-output.py .build/kajo-desktop "$(GHOSTTY)"
+	python3 Tests/wayland-output.py "$(LINUX_DIR)/kajo-desktop" "$(GHOSTTY)"
 
 probe-typing: build
-	python3 Tests/wayland-output.py --typing .build/kajo-desktop
+	python3 Tests/wayland-output.py --typing "$(LINUX_DIR)/kajo-desktop"
 else
 # Ghostty's engine is the default where it is qualified, on Apple silicon.
 # The CPU decides, never a stale library in .build. The SwiftTerm app stays
