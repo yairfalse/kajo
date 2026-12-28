@@ -43,11 +43,16 @@ struct RGB: Hashable {
     }
 }
 
+/// The cursor's shape, numbered as in the screen event (src/pane.rs).
+enum CursorShape: Int { case block = 1, bar, underline }
+
 /// Kajo Ink: Paper type on a warm Ink ground, and a Signal cursor block.
 struct Theme {
     var ground = RGB(0x19, 0x18, 0x16)
     var text = RGB(0xF2, 0xE8, 0xD5)
     var cursor = RGB(0xE8, 0x3B, 0x18)
+    /// The cursor's shape while no program asks for one.
+    var shape = CursorShape.block
 }
 
 // JSON booleans bridge to NSNumber too; intValue would also truncate fractions.
@@ -135,7 +140,24 @@ struct Screen: Equatable {
     var cursorX = 0
     var cursorY = 0
     var cursorVisible = false
+    /// The shape a program asked for.
+    var cursorShape: CursorShape?
     var live = false
+    /// The view is above the running screen.
+    var scrolled = false
+    /// How much of the first row is above the top edge, from 0 to 1. `below` is the row
+    /// that shows at the bottom then.
+    var part: CGFloat = 0
+    var below: [Run]?
+
+    /// With the row that shows at the bottom between two rows.
+    var visible: Screen {
+        guard let below else { return self }
+        var all = self
+        all.lines.append(below)
+        all.rows += 1
+        return all
+    }
 
     init() {}
 
@@ -152,7 +174,9 @@ struct Screen: Equatable {
         cursorX = cursor.first?.intValue ?? 0
         cursorY = cursor.dropFirst().first?.intValue ?? 0
         cursorVisible = event["cursor_visible"] as? Bool ?? false
+        cursorShape = CursorShape(rawValue: event["cursor_shape"] as? Int ?? 0)
         live = event["status"] as? String == "live"
+        scrolled = event["scrolled"] as? Bool ?? false
     }
 }
 
@@ -174,12 +198,17 @@ struct ScreenFrame {
             let rows = integer(event["rows"]), (1...gridLimit(hosted: false).rows).contains(rows),
             let cursor = event["cursor"] as? [NSNumber], cursor.count == 2,
             let x = integer(cursor[0]), (0..<columns).contains(x),
-            let y = integer(cursor[1]), (0..<rows).contains(y),
+            let y = integer(cursor[1]), (0..<rows + (event["below"] == nil ? 0 : 1)).contains(y),
             let fields = event["runs"] as? [NSArray], let strings = event["text"] as? [String],
             fields.count == strings.count
         else { return nil }
 
         var next = Screen(metadata: event)
+        if let below = event["below"] {
+            guard let fields = below as? NSArray, let row = Run.checkedRow(fields, columns: columns),
+                let part = integer(event["part"]), (1..<256).contains(part) else { return nil }
+            (next.below, next.part) = (row, CGFloat(part) / 256)
+        }
         var text: [String]
         let indices: [Int]
         if let changes = event["changed"] {
@@ -210,7 +239,7 @@ struct ScreenFrame {
     }
 }
 
-/// Who the view is: an observer sees an outlined cursor, the controller a solid block.
+/// Who the view is: an observer sees an outlined cursor, the controller a solid one.
 enum Role {
     case observer, controller
 }
@@ -243,7 +272,8 @@ final class Painter {
     private var batchPositions: [CGPoint] = []
     private var cache: [Int: (runs: [Run], columns: Int, image: CGImage)] = [:]
 
-    init(font: CTFont, scale: CGFloat, theme: Theme = Theme()) {
+    /// `spacing` makes the rows that many times as high as the font's.
+    init(font: CTFont, scale: CGFloat, theme: Theme = Theme(), spacing: CGFloat = 1) {
         self.theme = theme
         self.scale = scale
         func styled(_ traits: CTFontSymbolicTraits) -> CTFont {
@@ -258,7 +288,7 @@ final class Painter {
         let snap = { (v: CGFloat) in max(1, (v * scale).rounded()) / scale }
         let ascent = CTFontGetAscent(font)
         let descent = CTFontGetDescent(font)
-        let height = snap(ascent + descent + CTFontGetLeading(font))
+        let height = snap((ascent + descent + CTFontGetLeading(font)) * spacing)
         cell = CGSize(width: snap(advance.width), height: height)
         baseline = ((height - ascent - descent) / 2 + descent).rounded(.down)
         thin = snap(max(CTFontGetUnderlineThickness(font), 1 / scale))
@@ -355,6 +385,12 @@ final class Painter {
             ctx.setStrokeColor(theme.cursor.cg)
             ctx.setLineWidth(stroke)
             ctx.stroke(rect.insetBy(dx: stroke / 2, dy: stroke / 2))
+        case .controller where (screen.cursorShape ?? theme.shape) != .block:
+            // Thick enough to find, and thicker in a large font. The letter stays.
+            let line = max(1, (cell.height * scale / 12).rounded()) / scale
+            let bar = (screen.cursorShape ?? theme.shape) == .bar
+            ctx.setFillColor(theme.cursor.cg)
+            ctx.fill(rect.divided(atDistance: line, from: bar ? .minXEdge : .maxYEdge).slice)
         case .controller:
             // The block, with the cell's text in the ground colour on it.
             var block = Run(x: 0, text: " ", flags: 0, fg: theme.ground, bg: theme.cursor)

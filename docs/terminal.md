@@ -29,11 +29,15 @@ switch. That was recorded wrongly. This replaces the page of 19 December for
 |---|---|---|---|---|---|
 | Works offline, needs no service | Yes | Yes | Yes | Yes | Its own host process, on this computer |
 | Keeps running when Kajo closes | — | Only a hosted shell opened with `--attach` | — | — | Yes, until a restart; logging out may end it |
-| Earlier output | Yes | Yes | Yes | Yes | — |
+| Earlier output | Yes | Yes, in place; for a hosted shell in a sheet | Yes | Yes | — |
+| Select words and lines, and through output elsewhere | Yes | Yes | Yes | Yes | Yes |
+| Select more than one screen | Yes | — | Yes | — | — |
 | Find | Yes | Yes | Yes | Yes | — |
 | Mouse in programs | Yes | Yes | Yes | Yes | — |
+| Option or Alt as Meta | Yes | Yes, except where Option types an ASCII character | Yes | Yes | Yes |
 | Font, theme, text zoom | Yes | Yes | Yes | Yes | Yes |
-| Cursor shape, from the settings and from programs | Yes | — | Yes | Yes | From the settings |
+| Cursor shape, from the settings and from programs | Yes | Yes, steady; a hosted shell from the settings only | Yes | Yes | From the settings |
+| Line spacing and history size from the settings | Yes | Yes, but a host decides how much history it keeps | Yes | Yes | Line spacing |
 | Commands on selected text | Yes | Yes, but not in a hosted shell | Yes | Yes | Not tested |
 | Splits of the same kind | Yes | Yes | Yes | —, adds a VTE pane | —, adds a VTE pane |
 | Reopened with a saved workspace | Yes | Yes | Yes | As a VTE shell | As a VTE shell |
@@ -48,6 +52,14 @@ Kajo turned Ghostty's images off. On the Mac a direct Ghostty pane supports the
 program that switches it on, as Claude Code and Codex do: Shift+Return is a key of its
 own, and releases and repeats are told. The Linux tabs do not support it yet, and
 neither do hosted shells.
+
+In a Mac Ghostty pane, Option with a letter sends Escape and the letter, and Option with
+Left or Right goes back or forward by a word. A keyboard layout that needs Option for
+an ASCII character, such as `[` on a German one, types that character. Other characters
+that Option makes, such as `ß` or a dead `~`, cannot be typed that way, as in the
+installed app. In a direct shell, Page Up and Page Down scroll at the prompt and while a
+program only prints, and go to a program that reads keys. In a hosted shell they always
+go to the program.
 
 ### Measured against today's engine
 
@@ -181,11 +193,20 @@ engine; a hosted pane consumes a validated replica. Input wakes a blocking
 worker, not a per-frame timer. The worker bounds queued input and hands
 off one frame at a time; it never schedules a scroll's worth of redraws.
 
-**Scrollback.** Press Shift–Page Up to open Terminal History, or scroll up
-in a shell with retained rows. Mouse reporting and alternate-screen apps
-keep their wheel input. ⌘F starts on the live grid; a miss searches older
-output. To look only in history, open it directly and press Return in its
-search field. Search is literal and case-sensitive, newest first. Older
+**Scrollback.** Scroll up in a direct shell, or press Shift with Page Up, Page
+Down, Home or End. The view moves by parts of a row and holds still under new
+output; a key that reaches the program goes back to the running screen. A
+program that follows the mouse gets the wheel, and another full-screen program
+gets arrow keys. Shift, or looking at earlier output, keeps the mouse for the
+pane. Double-click selects a word and triple-click a line, through soft wraps. A
+selection lasts until its own rows change or the view moves.
+
+A hosted shell's output is with its host: scrolling up or Shift–Page Up opens
+Terminal History, a sheet of text. ⌘F in a direct shell searches all the output kept,
+from the newest match, moves the view to it and says which it is, such as "3 of 120";
+letters match in either case. In a hosted shell it starts on the grid in view, and a
+miss opens the sheet with the match. Press Return there to look for the next one. The rest
+of this part is about the sheet. Search is literal and case-sensitive, newest first. Older
 and Newer browse pages. Select text to copy, then close to return to the
 running shell. A match can continue onto the next page or the same-cut
 live screen; only text on the displayed page is selected. Opening history
@@ -193,7 +214,9 @@ does not take control or resize the terminal. Older hosts without this
 capability keep live Find and pass Shift–Page Up to the program.
 
 History is text, not a second terminal or a recording. The owner retains
-up to 512 KiB of scrollback, not the current screen or evicted rows.
+at least the number of lines in Terminal Settings, and at most one engine page more
+(48,000 cells: 600 rows of 80 columns). A host keeps up to 512 KiB for its shells.
+The current screen and evicted rows are not part of it.
 Reading keeps the displayed page and selection still as output arrives.
 If the next page would come from a different sequence, use Refresh to
 start again. An expired or unavailable search is not a negative result.

@@ -439,6 +439,10 @@ pub struct Direct {
     finding: Vec<bool>,
     /// What the search is for, and whether it has seen everything.
     sought: (String, bool),
+    /// Where the view was before the first answer that the viewer has not shown: rows
+    /// above the running screen, of how many, and the part of one.
+    #[cfg(target_os = "macos")]
+    unseen: Option<((usize, usize), u16)>,
     // Taken only on drop, to close the master before waiting for the child.
     inner: Option<Execution>,
     // Keep reports behind a partial input, without owning a second copy.
@@ -459,11 +463,31 @@ impl Direct {
             deferred: false,
             finding: Vec::new(),
             sought: Default::default(),
+            #[cfg(target_os = "macos")]
+            unseen: None,
             remaining: 0,
         })
     }
     pub fn pid(&self) -> u32 {
         self.inner.as_ref().unwrap().child.id()
+    }
+    /// A program may want Page Up and Page Down: one with the full screen or the cursor
+    /// keys for itself, or one in front of the shell that reads single keys.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn takes_pages(&self) -> Result<bool> {
+        let e = self.inner.as_ref().unwrap();
+        if e.term.screen()?.alternate || e.term.application_cursor()? {
+            return Ok(true);
+        }
+        let fd = e.master.as_raw_fd();
+        // SAFETY: the master is open, and both calls only read.
+        let (known, mode, front) = unsafe {
+            let mut mode: libc::termios = std::mem::zeroed();
+            let known = libc::tcgetattr(fd, &mut mode) == 0;
+            (known, mode, libc::tcgetpgrp(fd))
+        };
+        let reads_keys = known && mode.c_lflag & libc::ICANON == 0;
+        Ok(reads_keys && front > 0 && front as u32 != self.pid())
     }
     /// The title the running program last set, empty until it sets one.
     pub fn title(&self) -> Result<std::borrow::Cow<'_, str>> {
@@ -717,8 +741,8 @@ impl Direct {
         let key = e.key_bytes(if rows < 0 { b"A" } else { b"B" })?;
         Ok(key.repeat(rows.unsigned_abs().min(60) as usize))
     }
-    /// Keep about this many rows above the screen. Fewer than before drops the
-    /// oldest at once.
+    /// Keep at least this many rows above the screen. Many fewer than before
+    /// drops the oldest at once.
     pub fn keep_rows(&mut self, rows: usize) -> Result<()> {
         // A view of dropped rows now shows others.
         self.surface.valid = false;
@@ -759,6 +783,37 @@ impl Direct {
         Ok(())
     }
 
+    /// A search has no answer yet: `find_step` is due.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn searching(&self) -> bool {
+        !self.finding.is_empty()
+    }
+
+    /// The viewer has shown every answer up to now.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn seen(&mut self) {
+        self.unseen = None;
+    }
+
+    /// Go back to where the view was before the answers that the viewer never showed.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn go_back(&mut self) -> Result<()> {
+        if let Some(((up, most), part)) = self.unseen.take() {
+            let term = &mut self.inner.as_mut().unwrap().term;
+            let (now, all) = term.scrolled()?;
+            // Output since then is below a view that was scrolled up.
+            let to = if up == 0 {
+                0
+            } else {
+                (up + all).saturating_sub(most)
+            };
+            term.scroll((now as i64 - to as i64) as i32)?;
+            self.surface.part = part;
+            self.surface.valid = false;
+        }
+        Ok(())
+    }
+
     /// Forget the searches without an answer, so that none moves the view later.
     pub fn stop_finding(&mut self) {
         self.finding.clear();
@@ -786,6 +841,8 @@ impl Direct {
             }
         }
         let before = term.scrolled()?;
+        #[cfg(target_os = "macos")]
+        self.unseen.get_or_insert((before, self.surface.part));
         let mut moved = false;
         for up in std::mem::take(&mut self.finding) {
             // Down from the newest match goes around to the oldest. Until the
@@ -1317,6 +1374,88 @@ fn a_search_goes_up_from_the_newest_match_and_brings_each_into_view() -> Result<
     assert_eq!(found_text(&mut d, "missing", true)?, (0, 0, String::new()));
     d.find("", true)?;
     assert!(d.find_step()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn a_shell_never_keeps_fewer_rows_than_were_asked_for() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.resize(200, 50)?;
+    d.keep_rows(500)?;
+    let line = [&[b'x'; 100][..], b"\r\n"].concat();
+    let mut before = 0;
+    for cols in [200, 80, 20, 10, 40, 512, 80] {
+        d.resize(cols, 50)?;
+        let term = &mut d.inner.as_mut().unwrap().term;
+        // A narrower grid wraps what was kept into more rows. A wider one joins
+        // them again, and what is gone does not come back.
+        let kept = term.screen()?.history;
+        assert!(
+            kept >= 500 || cols > before,
+            "{kept} from {before} to {cols}"
+        );
+        before = cols;
+        term.feed(&line.repeat(12_000));
+        let (mut low, mut high) = (usize::MAX, 0);
+        for _ in 0..6000 {
+            term.feed(b"line\r\n");
+            let rows = term.screen()?.history;
+            (low, high) = (low.min(rows), high.max(rows));
+        }
+        let page = 48_000 / usize::from(cols);
+        assert!(low >= 500, "{low} at {cols} columns");
+        assert!(high <= 501 + page, "{high} at {cols} columns");
+        // For the next width to wrap.
+        term.feed(&line.repeat(2000));
+    }
+    d.keep_rows(0)?;
+    let term = &mut d.inner.as_mut().unwrap().term;
+    term.feed(&b"line\r\n".repeat(100));
+    assert_eq!(term.screen()?.history, 0);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_dropped_search_goes_back_to_the_view_before_its_unseen_answers() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.resize(20, 5)?;
+    d.keep_rows(1000)?;
+    let feed = |d: &mut Direct, bytes: &[u8]| d.inner.as_mut().unwrap().term.feed(bytes);
+    let top = |d: &mut Direct| -> Result<String> {
+        let cut = d.present()?;
+        let row = super::view::PaintedRow::at(cut.grid, 0).unwrap();
+        Ok(format!("{} {}", row.text.trim_end(), cut.part))
+    };
+    for i in 0..90 {
+        let kind = if i % 30 == 0 { "hit" } else { "row" };
+        feed(&mut d, format!("{kind}{i}\r\n").as_bytes());
+    }
+    for up in [0, 40 * ROW + 64] {
+        d.scroll(-up)?;
+        let before = top(&mut d)?;
+        d.seen();
+        // Two answers, one after the other, and output before they are dropped.
+        for _ in 0..2 {
+            found_text(&mut d, "hit", true)?;
+            assert_ne!(top(&mut d)?, before);
+        }
+        feed(&mut d, b"more\r\n");
+        d.find("", true)?;
+        d.go_back()?;
+        if up == 0 {
+            assert!(!d.present()?.scrolled);
+        } else {
+            assert_eq!(top(&mut d)?, before);
+        }
+        // An answer that was seen stays.
+        found_text(&mut d, "hit", true)?;
+        let there = top(&mut d)?;
+        d.seen();
+        d.go_back()?;
+        assert_eq!(top(&mut d)?, there);
+        d.scroll(i32::MAX)?;
+    }
     Ok(())
 }
 

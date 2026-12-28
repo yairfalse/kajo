@@ -88,8 +88,9 @@ extension KajoApp {
             deck.showFind()
             deck.findQuery = marker
             deck.find(forward: true)
-            guard deck.findVisible, deck.findStatus == "Match", session.probeSelectionActive else {
-                throw KajoError("Find did not select the marker (\(deck.findStatus)).")
+            // Ghostty's engine counts the matches, and answers later.
+            try await waitFor("Find to select the marker") {
+                deck.findVisible && session.probeSelectionActive && ["Match", "1 of 2"].contains(deck.findStatus)
             }
         }
         func openShell(_ directory: String, workspace: String, split: Bool = false) throws -> TerminalSession {

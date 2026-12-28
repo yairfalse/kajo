@@ -2,7 +2,7 @@
 //! open through drop. Only decoded rows cross into the native view.
 use super::*;
 use crate::execution::FrameClock;
-use crate::{Direct, wire::RowSet};
+use crate::{Direct, Shape, wire::RowSet};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::ffi::{CStr, CString, c_char};
@@ -15,6 +15,8 @@ struct Launch {
     directory: String,
     environment: std::collections::BTreeMap<String, String>,
     attach: Option<String>,
+    /// How many rows of earlier output to keep. A host decides for its own shells.
+    keep: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -27,6 +29,15 @@ enum Action {
     Mouse(u8, bool, u16, u16),
     Size(u16, u16),
     Focus(bool),
+    Keep(u32),
+    /// Move the view by parts of a row, up when negative.
+    Scroll(i32),
+    /// Rows turned on the wheel in a full-screen program, up when negative.
+    Wheel(i32),
+    /// Go to the next match of a text, up or down. An empty text ends the search. Frames
+    /// carry the number from then on, so that the viewer knows a late one. The last field says
+    /// whether the viewer still waits for an answer: ending the search then goes back.
+    Find(String, bool, u32, bool),
     History(Option<(u64, u32)>),
 }
 
@@ -41,6 +52,8 @@ struct Press {
     plain: u32,
     action: i32,
     cursor: Option<String>,
+    /// Page Up or Page Down: what it scrolls by, unless the program takes these keys.
+    page: Option<i32>,
     input: String,
 }
 
@@ -106,6 +119,18 @@ impl Drain {
     }
 }
 
+/// Bytes for the program, typed by the user: the view goes back to the running screen.
+/// True if it was elsewhere.
+fn typed(d: &mut Direct, pending: &mut Vec<u8>, bytes: Vec<u8>) -> Result<bool> {
+    let any = !bytes.is_empty();
+    *pending = bytes;
+    if any {
+        d.stop_finding();
+        d.seen();
+    }
+    Ok(any && d.scroll(i32::MAX)?)
+}
+
 impl Source {
     fn open(config: Launch) -> Result<Self> {
         if let Some(handle) = config.attach {
@@ -117,7 +142,11 @@ impl Source {
             .current_dir(config.directory)
             .env_clear()
             .envs(config.environment);
-        Direct::spawn(command).map(Box::new).map(Self::Local)
+        let mut direct = Direct::spawn(command)?;
+        if let Some(rows) = config.keep {
+            direct.keep_rows(rows as usize)?;
+        }
+        Ok(Self::Local(Box::new(direct)))
     }
 
     fn wait(&mut self, wake: RawFd, pending: bool, frames: &Frames) -> Result<Drain> {
@@ -145,6 +174,9 @@ impl Source {
             }
             Self::Remote(h) => (h.wake.as_raw_fd(), 500),
         };
+        // A search goes on between two looks at the terminal and the viewer.
+        let searching = matches!(self, Self::Local(d) if d.searching());
+        let timeout = if searching { 0 } else { timeout };
         let mut fds = [fd, wake].map(|fd| libc::pollfd {
             fd,
             events: libc::POLLIN,
@@ -194,8 +226,34 @@ impl Source {
                     h.send(MOUSE, &b)?
                 }
             },
+            Action::Scroll(by) => match self {
+                Self::Local(d) => {
+                    d.seen();
+                    return d.scroll(by);
+                }
+                Self::Remote(_) => (),
+            },
+            Action::Wheel(rows) => match self {
+                Self::Local(d) => *pending = d.wheel_bytes(rows)?,
+                Self::Remote(_) => (),
+            },
+            Action::Find(text, up, _, waiting) => {
+                if let Self::Local(d) = self {
+                    d.find(&text, up)?;
+                    if !waiting {
+                        d.seen();
+                    } else if text.is_empty() {
+                        d.go_back()?;
+                    }
+                }
+                // The end of a search takes its highlight away.
+                return Ok(true);
+            }
             Action::Key(k) => match self {
-                Self::Local(d) => *pending = d.desktop().key_bytes(k.as_bytes())?,
+                Self::Local(d) => {
+                    let bytes = d.desktop().key_bytes(k.as_bytes())?;
+                    return typed(d, pending, bytes);
+                }
                 Self::Remote(h) => h.send(KEY, k.as_bytes())?,
             },
             Action::Press(p) => {
@@ -204,7 +262,7 @@ impl Source {
                 if let Self::Local(d) = self
                     && d.desktop().term.keyboard()? != 0
                 {
-                    *pending = d.desktop().term.key(&crate::engine::Key {
+                    let bytes = d.desktop().term.key(&crate::engine::Key {
                         code: p.code,
                         mods: p.mods,
                         consumed: p.consumed,
@@ -212,11 +270,27 @@ impl Source {
                         plain: p.plain,
                         action: p.action,
                     })?;
+                    if p.action == 0 {
+                        *pending = bytes;
+                        return Ok(false);
+                    }
+                    return typed(d, pending, bytes);
+                } else if let (Some(page), Self::Local(d)) = (p.page, &mut *self)
+                    && !d.takes_pages()?
+                {
+                    d.seen();
+                    return d.scroll(page);
                 } else if let Some(cursor) = p.cursor {
                     return self.act(Action::Key(cursor), pending);
                 } else if !p.input.is_empty() {
                     return self.act(Action::Input(p.input), pending);
                 }
+            }
+            Action::Keep(rows) => {
+                if let Self::Local(d) = self {
+                    d.keep_rows(rows as usize)?;
+                }
+                return Ok(true);
             }
             Action::Focus(focused) => {
                 if let Self::Local(d) = self
@@ -226,11 +300,14 @@ impl Source {
                 }
             }
             Action::Input(s) => match self {
-                Self::Local(_) => *pending = s.into_bytes(),
+                Self::Local(d) => return typed(d, pending, s.into_bytes()),
                 Self::Remote(h) => h.send(INPUT, s.as_bytes())?,
             },
             Action::Paste(s) => match self {
-                Self::Local(d) => *pending = d.paste_bytes(s.as_bytes())?,
+                Self::Local(d) => {
+                    let bytes = d.paste_bytes(s.as_bytes())?;
+                    return typed(d, pending, bytes);
+                }
                 Self::Remote(h) => h.paste(s.as_bytes())?,
             },
         }
@@ -535,6 +612,8 @@ struct Pane {
     title: String,
     // Output may have advanced since the last frame sent to AppKit.
     history_sequence: u64,
+    /// The number of the last search.
+    asked: u32,
 }
 
 /// Action and wait work completed before a frame is rendered. `interactive` is
@@ -556,6 +635,9 @@ enum StepStart {
 impl Pane {
     fn prepare(&mut self, wake: RawFd, action: Option<Action>) -> Result<StepStart> {
         let interactive = action.is_some() || !self.pending.is_empty() || self.serial == 0;
+        if let Some(Action::Find(_, _, number, _)) = &action {
+            self.asked = *number;
+        }
         let source = self.source.as_mut().map_err(|e| bad(&e.to_string()))?;
         let mut local_page = None;
         let mut drain = Drain::Full;
@@ -648,7 +730,12 @@ impl Pane {
         let mut title_changed = false;
         let mut rang = false;
         let mut reserve_late = false;
-        let (pid, shape, ended, m) = match source {
+        // Whether the view is above the running screen, by how many 256ths of a row
+        // it starts below the top of one, and the row that shows at the bottom then.
+        let (mut scrolled, mut part, mut below) = (false, 0, None);
+        // The match in view that a search stands on, and where it stands if it just ended.
+        let (mut found, mut finds) = (None, None);
+        let (pid, pointer, cursor, ended, m) = match source {
             Source::Local(d) => {
                 let running = d.desktop().status.is_none();
                 let mut wrote = false;
@@ -669,6 +756,8 @@ impl Pane {
                     }
                 }
                 changed |= drain.read(d, &mut self.frames)?;
+                finds = d.find_step()?;
+                changed |= finds.is_some();
                 let ended = d.ended();
                 if changed {
                     self.history_sequence += 1;
@@ -679,7 +768,7 @@ impl Pane {
                     let data = crate::history_reply(&d.desktop().term, self.history_sequence, q);
                     page = Some(history_event(q.read(&data)));
                 }
-                let lifecycle = ended || running != d.desktop().status.is_none();
+                let lifecycle = ended || finds.is_some() || running != d.desktop().status.is_none();
                 let now = Instant::now();
                 let present = if wrote && !lifecycle {
                     self.frames.after_write(now, changed)
@@ -704,7 +793,7 @@ impl Pane {
                 reaped = status.is_some();
                 exit = status.and_then(|s| s.code());
                 let pid = if status.is_none() { d.pid() } else { 0 };
-                let shape = d.desktop().term.pointer()?;
+                let pointer = d.desktop().term.pointer()?;
                 rang = d.take_bell();
                 let title = d.desktop().term.title()?;
                 if title != self.title {
@@ -719,7 +808,24 @@ impl Pane {
                         .ok_or_else(|| bad("invalid paint damage"))?;
                     push(y, &row);
                 }
-                (pid, shape, ended, cut.grid.meta)
+                (scrolled, part, found) = (cut.scrolled, cut.part, cut.found);
+                let mut meta = cut.grid.meta;
+                if let Some(row) = cut.below {
+                    if row.meta[5] == 1 {
+                        (meta[3], meta[5]) = (meta[1], 1);
+                    }
+                    let row =
+                        view::PaintedRow::at(row, 0).ok_or_else(|| bad("invalid row below"))?;
+                    below = Some(compact(&row.runs));
+                }
+                // The numbers of CursorShape in client-app/Screen.swift.
+                let cursor = match cut.shape {
+                    None => 0,
+                    Some(Shape::Block) => 1,
+                    Some(Shape::Bar) => 2,
+                    Some(Shape::Underline) => 3,
+                };
+                (pid, pointer, cursor, ended, meta)
             }
             Source::Remote(h) => {
                 let ready = h.receive()?;
@@ -745,6 +851,7 @@ impl Pane {
                 (
                     0,
                     8,
+                    0,
                     matches!(h.core.replica.status(), view::Status::Ended { .. }),
                     m,
                 )
@@ -754,7 +861,7 @@ impl Pane {
         let full = self.size != m[..2];
         self.size = [m[0], m[1]];
         let mut event = json!({
-            "frame": self.serial, "pid": pid, "exit":exit, "reaped":reaped, "notice":notice, "pointer": shape, "mouse": m[9],
+            "frame": self.serial, "pid": pid, "exit":exit, "reaped":reaped, "notice":notice, "pointer": pointer, "mouse": m[9],
             "keyboard": m[7],
             "scrollback": m[8], "alternate": m[4] != 0,
             "history_sequence": self.history_sequence,
@@ -762,11 +869,24 @@ impl Pane {
                 Source::Local(_) => true,
                 Source::Remote(h) => h.core.history.available,
             },
-            "columns": m[0], "rows": m[1], "cursor": [m[2],m[3]], "cursor_visible": m[5]==1,
+            "columns": m[0], "rows": m[1], "cursor": [m[2],m[3]], "cursor_visible": m[5]==1, "cursor_shape": cursor,
+            "scrolled": scrolled, "part": part,
             "status": if ended {"ended"} else {"live"}, "text": text, "runs": lines,
         });
         if !full {
             event["changed"] = indices.into()
+        }
+        if let Some(row) = below {
+            event["below"] = row;
+        }
+        if let Some([(top, left), (bottom, right)]) = found {
+            event["match"] = json!([top, left, bottom, right]);
+        }
+        if let Some(finds) = finds {
+            event["finds"] = json!([finds.at, finds.total, finds.more as u8]);
+        }
+        if self.asked > 0 {
+            event["search"] = json!(self.asked);
         }
         if let Some(page) = page {
             event["history"] = page;
@@ -828,6 +948,7 @@ unsafe extern "C" fn kajo_pane_open(raw: *const c_char) -> *mut Pane {
         size: [0, 0],
         title: String::new(),
         history_sequence: 0,
+        asked: 0,
     }))
 }
 
@@ -890,7 +1011,30 @@ mod tests {
             size: [0, 0],
             title: String::new(),
             history_sequence: 0,
+            asked: 0,
         }
+    }
+
+    #[test]
+    fn a_shell_keeps_as_many_rows_as_the_settings_say() -> Result<()> {
+        let launch = json!({
+            "program": "/bin/cat", "args": [], "directory": "/", "environment": {}, "keep": 0
+        });
+        let mut source = Source::open(serde_json::from_value(launch).unwrap())?;
+        let after = |source: &mut Source| -> Result<usize> {
+            let Source::Local(d) = source else {
+                unreachable!()
+            };
+            d.desktop().term.feed(&b"line\r\n".repeat(9000));
+            Ok(d.desktop().term.screen()?.history)
+        };
+        assert_eq!(after(&mut source)?, 0, "from the start");
+        for rows in [5000, 500] {
+            assert!(source.act(Action::Keep(rows), &mut Vec::new())?);
+            let kept = after(&mut source)?;
+            assert!(kept >= rows as usize, "{kept} rows");
+        }
+        Ok(())
     }
 
     // A datagram pair preserves block boundaries without a timing race.
@@ -901,6 +1045,60 @@ mod tests {
         producer.set_nonblocking(true)?;
         d.desktop().master = std::os::fd::OwnedFd::from(master).into();
         Ok((d, producer))
+    }
+
+    #[test]
+    fn only_a_view_that_the_user_left_alone_goes_back_from_a_dropped_search() -> Result<()> {
+        // What the user does before the answer shows, and how the view then stays.
+        for (action, scrolled) in [
+            (None, true),
+            (Some(Action::Scroll(-512)), true),
+            (Some(Action::Input("x".into())), false),
+        ] {
+            let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+            d.resize(20, 5)?;
+            d.keep_rows(1000)?;
+            d.desktop().term.feed(b"hit\r\n");
+            d.desktop().term.feed(&b"row\r\n".repeat(60));
+            d.scroll(-2560)?;
+            let start = d.desktop().term.scrolled()?;
+            let mut source = Source::Local(Box::new(d));
+            let mut pending = Vec::new();
+            source.act(Action::Find("hit".into(), true, 1, false), &mut pending)?;
+            let Source::Local(d) = &mut source else {
+                unreachable!()
+            };
+            while d.find_step()?.is_none() {}
+            assert_ne!(
+                d.desktop().term.scrolled()?,
+                start,
+                "the answer moved the view"
+            );
+            let left_alone = action.is_none();
+            if let Some(action) = action {
+                source.act(action, &mut pending)?;
+            }
+            let Source::Local(d) = &mut source else {
+                unreachable!()
+            };
+            let before = d.desktop().term.scrolled()?;
+            source.act(Action::Find(String::new(), true, 2, true), &mut pending)?;
+            let Source::Local(d) = &mut source else {
+                unreachable!()
+            };
+            assert_eq!(d.present()?.scrolled, scrolled);
+            let stays = if left_alone { start } else { before };
+            assert_eq!(d.desktop().term.scrolled()?, stays);
+            // Dropped before it looked at all: no answer comes later either.
+            source.act(Action::Find("hit".into(), true, 3, false), &mut pending)?;
+            source.act(Action::Find(String::new(), true, 4, true), &mut pending)?;
+            let Source::Local(d) = &mut source else {
+                unreachable!()
+            };
+            assert!(!d.searching() && d.find_step()?.is_none());
+            assert_eq!(d.desktop().term.scrolled()?, stays);
+        }
+        Ok(())
     }
 
     #[test]
