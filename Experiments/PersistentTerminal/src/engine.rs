@@ -99,31 +99,33 @@ impl Drop for Tracked {
 
 /// The formatter's styled output as plain text, with spaces for what is concealed and none
 /// at the end of a line.
-fn unstyled(styled: &str) -> String {
+fn unstyled(styled: &[u8]) -> String {
     let mut text = String::with_capacity(styled.len());
     let mut concealed = false;
-    for (i, piece) in styled.split('\x1b').enumerate() {
-        // Cells hold no control characters, so an escape is always the formatter's.
-        let piece = match piece.strip_prefix('[').and_then(|s| s.split_once('m')) {
-            Some((style, rest)) if i > 0 => {
-                let mut codes = style.split(';');
-                while let Some(code) = codes.next() {
-                    match code {
-                        "" | "0" | "28" => concealed = false,
-                        "8" => concealed = true,
-                        // A colour: the numbers after it are no styles.
-                        "38" | "48" | "58" => {
-                            let rest = if codes.next() == Some("5") { 1 } else { 3 };
-                            codes.by_ref().take(rest).for_each(drop);
-                        }
-                        _ => (),
+    // Cells hold no control characters, so an escape is always the formatter's.
+    for (i, piece) in styled.split(|byte| *byte == 0x1b).enumerate() {
+        let shown = match piece {
+            _ if i == 0 => piece,
+            [b'[', rest @ ..] => {
+                let end = rest.iter().position(|byte| (0x40..=0x7e).contains(byte));
+                let (codes, rest) = rest.split_at(end.unwrap_or(rest.len()));
+                let codes = std::str::from_utf8(codes).unwrap_or_default();
+                match rest.first() {
+                    Some(b'm') => conceals(codes, &mut concealed),
+                    // Cells that nothing was written to are stepped over.
+                    Some(b'C') => {
+                        let cells = codes.parse().unwrap_or(1);
+                        text.extend(std::iter::repeat_n(' ', cells));
                     }
+                    _ => (),
                 }
-                rest
+                rest.get(1..).unwrap_or_default()
             }
-            _ => piece,
+            // The end of a link's target. It can be any bytes, and is no text on the screen.
+            [b'\\', rest @ ..] => rest,
+            _ => &[],
         };
-        for c in piece.chars() {
+        for c in String::from_utf8_lossy(shown).chars() {
             match c {
                 '\r' => (),
                 '\n' => {
@@ -136,6 +138,23 @@ fn unstyled(styled: &str) -> String {
     }
     text.truncate(text.trim_end_matches(' ').len());
     text
+}
+
+/// What the codes of a style say about concealing.
+fn conceals(style: &str, concealed: &mut bool) {
+    let mut codes = style.split(';');
+    while let Some(code) = codes.next() {
+        match code {
+            "" | "0" | "28" => *concealed = false,
+            "8" => *concealed = true,
+            // A colour: the numbers after it are no styles.
+            "38" | "48" | "58" => {
+                let rest = if codes.next() == Some("5") { 1 } else { 3 };
+                codes.by_ref().take(rest).for_each(drop);
+            }
+            _ => (),
+        }
+    }
 }
 
 impl Drop for Engine {
@@ -749,9 +768,7 @@ impl Engine {
                 &mut size,
             ))?;
             text.truncate(size);
-            let text = std::str::from_utf8(&text);
-            text.map(|text| Some(unstyled(text)))
-                .map_err(|e| Error::new(ErrorKind::InvalidData, e))
+            Ok(Some(unstyled(&text)))
         }
     }
 
