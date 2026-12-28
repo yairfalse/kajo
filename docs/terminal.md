@@ -20,7 +20,7 @@ switch. That was recorded wrongly. This replaces the page of 19 December for
 
 | Target | Default | What is left to do |
 |---|---|---|
-| macOS arm64 | **Ghostty**, in builds from source. The released 0.2.1 has SwiftTerm | Before a release: a day of real use by a person, the first with scrolling, Find and Option keys in a Ghostty pane. Also a selection longer than one screen; a scroll bar; memory after output explained; an input method and VoiceOver tried by a person; an install on a Mac without developer tools |
+| macOS arm64 | **Ghostty**, in builds from source. The released 0.2.1 has SwiftTerm | Before a release: a day of real use by a person, the first with scrolling, Find and Option keys in a Ghostty pane. Also memory after output explained; an input method and VoiceOver tried by a person; an install on a Mac without developer tools |
 | Linux arm64 and x86_64 | VTE, until Ghostty takes over | The gaps in the next table; key echo on x86_64 timed again under X11, after #207; timings on a real screen; a package that contains the pane |
 | Intel Mac | SwiftTerm only | An engine qualified for it. The build refuses the Apple silicon library |
 | iPhone | Experimental | A real iPhone and an independently powered host ([#103](https://github.com/yairfalse/kajo/issues/103), [#105](https://github.com/yairfalse/kajo/issues/105)). Everything so far ran in the simulator |
@@ -37,11 +37,11 @@ switch. That was recorded wrongly. This replaces the page of 19 December for
 | Select words and lines, and through output elsewhere | Yes | Yes | Yes | Yes | Yes |
 | Select more than one screen | Yes | Yes, but not in a hosted shell | Yes | Yes | — |
 | Find | Yes | Yes | Yes | Yes | — |
-| Scroll bar | Yes | — | — | — | — |
+| Scroll bar | Yes | Yes, but not in a hosted shell | — | — | — |
 | Mouse in programs | Yes | Yes | Yes | Yes | — |
 | Option or Alt as Meta | Yes | Yes, except where Option types an ASCII character | Yes | Yes | Yes |
 | Font, theme, text zoom | Yes | Yes | Yes | Yes | Yes |
-| Cursor shape, from the settings and from programs | Yes | Yes, steady; a hosted shell from the settings only | Yes | Yes | From the settings |
+| Cursor shape, from the settings and from programs | Yes | Yes; a hosted shell from the settings only | Yes | Yes | From the settings |
 | Line spacing and history size from the settings | Yes | Yes, but a host decides how much history it keeps | Yes | Yes | Line spacing |
 | Commands on selected text | Yes | Yes, but not in a hosted shell | Yes | Yes | Not tested |
 | Splits of the same kind | Yes | Yes | Yes | Yes | —, adds a shell of the usual kind |
@@ -210,6 +210,14 @@ pane. Double-click selects a word and triple-click a line, through soft wraps. A
 selection lasts until its own rows change. In a direct shell it stays with its
 text when the view scrolls or the window gets another width: drag past the top
 or bottom edge to select more than one screen, and Copy takes all of it.
+A scroll bar shows over the right edge when the view moves or the pointer is there. It
+hides a second later, or once the view is back at the end if macOS always shows scroll
+bars.
+
+**Cursor.** It blinks once it has been still for half a second, unless a program asks for
+a steady one, Reduce Motion is on or the view stands between two rows. Core Animation shows and hides a picture of the cell
+without the cursor over it, so a blink wakes nothing in Kajo and draws no frame. In a
+hosted shell it always blinks: the host does not say yet what a program asks for.
 
 A hosted shell's output is with its host: scrolling up or Shift–Page Up opens
 Terminal History, a sheet of text. ⌘F in a direct shell searches all the output kept,

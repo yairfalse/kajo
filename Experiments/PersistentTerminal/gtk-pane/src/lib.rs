@@ -1473,14 +1473,24 @@ impl Viewport {
         (self.marking, self.beyond, self.told) = (false, false, None);
     }
 
-    /// Ask the engine for a change to the selection. False if a host has the text.
+    /// Ask the engine for a change to the selection. False if a host has the text, or if the
+    /// engine is gone.
     fn mark(&mut self, tx: &Viewer, mark: Mark) -> bool {
-        if self.frame.view == 0 {
+        if self.frame.view == 0 || !tx.offer(Input::Mark(self.marks + 1, mark)) {
             return false;
         }
         self.marks += 1;
         self.told = None;
-        tx.offer(Input::Mark(self.marks, mark))
+        true
+    }
+
+    /// The engine is gone. What it has not answered it never will, and the text may have
+    /// moved since, so nothing is selected then. The pane can select what is in view.
+    fn alone(&mut self) {
+        if self.marking && self.frame.marks != self.marks {
+            self.selection = None;
+            self.unmark();
+        }
     }
 
     /// Select from where the button went down to where the pointer is.
@@ -1491,6 +1501,10 @@ impl Viewport {
         let Some(mut hit) = self.hit(x, y, w, h) else {
             return;
         };
+        if tx.input.lock().unwrap().gone {
+            self.alone();
+            self.unmark();
+        }
         if let Some(from) = self.anchor {
             self.selection = Some((from.min(hit), from.max(hit)));
         }
@@ -4392,6 +4406,75 @@ fn keys_end_a_running_search_and_leave_one_that_was_asked_for_after_them() {
 }
 
 #[test]
+fn a_drag_that_outlives_the_shell_still_copies_what_is_in_view() {
+    use kajo_client_core::view::Run;
+    let (viewer, _socket) = Viewer::pair().unwrap();
+    let run = |text: &str| Run {
+        x: 0,
+        text: text.into(),
+        span: None,
+        flags: 0,
+        fg: None,
+        bg: None,
+    };
+    let row = |text: &str| {
+        Arc::new(PaintedRow {
+            text: text.into(),
+            widths: "0".repeat(text.len()),
+            runs: vec![run(text)],
+        })
+    };
+    let mut frame = Frame {
+        view: 1,
+        rows: vec![row("first"), row("other")],
+        ..Default::default()
+    };
+    frame.meta[..2].copy_from_slice(&[5, 2]);
+    let drag = || {
+        let mut view = Viewport {
+            frame: frame.clone(),
+            anchor: Some((0, 1)),
+            ..Default::default()
+        };
+        let at = [(0, 1); 2];
+        assert!(view.mark(
+            &viewer,
+            Mark::From {
+                view: 1,
+                at,
+                text: None
+            }
+        ));
+        view.dragging = Some((15., 25.));
+        view.extend(&viewer, (10., 20.), 40.);
+        assert!(view.marking && view.marks == 2);
+        assert_eq!(view.whole(), None, "the engine has not answered");
+        view
+    };
+    // The answer never comes, so nobody knows what is selected.
+    let mut view = drag();
+    view.alone();
+    assert_eq!((view.marking, view.whole()), (false, None));
+    // The answer is there, and the pointer moves on after the end.
+    let mut late = drag();
+    let mut view = drag();
+    view.frame.marks = 2;
+    view.beyond = true;
+    view.alone();
+    assert!(view.marking, "it let go of an answer");
+    viewer.input.lock().unwrap().gone = true;
+    view.dragging = Some((35., 25.));
+    view.extend(&viewer, (10., 20.), 40.);
+    assert_eq!(view.whole().as_deref(), Some("irst\nothe"));
+    assert_eq!(view.marks, 2);
+    // There is no answer, and the last output took the place where the drag began.
+    late.anchor = None;
+    late.dragging = Some((35., 25.));
+    late.extend(&viewer, (10., 20.), 40.);
+    assert_eq!((late.marking, late.whole()), (false, None));
+}
+
+#[test]
 fn a_scrolled_view_keeps_its_place_and_colours_until_something_is_typed() {
     let mut cmd = Command::new("/bin/sh");
     cmd.args([
@@ -4933,8 +5016,10 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
     });
     let finished = Cell::new(false);
     let tell = notify.clone();
+    let view = visible.clone();
     let finish = Rc::new(move || {
         if !finished.replace(true) {
+            view.borrow_mut().alone();
             tell(Event::Finished);
         }
     });
