@@ -37,7 +37,7 @@ switch. That was recorded wrongly. This replaces the page of 19 December for
 | Select words and lines, and through output elsewhere | Yes | Yes | Yes | Yes | Yes |
 | Select more than one screen | Yes | Yes, but not in a hosted shell | Yes | Yes | — |
 | Find | Yes | Yes | Yes | Yes | — |
-| Scroll bar | Yes | Yes, but not in a hosted shell | — | — | — |
+| Scroll bar | Yes | Yes, but not in a hosted shell | — | Yes | — |
 | Mouse in programs | Yes | Yes | Yes | Yes | — |
 | Option or Alt as Meta | Yes | Yes, except where Option types an ASCII character | Yes | Yes | Yes |
 | Font, theme, text zoom | Yes | Yes | Yes | Yes | Yes |
@@ -352,6 +352,11 @@ In a program that follows the mouse, such as `vim` with `mouse=a`, clicks,
 drags and the wheel go to the program. Hold Shift to select text or scroll
 instead. In a full-screen program that does not, such as `less`, the wheel
 sends arrow keys. A lasting tab does not do either yet.
+
+A scroll bar comes up over the right edge when the view moves or the pointer goes
+there, and leaves a second later. Without overlay scrolling in the desktop's settings
+it stays until the view is back at the end. At the end, a program that follows the
+mouse keeps the edge to itself.
 
 **Find in Terminal** searches the screen and all earlier output, from the newest
 match, and says which one shows and how many it found. It takes the text as it

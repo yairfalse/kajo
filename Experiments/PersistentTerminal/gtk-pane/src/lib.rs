@@ -5,7 +5,9 @@ use kajo_client_core::view::PaintedRow;
 use kajo_client_core::wire::{HOSTED_LIMIT, LOCAL_LIMIT};
 use kajo_host::{Direct, Hosted, KAJO_ANSI, Key as Pressed, Mark, PaneFrame as Frame, ROW};
 pub use kajo_host::{Matches, Shape};
+mod bar;
 mod boxes;
+use bar::Bar;
 #[cfg(feature = "wayland-preview")]
 mod preview;
 use std::{
@@ -88,6 +90,7 @@ pub struct Pane {
     closed: Rc<Cell<bool>>,
     hosted: bool,
     hears: Rc<Listeners>,
+    _bar: Rc<Bar>,
     watch: Option<Watch>,
     owner: Option<std::thread::JoinHandle<Result<()>>>,
 }
@@ -229,6 +232,8 @@ enum Input {
     Wheel(i32),
     /// Parts of a `ROW` to move the view, up when negative.
     Scroll(i32),
+    /// Where to move the view: how many parts of a `ROW` above the running screen.
+    Place(i64),
     /// What to search for, and whether to go up. Empty ends the search.
     Find(String, bool),
     /// How many rows to keep above the screen.
@@ -384,6 +389,7 @@ struct Inbox {
     resize: Option<(u16, u16)>,
     /// Sends nothing to the program, so it need not wait behind keys.
     scroll: Option<i32>,
+    place: Option<i64>,
     keep: Option<u32>,
     /// Only the last text counts, and every step for it.
     find: VecDeque<(String, bool)>,
@@ -408,6 +414,7 @@ impl Inbox {
             || !self.find.is_empty()
             || !self.marks.is_empty()
             || self.scroll.is_some()
+            || self.place.is_some()
             || self.ready_to_send()
     }
 
@@ -502,7 +509,8 @@ impl Inbox {
         if typed && accepted {
             // What moved the view before is over. Only a search's end still counts.
             self.home = true;
-            let woken = self.scroll.take().is_some() || !self.find.is_empty();
+            let moved = self.scroll.take().is_some() | self.place.take().is_some();
+            let woken = moved || !self.find.is_empty();
             self.find.retain(|(text, _)| text.is_empty());
             if woken && !self.ready() {
                 // The worker was told that there is something to read.
@@ -527,7 +535,7 @@ impl Inbox {
             self.report.found = None;
             if !ends {
                 // Turned before the search, so it must not move the match away.
-                self.scroll = None;
+                (self.scroll, self.place) = (None, None);
             }
             return true;
         }
@@ -542,6 +550,11 @@ impl Inbox {
                 self.marks.pop_back();
             }
             self.marks.push_back(input);
+            return true;
+        }
+        if let Input::Place(up) = input {
+            // Wherever the view was going, it goes here.
+            (self.place, self.scroll) = (Some(up), None);
             return true;
         }
         if let Input::Scroll(rows) = input {
@@ -848,6 +861,8 @@ impl Inbox {
             Some(Input::Find(text, up))
         } else if let Some(mark) = self.marks.pop_front() {
             Some(mark)
+        } else if let Some(up) = self.place.take() {
+            Some(Input::Place(up))
         } else if let Some(rows) = self.scroll.take() {
             Some(Input::Scroll(rows))
         } else if blocked {
@@ -917,7 +932,7 @@ fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStrea
                 Some(Input::Paste(text)) => host.paste(&text)?,
                 Some(Input::Text(text)) => host.text(&text)?,
                 // The host keeps the scrollback. Its view cannot move yet.
-                Some(Input::Scroll(_) | Input::Keep(_)) | None => (),
+                Some(Input::Scroll(_) | Input::Place(_) | Input::Keep(_)) | None => (),
                 // The pane does not offer these for a host yet.
                 Some(Input::Press(_) | Input::Mouse(_) | Input::Wheel(_) | Input::Find(..)) => (),
                 // Its frames have no number, so nothing asks.
@@ -1041,12 +1056,13 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
             };
             report |= (rx.lock().unwrap()).tell(|r| r.copied.push(copied));
         }
-        if let Some(Input::Scroll(rows)) = next
-            && direct.scroll(rows)?
-        {
-            dirty = true;
-            interactive = true;
-        }
+        let moved = match next {
+            Some(Input::Scroll(rows)) => direct.scroll(rows)?,
+            Some(Input::Place(up)) => direct.scroll_to(up)?,
+            _ => false,
+        };
+        dirty |= moved;
+        interactive |= moved;
         if !draining && !direct.ended() {
             let input = (|| -> Result<()> {
                 if offset == suffix.len() {
@@ -1099,6 +1115,7 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                         }
                         Some(
                             Input::Scroll(_)
+                            | Input::Place(_)
                             | Input::Keep(_)
                             | Input::Find(..)
                             | Input::Mark(..)
@@ -1138,6 +1155,7 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                 }
             }
             (frame.scrolled, frame.part, frame.found) = (cut.scrolled, cut.part, cut.found);
+            frame.place = cut.place;
             (frame.shape, frame.view, frame.marked) = (cut.shape, cut.view, cut.marked);
             if let Some(below) = cut.below {
                 if below.meta[5] == 1 {
@@ -3109,6 +3127,7 @@ fn gtk_private_clipboards() {
     check_late_copies(area.upcast_ref(), &read);
     check_clipboard_controls(area, read);
     check_long_selection(read);
+    check_scroll_bar();
 }
 
 /// The clipboard as another app has it. Only an empty one is nothing to paste.
@@ -3374,6 +3393,229 @@ fn check_long_selection(read: impl Fn(gdk::Clipboard) -> Option<Vec<u8>>) {
         assert_eq!(pane.selected_text().as_deref(), Some(line.as_str()));
     }
     window.destroy();
+}
+
+/// A scroll bar comes when the view moves or the pointer is at the edge, moves the view,
+/// and goes. Until then the edge belongs to the text and to a program with the mouse.
+#[cfg(test)]
+fn check_scroll_bar() {
+    let mut cmd = Command::new("/bin/sh");
+    let script = r"stty -echo; seq 1001 1300; printf READY; read a; printf '\033[?1000hMOUSE'; read a; printf '\033[?1000l\033[?1049hFULL'; read a; printf '\033[?1049l'; read a";
+    cmd.args(["-c", script]);
+    let pane = Pane::open(Source::Shell(cmd), |_| ()).unwrap();
+    let window = gtk::Window::builder()
+        .title("KajoScrollBar")
+        .decorated(false)
+        .default_width(400)
+        .default_height(300)
+        .child(pane.widget())
+        .build();
+    window.present();
+    let bar = pane._bar.clone();
+    // Without it, a bar stays as long as the view is scrolled.
+    let settings = bar.widget.settings();
+    settings.set_gtk_overlay_scrolling(true);
+    let turn = |time: Duration, until: &dyn Fn() -> bool| {
+        let start = std::time::Instant::now();
+        while !until() && start.elapsed() < time {
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        until()
+    };
+    let pump = |what: &str, until: &dyn Fn() -> bool| {
+        assert!(turn(Duration::from_secs(8), until), "{what}");
+    };
+    let pointer = |args: &str| {
+        gdk::Display::default().unwrap().sync();
+        let status = Command::new("xdotool")
+            .args(args.split_ascii_whitespace())
+            .status();
+        assert!(status.unwrap().success());
+    };
+    let to = |x: i32, y: i32| {
+        pointer(&format!(
+            "search --onlyvisible --name ^KajoScrollBar$ mousemove --window %1 {x} {y}"
+        ));
+    };
+    let shows = |text: &str| {
+        let view = pane.visible.borrow();
+        view.frame.rows.iter().any(|row| row.text.contains(text))
+    };
+    let place = || pane.visible.borrow().frame.place;
+    let bottom = || bar.at.upper() - bar.at.page_size();
+    to(100, 100);
+    pump("no output", &|| shows("READY") && pane.area.is_mapped());
+    pump("no size", &|| {
+        let meta = pane.visible.borrow().frame.meta;
+        (meta[0], meta[1]) == pane.tx.grid.get()
+    });
+    turn(Duration::from_millis(100), &|| false);
+    assert!(
+        !bar.widget.is_visible(),
+        "a bar for output that the view follows"
+    );
+
+    // It says where the view is, and goes a second after the view came to rest.
+    pane.tx.offer(Input::Scroll(-5 * ROW - ROW / 2));
+    pump("no bar for a view that moved", &|| bar.widget.is_visible());
+    pump("the bar is elsewhere", &|| bar.at.value() == bottom() - 5.5);
+    assert_eq!(bottom(), place().1 as f64);
+    assert!(turn(Duration::from_secs(3), &|| !bar.widget.is_visible()));
+    assert_eq!(place().0, 6, "the view left with the bar");
+    // Following a turn of the wheel, it does not stop the view on its way.
+    glide(&pane.area, &pane.tx, |glide| glide.rest -= 20.);
+    pump("the bar stopped the view", &|| place().0 == 26);
+    pump("the bar stays after the wheel", &|| {
+        !bar.widget.is_visible()
+    });
+
+    // The pointer brings it, holds it there, and drags it to the oldest output.
+    let (width, height) = (pane.area.width(), pane.area.height());
+    to(width - 3, height - 12);
+    pump("no bar under the pointer", &|| bar.widget.is_visible());
+    let gone = turn(Duration::from_millis(1500), &|| !bar.widget.is_visible());
+    assert!(!gone, "the bar left the pointer");
+    // GTK learns that the pointer is on it from the next movement.
+    to(width - 4, height - 12);
+    pump("GTK missed the bar", &|| {
+        bar.widget.has_css_class("hovering")
+    });
+    pointer("mousedown 1");
+    to(width - 3, height / 2);
+    pump("a drag moved nothing", &|| place().0 > 50);
+    let (at, up) = (bar.at.value(), place().0);
+    pane.tx.offer(Input::Scroll(-2 * ROW));
+    pump("no scrolling", &|| place().0 == up + 2);
+    turn(Duration::from_millis(50), &|| false);
+    assert_eq!(bar.at.value(), at, "the knob left the pointer");
+    to(width - 3, -40);
+    pump("not at the oldest output", &|| {
+        shows("1001") && place().0 == place().1
+    });
+    pointer("mouseup 1");
+    assert!(
+        pane.visible.borrow().selection.is_none(),
+        "the drag selected text"
+    );
+    to(100, 100);
+    pump("the bar stays", &|| !bar.widget.is_visible());
+
+    // At the end, a program that follows the mouse has the edge as well.
+    pane.tx.offer(Input::Place(0));
+    pump("not at the end", &|| {
+        place().0 == 0 && bar.widget.is_visible()
+    });
+    pump("the bar stays at the end", &|| !bar.widget.is_visible());
+    // Where the desktop wants bars that stay, it stays until the view is back.
+    settings.set_gtk_overlay_scrolling(false);
+    pane.tx.offer(Input::Scroll(-5 * ROW));
+    pump("no bar that stays", &|| {
+        place().0 == 5 && bar.widget.is_visible()
+    });
+    let gone = turn(Duration::from_millis(1500), &|| !bar.widget.is_visible());
+    assert!(!gone, "the bar left a view of earlier output");
+    pane.tx.offer(Input::Place(0));
+    pump("the bar stays for a view at the end", &|| {
+        place().0 == 0 && !bar.widget.is_visible()
+    });
+    settings.set_gtk_overlay_scrolling(true);
+    pane.tx.offer(Input::Text(b"\n".to_vec()));
+    pump("no mouse", &|| shows("MOUSE"));
+    to(width - 3, height / 2);
+    turn(Duration::from_millis(200), &|| bar.widget.is_visible());
+    assert!(
+        !bar.widget.is_visible(),
+        "the bar took the edge from a program"
+    );
+
+    to(100, 100);
+    // Back at the end, the bar goes at once.
+    pane.tx.offer(Input::Scroll(-5 * ROW));
+    pump("no bar over earlier output", &|| bar.widget.is_visible());
+    pane.tx.offer(Input::Place(0));
+    pump("not back at the end", &|| place().0 == 0);
+    let gone = turn(Duration::from_millis(300), &|| !bar.widget.is_visible());
+    assert!(gone, "the bar is over a program's screen");
+    // Unless the pointer holds it. Then it goes with the button.
+    pane.tx.offer(Input::Scroll(-50 * ROW));
+    pump("no bar to drag", &|| bar.widget.is_visible());
+    turn(Duration::from_millis(100), &|| false);
+    let share = (bar.at.value() + bar.at.page_size() / 2.) / bar.at.upper();
+    let knob = (f64::from(height) * share) as i32;
+    to(width - 3, knob);
+    to(width - 4, knob);
+    pump("GTK missed the bar to drag", &|| {
+        bar.widget.has_css_class("hovering")
+    });
+    pointer("mousedown 1");
+    pump("not held for the drag", &|| bar.holds());
+    to(width - 3, height + 40);
+    pump("not dragged to the end", &|| place().0 == 0);
+    turn(Duration::from_millis(100), &|| false);
+    assert!(bar.widget.is_visible(), "the bar left the pointer's hand");
+    pointer("mouseup 1");
+    let gone = turn(Duration::from_millis(300), &|| !bar.widget.is_visible());
+    assert!(gone, "the bar stays over a program's screen");
+
+    // A program takes the whole screen while the pointer holds the bar.
+    pane.tx.offer(Input::Scroll(-5 * ROW));
+    pump("no bar to hold", &|| bar.widget.is_visible());
+    // GTK gives it a place with the next frame.
+    turn(Duration::from_millis(100), &|| false);
+    let knob = height * 9 / 10;
+    to(width - 3, knob);
+    to(width - 4, knob);
+    pump("GTK missed the bar to hold", &|| {
+        bar.widget.has_css_class("hovering")
+    });
+    pointer("mousedown 1");
+    pump("not held", &|| bar.holds());
+    pane.tx.offer(Input::Text(b"\n".to_vec()));
+    pump("the bar stays", &|| {
+        shows("FULL") && !bar.widget.is_visible()
+    });
+    pointer("mouseup 1");
+    to(100, 100);
+    turn(Duration::from_millis(100), &|| false);
+    pane.tx.offer(Input::Text(b"\n".to_vec()));
+    pump("not back", &|| shows("MOUSE"));
+    pane.tx.offer(Input::Scroll(-5 * ROW));
+    pump("no bar after a full screen", &|| bar.widget.is_visible());
+    pump("the bar is stuck", &|| bar.at.value() == bottom() - 5.);
+    pump("the bar stays for good", &|| !bar.widget.is_visible());
+    window.destroy();
+}
+
+#[test]
+fn a_place_to_go_to_replaces_what_moved_the_view_before() {
+    let (viewer, mut worker) = Viewer::pair().unwrap();
+    worker.set_nonblocking(true).unwrap();
+    let take = |worker: &mut UnixStream| {
+        let taken = viewer.input.lock().unwrap().take(worker, false);
+        taken.unwrap()
+    };
+    viewer.offer(Input::Scroll(-9));
+    viewer.offer(Input::Place(500));
+    viewer.offer(Input::Place(700));
+    viewer.offer(Input::Scroll(-3));
+    assert!(matches!(
+        take(&mut worker),
+        (false, Some(Input::Place(700)))
+    ));
+    assert!(matches!(
+        take(&mut worker),
+        (false, Some(Input::Scroll(-3)))
+    ));
+    // A search and typing go elsewhere after it.
+    viewer.offer(Input::Place(500));
+    viewer.offer(Input::Find("a".into(), true));
+    assert!(matches!(take(&mut worker), (false, Some(Input::Find(..)))));
+    assert!(matches!(take(&mut worker), (false, None)));
+    viewer.offer(Input::Place(500));
+    viewer.offer(Input::Text(b"x".to_vec()));
+    assert!(matches!(take(&mut worker), (true, Some(Input::Text(_)))));
+    assert!(matches!(take(&mut worker), (false, None)));
 }
 
 #[cfg(test)]
@@ -5418,7 +5660,9 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
     resume.set_visible(false);
     resume.set_focusable(false);
     content.append(&resume);
-    content.append(&area);
+    let layers = gtk::Overlay::new();
+    layers.set_child(Some(&area));
+    content.append(&layers);
     let mut view = Viewport::default();
     let cell: Size = Rc::new(Cell::new(view.face.measure(&area, 1.)));
     let visible = Rc::new(RefCell::new(view));
@@ -5445,6 +5689,8 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
         view.borrow_mut().hollow = !(writable && area.has_focus());
         area.queue_draw();
     });
+    let bar = Bar::new(&area, &visible, &tx);
+    layers.add_overlay(&bar.widget);
     if !hosted {
         area.add_controller(wheel(&tx, &visible, &cell));
         area.add_controller(pointer(&tx, &visible, &cell));
@@ -5570,7 +5816,7 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
         Copies::of(widget).put(widget, copied.primary, copied.copy, &copied.text);
         view.borrow_mut().hear(copied);
     })));
-    let sender = tx.clone();
+    let (sender, moves) = (tx.clone(), Rc::downgrade(&bar));
     let watch = watch_frames(
         notify.clone(),
         finish,
@@ -5594,9 +5840,18 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
                     h as i32,
                 ));
                 let mut view = visible.borrow_mut();
-                let before = view.frame.view;
+                let (before, was, part) = (view.frame.view, view.frame.place.0, view.frame.part);
                 view.accept(cut);
-                if view.frame.view != before {
+                let elsewhere = view.frame.view != before;
+                let moved = view.frame.place.0 + was > 0 && (elsewhere || view.frame.part != part);
+                if let Some(bar) = moves
+                    .upgrade()
+                    .filter(|bar| moved || bar.widget.is_visible())
+                {
+                    // This is the middle of a draw, too late to show or place a widget.
+                    glib::idle_add_local_once(move || bar.follow(moved));
+                }
+                if elsewhere {
                     // Under a pointer that is held still there is other text now.
                     view.extend(&sender, (w, h), f64::from(area.height()));
                 }
@@ -5619,6 +5874,7 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
         closed,
         hosted,
         hears,
+        _bar: bar,
         watch: Some(watch),
         owner: Some(owner),
     })
