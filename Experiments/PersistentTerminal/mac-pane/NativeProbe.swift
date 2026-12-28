@@ -1352,7 +1352,9 @@ extension KajoApp {
             deck.find(forward: false)
             try await wait("match \(status)") { deck.findStatus == status && pane.selection == query }
             places.append(pane.selectedRange().location)
-            guard pane.cut?.screen.scrolled == (step == 2) else { throw KajoError("Match \(status) is not where it was printed") }
+            guard pane.cut?.screen.scrolled == (step == 2) else {
+                throw KajoError("Match \(status) is not where it was printed, at \(pane.selectedRange().location) of \(pane.content.debugDescription)")
+            }
         }
         guard places[0] > places[1], pane.history == nil else { throw KajoError("Find went down, or opened a sheet") }
         deck.find(forward: true)
