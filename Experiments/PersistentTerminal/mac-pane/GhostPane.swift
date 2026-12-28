@@ -459,7 +459,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         if event["bell"] as? Bool == true { session?.onBell?() }
         if let copying, let told = event["marked_text"] as? [Any], told.first as? Int == copying.number {
             self.copying = nil
-            if let text = told.last as? String, !text.isEmpty { put(text, on: copying.board) }
+            if let text = told.last as? String { put(text, on: copying.board) }
         }
         // From before the end of a search that had no answer yet. The answer may have moved
         // the view, and the engine is about to move it back: draw neither.
@@ -1200,7 +1200,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         return String(grid.text[r])
     }
     func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
-        item.action != #selector(copy(_:)) || marking || selection?.isEmpty == false
+        item.action != #selector(copy(_:)) || (marking && markedText == nil) || (markedText ?? selection)?.isEmpty == false
     }
     @objc func copy(_ sender: Any?) { copySelection(to: .general) }
     func copySelection(to board: NSPasteboard) {
@@ -1208,7 +1208,9 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         if marking, markedText == nil, mark("text") { copying = (board, marks); return }
         if let text = markedText ?? selection { put(text, on: board) }
     }
+    /// Nothing to copy leaves what was copied before.
     private func put(_ text: String, on board: NSPasteboard) {
+        guard !text.isEmpty else { return }
         board.clearContents()
         board.setString(text, forType: .string)
     }

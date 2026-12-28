@@ -729,16 +729,9 @@ impl Direct {
         self.live()
     }
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
-        let e = self.idle()?;
-        let found = e.term.searched()?.is_some();
-        e.resize(cols, rows, LOCAL_LIMIT)?;
-        // The engine begins its search again, once it is shown the new size.
-        e.term.search_feed()?;
-        if found {
-            e.term.keep_chosen()?;
-        }
+        // The engine begins its search again.
         self.sought.1 = false;
-        Ok(())
+        self.idle()?.resize(cols, rows, LOCAL_LIMIT)
     }
     /// One nonblocking input attempt. Advance only by the returned count.
     /// On a short write (including zero), pump output and retry just the
@@ -929,9 +922,17 @@ impl Direct {
         }
         let term = &mut self.inner.as_mut().unwrap().term;
         let start = Instant::now();
+        // It learns only here that there is more output, or a new width. After that this can
+        // be None until the search has come that far.
+        term.search_feed()?;
+        let at = term.search_at()?;
         loop {
-            let (at, total) = term.search_count()?;
-            if at.is_some_and(|at| total - at > AHEAD.max(self.finding.len())) {
+            // The total can be less than before.
+            let ahead = at.map(|at| term.search_total().map(|total| total.saturating_sub(at)));
+            if ahead
+                .transpose()?
+                .is_some_and(|ahead| ahead > AHEAD.max(self.finding.len()))
+            {
                 break;
             }
             if term.search_step()? {
@@ -945,15 +946,9 @@ impl Direct {
         let before = term.scrolled()?;
         #[cfg(target_os = "macos")]
         self.unseen.get_or_insert((before, self.surface.part));
-        let mut moved = false;
-        for up in std::mem::take(&mut self.finding) {
-            // Down from the newest match goes around to the oldest. Until the
-            // search is complete, nobody knows which that is: stay.
-            if up || self.sought.1 || term.search_count()?.0 != Some(1) {
-                // This also looks at what arrived since, so do it with no match too.
-                moved |= term.search_select(up)?;
-            }
-        }
+        // This also looks at what arrived since.
+        let ways = std::mem::take(&mut self.finding);
+        let (at, total, moved) = term.search_go(&ways, self.sought.1)?;
         if moved {
             // Rows line up with the top edge, so none of the match is cut off.
             self.surface.part = 0;
@@ -965,8 +960,7 @@ impl Direct {
                 term.scroll(y as i32 - i32::from(term.screen()?.rows / 2))?;
             }
         }
-        let (at, total) = term.search_count()?;
-        let (at, more) = (at.unwrap_or(0), !self.sought.1);
+        let more = !self.sought.1;
         Ok(Some(Matches { at, total, more }))
     }
 
@@ -1769,6 +1763,45 @@ fn a_match_whose_text_is_gone_is_not_shown_and_the_next_one_is_the_newest() -> R
     Ok(())
 }
 
+/// Its first row can be above the running screen, and on another page than its second one.
+#[test]
+fn a_wrapped_match_is_gone_when_either_of_its_rows_changes() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.resize(512, 6)?;
+    d.keep_rows(20_000)?;
+    let feed = |d: &mut Direct, bytes: &[u8]| d.inner.as_mut().unwrap().term.feed(bytes);
+    let mut seen = 0;
+    // So wide a page has 93 rows, so the two are on different ones at one of these.
+    for before in 60..140 {
+        // Rows below it, and what is written over which of its rows.
+        for (below, other) in [
+            (3, "\x1b[2;500Hsome other text"),
+            (3, "\x1b[3;1Hsome"),
+            (5, "\x1b[1;1Hsome"),
+        ] {
+            start_over(&mut d)?;
+            let text = "row\r\n".repeat(before) + &"x".repeat(510) + "hits";
+            feed(&mut d, (text + &"\r\nrow".repeat(below)).as_bytes());
+            // The engine does not find every one that is on two pages.
+            if found_text(&mut d, "hits", true)?.0 == 0 {
+                continue;
+            }
+            seen += 1;
+            assert!(d.present()?.found.is_some(), "{before}, {below}");
+            let later = [&b"\x1b[6;1H"[..], &b"\r\nrow".repeat(300)].concat();
+            for bytes in [other.as_bytes(), &later] {
+                feed(&mut d, bytes);
+                assert_eq!(d.present()?.found, None, "{before}, {other:?}");
+                // It can still be in the engine's list.
+                let now = found_text(&mut d, "hits", true)?;
+                assert_eq!(now, (0, 0, String::new()), "{before}, {other:?}");
+            }
+        }
+    }
+    assert!(seen > 230, "{seen} of 240");
+    Ok(())
+}
+
 /// A match on one screen is nowhere on the other.
 #[test]
 fn a_match_stays_on_its_own_screen() -> Result<()> {
@@ -1832,7 +1865,10 @@ fn a_match_is_looked_at_once_more_when_it_leaves_the_screen() -> Result<()> {
                 if shown {
                     d.present()?;
                 }
-                d.resize(to.0, to.1)?;
+                // Without a new size, one frame can bring both the other text and the output.
+                if to != from {
+                    d.resize(to.0, to.1)?;
+                }
                 feed(&mut d, &b"\r\nrow".repeat(more));
                 for _ in 0..2 {
                     d.present()?;
@@ -1914,6 +1950,17 @@ fn a_new_width_searches_as_far_as_the_place_and_no_further() -> Result<()> {
     // It knew the oldest one, and has to look for it again.
     d.resize(80, 24)?;
     assert_eq!(step(&mut d, &[false])?, (1, true));
+    // The same when the match itself is gone.
+    for (ways, now) in [
+        (vec![true; far], (far + 1, true)),
+        (vec![true], (far + 2, false)),
+        (vec![false; far + 1], (1, false)),
+    ] {
+        assert_eq!(step(&mut d, &ways)?, now);
+    }
+    d.inner.as_mut().unwrap().term.feed(b"\x1b[H\x1b[J");
+    d.resize(79, 24)?;
+    assert_eq!(step(&mut d, &[true])?, (1, true));
     Ok(())
 }
 

@@ -4,11 +4,7 @@ use crate::{
     engine::{Engine, Tracked},
     wire::View,
 };
-use std::{
-    collections::{BTreeMap, VecDeque},
-    hash::{DefaultHasher, Hash, Hasher},
-    io::Result,
-};
+use std::{collections::VecDeque, io::Result};
 
 /// A row and a column. In a view, rows count from its first one.
 type Cell = (usize, usize);
@@ -38,9 +34,76 @@ struct On {
     anchor: [Tracked; 2],
     /// None while the button is down and nothing is selected yet.
     ends: Option<[Tracked; 2]>,
-    /// What each selected row looked like when it was last in view, by its distance from
-    /// the anchor.
-    rows: BTreeMap<isize, u64>,
+    /// The text of each row that was on the running screen, as it was when last in view.
+    /// Rows above that do not change.
+    rows: Vec<String>,
+    /// The first of these rows, by its distance from the anchor.
+    first: isize,
+}
+
+impl On {
+    fn new(anchor: [Tracked; 2], ends: Option<[Tracked; 2]>) -> Self {
+        Self {
+            anchor,
+            ends,
+            rows: Vec::new(),
+            first: 0,
+        }
+    }
+
+    /// The first and the last cell, or None if nothing is selected or it fell out of the
+    /// output that is kept.
+    fn range(&self, term: &Engine) -> Result<Option<[Cell; 2]>> {
+        let Some([from, to]) = &self.ends else {
+            return Ok(None);
+        };
+        Ok(term
+            .tracked(from)?
+            .zip(term.tracked(to)?)
+            .map(<[_; 2]>::from))
+    }
+
+    /// Whether other text is selected now than when it was last in view. It need not be in
+    /// view now.
+    fn changed(&self, term: &Engine) -> Result<bool> {
+        let Some([from, to]) = self.range(term)? else {
+            return Ok(self.ends.is_some());
+        };
+        let Some((anchor, _)) = term.tracked(&self.anchor[0])? else {
+            return Ok(true);
+        };
+        // The oldest of them can be gone.
+        let first = anchor as isize + self.first;
+        let gone = first.min(0).unsigned_abs().min(self.rows.len());
+        let first = first.max(0) as usize;
+        let rows = &self.rows[gone..];
+        let now = term.lines(first, rows.len())?;
+        Ok((first..)
+            .zip(rows.iter().zip(&now))
+            .any(|(y, (old, now))| (from.0..=to.0).contains(&y) && old != now))
+    }
+
+    /// Remember the running screen, whose first row is `top`, but for rows after the
+    /// `last` one in view.
+    fn remember(&mut self, term: &Engine, top: usize, last: usize) -> Result<()> {
+        let Some((anchor, _)) = term.tracked(&self.anchor[0])? else {
+            return Ok(());
+        };
+        let mut rows = term.lines(top, term.screen()?.rows.into())?;
+        let first = top as isize - anchor as isize;
+        for (i, row) in rows
+            .iter_mut()
+            .enumerate()
+            .skip((last + 1).saturating_sub(top))
+        {
+            let old = usize::try_from(first + i as isize - self.first).ok();
+            if let Some(old) = old.and_then(|i| self.rows.get_mut(i)) {
+                *row = std::mem::take(old);
+            }
+        }
+        (self.rows, self.first) = (rows, first);
+        Ok(())
+    }
 }
 
 impl Marks {
@@ -66,11 +129,8 @@ impl Marks {
             return Ok(());
         };
         let track = || Ok::<_, std::io::Error>([term.track(at[0])?, term.track(at[1])?]);
-        self.on = Some(On {
-            anchor: track()?,
-            ends: if shows { Some(track()?) } else { None },
-            rows: BTreeMap::new(),
-        });
+        let ends = if shows { Some(track()?) } else { None };
+        self.on = Some(On::new(track()?, ends));
         Ok(())
     }
 
@@ -99,11 +159,17 @@ impl Marks {
         let last = term.scrolled()?.1 + usize::from(screen.rows) - 1;
         let ends = [(0, 0), (last, usize::from(screen.cols) - 1)];
         let track = || Ok::<_, std::io::Error>([term.track(ends[0])?, term.track(ends[1])?]);
-        self.on = Some(On {
-            anchor: track()?,
-            ends: Some(track()?),
-            rows: BTreeMap::new(),
-        });
+        self.on = Some(On::new(track()?, Some(track()?)));
+        Ok(())
+    }
+
+    fn end_if_changed(&mut self, term: &Engine) -> Result<()> {
+        self.turn(term)?;
+        if let Some(on) = &self.on
+            && on.changed(term)?
+        {
+            self.on = None;
+        }
         Ok(())
     }
 
@@ -111,9 +177,10 @@ impl Marks {
         self.on = None;
     }
 
-    /// The selected text, with wrapped lines in one piece.
+    /// The selected text, with wrapped lines in one piece. None if it is not the text that
+    /// was shown.
     pub fn text(&mut self, term: &Engine) -> Result<Option<String>> {
-        self.turn(term)?;
+        self.end_if_changed(term)?;
         match self.on.as_ref().and_then(|on| on.ends.as_ref()) {
             Some([from, to]) => term.text(from, to),
             None => Ok(None),
@@ -148,70 +215,29 @@ impl Marks {
                 self.views.pop_front();
             }
         }
-        let marked = self.marked(term, top, wrapped, grid, below)?;
-        if marked.is_none() && self.on.as_ref().is_some_and(|on| on.ends.is_some()) {
-            self.on = None;
-        }
-        Ok((self.number, marked))
-    }
-
-    fn marked(
-        &mut self,
-        term: &Engine,
-        top: usize,
-        wrapped: bool,
-        grid: &View,
-        below: Option<&View>,
-    ) -> Result<Option<Marked>> {
-        let Some(on) = &mut self.on else {
-            return Ok(None);
-        };
-        let Some(ends) = &on.ends else {
-            return Ok(None);
-        };
-        // Its text can fall out of the output that is kept.
-        let (Some(from), Some(to), Some(anchor)) = (
-            term.tracked(&ends[0])?,
-            term.tracked(&ends[1])?,
-            term.tracked(&on.anchor[0])?,
-        ) else {
-            return Ok(None);
-        };
-        let lines = grid
-            .rows
-            .iter()
-            .chain(below.and_then(|view| view.rows.first()));
-        let key = |y: usize| y as isize - anchor.0 as isize;
-        let (first, end) = (key(from.0), key(to.0));
-        if wrapped {
+        if wrapped && let Some(on) = &mut self.on {
             on.rows.clear();
         }
-        on.rows.retain(|row, _| (first..=end).contains(row));
-        let mut last = top;
-        for (y, line) in (top..).zip(lines) {
-            last = y;
-            if (from.0..=to.0).contains(&y) {
-                let mut now = DefaultHasher::new();
-                line.hash(&mut now);
-                let now = now.finish();
-                if on.rows.insert(key(y), now).is_some_and(|old| old != now) {
-                    return Ok(None);
-                }
-            }
-        }
-        let at = (from.0 <= last && to.0 >= top).then(|| {
-            let end = (last - top, usize::from(grid.meta[0]) - 1);
-            let start = if from.0 < top {
-                (0, 0)
-            } else {
-                (from.0 - top, from.1)
-            };
-            [start, if to.0 > last { end } else { (to.0 - top, to.1) }]
-        });
-        Ok(Some(Marked {
-            at,
+        self.end_if_changed(term)?;
+        let Some(on) = &mut self.on else {
+            return Ok((self.number, None));
+        };
+        let shown = grid.rows.len() + usize::from(below.is_some());
+        let last = top + shown - 1;
+        on.remember(term, most, last)?;
+        let marked = on.range(term)?.map(|[from, to]| Marked {
+            at: (from.0 <= last && to.0 >= top).then(|| {
+                let end = (last - top, usize::from(columns) - 1);
+                let start = if from.0 < top {
+                    (0, 0)
+                } else {
+                    (from.0 - top, from.1)
+                };
+                [start, if to.0 > last { end } else { (to.0 - top, to.1) }]
+            }),
             cut: from.0 < top || to.0 > last,
-        }))
+        });
+        Ok((self.number, marked))
     }
 
     /// Cells of a view that was shown a moment ago, as rows from the oldest one kept.
@@ -376,7 +402,7 @@ mod tests {
             d.scroll(-20 * ROW)?;
             assert!(see(&mut d)?.1.is_some());
             write(&mut d, &format!("\x1b[{row};1Hlate"));
-            assert!(see(&mut d)?.1.is_some());
+            assert_eq!(see(&mut d)?.1.is_some(), kept, "row {row}");
             d.scroll(i32::MAX)?;
             assert_eq!(see(&mut d)?.1.is_some(), kept, "row {row}");
         }
@@ -403,6 +429,119 @@ mod tests {
         assert_eq!(see(&mut d)?.1, None);
         write(&mut d, "\x1b[?1049l");
         assert_eq!(see(&mut d)?.1, None);
+        Ok(())
+    }
+
+    #[test]
+    fn text_that_changed_out_of_view_is_not_copied() -> Result<()> {
+        // A drag from line 88 into what is above, and then a program writes to a row.
+        for (row, more, kept) in [
+            (4, "", false),
+            (1, "", false),
+            (5, "", true),
+            // Its row is above the running screen by the time anyone looks.
+            (
+                4,
+                "\x1b[5;1H\r\none\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix",
+                false,
+            ),
+            (
+                5,
+                "\x1b[5;1H\r\none\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix",
+                true,
+            ),
+        ] {
+            for shown in [true, false] {
+                let mut d = lines(0..90)?;
+                let (view, _) = see(&mut d)?;
+                d.mark(Mark::From {
+                    view,
+                    at: [(3, 6); 2],
+                    shows: false,
+                })?;
+                see(&mut d)?;
+                // The rows below the view are selected only when they are out of view.
+                d.mark(Mark::To {
+                    view,
+                    at: [(0, 0); 2],
+                })?;
+                d.scroll(-20 * ROW)?;
+                let (view, _) = see(&mut d)?;
+                d.mark(Mark::To {
+                    view,
+                    at: [(0, 0); 2],
+                })?;
+                assert!(see(&mut d)?.1.is_some());
+                write(&mut d, &format!("\x1b[{row};1Hrm -rf{more}"));
+                if shown {
+                    assert_eq!(see(&mut d)?.1.is_some(), kept, "row {row}, {more:?}");
+                }
+                let text = kept.then(|| list(65..89).unwrap());
+                assert_eq!(d.marked_text()?, text, "row {row}, {more:?}, {shown}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_drag_does_not_take_in_what_changed_out_of_view() -> Result<()> {
+        for (row, kept) in [(2, false), (5, true)] {
+            let mut d = lines(0..90)?;
+            let (view, _) = see(&mut d)?;
+            d.mark(Mark::From {
+                view,
+                at: [(3, 6); 2],
+                shows: false,
+            })?;
+            see(&mut d)?;
+            // The wheel turns while the button is down, and the pointer moves later.
+            d.scroll(-20 * ROW)?;
+            see(&mut d)?;
+            write(&mut d, &format!("\x1b[{row};1Hrm -rf"));
+            let (view, marked) = see(&mut d)?;
+            assert_eq!(marked, None);
+            d.mark(Mark::To {
+                view,
+                at: [(0, 0); 2],
+            })?;
+            let text = kept.then(|| list(65..89).unwrap());
+            assert_eq!(d.marked_text()?, text, "row {row}");
+            assert_eq!(see(&mut d)?.1.is_some(), kept, "row {row}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_row_that_changed_before_it_was_selected_is_copied_as_it_is() -> Result<()> {
+        let mut d = lines(0..90)?;
+        let (view, _) = see(&mut d)?;
+        d.mark(Mark::From {
+            view,
+            at: [(4, 6); 2],
+            shows: false,
+        })?;
+        see(&mut d)?;
+        for text in ["one", "two"] {
+            write(&mut d, &format!("\x1b[2;1H\x1b[K{text}"));
+            see(&mut d)?;
+        }
+        d.mark(Mark::To {
+            view,
+            at: [(1, 0); 2],
+        })?;
+        see(&mut d)?;
+        let text = "two\n".to_owned() + &list(87..90).unwrap();
+        assert_eq!(d.marked_text()?, Some(text));
+        // A window that grows brings rows down to the running screen, where they can change.
+        d.scroll(-3 * ROW)?;
+        see(&mut d)?;
+        d.mark(Mark::All)?;
+        see(&mut d)?;
+        d.resize(20, 9)?;
+        d.scroll(-30 * ROW)?;
+        assert!(see(&mut d)?.1.is_some());
+        write(&mut d, "\x1b[1;1Hother");
+        assert_eq!(d.marked_text()?, None);
         Ok(())
     }
 
