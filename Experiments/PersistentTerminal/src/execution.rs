@@ -1488,18 +1488,26 @@ fn a_shell_inside_a_shell_leaves_the_page_keys() -> Result<()> {
         let front = unsafe { libc::tcgetpgrp(fd) } as u32;
         Ok((front != d.pid(), d.takes_pages()?))
     }
-    // It reads keys and says nothing about it. Leave it at once, or it eats what comes next.
+    // Leave a pager. Until the shell takes the terminal back, it eats what is typed.
+    fn quit(d: &mut Direct) -> Result<()> {
+        let fd = d.inner.as_ref().unwrap().master.as_raw_fd();
+        // SAFETY: the master is open.
+        let front = || unsafe { libc::tcgetpgrp(fd) };
+        let pager = front();
+        d.try_input(b"q")?;
+        let end = Instant::now() + Duration::from_secs(8);
+        while front() == pager {
+            d.pump(Duration::from_millis(20))?;
+            assert!(Instant::now() < end, "the pager stays");
+        }
+        Ok(())
+    }
+    // It reads keys and says nothing about it.
     fn less(d: &mut Direct, command: &str, word: &str) -> Result<()> {
         let less = "LESS= less -X --no-keypad";
         let typed = command.replace("less", less) + "\r";
         assert_eq!(after(d, &typed, word)?, (true, true), "{command}");
-        d.try_input(b"q")?;
-        let end = Instant::now() + Duration::from_secs(8);
-        while d.takes_pages()? {
-            d.pump(Duration::from_millis(20))?;
-            assert!(Instant::now() < end, "{command} stays");
-        }
-        Ok(())
+        quit(d)
     }
     assert_eq!(after(&mut d, "", "OUTER>")?, (false, false));
     let zsh = "PS1='IN''NER> ' /bin/zsh -f\r";
@@ -1519,11 +1527,15 @@ fn a_shell_inside_a_shell_leaves_the_page_keys() -> Result<()> {
     // Over ssh a program is in front too, but the prompt behind it asks for pasting.
     let ssh = "printf '\\033[?2004h'; echo 'FI''VE' | LESS= less -X --no-keypad\r";
     assert_eq!(after(&mut d, ssh, "FIVE")?, (true, false));
-    assert_eq!(after(&mut d, "q", "BASH> ")?, (true, false));
+    quit(&mut d)?;
     // It can also take the place of the first shell.
     assert!(!after(&mut d, "exit\rexit\rprint 'BA''CK'\r", "BACK")?.0);
-    let exec = "exec env LESS= less -X --no-keypad /etc/shells\r";
-    assert_eq!(after(&mut d, exec, "acceptable")?, (false, true));
+    let file = std::env::temp_dir().join(format!("kajo-pager-{}", d.pid()));
+    std::fs::write(&file, "INSTEAD\n")?;
+    let exec = format!("exec env LESS= less -X --no-keypad '{}'\r", file.display());
+    let instead = after(&mut d, &exec, "INSTEAD");
+    std::fs::remove_file(&file)?;
+    assert_eq!(instead?, (false, true));
     Ok(())
 }
 

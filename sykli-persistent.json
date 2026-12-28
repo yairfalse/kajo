@@ -60,6 +60,7 @@
         "Tests/contract.rs",
         "Tests/desktop.rs",
         "Tests/git_plugin.rs",
+        "Tests/install.rs",
         "Tests/main.swift",
         "Tests/plugin_host.rs",
         "Tests/program/mod.rs",
