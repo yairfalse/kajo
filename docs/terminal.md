@@ -293,8 +293,10 @@ separately to check the shipping app.
 This is the default build on arm64 and x86_64. Provision the pinned library,
 `libghostty-vt.so`, per the
 [qualification notes](persistent-v0/validation.md#qualification-and-rollback), in
-`.build/persistent-vt` or in a folder that `KAJO_VT_LIB_DIR` names. Then the normal
-commands build the app with it:
+`.build/persistent-vt` or in a folder that `KAJO_VT_LIB_DIR` names. **The qualified Linux
+files are not published yet**, and the build refuses any other, also one built from the
+same source. Without them, use `make KAJO_ENGINE=vte build`. With them, the normal commands
+build the app:
 
 ```sh
 make build

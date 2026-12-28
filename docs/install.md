@@ -104,11 +104,12 @@ An upgrade requires a new [engine qualification](persistent-v0/validation.md#rep
 including its license, ABI checks and independent rollback test; changing a
 digest to accept a local build is not qualification.
 
-`make source` on an Apple silicon Mac vendors the crates of both the desktop
-and the host. On Linux, and with `KAJO_ENGINE=swiftterm`, it vendors only the
-desktop's: from such an archive, use `make KAJO_ENGINE=swiftterm` on an Apple
-silicon Mac. Building from source still requires SwiftTerm and the
-qualified VT archive; neither is fetched by Cargo.
+`make source` vendors the crates of both the desktop and the host, on Apple
+silicon and on Linux. With `KAJO_ENGINE=swiftterm` or `KAJO_ENGINE=vte` it vendors
+only the desktop's, and what is built from such an archive needs the same setting.
+The Debian package is built from a `vte` one: its copyright file names no other
+crates. Building from source still requires the qualified VT library, and SwiftTerm
+on a Mac; neither is fetched by Cargo.
 
 To try it without installing, quit Kajo, then run `./kajo open` in the
 extracted folder. A local shell closes when its pane closes; do not

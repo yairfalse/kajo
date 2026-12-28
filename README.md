@@ -308,8 +308,8 @@ it also needs the pinned [libghostty-vt archive](docs/terminal.md#ghostty-deskto
 `pkg-config`, the GTK 4 (4.14 or later) and VTE GTK 4 development packages:
 `libgtk-4-dev` and `libvte-2.91-gtk4-dev` on Ubuntu 24.04;
 `gtk4-devel` and `vte291-gtk4-devel` on Fedora. It also needs the pinned
-[libghostty-vt library](docs/terminal.md#ghostty-desktop-on-linux);
-`make KAJO_ENGINE=vte build` works without it.
+[libghostty-vt library](docs/terminal.md#ghostty-desktop-on-linux), which is not
+published for Linux yet: `make KAJO_ENGINE=vte build` works without it.
 
 ```sh
 make build        # Native app and CLI under .build/

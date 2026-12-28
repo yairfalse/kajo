@@ -256,6 +256,7 @@ ifeq ($(KAJO_ENGINE),ghostty)
 LINUX_DIR = $(abspath .build)/ghostty-linux
 LINUX_TOOLS += kajo-host
 DESKTOP_FEATURE = ghostty-pane
+VENDOR_SYNC = --sync Experiments/PersistentTerminal/Cargo.toml
 # Cargo's own copy of the app, for the tests, does not know where the library is.
 DESKTOP_TEST = LD_LIBRARY_PATH="$(LINUX_DIR)" $(CARGO) test
 build: ghostty-desktop

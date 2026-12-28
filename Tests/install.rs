@@ -33,6 +33,14 @@ fn a_linux_build_has_the_engine_where_it_is_qualified() {
     assert!(build(&["ARCH=aarch64"]) && build(&["ARCH=x86_64"]));
     assert!(!build(&["ARCH=riscv64"]));
     assert!(!build(&["ARCH=aarch64", "KAJO_ENGINE=vte"]));
+    // The source archive has the crates that such a build needs, and no others.
+    let host = |settings: &[&str]| {
+        let (done, said) = linux(&[&["-n", "source", "ARCH=aarch64"], settings].concat());
+        assert!(done && said.contains("source.sh"), "{said}");
+        said.contains("--sync Experiments/PersistentTerminal/Cargo.toml")
+    };
+    assert!(host(&[]) && !host(&["KAJO_ENGINE=vte"]));
+
     // Without the library it says so before it compiles anything, which would fail here.
     let missing = [
         "-B",
