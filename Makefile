@@ -277,11 +277,13 @@ run: build
 
 # The app finds the library beside itself, or in lib/kajo once it is installed.
 # run-ghostty gives it a profile of its own, to try it beside the installed app.
-.PHONY: ghostty-desktop run-ghostty
+.PHONY: ghostty-library ghostty-desktop run-ghostty
 GHOSTTY_DESKTOP = $(abspath .build)/ghostty-linux
 GHOSTTY_RPATH = -C 'link-arg=-Wl,-rpath,$$ORIGIN:$$ORIGIN/../lib/kajo'
-ghostty-desktop: $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN)
+ghostty-library:
 	@test -n "$(KAJO_VT_LIB_DIR)" || { echo 'Set KAJO_VT_LIB_DIR to the pinned library directory (see docs/terminal.md). KAJO_ENGINE=vte builds without it.' >&2; exit 2; }
+
+ghostty-desktop: ghostty-library $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN)
 	$(CARGO) rustc --locked --release --features ghostty-pane --bin kajo-desktop -- $(GHOSTTY_RPATH)
 	$(CARGO) rustc --locked --release --manifest-path Experiments/PersistentTerminal/Cargo.toml --bin kajo-host -- $(GHOSTTY_RPATH)
 	install -d "$(GHOSTTY_DESKTOP)"
