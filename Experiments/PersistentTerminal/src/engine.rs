@@ -274,6 +274,13 @@ impl Engine {
                 TERMINAL_OPT_DEFAULT_CURSOR_STYLE,
                 val(&CURSOR_STYLE_BLOCK_HOLLOW),
             ))?;
+
+            // Of a cursor that no program asked for.
+            check(ghostty_terminal_set(
+                h,
+                TERMINAL_OPT_DEFAULT_CURSOR_BLINK,
+                val(&true),
+            ))?;
             check(ghostty_terminal_set(
                 h,
                 TERMINAL_OPT_USERDATA,
@@ -955,6 +962,19 @@ impl Engine {
             },
         })
     }
+    /// Whether the cursor is to blink, as of the last `rows`. It does until a program asks
+    /// for a steady one.
+    pub fn cursor_blinks(&self) -> Result<bool> {
+        let mut blinks = false;
+        unsafe {
+            check(ghostty_render_state_get(
+                self.state,
+                RENDER_STATE_DATA_CURSOR_BLINKING,
+                out(&mut blinks),
+            ))?
+        }
+        Ok(blinks)
+    }
     /// The cursor a program asked for, as of the last `rows`.
     pub fn cursor_shape(&self) -> Result<Option<Shape>> {
         let mut style = 0i32;
@@ -1295,6 +1315,7 @@ mod abi {
         TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE = 18;
         TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM = 19;
         TERMINAL_OPT_DEFAULT_CURSOR_STYLE = 23;
+        TERMINAL_OPT_DEFAULT_CURSOR_BLINK = 24;
         TERMINAL_OPT_SCROLLBACK_MAX_BYTES = 28;
         TERMINAL_OPT_SCROLLBACK_MAX_LINES = 29;
         TERMINAL_OPT_CONTINUATION_MAX_BYTES = 32;
@@ -1317,6 +1338,7 @@ mod abi {
         TERMINAL_DATA_MOUSE_SHAPE = 41;
         RENDER_STATE_DATA_ROW_ITERATOR = 4;
         RENDER_STATE_DATA_CURSOR_VISUAL_STYLE = 10;
+        RENDER_STATE_DATA_CURSOR_BLINKING = 12;
         CURSOR_STYLE_BAR = 0;
         CURSOR_STYLE_BLOCK = 1;
         CURSOR_STYLE_UNDERLINE = 2;
