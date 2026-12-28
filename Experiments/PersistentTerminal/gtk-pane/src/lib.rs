@@ -143,7 +143,7 @@ impl Pane {
         self.area.queue_draw();
     }
 
-    /// Keep about this many rows of earlier output in a local shell, 512 KiB
+    /// Keep at least this many rows of earlier output in a local shell, 512 KiB
     /// until this is called. A host decides for its own shells.
     pub fn set_scrollback_lines(&self, lines: u32) {
         self.tx.offer(Input::Keep(lines));

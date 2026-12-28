@@ -31,7 +31,8 @@ separately. This replaces the page of 19 December for
 | Find | Yes | Yes | Yes | Yes | — |
 | Mouse in programs | Yes | Yes | Yes | Yes | — |
 | Font, theme, text zoom | Yes | Yes | Yes | Yes | Yes |
-| Cursor shape, from the settings and from programs | Yes | — | Yes | Yes | From the settings |
+| Cursor shape, from the settings and from programs | Yes | Yes, steady; a hosted shell from the settings only | Yes | Yes | From the settings |
+| Line spacing and history size from the settings | Yes | Yes, but a host decides how much history it keeps | Yes | Yes | Line spacing |
 | Commands on selected text | Yes | Yes, but not in a hosted shell | Yes | Yes | Not tested |
 | Splits of the same kind | Yes | Yes | Yes | —, adds a VTE pane | —, adds a VTE pane |
 | Reopened with a saved workspace | Yes | Yes | Yes | As a VTE shell | As a VTE shell |
@@ -189,7 +190,9 @@ does not take control or resize the terminal. Older hosts without this
 capability keep live Find and pass Shift–Page Up to the program.
 
 History is text, not a second terminal or a recording. The owner retains
-up to 512 KiB of scrollback, not the current screen or evicted rows.
+at least the number of lines in Terminal Settings, and at most one engine page more
+(48,000 cells: 600 rows of 80 columns). A host keeps up to 512 KiB for its shells.
+The current screen and evicted rows are not part of it.
 Reading keeps the displayed page and selection still as output arrives.
 If the next page would come from a different sequence, use Refresh to
 start again. An expired or unavailable search is not a negative result.

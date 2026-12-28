@@ -180,6 +180,96 @@ extension KajoApp {
         try await idleCPU()
     }
 
+    /// Line spacing and the kept history follow the settings while the shell runs, and a
+    /// text size chosen in the pane outlives a change of another setting.
+    private func checkSettings(_ pane: GhostPane) async throws {
+        var preferences = TerminalPreferences.defaults
+        let palette = CorePalette.resolve(preferences)
+        guard let rows = pane.cut?.screen.rows else { throw KajoError("No grid") }
+        let height = pane.cursor.height
+        preferences.lineSpacing = 1.5
+        pane.configure(preferences, palette)
+        guard abs(pane.cursor.height / height - 1.5) < 0.05 else {
+            throw KajoError("Rows of \(height) became \(pane.cursor.height) at a line spacing of 1.5")
+        }
+        try await wait("fewer, higher rows") { pane.cut.map { $0.screen.rows < rows * 3 / 4 } == true }
+        pane.zoom(2, preferences)
+        let zoomed = pane.cursor.height
+        preferences.lineSpacing = 1
+        preferences.cursor = .bar
+        pane.configure(preferences, palette)
+        guard zoomed > height * 1.5, pane.cursor.height > height else { throw KajoError("A setting undid the text size") }
+        pane.zoom(nil, preferences)
+        pane.configure(.defaults, palette)
+        guard pane.cursor.height == height else { throw KajoError("The defaults did not come back") }
+        try await wait("the rows back") { pane.cut?.screen.rows == rows }
+        for (index, lines) in [UInt32(5000), 0, 500].enumerated() {
+            preferences = .defaults
+            preferences.scrollbackLines = lines
+            pane.configure(preferences, palette)
+            pane.text("seq 1 9000; printf 'KEPT\(index)%d\\n' $((40+2))\r")
+            try await wait("9000 lines") { pane.content.contains("KEPT\(index)42") }
+            guard lines == 0 ? pane.scrollback == 0 : (Int(lines)...Int(lines) + 2000).contains(pane.scrollback) else {
+                throw KajoError("\(pane.scrollback) lines kept, not \(lines)")
+            }
+        }
+        print("PASS line spacing and kept history follow the settings, and a zoomed text size stays")
+    }
+
+    /// The cursor's shape, from a program or else from the settings, and its outline
+    /// while keys go elsewhere. Read back from the pane's own drawing.
+    private func checkCursor(_ pane: GhostPane, _ window: NSWindow) async throws {
+        func drawn() throws -> String {
+            let cell = pane.cursor
+            guard let image = pane.bitmapImageRepForCachingDisplay(in: cell) else { throw KajoError("No cursor image") }
+            pane.cacheDisplay(in: cell, to: image)
+            func on(_ x: CGFloat, _ y: CGFloat) throws -> Bool {
+                let last = (x: image.pixelsWide - 1, y: image.pixelsHigh - 1)
+                guard let color = image.colorAt(x: Int((CGFloat(last.x) * x).rounded()), y: Int((CGFloat(last.y) * y).rounded()))?
+                    .usingColorSpace(.sRGB) else { throw KajoError("No cursor pixel") }
+                return color.redComponent > 0.6
+            }
+            // Left, top, right, bottom and the middle of an empty cell.
+            let points = try [on(0, 0.5), on(0.5, 0), on(1, 0.5), on(0.5, 1), on(0.5, 0.5)]
+            return switch points {
+            case [true, true, true, true, true]: "block"
+            case [true, true, true, true, false]: "outline"
+            case [true, false, false, false, false]: "bar"
+            case [false, false, false, true, false]: "underline"
+            default: "\(points)"
+            }
+        }
+        func expect(_ shape: String, _ what: String) throws {
+            let found = try drawn()
+            guard found == shape else { throw KajoError("The cursor \(what) is \(found), not \(shape)") }
+        }
+        var preferences = TerminalPreferences.defaults
+        let palette = CorePalette.resolve(preferences)
+        defer { pane.configure(.defaults, palette) }
+        for (index, asked) in [(0, CursorShape?.none), (6, .bar), (4, .underline), (2, .block), (0, nil)].enumerated() {
+            pane.text("printf '\\033[\(asked.0) qCURSOR\(index)%d\\n' $((40+2))\r")
+            try await wait("cursor \(asked.0)") {
+                pane.content.contains("CURSOR\(index)42") && pane.cut?.screen.cursorShape == asked.1
+                    && pane.cut?.screen.cursorVisible == true
+            }
+            for (setting, own) in [(TerminalCursor.system, "block"), (.block, "block"), (.bar, "bar"), (.underline, "underline")] {
+                preferences.cursor = setting
+                pane.configure(preferences, palette)
+                let wanted = asked.1.map { "\($0)" } ?? own
+                try expect(wanted, "\(asked.0) with \(setting) in the settings")
+            }
+        }
+        pane.displayIfNeeded()
+        let draws = pane.traceCount
+        window.makeFirstResponder(nil)
+        pane.displayIfNeeded()
+        guard pane.traceCount > draws else { throw KajoError("The pane kept its cursor when keys went elsewhere") }
+        try expect("outline", "of a pane without the keyboard")
+        window.makeFirstResponder(pane)
+        try expect("underline", "of a pane with the keyboard back")
+        print("PASS the cursor has the shape a program asks for, else the one in the settings, and is an outline while keys go elsewhere")
+    }
+
     /// Keys for a program that asks for the Kitty keyboard protocol, as agents do, and
     /// the bytes every other program gets.
     private func checkProgramKeys(_ pane: GhostPane, _ window: NSWindow) async throws {
@@ -804,6 +894,8 @@ extension KajoApp {
         guard paired else { throw KajoError("Shift changed mouse gesture owner") }
         print("PASS SGR left and right buttons keep their owner across Shift changes")
         try await checkProgramKeys(pane, window)
+        try await checkCursor(pane, window)
+        try await checkSettings(pane)
 
         let initialColumns = pane.cut?.screen.columns
         model.kind = .json

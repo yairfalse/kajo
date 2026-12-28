@@ -82,6 +82,8 @@ pub struct Engine {
     /// Null until something is searched for.
     search: H,
     pixels: (u32, u32),
+    /// The rows to keep above the screen, if a number was given.
+    keep: Option<usize>,
     replies: Rc<RefCell<Replies>>,
     #[cfg(test)]
     pub fail_after_resize: bool,
@@ -151,6 +153,7 @@ impl Engine {
             cells: null_mut(),
             search: null_mut(),
             pixels: c.cell_pixels,
+            keep: None,
             #[cfg(test)]
             fail_after_resize: false,
             replies: Rc::new(RefCell::new(Replies {
@@ -296,6 +299,10 @@ impl Engine {
         self.replies.borrow().omitted
     }
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
+        // A narrower grid wraps into more rows, on longer pages.
+        if self.keep.is_some() {
+            self.limit_rows(cols.min(self.screen()?.cols))?;
+        }
         unsafe {
             check(ghostty_terminal_resize(
                 self.term,
@@ -308,6 +315,9 @@ impl Engine {
         #[cfg(test)]
         if self.fail_after_resize {
             return Err(Error::other("injected failure after VT resize"));
+        }
+        if self.keep.is_some() {
+            self.limit_rows(cols)?;
         }
         Ok(())
     }
@@ -433,9 +443,24 @@ impl Engine {
         self.mode(1004)
     }
 
-    /// Keep about this many rows above the screen, instead of a number of
-    /// bytes. The engine drops whole pages, so the number is not exact.
+    /// Keep at least this many rows above the screen, instead of a number of
+    /// bytes. Zero keeps none.
     pub fn keep_rows(&mut self, rows: usize) -> Result<()> {
+        self.keep = Some(rows);
+        self.limit_rows(self.screen()?.cols)
+    }
+
+    /// Tell the engine how many rows to keep on a grid this wide. Its number is
+    /// the most it keeps, and it drops whole pages: one page more, and what is
+    /// left is never less than was asked for.
+    fn limit_rows(&mut self, cols: u16) -> Result<()> {
+        // Measured from 10 to 512 columns: 43,610 to 47,750 cells.
+        const PAGE_CELLS: usize = 48_000;
+        let rows = match self.keep {
+            None => return Ok(()),
+            Some(0) => 0,
+            Some(rows) => rows.saturating_add(PAGE_CELLS.div_ceil(cols.max(1).into())),
+        };
         // No bytes at all is what turns the scrollback off.
         let bytes = if rows == 0 { 0 } else { usize::MAX };
         unsafe {

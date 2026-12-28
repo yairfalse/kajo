@@ -2,7 +2,7 @@
 //! open through drop. Only decoded rows cross into the native view.
 use super::*;
 use crate::execution::FrameClock;
-use crate::{Direct, wire::RowSet};
+use crate::{Direct, Shape, wire::RowSet};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::ffi::{CStr, CString, c_char};
@@ -15,6 +15,8 @@ struct Launch {
     directory: String,
     environment: std::collections::BTreeMap<String, String>,
     attach: Option<String>,
+    /// How many rows of earlier output to keep. A host decides for its own shells.
+    keep: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -27,6 +29,7 @@ enum Action {
     Mouse(u8, bool, u16, u16),
     Size(u16, u16),
     Focus(bool),
+    Keep(u32),
     History(Option<(u64, u32)>),
 }
 
@@ -117,7 +120,11 @@ impl Source {
             .current_dir(config.directory)
             .env_clear()
             .envs(config.environment);
-        Direct::spawn(command).map(Box::new).map(Self::Local)
+        let mut direct = Direct::spawn(command)?;
+        if let Some(rows) = config.keep {
+            direct.keep_rows(rows as usize)?;
+        }
+        Ok(Self::Local(Box::new(direct)))
     }
 
     fn wait(&mut self, wake: RawFd, pending: bool, frames: &Frames) -> Result<Drain> {
@@ -217,6 +224,12 @@ impl Source {
                 } else if !p.input.is_empty() {
                     return self.act(Action::Input(p.input), pending);
                 }
+            }
+            Action::Keep(rows) => {
+                if let Self::Local(d) = self {
+                    d.keep_rows(rows as usize)?;
+                }
+                return Ok(true);
             }
             Action::Focus(focused) => {
                 if let Self::Local(d) = self
@@ -648,7 +661,7 @@ impl Pane {
         let mut title_changed = false;
         let mut rang = false;
         let mut reserve_late = false;
-        let (pid, shape, ended, m) = match source {
+        let (pid, pointer, cursor, ended, m) = match source {
             Source::Local(d) => {
                 let running = d.desktop().status.is_none();
                 let mut wrote = false;
@@ -704,7 +717,7 @@ impl Pane {
                 reaped = status.is_some();
                 exit = status.and_then(|s| s.code());
                 let pid = if status.is_none() { d.pid() } else { 0 };
-                let shape = d.desktop().term.pointer()?;
+                let pointer = d.desktop().term.pointer()?;
                 rang = d.take_bell();
                 let title = d.desktop().term.title()?;
                 if title != self.title {
@@ -719,7 +732,14 @@ impl Pane {
                         .ok_or_else(|| bad("invalid paint damage"))?;
                     push(y, &row);
                 }
-                (pid, shape, ended, cut.grid.meta)
+                // The numbers of CursorShape in client-app/Screen.swift.
+                let cursor = match cut.shape {
+                    None => 0,
+                    Some(Shape::Block) => 1,
+                    Some(Shape::Bar) => 2,
+                    Some(Shape::Underline) => 3,
+                };
+                (pid, pointer, cursor, ended, cut.grid.meta)
             }
             Source::Remote(h) => {
                 let ready = h.receive()?;
@@ -745,6 +765,7 @@ impl Pane {
                 (
                     0,
                     8,
+                    0,
                     matches!(h.core.replica.status(), view::Status::Ended { .. }),
                     m,
                 )
@@ -754,7 +775,7 @@ impl Pane {
         let full = self.size != m[..2];
         self.size = [m[0], m[1]];
         let mut event = json!({
-            "frame": self.serial, "pid": pid, "exit":exit, "reaped":reaped, "notice":notice, "pointer": shape, "mouse": m[9],
+            "frame": self.serial, "pid": pid, "exit":exit, "reaped":reaped, "notice":notice, "pointer": pointer, "mouse": m[9],
             "keyboard": m[7],
             "scrollback": m[8], "alternate": m[4] != 0,
             "history_sequence": self.history_sequence,
@@ -762,7 +783,7 @@ impl Pane {
                 Source::Local(_) => true,
                 Source::Remote(h) => h.core.history.available,
             },
-            "columns": m[0], "rows": m[1], "cursor": [m[2],m[3]], "cursor_visible": m[5]==1,
+            "columns": m[0], "rows": m[1], "cursor": [m[2],m[3]], "cursor_visible": m[5]==1, "cursor_shape": cursor,
             "status": if ended {"ended"} else {"live"}, "text": text, "runs": lines,
         });
         if !full {
@@ -891,6 +912,28 @@ mod tests {
             title: String::new(),
             history_sequence: 0,
         }
+    }
+
+    #[test]
+    fn a_shell_keeps_as_many_rows_as_the_settings_say() -> Result<()> {
+        let launch = json!({
+            "program": "/bin/cat", "args": [], "directory": "/", "environment": {}, "keep": 0
+        });
+        let mut source = Source::open(serde_json::from_value(launch).unwrap())?;
+        let after = |source: &mut Source| -> Result<usize> {
+            let Source::Local(d) = source else {
+                unreachable!()
+            };
+            d.desktop().term.feed(&b"line\r\n".repeat(9000));
+            Ok(d.desktop().term.screen()?.history)
+        };
+        assert_eq!(after(&mut source)?, 0, "from the start");
+        for rows in [5000, 500] {
+            assert!(source.act(Action::Keep(rows), &mut Vec::new())?);
+            let kept = after(&mut source)?;
+            assert!(kept >= rows as usize, "{kept} rows");
+        }
+        Ok(())
     }
 
     // A datagram pair preserves block boundaries without a timing race.
