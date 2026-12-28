@@ -81,7 +81,8 @@ impl Blink {
         }
         let turns = still.as_millis() / half;
         self.show(turns.is_multiple_of(2));
-        let next = Duration::from_millis(((turns + 1) * half) as u64).saturating_sub(still);
+        // GLib drops parts of a millisecond. Too early, it would only have to wait again.
+        let next = Duration::from_millis(((turns + 1) * half) as u64 + 1).saturating_sub(still);
         self.waiting.set(true);
         let blink = Rc::downgrade(self);
         glib::timeout_add_local_once(next, move || {
