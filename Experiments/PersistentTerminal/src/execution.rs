@@ -1325,20 +1325,31 @@ fn a_shell_never_keeps_fewer_rows_than_were_asked_for() -> Result<()> {
     let mut d = Direct::spawn(Command::new("/bin/cat"))?;
     d.resize(200, 50)?;
     d.keep_rows(500)?;
-    // Resized with the output kept, the narrow ones wrap every row.
+    let line = [&[b'x'; 100][..], b"\r\n"].concat();
+    let mut before = 0;
     for cols in [200, 80, 20, 10, 40, 512, 80] {
         d.resize(cols, 50)?;
         let term = &mut d.inner.as_mut().unwrap().term;
-        term.feed(&b"line\r\n".repeat(12_000));
-        let mut kept = usize::MAX..0;
+        // A narrower grid wraps what was kept into more rows. A wider one joins
+        // them again, and what is gone does not come back.
+        let kept = term.screen()?.history;
+        assert!(
+            kept >= 500 || cols > before,
+            "{kept} from {before} to {cols}"
+        );
+        before = cols;
+        term.feed(&line.repeat(12_000));
+        let (mut low, mut high) = (usize::MAX, 0);
         for _ in 0..6000 {
             term.feed(b"line\r\n");
             let rows = term.screen()?.history;
-            kept = kept.start.min(rows)..kept.end.max(rows);
+            (low, high) = (low.min(rows), high.max(rows));
         }
         let page = 48_000 / usize::from(cols);
-        assert!(kept.start >= 500, "{kept:?} at {cols} columns");
-        assert!(kept.end <= 501 + page, "{kept:?} at {cols} columns");
+        assert!(low >= 500, "{low} at {cols} columns");
+        assert!(high <= 501 + page, "{high} at {cols} columns");
+        // For the next width to wrap.
+        term.feed(&line.repeat(2000));
     }
     d.keep_rows(0)?;
     let term = &mut d.inner.as_mut().unwrap().term;
