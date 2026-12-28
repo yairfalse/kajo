@@ -3128,14 +3128,13 @@ async fn clipboard_text(clipboard: gdk::Clipboard) -> Option<Vec<u8>> {
     None
 }
 
+fn is_empty(clipboard: &gdk::Clipboard) -> bool {
+    let formats = clipboard.formats();
+    formats.types().is_empty() && formats.mime_types().is_empty()
+}
+
 fn paste(clipboard: gdk::Clipboard, sender: &Rc<Viewer>, banner: &gtk::Button) {
     if sender.input.lock().unwrap().access != Access::Writable {
-        return;
-    }
-    // Nothing to paste is not a failed paste, and must not pause typing.
-    // Something other than text still is one.
-    let formats = clipboard.formats();
-    if formats.types().is_empty() && formats.mime_types().is_empty() {
         return;
     }
     if !sender.offer(Input::Paste(Vec::new())) {
@@ -3146,10 +3145,15 @@ fn paste(clipboard: gdk::Clipboard, sender: &Rc<Viewer>, banner: &gtk::Button) {
     let sender = sender.clone();
     let banner = banner.clone();
     glib::spawn_future_local(async move {
-        let text = glib::future_with_timeout(Duration::from_secs(3), clipboard_text(clipboard))
-            .await
-            .ok()
-            .flatten();
+        let read = clipboard_text(clipboard.clone());
+        let text = match glib::future_with_timeout(Duration::from_secs(3), read).await {
+            // Nothing to paste is not a failed paste, and must not pause typing.
+            // Something other than text still is one. Only the answer tells: until
+            // the owner of an X11 clipboard gives one, a full one looks empty too.
+            Ok(None) if is_empty(&clipboard) => Some(Vec::new()),
+            Ok(text) => text,
+            Err(_) => None,
+        };
         if !sender.update(|queue| queue.finish_paste(text))
             && sender.input.lock().unwrap().access == Access::Writable
         {
