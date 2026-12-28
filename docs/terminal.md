@@ -211,6 +211,7 @@ pane. Double-click selects a word and triple-click a line, through soft wraps. A
 selection lasts until its own rows change. In a direct shell it stays with its
 text when the view scrolls or the window gets another width: drag past the top
 or bottom edge to select more than one screen, and Copy takes all of it.
+All of this works on after a direct shell or an agent has ended, until its pane closes.
 A scroll bar shows over the right edge when the view moves or the pointer is there. It
 hides a second later, or once the view is back at the end if macOS always shows scroll
 bars.
@@ -332,7 +333,8 @@ shortcuts work from it, as do commands that act on selected text. Lines and
 blocks fill their cells, so borders have no gaps in any font. It uses
 the font, spacing, colors and cursor shape from Terminal Settings, and text zoom
 works as in other tabs. The cursor blinks as the desktop's settings say, unless a
-program asks for a steady one. Grids can grow to 512 × 256 cells.
+program asks for a steady one. In a lasting tab it always follows the settings: its host
+does not say what a program asks for. Grids can grow to 512 × 256 cells.
 
 A typed letter is usually drawn at once. GTK runs its frame clock right after
 each key and then not again for a whole refresh, so an answer that comes 2 ms

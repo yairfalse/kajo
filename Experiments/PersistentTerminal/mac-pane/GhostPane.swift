@@ -393,6 +393,8 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     /// The number of the last end of a search that had no answer yet, and whether a frame
     /// from before it was left out.
     private var ended = 0
+    /// The program is gone, and the session knows.
+    private var over = false
     private var skipped = false
     /// Every search and every end of one has a number, from 1.
     private(set) var searches = 0
@@ -485,16 +487,22 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     }
 
     func finish(_ why: String?, exitCode: Int32? = nil, reaped: Bool = false) {
+        worker.close()
+        end(why, exitCode: exitCode, reaped: reaped)
+        // Nothing is left that could move the view.
+        hideBar()
+    }
+
+    /// The program is gone. Of a program here, the engine and all its output stay.
+    private func end(_ why: String?, exitCode: Int32?, reaped: Bool) {
+        over = true
         history?.ended()
         cover.stop()
-        worker.close()
         pid = 0
         shape = 8
         window?.invalidateCursorRects(for: self)
         session?.failure = why
         session?.ended(exitCode, observed: attach == nil && reaped)
-        // Nothing is left that could move the view.
-        hideBar()
         needsDisplay = true
     }
 
@@ -508,7 +516,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         // From before the end of a search that had no answer yet. The answer may have moved
         // the view, and the engine is about to move it back: draw neither.
         let search = event["search"] as? Int ?? 0
-        if search < ended, next.screen.live {
+        if search < ended, next.screen.live || over {
             skipped = true
             return
         }
@@ -565,7 +573,8 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
             }
         }
         pid = (event["pid"] as? NSNumber)?.int32Value ?? 0
-        mouseMode = event["mouse"] as? Int ?? 0
+        // A program that is gone wants no mouse and no pointer of its own, whatever it left.
+        mouseMode = next.screen.live ? event["mouse"] as? Int ?? 0 : 0
         keyboard = event["keyboard"] as? Int ?? 0
         scrollback = depth
         historyAvailable = event["history_available"] as? Bool == true
@@ -578,7 +587,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         } else if !bar.isHidden {
             if hasBar { setBar() } else { hideBar() }
         }
-        let pointer = event["pointer"] as? Int ?? 8
+        let pointer = next.screen.live ? event["pointer"] as? Int ?? 8 : 8
         if pointer != shape {
             shape = pointer
             window?.invalidateCursorRects(for: self)
@@ -598,7 +607,13 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
             needsDisplay = true
         }
         if !next.screen.live {
-            finish(nil, exitCode: (event["exit"] as? NSNumber)?.int32Value, reaped: event["reaped"] as? Bool == true)
+            let code = (event["exit"] as? NSNumber)?.int32Value
+            if attach != nil {
+                finish(nil, exitCode: code)
+            } else if !over {
+                end(nil, exitCode: code, reaped: event["reaped"] as? Bool == true)
+            }
+            resizeOwner()
             return
         }
         // A queued key cannot have echoed yet. A frame due during the
@@ -616,9 +631,9 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     func configure(_ preferences: TerminalPreferences, _ colors: CorePalette) {
         font = preferences.font(at: TerminalSession.clampedFontSize(CGFloat(preferences.fontSize) + zoomed))
         spacing = CGFloat(preferences.lineSpacing)
-        let telling = started && attach == nil && session?.finished == false
+        let telling = started && attach == nil && !worker.closed
         // A full queue refuses it. Then the next change of a setting tries again.
-        if keep != preferences.scrollbackLines, !telling || send("keep", preferences.scrollbackLines) {
+        if keep != preferences.scrollbackLines, !telling || ask("keep", preferences.scrollbackLines) {
             keep = preferences.scrollbackLines
         }
         palette = colors
@@ -743,11 +758,11 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     }
 
     private func resizeOwner() {
-        guard cut?.screen.live == true, window != nil, bounds.width > 0, bounds.height > 0 else { return }
+        guard let cut, cut.screen.live || attach == nil, window != nil, bounds.width > 0, bounds.height > 0 else { return }
         let limit = gridLimit(hosted: attach != nil)
         let size = [min(limit.columns, max(10, Int(bounds.width / painter.cell.width))),
                     min(limit.rows, max(2, Int(bounds.height / painter.cell.height)))]
-        if size != sentSize && send("size", size) { sentSize = size }
+        if size != sentSize && worker.enqueue(["size": size]) { sentSize = size }
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -827,6 +842,11 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
             return false
         }
         return true
+    }
+
+    /// Something for the engine here, not for the program. It works after the program's end.
+    private func ask(_ key: String, _ value: Any) -> Bool {
+        attach == nil && worker.enqueue([key: value])
     }
 
     /// Keys typed now reach this terminal. If not, its cursor is an outline.
@@ -933,7 +953,8 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
             return
         }
         if modifier == 1, let (key, way) = [116:(5, -1),121:(6, 1)][Int(event.keyCode)], let rows = cut?.screen.rows {
-            press(event, input: "\u{1b}[\(key)~", page: way * rows * 256)
+            let by = way * rows * 256
+            if over && attach == nil { scroll(by) } else { press(event, input: "\u{1b}[\(key)~", page: by) }
             return
         }
         if let key = [116:5,121:6,117:3,114:2][Int(event.keyCode)] {
@@ -1096,7 +1117,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         }
         // Rows, up when positive: as far as the fingers moved, or three for a turn of the wheel.
         turned += event.hasPreciseScrollingDeltas ? delta / painter.cell.height : delta > 0 ? max(3, 3 * delta) : min(-3, 3 * delta)
-        if !shifted && !screen.scrolled && (mouseMode > 0 || alternate) {
+        if screen.live && !shifted && !screen.scrolled && (mouseMode > 0 || alternate) {
             // For the program, in whole rows.
             let rows = Int(turned)
             turned -= CGFloat(rows)
@@ -1120,7 +1141,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     /// A full-screen program has no earlier output. Where a program has the mouse, the
     /// edge of its screen is the program's too.
     private var hasBar: Bool {
-        attach == nil && session?.finished == false && place.most > 0 && !alternate && (mouseMode == 0 || place.up > 0)
+        attach == nil && !worker.closed && place.most > 0 && !alternate && (mouseMode == 0 || place.up > 0)
     }
     private func showBar() {
         guard hasBar else { return hideBar() }
@@ -1151,10 +1172,10 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         switch bar.hitPart {
         case .decrementPage: scroll(-max(1, rows - 1) * 256)
         case .incrementPage: scroll(max(1, rows - 1) * 256)
-        default: send("place", Int(((1 - bar.doubleValue) * Double(place.most) * 256).rounded()))
+        default: _ = ask("place", Int(((1 - bar.doubleValue) * Double(place.most) * 256).rounded()))
         }
     }
-    private func scroll(_ parts: Int) { send("scroll", min(max(parts, Int(Int32.min)), Int(Int32.max))) }
+    private func scroll(_ parts: Int) { _ = ask("scroll", min(max(parts, Int(Int32.min)), Int(Int32.max))) }
     override func mouseDown(with event: NSEvent) {
         clicked?()
         window?.makeFirstResponder(self)
@@ -1177,9 +1198,9 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     }
     /// Ask the engine for a change to the selection. False if there is none here to ask.
     private func mark(_ change: Any) -> Bool {
-        guard attach == nil, session?.finished == false else { return false }
+        guard attach == nil, !worker.closed else { return false }
         marks += 1
-        return send("mark", [marks, change] as [Any])
+        return ask("mark", [marks, change] as [Any])
     }
     /// Select from where the button went down to where the pointer is.
     private func extend() {
@@ -1212,7 +1233,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         guard pulling == nil else { return }
         let timer = Timer(timeInterval: 0.03, repeats: true) { [weak self] timer in
             MainActor.assumeIsolated {
-                guard let self, let y = self.dragging?.y, self.session?.finished == false else { return timer.invalidate() }
+                guard let self, let y = self.dragging?.y, !self.worker.closed else { return timer.invalidate() }
                 let rows = min(20, 1 + Int((y < 0 ? -y : y - self.bounds.height) / self.painter.cell.height))
                 self.scroll((y < 0 ? -rows : rows) * 256)
             }
@@ -1225,15 +1246,15 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
               column: max(0, Int(point.x / painter.cell.width)))
     }
     /// Go to the next match of a text in all the output kept here, up or down. False if
-    /// there is no engine here to ask: with a host, or after the end.
+    /// there is no engine here to ask: with a host, or after an error.
     func search(_ text: String, up: Bool) -> Bool {
-        guard attach == nil, session?.finished == false else { return false }
+        guard attach == nil, !worker.closed else { return false }
         if !text.isEmpty { clearSelection() }
         searches += 1
         let action = [text, up, searches, waiting] as [Any]
         searching = !text.isEmpty
         waiting = searching
-        return send("find", action)
+        return ask("find", action)
     }
     /// End the search and drop its highlight. The view stays where an answer moved it, but
     /// goes back if that answer was never shown here.

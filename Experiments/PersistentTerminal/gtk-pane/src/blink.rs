@@ -81,23 +81,21 @@ impl Blink {
         };
         let settings = area.settings();
         let half = (settings.gtk_cursor_blink_time() / 2).max(50) as u128;
-        let rest = settings.gtk_cursor_blink_timeout().max(1) as u64;
-        let still = self.still.get().elapsed();
+        let rest = settings.gtk_cursor_blink_timeout().max(1) as u128 * 1000;
+        let elapsed = self.still.get().elapsed();
+        let still = elapsed.as_millis();
         let wanted = {
             let view = self.view.borrow();
             view.frame.blinks && view.frame.meta[5] == 1 && !view.hollow
         };
-        if self.ended.get()
-            || !settings.is_gtk_cursor_blink()
-            || !wanted
-            || still >= Duration::from_secs(rest)
-        {
+        if self.ended.get() || !settings.is_gtk_cursor_blink() || !wanted || still >= rest {
             return self.show(true);
         }
-        let turns = still.as_millis() / half;
+        let turns = still / half;
         self.show(turns.is_multiple_of(2));
         // GLib drops parts of a millisecond. Too early, it would only have to wait again.
-        let next = Duration::from_millis(((turns + 1) * half) as u64 + 1).saturating_sub(still);
+        let next = ((turns + 1) * half).min(rest) as u64 + 1;
+        let next = Duration::from_millis(next).saturating_sub(elapsed);
         self.waiting.set(true);
         let blink = Rc::downgrade(self);
         glib::timeout_add_local_once(next, move || {

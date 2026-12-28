@@ -127,12 +127,14 @@ impl Drop for RussianKeyboard {
 }
 
 fn keyboard() -> [String; 2] {
+    ["layout:", "variant:"].map(keyboard_setting)
+}
+
+fn keyboard_setting(name: &str) -> String {
     let query = Command::new("setxkbmap").arg("-query").output();
     let text = String::from_utf8(query.expect("install setxkbmap").stdout).unwrap();
-    ["layout:", "variant:"].map(|name| {
-        let value = text.lines().find_map(|line| line.strip_prefix(name));
-        value.unwrap_or_default().trim().to_owned()
-    })
+    let value = text.lines().find_map(|line| line.strip_prefix(name));
+    value.unwrap_or_default().trim().to_owned()
 }
 
 fn set_keyboard([layout, variant]: [&str; 2]) {
@@ -1695,7 +1697,7 @@ fn a_ghostty_shell_takes_keys_beside_a_vte_tab_and_reports_its_directory_title_a
     // Whole keys for a program that asks for them, and only until it stops.
     let asked = |name: &str, flags: &str, sent: &[u8], press: &dyn Fn()| {
         send(&format!(
-            r#"stty raw -echo; printf '\033[>{flags}u\033]2;{name} on\007'; head -c {} > "$KAJO_TERMINAL_TEST_STATE/{name}"; printf '\033[<u'; stty sane; printf '\033]2;{name} off\007'"#,
+            r#"stty raw -echo; printf '\033[>{flags}u\033]2;{name} on\007'; {{ head -c {}; timeout --foreground 0.3 cat; }} > "$KAJO_TERMINAL_TEST_STATE/{name}"; printf '\033[<u'; stty sane; printf '\033]2;{name} off\007'"#,
             sent.len()
         ));
         wait_for("a program that asks for keys", || {
@@ -1708,19 +1710,19 @@ fn a_ghostty_shell_takes_keys_beside_a_vte_tab_and_reports_its_directory_title_a
         while read().len() < sent.len() && Instant::now() < until {
             thread::sleep(Duration::from_millis(20));
         }
-        let read = read();
         keys(&["keyup", "Up"]);
-        assert_eq!(
-            String::from_utf8_lossy(&read),
-            String::from_utf8_lossy(sent),
-            "{name}"
-        );
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        let first = read();
+        let first = &first[..sent.len().min(first.len())];
+        assert_eq!(text(first), text(sent), "{name}");
         wait_for("the end of that program", || {
             visible_window(&format!("^Kajo — {name} off$"))
         });
         await_answer(&fixture.0, "ctrl+g");
+        // What else came, in the moment after.
+        text(&read()[sent.len()..])
     };
-    asked(
+    let more = asked(
         "told-apart",
         "1",
         b"\x1b[13;2u\ra\x1b[27u\x1b[A\x1b[105;5u",
@@ -1736,28 +1738,71 @@ fn a_ghostty_shell_takes_keys_beside_a_vte_tab_and_reports_its_directory_title_a
             ])
         },
     );
+    assert_eq!(more, "");
     // Return, Tab and Backspace have no release here, so that a shell stays usable.
-    asked(
+    let more = asked(
         "releases",
         "3",
         b"\x1b[13;2ub\x1b[98;1:3u\x1b[1;1:1A\x1b[1;1:3A",
         &|| keys(&["key", "shift+Return", "b", "Up"]),
     );
-    asked(
+    assert_eq!(more, "");
+    let more = asked(
         "repeats",
         "3",
         b"\x1b[1;1:1A\x1b[1;1:2A\x1b[1;1:2A",
         &|| keys(&["keydown", "Up"]),
     );
+    assert_eq!(more.replace("\x1b[1;1:2A", ""), "\x1b[1;1:3A");
     // Two keys made this letter, so it is text and neither of them.
-    asked("composed", "9", "é".as_bytes(), &|| {
+    let more = asked("composed", "9", "é".as_bytes(), &|| {
         keys(&["key", "dead_acute", "e"]);
     });
+    assert_eq!(more, "");
     // Programs know Ctrl+C by its Latin letter, whatever the key types.
-    asked("cyrillic", "1", b"\x1b[99;5u", &|| {
+    let more = asked("cyrillic", "1", b"\x1b[99;5u", &|| {
         let _russian = RussianKeyboard::new();
         keys(&["key", "ctrl+54"]);
     });
+    assert_eq!(more, "");
+    /// A keyboard with Escape and Caps Lock swapped, until this is dropped. Keeps the
+    /// options to put back.
+    struct SwappedEscape(String);
+
+    impl SwappedEscape {
+        fn new() -> Self {
+            let guard = Self(keyboard_setting("options:"));
+            set_options("caps:swapescape");
+            assert_eq!(keyboard_setting("options:"), "caps:swapescape");
+            guard
+        }
+    }
+
+    impl Drop for SwappedEscape {
+        fn drop(&mut self) {
+            set_options(&self.0);
+        }
+    }
+
+    /// Exactly these options, with commas between them.
+    fn set_options(options: &str) {
+        let mut set = Command::new("setxkbmap");
+        set.args(["-option", ""]);
+        for option in options.split(',').filter(|option| !option.is_empty()) {
+            set.args(["-option", option]);
+        }
+        let set = set.status();
+        assert!(
+            thread::panicking() || set.is_ok_and(|status| status.success()),
+            "could not set {options}"
+        );
+    }
+    // Escape is where Caps Lock was, also when it goes up.
+    let more = asked("swapped", "11", b"\x1b[27u\x1b[27;1:3u", &|| {
+        let _swapped = SwappedEscape::new();
+        keys(&["key", "66"]);
+    });
+    assert_eq!(more, "");
     send(
         r#"printf '\033]2;Ghostty title\007'; read answer; print -r -- "$answer" > "$KAJO_TERMINAL_TEST_STATE/answer""#,
     );
