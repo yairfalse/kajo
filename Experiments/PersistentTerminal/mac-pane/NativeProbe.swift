@@ -1217,25 +1217,37 @@ extension KajoApp {
         deck.findQuery = query
         for _ in 0..<3 { deck.find(forward: false) }
         let last = pane.searches
+        guard let first = pane.cut else { throw KajoError("No grid") }
+        // The answer to the first two presses alone: there is one more to wait for.
+        let size = first.screen
+        var late: [String: Any] = [
+            "frame": first.id + 1, "columns": size.columns, "rows": size.rows, "cursor": [0, 0], "status": "live",
+            "text": Array(repeating: "early", count: size.rows), "scrolled": true, "search": last - 1,
+            "runs": Array(repeating: [2, 0, "early"] as NSArray, count: size.rows), "finds": [2, 3, 0],
+            "match": [0, 0, 0, 4], "scrollback": pane.scrollback,
+        ]
+        guard let early = ScreenFrame(late, over: nil) else { throw KajoError("Bad early frame") }
+        pane.accept(early, event: late)
+        guard pane.selection == "early", deck.findStatus == "2 of 3" else { throw KajoError("An answer was not shown") }
         deck.findQuery = "none of this"
         // The answer can be on its way here already. Hand over such a frame, and then the
         // next one, which only knows what changed since the frame that was left out.
         guard let drawn = pane.cut, pane.searches == last + 1 else { throw KajoError("The search did not end") }
-        let before = pane.content, size = drawn.screen
+        let before = pane.content
         // This also maps the text of the screen, until rows change.
         pane.selectAll(nil)
         pane.clearSelection()
-        var late: [String: Any] = [
-            "frame": drawn.id + 1, "columns": size.columns, "rows": size.rows, "cursor": [0, 0], "status": "live",
-            "text": Array(repeating: "late", count: size.rows), "scrolled": true, "search": last,
-            "runs": Array(repeating: [2, 0, "late"] as NSArray, count: size.rows), "finds": [3, 3, 0], "match": [0, 0, 0, 3],
-        ]
+        for (key, value) in ["frame": drawn.id + 1, "search": last, "finds": [3, 3, 0], "match": [0, 0, 0, 3],
+                             "text": Array(repeating: "late", count: size.rows),
+                             "runs": Array(repeating: [2, 0, "late"] as NSArray, count: size.rows)] as [String: Any] {
+            late[key] = value
+        }
         guard let answer = ScreenFrame(late, over: nil) else { throw KajoError("Bad late frame") }
         pane.accept(answer, event: late)
         guard pane.cut?.id == drawn.id, pane.content == before, pane.selection == nil, deck.findStatus.isEmpty else {
             throw KajoError("The late answer to a dropped search was drawn")
         }
-        for key in ["finds", "match", "scrolled"] { late.removeValue(forKey: key) }
+        for key in ["finds", "match"] { late.removeValue(forKey: key) }
         for (key, value) in ["frame": drawn.id + 2, "search": last + 1, "changed": [Int](), "text": [String](),
                              "runs": [NSArray]()] as [String: Any] { late[key] = value }
         guard let next = ScreenFrame(late, over: answer) else { throw KajoError("Bad next frame") }

@@ -341,13 +341,14 @@ final class GhostPane: NSView, NSTextInputClient {
     private var findMatch: GridText.Match?
     /// The selection is the match that the engine's search stands on.
     private var followsFind = false
-    /// Searches are numbered. This is the one whose answer is awaited.
-    private var asked: Int?
+    /// There is a search, and it has no answer yet to the last press of Return.
     private var searching = false
+    private var waiting = false
     /// The number of the last end of a search that had no answer yet, and whether a frame
     /// from before it was left out.
     private var ended = 0
     private var skipped = false
+    /// Every search and every end of one has a number, from 1.
     private(set) var searches = 0
     /// Hears where a search stands, such as "3 of 120".
     var onFound: ((String) -> Void)?
@@ -443,9 +444,9 @@ final class GhostPane: NSView, NSTextInputClient {
             }
             NSAccessibility.post(element: self, notification: .valueChanged)
         }
-        // Only the last question counts, and none after Find was closed.
-        if let answer = event["finds"] as? [Int], answer.count == 3, search == asked {
-            asked = nil
+        if let answer = event["finds"] as? [Int], answer.count == 3 {
+            // One answer is for every press of Return that the engine knew of.
+            if search == searches { waiting = false }
             followsFind = true
             onFound?(answer[1] == 0 ? "No matches" : "\(answer[0]) of \(answer[1])" + (answer[2] == 0 ? "" : "+"))
         }
@@ -932,9 +933,9 @@ final class GhostPane: NSView, NSTextInputClient {
     func search(_ text: String, up: Bool) -> Bool {
         guard attach == nil, session?.finished == false else { return false }
         searches += 1
-        let action = [text, up, searches, asked != nil] as [Any]
-        asked = text.isEmpty ? nil : searches
+        let action = [text, up, searches, waiting] as [Any]
         searching = !text.isEmpty
+        waiting = searching
         return send("find", action)
     }
     /// End the search and drop its highlight. The view stays where an answer moved it, but
@@ -942,7 +943,7 @@ final class GhostPane: NSView, NSTextInputClient {
     func endSearch() {
         if followsFind { clearSelection() }
         followsFind = false
-        let unseen = asked != nil
+        let unseen = waiting
         if searching, search("", up: true), unseen { ended = searches }
         searching = false
     }

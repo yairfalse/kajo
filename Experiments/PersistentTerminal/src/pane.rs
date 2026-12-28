@@ -1082,6 +1082,14 @@ mod tests {
             assert_eq!(d.present()?.scrolled, scrolled);
             let stays = if left_alone { start } else { before };
             assert_eq!(d.desktop().term.scrolled()?, stays);
+            // Dropped before it looked at all: no answer comes later either.
+            source.act(Action::Find("hit".into(), true, 3, false), &mut pending)?;
+            source.act(Action::Find(String::new(), true, 4, true), &mut pending)?;
+            let Source::Local(d) = &mut source else {
+                unreachable!()
+            };
+            assert!(!d.searching() && d.find_step()?.is_none());
+            assert_eq!(d.desktop().term.scrolled()?, stays);
         }
         Ok(())
     }
