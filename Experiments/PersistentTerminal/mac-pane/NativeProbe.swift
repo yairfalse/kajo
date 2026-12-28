@@ -317,7 +317,11 @@ extension KajoApp {
         try press(116, [])
         try await wait("Page Up in the inner shell") { pane.cut?.screen.scrolled == true }
         pane.text("exit\r")
-        try await wait("the outer shell") { pane.cut?.screen.scrolled == false && pane.content.contains("K>") }
+        // Its prompt is above too. This one is the last thing on the screen.
+        try await wait("the outer shell") {
+            pane.cut?.screen.scrolled == false
+                && pane.content.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("K>")
+        }
         print("PASS earlier output scrolls in place by parts of a row, stays under new output, and a key returns to the prompt; less gets the wheel and the page keys")
     }
 
@@ -418,11 +422,11 @@ extension KajoApp {
     /// A drag past the top edge scrolls and selects what comes into view. The selection
     /// stays with its text when the view moves away, and Copy takes all of it.
     private func checkLongSelection(_ pane: GhostPane, _ window: NSWindow) async throws {
-        func mouse(_ type: NSEvent.EventType, _ column: Int, _ row: CGFloat) throws {
+        func mouse(_ type: NSEvent.EventType, _ column: Int, _ row: CGFloat, clicks: Int = 1) throws {
             let cell = pane.painter.cell
             let point = NSPoint(x: (CGFloat(column) + 0.5) * cell.width, y: (row + 0.5) * cell.height)
             guard let event = NSEvent.mouseEvent(with: type, location: pane.convert(point, to: nil), modifierFlags: [],
-                timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)
+                timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: clicks, pressure: 1)
             else { throw KajoError("No mouse event") }
             switch type {
             case .leftMouseDown: pane.mouseDown(with: event)
@@ -475,9 +479,51 @@ extension KajoApp {
         board.clearContents()
         pane.copySelection(to: board)
         try await wait("Copy after Select All") { board.string(forType: .string)?.contains(lines(1001...1300) + "\nLONG42") == true }
+        // A click right after Copy, before the engine can have answered.
+        board.clearContents()
+        pane.selectAll(nil)
+        pane.copySelection(to: board)
         try mouse(.leftMouseDown, 0, 0)
         try mouse(.leftMouseUp, 0, 0)
         guard pane.selection == nil else { throw KajoError("A click left \(pane.selection?.count ?? 0) characters selected") }
+        try await wait("Copy before a click") { board.string(forType: .string)?.contains(lines(1001...1300) + "\nLONG42") == true }
+        // There is nothing to copy where nothing was written.
+        board.clearContents()
+        board.setString("from before", forType: .string)
+        try mouse(.leftMouseDown, 40, 1, clicks: 2)
+        try mouse(.leftMouseUp, 40, 1, clicks: 2)
+        pane.copySelection(to: board)
+        let item = NSMenuItem(title: "Copy", action: #selector(GhostPane.copy(_:)), keyEquivalent: "")
+        try await wait("Copy to be off for an empty cell") { !pane.validateUserInterfaceItem(item) }
+        pane.copySelection(to: board)
+        guard board.string(forType: .string) == "from before" else { throw KajoError("Copy of an empty cell replaced what was copied before") }
+        // The rows that are selected are below the pane once it is smaller.
+        let size = window.frame
+        let rows = pane.cut?.screen.rows ?? 0
+        try mouse(.leftMouseDown, 0, CGFloat(rows - 3))
+        try mouse(.leftMouseDragged, 3, CGFloat(rows - 2))
+        try mouse(.leftMouseUp, 3, CGFloat(rows - 2))
+        guard let before = pane.selection else { throw KajoError("Nothing is selected at the bottom") }
+        window.setFrame(NSRect(x: size.minX, y: size.minY, width: size.width * 0.7, height: size.height * 0.5), display: true)
+        try await wait("a smaller pane") { (pane.cut?.screen.rows ?? rows) < rows }
+        _ = (pane.selection, pane.selectedRange(), pane.accessibilitySelectedText())
+        window.setFrame(size, display: true)
+        try await wait("the old size") { pane.cut?.screen.rows == rows }
+        try await wait("the selection after two new sizes") { pane.selection == before }
+        try mouse(.leftMouseDown, 0, 0)
+        try mouse(.leftMouseUp, 0, 0)
+        // The engine selects a clicked line only if it has the text that the pane shows.
+        let columns = pane.cut?.screen.columns ?? 0
+        pane.text("\r")
+        pane.text("clear; printf '\\tone  two\\nkey \\033[8msecret\\033[0m end\\n\\033[44mbar\\033[K\\033[0m\\n界 é end\\n%0*d\\nODD%d' \(columns + 5) 7 $((40+2)); read -r reply\r")
+        try await wait("lines with more than text in them") { pane.content.contains("ODD42") }
+        for (row, text) in ["        one  two", "key        end", "bar", "界 é end", String(repeating: "0", count: columns + 4) + "7"].enumerated() {
+            try mouse(.leftMouseDown, 1, CGFloat(row), clicks: 3)
+            try mouse(.leftMouseUp, 1, CGFloat(row), clicks: 3)
+            try await copied(text, "Copy of clicked line \(row)")
+        }
+        try mouse(.leftMouseDown, 0, 0)
+        try mouse(.leftMouseUp, 0, 0)
         pane.text("\r")
         print("PASS a drag past the edge scrolls and selects, and Copy takes everything selected above and below the view")
     }
