@@ -579,6 +579,7 @@ impl Direct {
         writing: bool,
         listen: bool,
     ) -> Result<bool> {
+        let ended = self.ended();
         let e = self.inner.as_mut().unwrap();
         let replies = self.remaining == 0 && !e.term.pending_replies().is_empty();
         // A descendant can hold the PTY open silently after leader exit.
@@ -590,10 +591,15 @@ impl Direct {
         };
         let timeout = self.clock.timeout(Instant::now(), self.deferred, timeout);
         // A search goes on between two looks at the terminal and the viewer.
-        let timeout = if self.finding.is_empty() { timeout } else { 0 };
+        let timeout = match self.finding.is_empty() {
+            // Only the viewer can want something now.
+            true if ended => -1,
+            true => timeout,
+            false => 0,
+        };
         let mut fds = [
             libc::pollfd {
-                fd: e.master.as_raw_fd(),
+                fd: if ended { -1 } else { e.master.as_raw_fd() },
                 events: libc::POLLIN
                     | if writing && !replies {
                         libc::POLLOUT

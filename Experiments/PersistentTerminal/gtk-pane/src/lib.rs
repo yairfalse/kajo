@@ -341,6 +341,8 @@ struct Inbox {
     find: VecDeque<(String, bool)>,
     /// Changes to the selection and requests for its text, in order.
     marks: VecDeque<Input>,
+    /// The program is gone, and what it left stays with the worker.
+    over: bool,
     /// The worker ended. The pane selects and copies what it shows by itself.
     gone: bool,
     /// Something was typed, so the view goes back to the running screen. Not when the
@@ -406,6 +408,18 @@ impl Inbox {
 
     /// Add to the report. True if the viewer needs waking to read it: an
     /// unread report already has a notice on its way.
+    /// The program is gone. Nothing can be typed, and only the size still matters.
+    fn finish(&mut self) {
+        let woken = self.ready();
+        (self.access, self.over) = (Access::Ended, true);
+        self.pending
+            .retain(|input| matches!(input, Input::Resize(..)));
+        if woken && !self.ready() {
+            // The worker was told that there is something to read.
+            self.scroll = Some(0);
+        }
+    }
+
     fn tell(&mut self, change: impl FnOnce(&mut Report)) -> bool {
         let empty = self.report.is_empty();
         change(&mut self.report);
@@ -488,7 +502,8 @@ impl Inbox {
             self.scroll = Some(self.scroll.unwrap_or(0).saturating_add(rows));
             return true;
         }
-        if matches!(self.access, Access::ReadOnly | Access::Ended)
+        let wraps = self.over && matches!(input, Input::Resize(..));
+        if matches!(self.access, Access::ReadOnly | Access::Ended) && !wraps
             || ((self.access == Access::Connecting || self.paused)
                 && !matches!(input, Input::Resize(..)))
         {
@@ -875,10 +890,11 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
     let mut suffix = Vec::new();
     let mut offset = 0;
     let mut draining = false;
+    let (mut over, mut last) = (false, false);
     loop {
         #[cfg(test)]
         TURNS.set(TURNS.get() + 1);
-        let mut dirty = direct.drain_desktop()? || initial;
+        let mut dirty = direct.drain_desktop()? || initial || std::mem::take(&mut last);
         let mut interactive = std::mem::take(&mut initial);
         let mut report = false;
         if dirty {
@@ -1016,11 +1032,17 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                 }
                 draining = true;
             }
+        } else if over && let Some(Input::Resize(w, h)) = next {
+            direct.resize(w, h)?;
+            dirty = true;
         }
         if let Some(cut) = direct.present_if_due(dirty, interactive)? {
             #[cfg(test)]
             CUTS.set(CUTS.get() + 1);
             frame.meta = cut.grid.meta;
+            if over {
+                frame.meta[9] = 0;
+            }
             frame.rows.truncate(cut.grid.rows.len());
             for y in cut.repaint() {
                 let row = Arc::new(
@@ -1048,9 +1070,8 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
         } else if report && !wake(&mut socket)? {
             return Ok(());
         }
-        if direct.ended() {
-            // The terminal can close just before the shell is reaped. The
-            // viewer reads this report when the socket closes.
+        if !over && direct.ended() {
+            // The terminal can close just before the shell is reaped.
             let until = std::time::Instant::now() + Duration::from_millis(250);
             while !exited && std::time::Instant::now() < until {
                 if let Some(status) = direct.status()? {
@@ -1060,7 +1081,23 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
-            return Ok(());
+            // What it left can be scrolled, searched and copied until the pane closes.
+            direct.retire()?;
+            suffix.clear();
+            // Whatever it left switched on, a program that is gone wants no mouse.
+            (over, last, offset) = (true, frame.meta[9] != 0, 0);
+            {
+                let mut inbox = rx.lock().unwrap();
+                if !exited && let Some(status) = direct.status()? {
+                    exited = true;
+                    inbox.report.exited = Some(code(status));
+                }
+                inbox.finish();
+            }
+            if !wake(&mut socket)? {
+                return Ok(());
+            }
+            continue;
         }
         // Keys behind the rest of a suffix keep the socket readable, so do not listen then.
         // The view is still looked after, twice a second.
@@ -1159,6 +1196,7 @@ fn a_ready_paste_uses_one_bracket_pair_before_the_following_return() {
     assert!(tx.offer(Input::Text(vec![13])));
     assert!(tx.update(|q| q.finish_paste(Some("界".as_bytes().to_vec()))));
     let latest = Latest::default();
+    close_at_the_end(&tx);
     serve(direct, tx.input.clone(), latest.clone(), worker).unwrap();
     assert!(shows(
         &latest,
@@ -1180,6 +1218,7 @@ fn a_ready_mode_change_precedes_a_simultaneously_ready_cursor_key() {
     );
     assert!(tx.offer(Input::Key(b'A')));
     let latest = Latest::default();
+    close_at_the_end(&tx);
     serve(direct, tx.input.clone(), latest.clone(), worker).unwrap();
     assert!(
         shows(&latest, "1b 4f 41"),
@@ -1203,6 +1242,28 @@ fn wait_for(latest: &Latest, needle: &str) {
         assert!(std::time::Instant::now() < until, "missing {needle}");
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// The worker of a shell that ended stays with what the shell left. Close the pane then.
+#[cfg(test)]
+fn close_at_the_end(viewer: &Viewer) {
+    let (input, socket) = (viewer.input.clone(), viewer.socket.try_clone().unwrap());
+    std::thread::spawn(move || {
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while !input.lock().unwrap().over && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let _ = socket.shutdown(Shutdown::Both);
+    });
+}
+
+#[cfg(test)]
+fn join<T>(viewer: &Viewer, worker: std::thread::JoinHandle<T>) -> T {
+    close_at_the_end(viewer);
+    let result = worker.join().unwrap();
+    let over = viewer.input.lock().unwrap().over;
+    assert!(over, "the shell never ended, or the worker left with it");
+    result
 }
 
 #[test]
@@ -1233,13 +1294,13 @@ fn slow_draw_coalesces_notices_and_rearms_for_the_final_frame() {
     );
     latest.lock().unwrap().take(); // draw, rearming the slot
     assert!(viewer.offer(Input::Text(vec![13])));
-    owner.join().unwrap().unwrap();
-    viewer.socket.read_exact(&mut [0]).unwrap();
+    join(&viewer, owner).unwrap();
+    viewer.socket.read_exact(&mut [0, 0]).unwrap();
     assert!(shows(&latest, "FINAL"));
     assert_eq!(
         viewer.socket.read(&mut [0]).unwrap(),
         0,
-        "EOF after one notice"
+        "EOF after one notice of the last frame and one of the end"
     );
 }
 
@@ -1262,7 +1323,7 @@ fn continuous_output_paces_projections_and_shows_the_tail_before_exit() {
     wait_for(&latest, "FINAL");
     assert!(shows(&latest, "32768"));
     assert!(viewer.offer(Input::Text(vec![13])));
-    let cuts = worker.join().unwrap();
+    let cuts = join(&viewer, worker);
     let elapsed = start.elapsed();
     assert!(shows(&latest, "DONE"));
     // Initial grid, first output, post-input read and EOF can each draw
@@ -1280,6 +1341,7 @@ fn idle_worker_sleeps_but_still_receives_spontaneous_output() {
     let latest = Latest::default();
     let (viewer, socket) = Viewer::pair().unwrap();
     TURNS.set(0);
+    close_at_the_end(&viewer);
     drive(cmd, viewer.input.clone(), latest.clone(), socket).unwrap();
     assert!(
         latest
@@ -1421,9 +1483,67 @@ fn a_shells_exit_is_reported_while_a_program_it_left_behind_still_draws() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(!worker.is_finished());
-    worker.join().unwrap().unwrap();
+    join(&viewer, worker).unwrap();
     assert!(shows(&latest, "LATER"));
 }
+/// It leaves its terminal and lives on. Then nobody can see or stop it.
+#[test]
+fn a_program_without_its_terminal_is_stopped_at_the_end() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        r"printf 'LEFT\033[?1000h'; exec <&- >&- 2>&-; exec sleep 60",
+    ]);
+    let (viewer, socket) = Viewer::pair().unwrap();
+    let latest = Latest::default();
+    let (rx, output) = (viewer.input.clone(), latest.clone());
+    let worker = std::thread::spawn(move || drive(cmd, rx, output, socket));
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    let report = loop {
+        assert!(std::time::Instant::now() < until, "it never ended");
+        let mut inbox = viewer.input.lock().unwrap();
+        if inbox.over {
+            break std::mem::take(&mut inbox.report);
+        }
+        drop(inbox);
+        // The worker tells the rest at once. Look before it can.
+        std::hint::spin_loop();
+    };
+    // The end is told with it, and only once.
+    assert_eq!(report.exited, Some(None));
+    let process = format!("/proc/{}", report.started.unwrap());
+    assert!(!std::path::Path::new(&process).exists(), "it lives on");
+    // Nor does it have the mouse any more.
+    while !matches!(&*latest.lock().unwrap(), Some(frame) if frame.meta[9] == 0) {
+        assert!(std::time::Instant::now() < until, "it has the mouse");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    join(&viewer, worker).unwrap();
+    assert!(shows(&latest, "LEFT"));
+    assert_eq!(viewer.input.lock().unwrap().report.exited, None);
+}
+
+#[test]
+fn keys_that_came_too_late_leave_no_wakeup_behind() {
+    let (viewer, mut worker) = Viewer::pair().unwrap();
+    worker.set_nonblocking(true).unwrap();
+    assert!(viewer.offer(Input::Text(b"late".to_vec())));
+    viewer.input.lock().unwrap().finish();
+    // The worker reads what it was woken with, and gets no key.
+    let mut take = || {
+        let next = viewer.input.lock().unwrap().pop(&mut worker).unwrap();
+        let left = worker.read(&mut [0]).map_err(|error| error.kind());
+        assert_eq!(left, Err(ErrorKind::WouldBlock), "it would spin");
+        next
+    };
+    assert!(matches!(take(), None | Some(Input::Scroll(0))));
+    assert!(!viewer.offer(Input::Text(b"later".to_vec())));
+    assert!(take().is_none());
+    // The size still matters, and wakes it again.
+    assert!(viewer.offer(Input::Resize(90, 20)));
+    assert!(matches!(take(), Some(Input::Resize(90, 20))));
+}
+
 #[test]
 fn resize_and_typing_after_leader_exit_do_not_discard_descendant_output() {
     for event in [Input::Resize(91, 27), Input::Text(vec![b'x'])] {
@@ -1439,7 +1559,7 @@ fn resize_and_typing_after_leader_exit_do_not_discard_descendant_output() {
         let worker = std::thread::spawn(move || drive(cmd, rx, output, socket));
         wait_for(&latest, "DRAINING");
         assert!(tx.offer(event));
-        worker.join().unwrap().unwrap();
+        join(&tx, worker).unwrap();
         assert!(shows(&latest, "FINAL"), "lost the final child output");
     }
 }
@@ -1460,7 +1580,7 @@ fn a_shell_that_stops_reading_keeps_its_session_and_gets_one_application_cursor_
         assert!(tx.offer(Input::Text(vec![b'x'; 8192])));
     }
     assert!(tx.offer(Input::Key(b'A')));
-    worker.join().unwrap().unwrap();
+    join(&tx, worker).unwrap();
     assert!(
         shows(&latest, "1b 4f 41"),
         "expected one application-mode Up after the backlogged text: {:?}",
@@ -1762,6 +1882,7 @@ fn double_and_triple_clicks_select_words_and_lines_through_soft_wraps() {
     let latest = Latest::default();
     assert!(viewer.offer(Input::Resize(10, 8)));
     assert!(viewer.offer(Input::Text(vec![b'\n'])));
+    close_at_the_end(&viewer);
     drive(cmd, viewer.input.clone(), latest.clone(), socket).unwrap();
     let mut view = Viewport {
         frame: latest.lock().unwrap().take().unwrap(),
@@ -2689,6 +2810,7 @@ fn gtk_draws_the_final_cut_or_times_out_if_the_window_cannot_draw() {
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "printf FINAL"]);
         // Both the last notification and EOF precede the very first GTK dispatch.
+        close_at_the_end(&viewer);
         drive(cmd, viewer.input.clone(), latest.clone(), socket).unwrap();
         assert!(shows(&latest, "FINAL"));
         let drawn = Rc::new(Cell::new(false));
@@ -2914,7 +3036,7 @@ fn gtk_private_clipboards() {
 #[cfg(test)]
 fn check_long_selection(read: impl Fn(gdk::Clipboard) -> Option<Vec<u8>>) {
     let mut cmd = Command::new("/bin/sh");
-    let script = r"stty -echo; seq 1001 1300; printf 'key \033[8msecret\033[m\nREADY'; read a";
+    let script = r"stty -echo; seq 1001 1300; printf 'key \033[8msecret\033[m\nREADY'; read a; printf '\033[?1000h'";
     cmd.args(["-c", script]);
     let pane = Pane::open(Source::Shell(cmd), |_| ()).unwrap();
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -3009,16 +3131,18 @@ fn check_long_selection(read: impl Fn(gdk::Clipboard) -> Option<Vec<u8>>) {
     pane.tx.offer(Input::Mark(1001, Mark::Clear));
     pump("no clear", &|| pane.visible.borrow().frame.marks == 1001);
     assert_eq!(text(read(pane.area.clipboard())), all);
-    // The shell ends. What it left can be selected as often as before, even with a key
-    // that came too late for the worker to read.
+    // The shell ends. What it left can be scrolled, searched and copied as before.
     pointer("key Return");
     pump("the shell is still there", &|| {
-        pane.watch.as_ref().unwrap().finished.get()
+        pane.tx.input.lock().unwrap().over
     });
-    (pane.tx.input.lock().unwrap().pending).push_back(Input::Key(b'A'));
-    for row in [1, 2, 3] {
-        let line = number(row).to_string();
+    assert!(!pane.tx.offer(Input::Key(b'A')), "typed into nothing");
+    pump("the program that is gone has the mouse", &|| {
+        pane.visible.borrow().frame.meta[9] == 0
+    });
+    let select = |row: usize| {
         let y = 60 + h * (2 * row as i32 + 1) / 2;
+        let line = number(row).to_string();
         let old = pane.area.primary_clipboard().content();
         for step in [
             format!("mousemove --window %1 2 {y} mousedown 1"),
@@ -3033,7 +3157,28 @@ fn check_long_selection(read: impl Fn(gdk::Clipboard) -> Option<Vec<u8>>) {
         });
         assert_eq!(text(read(pane.area.primary_clipboard())), line);
         assert_eq!(pane.selected_text().as_deref(), Some(line.as_str()));
-    }
+    };
+    [1, 2, 3].into_iter().for_each(select);
+    pane.tx.offer(Input::Scroll(-200 * ROW));
+    pump("no scrolling after the end", &|| {
+        (1001..1100).contains(&number(1))
+    });
+    select(1);
+    pane.tx.offer(Input::Find("1007".into(), true));
+    pump("no search after the end", &|| {
+        pane.selected_text().as_deref() == Some("1007")
+    });
+    pane.tx.offer(Input::Find(String::new(), true));
+    let columns = pane.visible.borrow().frame.meta[0];
+    window.set_default_size(300, 300);
+    pump("no new width after the end", &|| {
+        pane.visible.borrow().frame.meta[0] < columns
+    });
+    // Without its worker the pane selects by itself, also if a request was never read.
+    let _ = pane.tx.socket.shutdown(Shutdown::Both);
+    pump("the worker stays", &|| pane.tx.input.lock().unwrap().gone);
+    (pane.tx.input.lock().unwrap().pending).push_back(Input::Resize(90, 20));
+    [1, 2, 3].into_iter().for_each(select);
     window.destroy();
 }
 
@@ -3266,7 +3411,7 @@ fn check_blinking() {
     settings.set_gtk_cursor_blink(true);
     enter();
     let start = std::time::Instant::now();
-    while !pane.watch.as_ref().unwrap().finished.get() {
+    while !pane.tx.input.lock().unwrap().over {
         assert!(
             start.elapsed() < Duration::from_secs(8),
             "the shell is still there"
@@ -3524,6 +3669,17 @@ fn watch_frames(
         tx.socket.as_raw_fd(),
         glib::IOCondition::IN | glib::IOCondition::HUP | glib::IOCondition::ERR,
         move |_, _| {
+            // The app hears of the end once the last frame is drawn.
+            let finish = || {
+                quit_after_draw.set(true);
+                if pending.get() {
+                    // A minimized window may never draw the final frame.
+                    let finish = done.clone();
+                    glib::timeout_add_local_once(Duration::from_millis(250), move || finish());
+                } else {
+                    done();
+                }
+            };
             match (&receiver.socket).read(&mut [0]) {
                 Ok(1) => {
                     report();
@@ -3532,6 +3688,9 @@ fn watch_frames(
                     #[cfg(feature = "wayland-preview")]
                     if let Some(layer) = receiver.preview.borrow_mut().as_mut() {
                         layer.show(&view, &mirror);
+                    }
+                    if receiver.input.lock().unwrap().over && !quit_after_draw.get() {
+                        finish();
                     }
                     return glib::ControlFlow::Continue;
                 }
@@ -3543,17 +3702,10 @@ fn watch_frames(
             report();
             ended.set(true);
             receiver.input.lock().unwrap().gone = true;
-            // Only a sequence-checked END leaves a hosted screen open.
-            if receiver.input.lock().unwrap().access == Access::Ended {
-                return glib::ControlFlow::Break;
-            }
-            quit_after_draw.set(true);
-            if pending.get() {
-                // A minimized window may never draw the final frame.
-                let finish = done.clone();
-                glib::timeout_add_local_once(Duration::from_millis(250), move || finish());
-            } else {
-                done();
+            // Only a sequence-checked END leaves a hosted screen open. The end of a shell
+            // here is known already.
+            if receiver.input.lock().unwrap().access != Access::Ended {
+                finish();
             }
             glib::ControlFlow::Break
         },
@@ -4565,7 +4717,7 @@ fn a_program_that_stops_reading_does_not_stop_find_and_gets_every_byte_later() {
     assert!(viewer.offer(Input::Scroll(i32::MAX)));
     wait_for(&latest, &BYTES.to_string());
     assert!(viewer.offer(Input::Text(b"\n".to_vec())));
-    worker.join().unwrap().unwrap();
+    join(&viewer, worker).unwrap();
 }
 
 #[test]
@@ -4633,7 +4785,7 @@ fn keys_end_a_running_search_and_leave_one_that_was_asked_for_after_them() {
     let frame = latest.lock().unwrap().clone().unwrap();
     assert!(frame.scrolled && frame.rows.iter().any(|row| row.text.contains("needle")));
     assert!(viewer.offer(Input::Text(b"\n".to_vec())));
-    worker.join().unwrap().unwrap();
+    join(&viewer, worker).unwrap();
 }
 
 #[test]
@@ -5040,7 +5192,7 @@ fn a_program_that_stopped_asking_for_whole_keys_gets_the_usual_bytes() {
     assert!(press(111, "", 1, Some(Input::Key(b'A'))));
     shows("78 1b 5b 41");
     assert!(viewer.offer(Input::Text(b"\n".to_vec())));
-    worker.join().unwrap().unwrap();
+    join(&viewer, worker).unwrap();
 }
 
 #[test]
