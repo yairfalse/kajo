@@ -199,6 +199,8 @@ extension KajoApp {
         }
         func top() -> Int { Int(pane.cut?.text.first?.trimmingCharacters(in: .whitespaces) ?? "") ?? -1 }
         func picture() throws -> NSBitmapImageRep {
+            // It lies over the text, and is somewhere else in each picture.
+            pane.bar.isHidden = true
             guard let image = pane.bitmapImageRepForCachingDisplay(in: pane.bounds) else { throw KajoError("No picture") }
             pane.cacheDisplay(in: pane.bounds, to: image)
             return image
@@ -319,6 +321,42 @@ extension KajoApp {
         pane.text("exit\r")
         try await wait("the outer shell") { pane.cut?.screen.scrolled == false && pane.content.contains("K>") }
         print("PASS earlier output scrolls in place by parts of a row, stays under new output, and a key returns to the prompt; less gets the wheel and the page keys")
+    }
+
+    /// A scroll bar shows for a moment when the view moves, says where that is, and moves it.
+    private func checkScrollBar(_ pane: GhostPane) async throws {
+        func turn(_ rows: CGFloat) throws {
+            let points = Int32((rows * pane.painter.cell.height).rounded())
+            guard let made = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: points, wheel2: 0, wheel3: 0),
+                  let event = NSEvent(cgEvent: made) else { throw KajoError("No wheel event") }
+            pane.scrollWheel(with: event)
+        }
+        func drag(to value: Double) {
+            pane.bar.doubleValue = value
+            pane.bar.sendAction(pane.bar.action, to: pane.bar.target)
+        }
+        let edge = NSPoint(x: pane.frame.maxX - 2, y: pane.frame.midY)
+        pane.text("seq 2001 2300; printf 'BAR%d' $((40+2)); read -r reply\r")
+        try await wait("output for the scroll bar") { pane.content.contains("BAR42") }
+        try await wait("no scroll bar for output that the view follows") { pane.bar.isHidden }
+        guard pane.hitTest(edge) === pane else { throw KajoError("A hidden scroll bar takes the pointer") }
+        try turn(5)
+        try await wait("the scroll bar") { !pane.bar.isHidden && pane.cut?.screen.scrolled == true }
+        guard pane.hitTest(edge) === pane.bar, pane.bar.doubleValue > 0.9, pane.bar.doubleValue < 1, pane.bar.knobProportion < 0.2 else {
+            throw KajoError("The scroll bar is at \(pane.bar.doubleValue), \(pane.bar.knobProportion) high, over \(String(describing: pane.hitTest(edge)))")
+        }
+        let last = pane.content
+        drag(to: 0)
+        try await wait("the oldest output") { pane.content != last && pane.bar.doubleValue == 0 }
+        try turn(3)
+        try await Task.sleep(for: .milliseconds(100))
+        guard pane.bar.doubleValue == 0 else { throw KajoError("Something is above the oldest output") }
+        try await wait("no scroll bar when nothing moves") { pane.bar.isHidden }
+        guard pane.cut?.screen.scrolled == true else { throw KajoError("The view left with the scroll bar") }
+        drag(to: 1)
+        try await wait("the running screen") { pane.cut?.screen.scrolled == false && pane.content.contains("BAR42") }
+        pane.text("\r")
+        print("PASS a scroll bar shows where the view is when it moves, moves it, and leaves the edge to the text after that")
     }
 
     /// A program that follows the mouse gets the middle and the right button. Copy is
@@ -1213,6 +1251,7 @@ extension KajoApp {
         try await checkCursor(pane, window)
         try await checkSettings(pane)
         try await checkScrolling(pane, window)
+        try await checkScrollBar(pane)
         try await checkSelecting(pane, window)
         try await checkLongSelection(pane, window)
 

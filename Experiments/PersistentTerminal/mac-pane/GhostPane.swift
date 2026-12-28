@@ -229,6 +229,21 @@ final class HistoryReader: NSObject {
     }
 }
 
+/// A scroll bar over the right edge of a pane.
+final class ScrollBar: NSScroller {
+    static let width = NSScroller.scrollerWidth(for: .regular, scrollerStyle: .overlay)
+    /// The pointer has the knob.
+    private(set) var held = false
+    override class var isCompatibleWithOverlayScrollers: Bool { true }
+    override var acceptsFirstResponder: Bool { false }
+    override func trackKnob(with event: NSEvent) {
+        held = true
+        defer { held = false }
+        super.trackKnob(with: event)
+    }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .arrow) }
+}
+
 /// AppKit owns interaction; only the execution owner interprets VT output.
 final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     static var attachment: String? = {
@@ -372,6 +387,10 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     private var dragging: NSPoint?
     private var pulling: Timer?
     private var anchor: GridText.Place?
+    /// Over the text, and only for a moment after the view moved or under the pointer.
+    let bar = ScrollBar()
+    /// How many rows the view is above the running screen, and how many it can be.
+    private var place = (up: 0, most: 0)
     /// What the drag selects by: cells, words or lines.
     private var clicks = 1
     private var reportLeft = false
@@ -398,6 +417,15 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         setAccessibilityElement(true)
         setAccessibilityRole(.textArea)
         setAccessibilityLabel(attach == nil ? "Terminal" : "Hosted terminal")
+        guard attach == nil else { return }
+        bar.scrollerStyle = .overlay
+        bar.frame = NSRect(x: bounds.width - ScrollBar.width, y: 0, width: ScrollBar.width, height: bounds.height)
+        bar.autoresizingMask = [.minXMargin, .height]
+        bar.isEnabled = true
+        bar.isHidden = true
+        bar.target = self
+        bar.action = #selector(barMoved)
+        addSubview(bar)
     }
     required init?(coder: NSCoder) { nil }
     deinit { worker.close() }
@@ -465,6 +493,15 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         if marking, event["mark"] as? Int == marks { showMarked(event) }
         // Under a pointer that is held still there is other text now.
         if seen != view, dragging != nil { extend() }
+        let at = event["place"] as? [Int] ?? []
+        let wasUp = place.up
+        place = at.count == 2 ? (at[0], at[1]) : (0, 0)
+        // Not for output that a view at its end follows.
+        if place.up + wasUp > 0, seen != view || prior?.part != next.screen.part {
+            showBar()
+        } else if !bar.isHidden {
+            setBar()
+        }
         if searching, let answer = event["finds"] as? [Int], answer.count == 3 {
             // One answer is for every press of Return that the engine knew of.
             if search == searches { waiting = false }
@@ -566,6 +603,8 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         updateFocus(false)
         dragging = nil
         pull()
+        NSObject.cancelPreviousPerformRequests(withTarget: self)
+        bar.isHidden = true
         NotificationCenter.default.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: window)
         NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
         super.viewWillMove(toWindow: newWindow)
@@ -913,7 +952,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let tracking { removeTrackingArea(tracking) }
-        let area = NSTrackingArea(rect: .zero, options: [.activeInKeyWindow,.mouseMoved,.inVisibleRect], owner: self)
+        let area = NSTrackingArea(rect: .zero, options: [.activeInKeyWindow,.mouseMoved,.mouseEnteredAndExited,.inVisibleRect], owner: self)
         addTrackingArea(area)
         tracking = area
     }
@@ -927,7 +966,14 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
             + (event.modifierFlags.contains(.option) ? 8 : 0)
         return send("mouse", [code, up, x, y] as [Any])
     }
+    override func mouseExited(with event: NSEvent) { if !bar.isHidden { hideBarSoon() } }
     override func mouseMoved(with event: NSEvent) {
+        // Where a program has the mouse, the edge is the program's too.
+        if !bar.isHidden {
+            hideBarSoon()
+        } else if mouseMode == 0 || place.up > 0, bar.frame.contains(convert(event.locationInWindow, from: nil)) {
+            showBar()
+        }
         if mouseMode == 3 && !event.modifierFlags.contains(.shift) { _ = pointer(event, button: 35) }
     }
     override func scrollWheel(with event: NSEvent) {
@@ -962,6 +1008,42 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         }
     }
     /// Move the view by parts of a row, up when negative.
+    /// Set the bar to where the view is. While it is dragged, it is where the pointer has it.
+    private func setBar() {
+        guard !bar.held, let screen = cut?.screen, place.most > 0 else { return }
+        let up = CGFloat(place.up) - screen.part
+        bar.doubleValue = Double(1 - up / CGFloat(place.most))
+        bar.knobProportion = CGFloat(screen.rows) / CGFloat(screen.rows + place.most)
+    }
+    private func showBar() {
+        // A full-screen program has no earlier output.
+        guard attach == nil, place.most > 0, !alternate else { bar.isHidden = true; return }
+        setBar()
+        bar.knobStyle = NSColor(rgb: palette.background).brightnessComponent < 0.5 ? .light : .dark
+        bar.isHidden = false
+        hideBarSoon()
+    }
+    private func hideBarSoon() {
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(hideBar), object: nil)
+        perform(#selector(hideBar), with: nil, afterDelay: 1, inModes: [.common])
+    }
+    @objc private func hideBar() {
+        if bar.held { return hideBarSoon() }
+        // The next move of the pointer asks again, and so does the view.
+        if let window, window.isKeyWindow,
+           bar.frame.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil)) { return }
+        // With "Show scroll bars: Always" it stays until the view is back at the end.
+        if NSScroller.preferredScrollerStyle == .legacy, place.up > 0 { return }
+        bar.isHidden = true
+    }
+    @objc private func barMoved() {
+        guard let rows = cut?.screen.rows else { return }
+        switch bar.hitPart {
+        case .decrementPage: scroll(-max(1, rows - 1) * 256)
+        case .incrementPage: scroll(max(1, rows - 1) * 256)
+        default: send("place", Int(((1 - bar.doubleValue) * Double(place.most) * 256).rounded()))
+        }
+    }
     private func scroll(_ parts: Int) { send("scroll", min(max(parts, Int(Int32.min)), Int(Int32.max))) }
     override func mouseDown(with event: NSEvent) {
         clicked?()

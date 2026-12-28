@@ -32,6 +32,8 @@ enum Action {
     Keep(u32),
     /// Move the view by parts of a row, up when negative.
     Scroll(i32),
+    /// Move it to a place above the running screen, in parts of a row.
+    Place(i64),
     /// Rows turned on the wheel in a full-screen program, up when negative.
     Wheel(i32),
     /// Go to the next match of a text, up or down. An empty text ends the search. Frames
@@ -246,6 +248,13 @@ impl Source {
                 Self::Local(d) => {
                     d.seen();
                     return d.scroll(by);
+                }
+                Self::Remote(_) => (),
+            },
+            Action::Place(up) => match self {
+                Self::Local(d) => {
+                    d.seen();
+                    return d.scroll_to(up);
                 }
                 Self::Remote(_) => (),
             },
@@ -779,6 +788,7 @@ impl Pane {
         // Whether the view is above the running screen, by how many 256ths of a row
         // it starts below the top of one, and the row that shows at the bottom then.
         let (mut scrolled, mut part, mut below) = (false, 0, None);
+        let mut place = (0, 0);
         // The match in view that a search stands on, and where it stands if it just ended.
         let (mut found, mut finds) = (None, None);
         // The number of the view, what it shows of the selection, and all its text if asked.
@@ -857,7 +867,7 @@ impl Pane {
                     push(y, &row);
                 }
                 (scrolled, part, found) = (cut.scrolled, cut.part, cut.found);
-                (view, marked) = (cut.view, cut.marked);
+                (view, marked, place) = (cut.view, cut.marked, cut.place);
                 let mut meta = cut.grid.meta;
                 if let Some(row) = cut.below {
                     if row.meta[5] == 1 {
@@ -922,7 +932,7 @@ impl Pane {
                 Source::Remote(h) => h.core.history.available,
             },
             "columns": m[0], "rows": m[1], "cursor": [m[2],m[3]], "cursor_visible": m[5]==1, "cursor_shape": cursor,
-            "scrolled": scrolled, "part": part,
+            "scrolled": scrolled, "part": part, "place": [place.0, place.1],
             "status": if ended {"ended"} else {"live"}, "text": text, "runs": lines,
         });
         if !full {
@@ -1121,6 +1131,7 @@ mod tests {
         for (action, scrolled) in [
             (None, true),
             (Some(Action::Scroll(-512)), true),
+            (Some(Action::Place(512)), true),
             (Some(Action::Input("x".into())), false),
         ] {
             let mut d = Direct::spawn(Command::new("/bin/cat"))?;
