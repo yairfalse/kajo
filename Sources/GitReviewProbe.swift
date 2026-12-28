@@ -405,27 +405,11 @@ extension KajoApp {
         }
         // Rows take the keyboard when a view opens, as the bundled ones do. A text answer has none.
         let answer = #"{"version":1,"view":{"title":"Slow","rows":[{"label":"late"}]}}"#
-        let folder = try LocalTransport.directory().appendingPathComponent("plugins", isDirectory: true)
-        // This adds plugins, so never to a folder someone uses.
-        guard ProcessInfo.processInfo.environment["KAJO_DATA_DIR"] != nil,
-              !FileManager.default.fileExists(atPath: folder.path) else {
-            throw KajoError("Set KAJO_DATA_DIR to a new folder: this check adds plugins.")
-        }
-        // Only its own three plugins, and the folder if nothing else is in it.
-        defer {
-            for id in ["probe-rows", "probe-slow", "probe-fail"] {
-                try? FileManager.default.removeItem(at: folder.appendingPathComponent("\(id).json"))
-            }
-            rmdir(folder.path)
-        }
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        for (id, script) in [("probe-rows", "echo '\(answer)'"), ("probe-slow", "sleep 2; echo '\(answer)'"),
-                             ("probe-fail", "sleep 1; echo broken >&2; exit 3")] {
-            let command: [String: Any] = ["id": "run", "label": id, "context": "none", "arguments": ["-c", script]]
-            let manifest: [String: Any] = ["version": 1, "id": id, "label": id, "executable": "/bin/sh", "commands": [command]]
-            try JSONSerialization.data(withJSONObject: manifest).write(to: folder.appendingPathComponent("\(id).json"))
-        }
-        model.loadPlugins()
+        let remove = try addProbePlugins([
+            ("probe-rows", "echo '\(answer)'"), ("probe-slow", "sleep 2; echo '\(answer)'"),
+            ("probe-fail", "sleep 1; echo broken >&2; exit 3"),
+        ])
+        defer { remove() }
         guard try await waitFor({ ["probe-rows.run", "probe-slow.run", "probe-fail.run"].allSatisfy { model.pluginActions[$0] != nil } }) else {
             throw KajoError("The slow and failing plugins did not load.")
         }
