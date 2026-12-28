@@ -50,8 +50,8 @@ enum Action {
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Marking {
-    /// Begin here. If the last field is false, nothing is selected until it extends.
-    From(u32, [usize; 4], bool),
+    /// Begin here. The last field is the text there, if it is selected at once.
+    From(u32, [usize; 4], Option<String>),
     To(u32, [usize; 4]),
     All,
     Clear,
@@ -278,10 +278,10 @@ impl Source {
                 let cells = |[top, left, bottom, right]: [usize; 4]| [(top, left), (bottom, right)];
                 if let Self::Local(d) = self {
                     match marking {
-                        Marking::From(view, at, shows) => d.mark(Mark::From {
+                        Marking::From(view, at, text) => d.mark(Mark::From {
                             view,
                             at: cells(at),
-                            shows,
+                            text,
                         })?,
                         Marking::To(view, at) => d.mark(Mark::To {
                             view,
@@ -965,7 +965,8 @@ impl Pane {
             event["beyond"] = json!(marked.cut);
         }
         if let Some(text) = told {
-            event["marked_text"] = json!(text);
+            // With the number of the request, as it can come with a later view.
+            event["marked_text"] = json!((self.marks, text));
         }
         if let Some(page) = page {
             event["history"] = page;
