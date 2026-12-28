@@ -1,7 +1,7 @@
 # The cask the homebrew-kajo tap publishes. packaging/cask.sh fills in the
 # sha256 of the release archive.
 cask "kajo" do
-  version "0.2.1"
+  version "0.3.0"
   sha256 "SHA256"
 
   url "https://github.com/yairfalse/kajo/releases/download/v#{version}/kajo-#{version}-macos-arm64.tar.gz"
@@ -13,10 +13,11 @@ cask "kajo" do
   depends_on macos: :sonoma
 
   app "Kajo.app"
-  # The command line finds the bundled plugins beside itself.
+  # The command line finds the bundled plugins, and kajo-host, beside itself.
   binary "kajo"
   binary "kajo-git"
   binary "kajo-workflow"
+  binary "kajo-host"
 
   caveats <<~EOS
     Kajo is not notarized yet, so macOS blocks the app and its kajo commands

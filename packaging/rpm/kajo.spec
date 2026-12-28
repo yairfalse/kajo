@@ -3,7 +3,7 @@
 %global debug_package %{nil}
 
 Name:           kajo
-Version:        0.2.1
+Version:        0.3.0
 Release:        1%{?dist}
 Summary:        Terminal workbench: your shell, and native instruments beside it
 # Kajo is MIT; the vendored crates add the rest (cargo metadata --all-features).
@@ -45,6 +45,11 @@ make install KAJO_ENGINE=vte PREFIX=%{buildroot}%{_prefix} CARGO_TARGET_DIR=%{_b
 %{_datadir}/doc/kajo/
 
 %changelog
+* Mon Dec 28 2026 Yair Etziony <154441282+yairfalse@users.noreply.github.com> - 0.3.0-1
+- Shortcuts and Ctrl keys work on keyboard layouts without Latin letters.
+- Mark a tab when its terminal bell rings while another is showing.
+- Show the end of piped build output with kajo view log.
+
 * Tue Dec 22 2026 Yair Etziony <154441282+yairfalse@users.noreply.github.com> - 0.2.1-1
 - Refuse agent-marked shared desktop launches and keep focus after closing a split.
 - Add worktree reviews to Return with a live diff and saved diagnostics.
