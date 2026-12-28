@@ -144,7 +144,7 @@ screen-costs:
 		-- native_bridge_stages --ignored --nocapture
 	.build/screen-costs --costs .build/screen-events
 
-phone-app: phone-logic-test
+phone-app: $(if $(filter simulator,$(PHONE_FOR)),phone-logic-test)
 	@rm -rf $(PHONE_APP) $(PHONE_APP).new
 	@hits=$$(grep -nE 'func[[:space:]]+`?($(OBJC_RESERVED))`?[[:space:]]*\([[:space:]]*\)|@objc[[:space:]]*\([[:space:]]*($(OBJC_RESERVED))[[:space:]]*\)|@objc[^/]*var[[:space:]]+`?($(OBJC_RESERVED))`?[^A-Za-z0-9_]' \
 	  Experiments/PersistentTerminal/phone-app/*.swift \
@@ -191,7 +191,8 @@ phone-app: phone-logic-test
 	else codesign --force --sign - $(PHONE_APP).new; fi
 	mv $(PHONE_APP).new $(PHONE_APP)
 
-phone-device:
+# The logic test runs once, before either build, also with -j.
+phone-device: phone-logic-test
 	@$(MAKE) phone-app PHONE_FOR=device
 
 # Runs the phone app's self-test in an iPhone simulator, against a local sshd and host
