@@ -280,16 +280,17 @@ not permission to run it.
 
 ![Native Kajo connects a terminal to a local shell and worktree. The CLI sends inspections to the Rust core over a Unix socket; the core provides the native inspector model.](assets/branding/diagrams/local-machine.svg)
 
-The released macOS app is Swift with **SwiftTerm**; the Linux app is Rust with
-**GTK 4 and VTE GTK 4**. Both use the Rust core for local workspace data
+The macOS app is Swift, and since 0.3.0 its panes are on **libghostty-vt**,
+Ghostty's terminal engine. The Linux app is Rust with **GTK 4**; its packages
+have **VTE GTK 4** as the engine. Both use the Rust core for local workspace data
 and inspector requests. The CLI uses an [authenticated Unix socket](docs/protocol.md)
 to publish to the running app. Plugins run as separate processes.
 
-When you build from source, every pane is on libghostty-vt instead: on
-[Apple silicon](docs/terminal.md#ghostty-desktop-on-macos) and on
-[Linux](docs/terminal.md#ghostty-desktop-on-linux). The workbench, CLI and native
-instruments are the same. On a Mac the next release follows; 0.2.1 still has
-SwiftTerm. The Linux packages have VTE until one with the engine in it is ready.
+When you build from source, every pane is on libghostty-vt on
+[Linux](docs/terminal.md#ghostty-desktop-on-linux) too, as on
+[Apple silicon](docs/terminal.md#ghostty-desktop-on-macos). The workbench, CLI and native
+instruments are the same. The Linux packages have VTE until one with the engine in it is
+ready. An Intel Mac builds with SwiftTerm.
 
 Kajo has no account, network listener, daemon, or terminal recording.
 It owns the local PTYs it opens. Closing the app does not detach those
@@ -297,7 +298,7 @@ shells, and restoring a workspace does not restart commands.
 
 For an opt-in alternative, see [Persistent Terminal v0](docs/persistent-v0/README.md):
 a separate experimental host keeps a named shell alive while Kajo is closed.
-A build from source includes that host, `kajo-host`, but nothing starts it until you ask; the released app does not have it. Read the [research index](research/README.md) or the [mobile companion design](docs/mobile-companion.md) for the evidence and proposed phone experience.
+The Mac release and a build from source include that host, `kajo-host`, but nothing starts it until you ask; the Linux packages do not have it. Read the [research index](research/README.md) or the [mobile companion design](docs/mobile-companion.md) for the evidence and proposed phone experience.
 
 ## Contributing
 

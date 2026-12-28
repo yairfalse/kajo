@@ -1,6 +1,6 @@
 # Terminal integration decision
 
-Kajo is moving to one terminal engine, libghostty-vt. A build from source uses it for every new pane, on an Apple silicon Mac and on Linux. SwiftTerm is the engine on an Intel Mac and the way back on Apple silicon; VTE GTK 4 is the way back on Linux. The released 0.2.1 still uses those two, and so do the Linux packages for now. SwiftTerm and VTE each own the PTY, terminal state, and rendering. Kajo supplies the explicit shell or agent command and starting directory; workspace loading and Git inspection are separate from terminal I/O. SwiftTerm is pinned in `Package.swift` and `Package.resolved` and builds with the macOS Command Line Tools. For now it comes from the `kajo-2` branch of the fork yairfalse/SwiftTerm: upstream's main at 00ff034 plus the curly underline fix proposed upstream as migueldeicaza/SwiftTerm#899, and nothing else; it is the head of #899 at the time. The fork's `kajo` branch holds what Kajo pinned before (upstream b3066961 plus the same fix). These branches are the only thing that keeps the pinned commits fetchable, so they are never rewritten or deleted, even if #899 changes. Once #899 is merged, Kajo goes back to upstream. Upstream's newer SwiftTerm lets a program in the terminal set the mouse pointer over it (OSC 22), as Ghostty 1.4.0 does, and Kajo takes that (the owner's choice, 2026-12-14). A shape stays until the program sets another, leaves the alternate screen, the terminal is reset, or the pane's shell exits. Kajo refuses one shape, `none`, which would hide the pointer: SwiftTerm hides it over the whole terminal view, Kajo's find bar and palette included, which sit on top of it, and Ghostty has no such shape either. `--terminal-probe` checks that a program can set the pointer and put it back, but not hide it.
+Kajo is moving to one terminal engine, libghostty-vt. The Mac app has it since 0.3.0, and a build from source uses it for every new pane, on an Apple silicon Mac and on Linux. SwiftTerm is the engine on an Intel Mac and the way back on Apple silicon; VTE GTK 4 is the way back on Linux, and the engine of the Linux packages for now. SwiftTerm and VTE each own the PTY, terminal state, and rendering. Kajo supplies the explicit shell or agent command and starting directory; workspace loading and Git inspection are separate from terminal I/O. SwiftTerm is pinned in `Package.swift` and `Package.resolved` and builds with the macOS Command Line Tools. For now it comes from the `kajo-2` branch of the fork yairfalse/SwiftTerm: upstream's main at 00ff034 plus the curly underline fix proposed upstream as migueldeicaza/SwiftTerm#899, and nothing else; it is the head of #899 at the time. The fork's `kajo` branch holds what Kajo pinned before (upstream b3066961 plus the same fix). These branches are the only thing that keeps the pinned commits fetchable, so they are never rewritten or deleted, even if #899 changes. Once #899 is merged, Kajo goes back to upstream. Upstream's newer SwiftTerm lets a program in the terminal set the mouse pointer over it (OSC 22), as Ghostty 1.4.0 does, and Kajo takes that (the owner's choice, 2026-12-14). A shape stays until the program sets another, leaves the alternate screen, the terminal is reset, or the pane's shell exits. Kajo refuses one shape, `none`, which would hide the pointer: SwiftTerm hides it over the whole terminal view, Kajo's find bar and palette included, which sit on top of it, and Ghostty has no such shape either. `--terminal-probe` checks that a program can set the pointer and put it back, but not hide it.
 
 ## Where Salomoniko stands — 28 December 2026
 
@@ -12,21 +12,20 @@ contain is a decision of its own. An earlier version of this page, and a comment
 [#107](https://github.com/yairfalse/kajo/issues/107), said the owner had decided against a
 switch. That was recorded wrongly.
 
-This describes the default branch at `7cba555`. The timings below are older and name their
-commit. It releases nothing.
+This describes 0.3.0. The timings below are older and name their commit.
 
 | Target | Default | What is left to do |
 |---|---|---|
-| macOS arm64 | **Ghostty**, in builds from source. The released 0.2.1 has SwiftTerm | Before a release: a day of real use by a person, the first with scrolling, Find and Option keys in a Ghostty pane. Also memory after output explained; an input method and VoiceOver tried by a person; an install on a Mac without developer tools |
+| macOS arm64 | **Ghostty**, in 0.3.0 and in builds from source | Not done before 0.3.0, by the owner's decision to release: a day of real use by a person, the first with scrolling, Find and Option keys in a Ghostty pane. Also memory after output explained; an input method and VoiceOver tried by a person; an install on a Mac without developer tools |
 | Linux arm64 and x86_64 | **Ghostty**, in builds from source. The packages have VTE | A decision on packages that contain the engine; an archive with it works on arm64; the work since #225 and a screen reader tried by a person, on x86_64 and under Wayland; key echo on x86_64 timed again under X11, after #207; timings on a real screen |
 | Intel Mac | SwiftTerm only | An engine qualified for it. The build refuses the Apple silicon library |
-| iPhone | Experimental | A real iPhone and an independently powered host ([#103](https://github.com/yairfalse/kajo/issues/103), [#105](https://github.com/yairfalse/kajo/issues/105)). Everything so far ran in the simulator |
+| iPhone | Experimental | A real iPhone and an independently powered host ([#103](https://github.com/yairfalse/kajo/issues/103), [#105](https://github.com/yairfalse/kajo/issues/105)). Everything measured so far ran in the simulator |
 
 ### What each kind of terminal does
 
-"Today" is what the released app, 0.2.1, opens. A dash means it is missing.
+A dash means it is missing.
 
-| | Mac today | Mac Ghostty build | Linux today | Linux Ghostty tab | Linux lasting shell |
+| | Mac 0.2.1, SwiftTerm | Mac 0.3.0, Ghostty | Linux packages, VTE | Linux Ghostty tab | Linux lasting shell |
 |---|---|---|---|---|---|
 | Works offline, needs no service | Yes | Yes | Yes | Yes | Its own host process, on this computer |
 | Keeps running when Kajo closes | — | Only a hosted shell opened with `--attach` | — | — | Yes, until a restart; logging out may end it |
@@ -40,7 +39,7 @@ commit. It releases nothing.
 | Option or Alt as Meta | Yes | Yes, except where Option types an ASCII character | Yes | Yes | Yes |
 | Font, theme, text zoom | Yes | Yes | Yes | Yes | Yes |
 | Cursor shape, from the settings and from programs | Yes | Yes; a hosted shell from the settings only | Yes | Yes | From the settings |
-| Cursor blinks, unless a program wants it steady | Only with the System cursor (#157) | Yes; a hosted shell always blinks | Only with the System cursor (#157) | Yes | By the desktop's setting only |
+| Cursor blinks, unless a program wants it steady | Only with the System cursor (#157) | Yes; a hosted shell always blinks | Yes | Yes | By the desktop's setting only |
 | Line spacing and history size from the settings | Yes | Yes, but a host decides how much history it keeps | Yes | Yes | Line spacing |
 | Commands on selected text | Yes | Yes, but not in a hosted shell | Yes | Yes | Not tested |
 | Splits of the same kind | Yes | Yes | Yes | Yes | —, adds a shell of the usual kind |
@@ -322,7 +321,7 @@ whose name ends in `-ghostty`. `make run-ghostty` runs the app with a profile of
 under `.build/ghostty-linux`, to try it beside the one you use.
 
 Every new pane is a Ghostty one: a first shell, a split, a pane of a saved workspace and
-an agent. **New VTE Shell** opens one as in the released app.
+an agent. **New VTE Shell** opens one as in the packages.
 
 A Ghostty tab follows its shell's directory, title and exit, and the app's
 shortcuts work from it, as do commands that act on selected text. Lines and

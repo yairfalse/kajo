@@ -9,10 +9,10 @@ Each release has:
 
 | File | For |
 | --- | --- |
-| `kajo-VERSION-macos-arm64.tar.gz` | macOS 14 or later on Apple silicon: `Kajo.app`, the `kajo` command line and the bundled `kajo-git` and `kajo-workflow` |
+| `kajo-VERSION-macos-arm64.tar.gz` | macOS 14 or later on Apple silicon: `Kajo.app` with Ghostty's engine, the `kajo` command line and the bundled `kajo-git`, `kajo-workflow` and `kajo-host` |
 | `kajo_VERSION_ubuntu-24.04_arm64.deb` | Ubuntu 24.04 on arm64 |
 | `kajo-VERSION-linux-aarch64.tar.gz` | Other Linux on arm64, with GTK 4 and VTE GTK 4 (0.76 or later) installed |
-| `kajo-VERSION.tar.gz` | The source, with every crate it needs: Linux builds need no network (macOS still fetches SwiftTerm) |
+| `kajo-VERSION.tar.gz` | The source the Linux packages are built from, with every crate for `KAJO_ENGINE=vte`: Linux builds need no network. For a build with Ghostty's engine, use a checkout |
 | `SHA256SUMS` | The checksum of each |
 
 **macOS, with Homebrew:**
@@ -23,8 +23,8 @@ brew install --cask yairfalse/kajo/kajo
 
 If Homebrew refuses the untrusted tap, `brew trust --cask
 yairfalse/kajo/kajo` trusts Kajo's cask alone, not the whole tap; then
-install again. The cask installs `Kajo.app` and puts `kajo`, `kajo-git` and
-`kajo-workflow` on your `PATH`.
+install again. The cask installs `Kajo.app` and puts `kajo`, `kajo-git`,
+`kajo-workflow` and `kajo-host` on your `PATH`.
 
 Kajo is not notarized yet, so macOS blocks the app and its `kajo` commands
 the first time. Clear the download flag on both:
@@ -39,8 +39,8 @@ Security when macOS asks. Never choose **Move to Trash**: it deletes the
 command.
 
 **macOS, by hand:** extract the archive, run `xattr -dr
-com.apple.quarantine Kajo.app kajo kajo-git kajo-workflow` where you
-extracted it, then move `Kajo.app` to `~/Applications` and the three
+com.apple.quarantine Kajo.app kajo kajo-git kajo-workflow kajo-host` where you
+extracted it, then move `Kajo.app` to `~/Applications` and the four
 commands together to a directory on your `PATH`.
 
 **Ubuntu 24.04 (arm64):** download the `.deb`. From your downloads folder,
@@ -86,8 +86,7 @@ that prefix's `bin` directory on `PATH` for the menu entry to appear.
 `packaging/` builds the distribution packages from the source archive:
 `rpm/kajo.spec` for Fedora, `debian/` for Ubuntu (with `rustc-1.97` and
 `cargo-1.97` from noble-updates), and `homebrew/kajo.rb` for the tap, whose
-checksum `packaging/cask.sh` fills in. The first release with
-the Ghostty engine also needs `binary "kajo-host"` there; 0.2.1 has no such file.
+checksum `packaging/cask.sh` fills in.
 
 ## Ghostty desktop build
 
