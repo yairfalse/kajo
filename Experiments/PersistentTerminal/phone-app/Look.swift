@@ -5,8 +5,8 @@
 // and names and Geist Mono for everything else, the terminal too, as the drawings the
 // person chose have them; both are in the app (fonts/). No glass, cards, pills or icons.
 //
-// Nothing here decides anything: these are the parts the screens in Machines.swift are
-// made of. Text from a host is shown as text and nothing else.
+// Nothing here decides anything: these are the parts the screens (Home.swift and those
+// it leads to) are made of. Text from a host is shown as text and nothing else.
 import UIKit
 
 enum Look {
