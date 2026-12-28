@@ -72,7 +72,7 @@ sequenceDiagram
 The opt-in Mac pane sends a whole clipboard paste as one `KEY` request:
 ASCII `paste:` followed by at most 8,186 bytes of UTF-8 text with the
 same character restrictions as submission: the client sends a space for
-each control character that is not allowed. Under a single control check
+each control character that is not allowed, and one newline for CR LF. Under a single control check
 the owner validates the text and samples bracketed-paste mode before
 writing the complete encoding (including both delimiters when enabled).
 This is typing, not a submission: partial delivery is possible and is

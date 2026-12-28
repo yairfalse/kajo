@@ -2263,7 +2263,10 @@ mod tests {
     #[test]
     fn a_program_without_bracketed_paste_gets_return_for_every_line() -> Result<()> {
         // Ctrl-J is another key than Return to an editor such as nano.
-        pastes("one\ntwo\n", false, "one\rtwo\r")
+        pastes("one\ntwo\n", false, "one\rtwo\r")?;
+        // Copied from Windows, a line break is one line break too.
+        pastes("one\r\ntwo\r\n", false, "one\rtwo\r")?;
+        pastes("one\r\ntwo", true, "\x1b[200~one\ntwo\x1b[201~")
     }
 
     #[test]

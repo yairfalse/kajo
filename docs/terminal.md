@@ -566,7 +566,8 @@ The primary selection keeps the text from the last completed selection.
 
 Paste accepts up to 16 MiB of UTF-8 text in a local shell, and 8,186 bytes in
 a hosted one. A control character in it (other than newline, return and tab)
-becomes a space, so it cannot act as a key or end the paste early. Newlines can
+becomes a space, so it cannot act as a key or end the paste early, and a line
+break from Windows becomes one newline. Newlines can
 execute commands. The terminal owner applies bracketed paste when the
 application requests it. Without that, a local shell gets Return for each
 newline, as if the lines were typed. A failed, oversized or non-text paste pauses input and

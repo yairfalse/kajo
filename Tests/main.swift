@@ -394,12 +394,13 @@ func verifyThemeColours() throws {
         }
         let swapped = try drawn(ink, palette, flags: 1 << 4)
         try require(swapped == Array(repeating: palette.background, count: 16), "Inverse text in the \(theme) theme is \(names(swapped))")
-        // Colours that a program chose itself stay as they are.
+        // Other colours stay as they are. Runs have no numbers, so one of the sixteen asked
+        // for in true colour cannot be told apart, here or on Linux.
         let own: [UInt32] = [0x123456, 0xFFFFFF, 0x000000, 0x5FD7AF]
         let kept = try drawn(own, palette)
-        try require(kept == own, "The \(theme) theme changed a program's own colours to \(names(kept))")
+        try require(kept == own, "The \(theme) theme changed other colours to \(names(kept))")
     }
-    print("PASS a pane draws a program's sixteen colours in the theme's, and its own colours as they are")
+    print("PASS a pane draws a program's sixteen colours in the theme's, and others as they are")
 }
 
 func verify(in dir: URL, coreOnly: Bool) throws {

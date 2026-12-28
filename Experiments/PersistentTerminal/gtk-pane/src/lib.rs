@@ -1308,11 +1308,7 @@ fn async_paste_losing_control_remains_accounted_for_at_detach() {
 
 #[test]
 fn failed_clipboard_reads_cannot_submit_a_partial_line_or_discard_resize() {
-    for bad in [
-        None,
-        Some(vec![0xff]),
-        Some(vec![b'x'; HOSTED_PASTE + 1]),
-    ] {
+    for bad in [None, Some(vec![0xff]), Some(vec![b'x'; HOSTED_PASTE + 1])] {
         let (viewer, mut worker) = Viewer::pair().unwrap();
         viewer.input.lock().unwrap().hosted = true;
         worker.set_nonblocking(true).unwrap();
