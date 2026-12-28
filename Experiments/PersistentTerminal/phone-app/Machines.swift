@@ -1214,7 +1214,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
             words = Self.targets(called, on: machine.address, warning: uncertain ? "Uncertain · " : "",
                                  role: composing.controller ? " · you have control" : "")
         } else if uncertain {
-            words = ["Delivery uncertain"]
+            words = Self.uncertainWords
         } else if live {
             words = [size + (composing.controller ? " · you have control" : " · read only")]
         } else {
@@ -1222,6 +1222,8 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         }
         bar.set(mode, firstOf: words, attention: uncertain || old)
     }
+
+    private static let uncertainWords = ["Delivery uncertain", "Uncertain"]
 
     /// Ways to say where the draft goes, from the fullest to the shortest. The
     /// terminal's name is never left out, nor is a warning before it.
@@ -1234,6 +1236,8 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         var found = [warning + both + role, warning + both]
         found.append("\(warning)To \(short(name, 14)) on \(short(address, 18))")
         found += [14, 10, 7, 4, 2].map { "\(warning)To \(short(name, $0))" }
+        // The largest text on the narrowest phone has no room for "To" as well.
+        found += [4, 2].map { "\(warning)\(short(name, $0))" }
         return found
     }
 
@@ -1730,24 +1734,7 @@ extension WatchController {
         try await wait("busy writer") { composing.outcome.contains("Another device has control") }
         try outcomeInView("Control refusal")
         try await rotate(landscape: false)
-        let address = String(repeating: "m", count: 60)
-        for (letter, warning) in [("w", ""), ("w", "Uncertain · "), ("名", ""), ("名", "Uncertain · ")] {
-            let name = String(repeating: letter, count: 60)
-            // As when the phone is turned: only the width changes after the words are set.
-            let line = StatusLine()
-            line.frame = CGRect(x: 0, y: 0, width: 900, height: 40)
-            line.layoutIfNeeded()
-            line.set("Read only", firstOf: Self.targets(name, on: address, warning: warning),
-                     attention: !warning.isEmpty)
-            guard line.shown.text.contains(" on m") else { throw Failure(why: "A wide status bar hides the machine") }
-            // 320 is an iPhone SE with Display Zoom.
-            for width in [667, 375, 320] {
-                line.frame = CGRect(x: 0, y: 0, width: width, height: 40)
-                guard line.shown.whole, line.shown.text.hasPrefix("\(warning)To \(letter)") else {
-                    throw Failure(why: "The status bar cuts long names at \(width) points: \(line.shown)")
-                }
-            }
-        }
+        try Self.checkBarWords()
         try await check(false)
         fputs("watch: busy\n", stderr)
         try await wait("desk release") { FileManager.default.fileExists(atPath: released) }
@@ -1794,6 +1781,52 @@ extension WatchController {
               terminal.alpha == 1, !composing.free, composing.again == nil else {
             throw Failure(why: "Final screen: \(bar.accessibilityLabel ?? "missing"), alpha \(terminal.alpha)")
         }
+    }
+
+    /// The status bar never hides which terminal a draft goes to, whatever text size the
+    /// phone is set to.
+    private static func checkBarWords() throws {
+        let sizes = [UIContentSizeCategory.large, .accessibilityExtraExtraExtraLarge]
+            .map { UITraitCollection(preferredContentSizeCategory: $0) }
+        guard Look.mono(11, for: sizes[1]).pointSize > Look.mono(11, for: sizes[0]).pointSize else {
+            throw Failure(why: "The largest text was not tried")
+        }
+        for traits in sizes {
+            if let problem = barProblem(traits) {
+                throw Failure(why: "\(problem), text at \(Look.mono(11, for: traits).pointSize) points")
+            }
+        }
+    }
+
+    private static func barProblem(_ traits: UITraitCollection) -> String? {
+        let address = String(repeating: "m", count: 60)
+        // As when the phone is turned: only the width changes after the words are set.
+        func line(_ mode: String, _ words: [String], attention: Bool) -> StatusLine {
+            let line = StatusLine(traits: traits)
+            line.frame = CGRect(x: 0, y: 0, width: 1400, height: 40)
+            line.layoutIfNeeded()
+            line.set(mode, firstOf: words, attention: attention)
+            return line
+        }
+        // 320 is an iPhone SE with Display Zoom.
+        let widths: [CGFloat] = [667, 375, 320]
+        for (letter, warning) in [("w", ""), ("w", "Uncertain · "), ("名", ""), ("名", "Uncertain · ")] {
+            let name = String(repeating: letter, count: 60)
+            let bar = line("Read only", targets(name, on: address, warning: warning), attention: !warning.isEmpty)
+            guard bar.shown.text.contains(" on m") else { return "A wide status bar hides the machine: \(bar.shown)" }
+            for width in widths {
+                bar.frame.size.width = width
+                guard bar.shown.whole, bar.shown.text.hasPrefix(warning), bar.shown.text.contains(letter) else {
+                    return "The status bar cuts long names at \(width) points: \(bar.shown)"
+                }
+            }
+        }
+        let bar = line("Not live", uncertainWords, attention: true)
+        for width in widths {
+            bar.frame.size.width = width
+            guard bar.shown.whole else { return "The status bar cuts the warning at \(width) points: \(bar.shown)" }
+        }
+        return nil
     }
 }
 #endif
