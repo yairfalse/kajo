@@ -160,11 +160,13 @@ extension KajoApp {
     func runSwitchProbe(_ window: NSWindow) { floatAndMeasure(window) { try await self.measureSwitches() } }
 
     /// `kajo --busy-probe`: the command palette, a pane switch and a search, while the split
-    /// beside them is quiet and while it prints without end, in turns. Each is asked for from
+    /// beside them is quiet, while it prints without end and while a plugin beside them has
+    /// not answered yet, in turns. Each is asked for from
     /// outside the main thread, so waiting for a busy one counts. The palette ends when its
     /// field has the keyboard, the switch when the other pane has it, and the search when its
-    /// match is selected. Nothing here waits for a drawn frame. Measurements only, about half
-    /// a minute, in a window that floats without taking the keyboard from other apps.
+    /// match is selected. Nothing here waits for a drawn frame. Measurements only, less than
+    /// a minute, in a window that floats without taking the keyboard from other apps. It needs
+    /// a new `KAJO_DATA_DIR`, for the plugin.
     @MainActor
     func runBusyProbe(_ window: NSWindow) { floatAndMeasure(window) { try await self.measureBusy(window) } }
 
@@ -219,9 +221,19 @@ extension KajoApp {
             return left.terminal.getSelection() == query
 #endif
         }
+        let remove = try addProbePlugins([("probe-wait", "sleep 50")])
+        defer { remove() }
+        try await waitFor("the slow plugin's command") { model.pluginActions["probe-wait.run"] != nil }
+        let loads = ["quiet split", "busy split", "slow plugin"]
         var times: [String: [Double]] = [:], printed = 0
-        for block in 0..<8 {
-            let busy = block % 2 == 1, load = busy ? "busy" : "quiet"
+        for block in 0..<12 {
+            let load = loads[block % loads.count], busy = load == "busy split"
+            var ticket: String?
+            if load == "slow plugin" {
+                model.run("probe-wait.run")
+                ticket = model.pluginTicket
+                guard ticket != nil, model.pluginVisible else { throw KajoError("The slow plugin did not start.") }
+            }
             if busy {
                 right.probeType("seq -f %.0f 1 1000000000\r")
                 try await waitFor("the flood") { lastNumber() > 1000 }
@@ -249,7 +261,7 @@ extension KajoApp {
                                             until: { matched(query) })
                 } catch {
                     let says = deck.findStatus
-                    throw KajoError("\(error.localizedDescription) With the split \(load), it says: \(says)")
+                    throw KajoError("\(error.localizedDescription) With the \(load), it says: \(says)")
                 }
                 deck.dismissFind()
                 if busy {
@@ -258,6 +270,8 @@ extension KajoApp {
                     guard after > before else { throw KajoError("The flood stopped at \(after).") }
                     printed += after - before
                 }
+                // One that answered or was stopped would do the same.
+                guard model.pluginTicket == ticket else { throw KajoError("The slow plugin did not keep running.") }
                 guard index > 0 else { continue }
                 for (name, value) in [("palette", palette.whole), ("pane switch", pane.whole), ("search", search.whole),
                                       ("wait to begin", max(palette.queue, pane.queue, search.queue))] {
@@ -270,6 +284,12 @@ extension KajoApp {
                 right.probeType("echo ENDED\(block)_$((6*7))\r")
                 try await waitFor("the end of the flood") { right.probeOutput.contains("ENDED\(block)_42") }
             }
+            if ticket != nil {
+                model.backToTerminal()
+                guard !model.pluginVisible, model.pluginTicket == nil else {
+                    throw KajoError("Closing the slow plugin did not stop it.")
+                }
+            }
         }
 #if KAJO_NATIVE
         let engine = "Ghostty"
@@ -277,8 +297,8 @@ extension KajoApp {
         let engine = "SwiftTerm"
 #endif
         for name in ["palette", "pane switch", "search", "wait to begin"] {
-            for load in ["quiet", "busy"] {
-                print("\(engine), \(load) split, \(name): \(Self.summary(times["\(load) \(name)"] ?? []))")
+            for load in loads {
+                print("\(engine), \(load), \(name): \(Self.summary(times["\(load) \(name)"] ?? []))")
             }
         }
         print("\(engine): the flood printed \(printed) lines between the first and last command of each sample.")

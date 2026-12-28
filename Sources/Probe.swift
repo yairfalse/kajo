@@ -122,6 +122,39 @@ extension KajoApp {
         exit(status)
 #endif
     }
+
+    /// Add plugins that run these shell scripts, never to a folder someone uses. Call what it
+    /// returns to take them away again.
+    func addProbePlugins(_ scripts: [(id: String, script: String)]) throws -> () -> Void {
+        let folder = try LocalTransport.directory().appendingPathComponent("plugins", isDirectory: true)
+        guard ProcessInfo.processInfo.environment["KAJO_DATA_DIR"] != nil,
+              !FileManager.default.fileExists(atPath: folder.path) else {
+            throw KajoError("Set KAJO_DATA_DIR to a new folder: this check adds plugins.")
+        }
+        // Only its own plugins, and the folder if nothing else is in it.
+        let remove = {
+            for (id, _) in scripts {
+                try? FileManager.default.removeItem(at: folder.appendingPathComponent("\(id).json"))
+            }
+            _ = rmdir(folder.path)
+        }
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            for (id, script) in scripts {
+                let command: [String: Any] = ["id": "run", "label": id, "context": "none", "arguments": ["-c", script],
+                                              "timeout_seconds": 60]
+                let manifest: [String: Any] = ["version": 1, "id": id, "label": id, "executable": "/bin/sh",
+                                               "commands": [command]]
+                try JSONSerialization.data(withJSONObject: manifest)
+                    .write(to: folder.appendingPathComponent("\(id).json"))
+            }
+        } catch {
+            remove()
+            throw error
+        }
+        model.loadPlugins()
+        return remove
+    }
 }
 
 /// Git Graph as the probes reach it: the bundled Git plugin's pinned
