@@ -1373,6 +1373,8 @@ struct Viewport {
     beyond: bool,
     /// All its text, once the engine told it.
     told: Option<String>,
+    /// Which selection the clipboard and the primary selection have.
+    put: [u32; 2],
     /// The button is down, and the engine knows where.
     held: bool,
     /// Where the pointer is, if it moved since.
@@ -1455,11 +1457,16 @@ impl Viewport {
         self.marking |= self.mark(tx, Mark::To { view, at: [hit; 2] });
     }
 
-    /// The text can come after the next selection was made.
-    fn hear(&mut self, copied: Copied) {
+    /// The text can come after the next selection was made. False if that one is on the
+    /// clipboard already.
+    fn hear(&mut self, copied: &Copied) -> bool {
         if self.marking && copied.marks == self.marks {
-            self.told = Some(copied.text);
+            self.told = Some(copied.text.clone());
         }
+        let put = &mut self.put[usize::from(copied.primary)];
+        let newer = copied.marks >= *put;
+        *put = copied.marks.max(*put);
+        newer
     }
 
     /// The text of the whole selection, if it is known here.
@@ -1474,6 +1481,7 @@ impl Viewport {
     fn copy(&mut self, tx: &Viewer, widget: &gtk::Widget, primary: bool) {
         if let Some(text) = self.whole() {
             set_text(widget, primary, &text);
+            self.put[usize::from(primary)] = self.marks;
             // It can be out of view when someone asks next.
             self.told = Some(text);
         } else if self.marking {
@@ -2866,8 +2874,14 @@ fn check_long_selection(read: impl Fn(gdk::Clipboard) -> Option<Vec<u8>>) {
         view.frame.marks == view.marks
     });
     assert_eq!(pane.selected_text(), None);
+    let marks = pane.visible.borrow().marks;
     pointer("mouseup 1");
     pump("still held", &|| !pane.visible.borrow().held);
+    assert_eq!(
+        pane.visible.borrow().marks,
+        marks + 1,
+        "the engine still follows the place of a click"
+    );
     // What was all in view when it was copied is known out of view too.
     let line = number(1).to_string();
     let old = pane.area.primary_clipboard().content();
@@ -3389,6 +3403,10 @@ fn clipboard_controls(
     drag.connect_drag_end(move |gesture, _, _| {
         let mut view = view.borrow_mut();
         view.anchor = None;
+        if view.held && !view.marking {
+            // Only a click. The engine need not follow its place any longer.
+            view.mark(&sender, Mark::Clear);
+        }
         view.held = false;
         view.dragging = None;
         if let Some(widget) = gesture.widget() {
@@ -4317,13 +4335,23 @@ fn a_scrolled_view_keeps_its_place_and_colours_until_something_is_typed() {
     // It is of this selection, and not of one that is made before it comes.
     held.marks += 1;
     let marks = held.marks;
-    held.hear(Copied { ..copied });
+    assert!(held.hear(&copied));
     assert_eq!(held.whole(), None);
-    held.hear(Copied {
+    // The next one is on the primary selection first, and stays there. The clipboard has
+    // neither yet.
+    held.put[1] = marks;
+    assert!(!held.hear(&copied));
+    let late = Copied {
+        primary: false,
+        ..copied
+    };
+    assert!(held.hear(&late));
+    let copied = Copied {
         primary: true,
         marks,
         text: text.clone(),
-    });
+    };
+    assert!(held.hear(&copied));
     assert_eq!(held.whole(), Some(text));
 
     // Another place shows other rows, so a selection of only the screen goes.
@@ -4780,8 +4808,9 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
     let hears = Rc::<Listeners>::default();
     let (view, widget) = (visible.clone(), area.clone());
     hears.copied.replace(Some(Box::new(move |copied| {
-        set_text(widget.upcast_ref(), copied.primary, &copied.text);
-        view.borrow_mut().hear(copied);
+        if view.borrow_mut().hear(&copied) {
+            set_text(widget.upcast_ref(), copied.primary, &copied.text);
+        }
     })));
     let sender = tx.clone();
     let watch = watch_frames(
