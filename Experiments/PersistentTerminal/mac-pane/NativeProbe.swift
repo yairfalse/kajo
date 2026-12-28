@@ -344,8 +344,13 @@ extension KajoApp {
         bar.mouseDown(with: try mouse(.leftMouseDown, knob.midY))
         guard !bar.held else { throw KajoError("The knob is still held after the button is up") }
     }
+
     private func moveToEdge(_ pane: GhostPane) throws -> NSEvent {
-        guard let move = NSEvent.mouseEvent(with: .mouseMoved, location: pane.convert(NSPoint(x: pane.bounds.maxX - 2, y: pane.bounds.midY), to: nil),
+        try move(pane, to: NSPoint(x: pane.bounds.maxX - 2, y: pane.bounds.midY))
+    }
+
+    private func move(_ pane: GhostPane, to point: NSPoint) throws -> NSEvent {
+        guard let move = NSEvent.mouseEvent(with: .mouseMoved, location: pane.convert(point, to: nil),
             modifierFlags: [], timestamp: 0, windowNumber: pane.window?.windowNumber ?? 0, context: nil, eventNumber: 1, clickCount: 0, pressure: 0)
         else { throw KajoError("No mouse event") }
         return move
@@ -390,6 +395,19 @@ extension KajoApp {
         guard pane.cut?.screen.scrolled == true else { throw KajoError("The view left with the scroll bar") }
         try turn(-1)
         try await wait("the scroll bar again") { !pane.bar.isHidden }
+        if NSScroller.preferredScrollerStyle == .overlay {
+            // Moves elsewhere in the pane do not keep it over the text.
+            let elsewhere = try move(pane, to: NSPoint(x: pane.bounds.midX, y: pane.bounds.midY))
+            try await wait("no scroll bar while the pointer moves elsewhere") {
+                pane.mouseMoved(with: elsewhere)
+                return pane.bar.isHidden || under()
+            }
+        } else {
+            // It is there in another window too, before anything moves.
+            pane.viewWillMove(toWindow: pane.window)
+            pane.viewDidMoveToWindow()
+            guard !pane.bar.isHidden else { throw KajoError("The scroll bar stayed behind, and it should always show") }
+        }
         try dragBar(pane, by: 2 * pane.frame.height)
         try await wait("the running screen") { pane.cut?.screen.scrolled == false && pane.content.contains("BAR42") }
         // The pointer at the edge asks for the bar, until a program takes the mouse.
@@ -703,7 +721,55 @@ extension KajoApp {
         try expect("outline", "of a pane without the keyboard")
         window.makeFirstResponder(pane)
         try expect("underline", "of a pane with the keyboard back")
+        try await checkBlinking(pane, window)
         print("PASS the cursor has the shape a program asks for, else the one in the settings, and is an outline while keys go elsewhere")
+    }
+
+    /// A cursor that is still blinks, unless a program or Reduce Motion wants it steady. That
+    /// draws nothing: the cells without the cursor lie over it, and Core Animation shows them.
+    private func checkBlinking(_ pane: GhostPane, _ window: NSWindow) async throws {
+        let moves = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        for (index, asked) in [(1, true), (2, false), (5, true), (6, false), (0, true)].enumerated() {
+            pane.text("printf '\\033[\(asked.0) qBLINK\(index)%d\\n' $((40+2))\r")
+            try await wait("cursor \(asked.0)") { pane.content.contains("BLINK\(index)42") }
+            guard !pane.cover.blinking else { throw KajoError("The cursor blinks while output arrives") }
+            try await Task.sleep(for: .milliseconds(800))
+            guard pane.cover.blinking == (asked.1 && moves) else {
+                throw KajoError("Cursor \(asked.0) \(pane.cover.blinking ? "blinks" : "is steady")")
+            }
+        }
+        if moves {
+            pane.displayIfNeeded()
+            let (draws, cover) = (pane.traceCount, pane.cover)
+            guard cover.frame.contains(pane.cursor), cover.hitTest(.zero) == nil,
+                  let image = cover.bitmapImageRepForCachingDisplay(in: cover.bounds) else { throw KajoError("Nothing covers the cursor") }
+            cover.cacheDisplay(in: cover.bounds, to: image)
+            // Every row of it: the cursor can be a line at the bottom.
+            for y in 0..<image.pixelsHigh {
+                for x in 0..<image.pixelsWide {
+                    guard let color = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), color.redComponent < 0.6
+                    else { throw KajoError("The cursor is in the picture that hides it") }
+                }
+            }
+            // What is on the glass changes, though nothing is drawn.
+            var seen: Set<Float> = []
+            for _ in 0..<26 {
+                if let now = cover.layer?.presentation()?.opacity { seen.insert(now) }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            guard seen == [0, 1] else { throw KajoError("The cursor is covered by \(seen.sorted()) in turn, not by 0 and 1") }
+            guard cover.blinking, pane.traceCount == draws else { throw KajoError("A blink drew the pane \(pane.traceCount - draws) times") }
+            // Reduce Motion can be turned on at any time. AppKit paints everything anew then.
+            let center = NSWorkspace.shared.notificationCenter
+            center.post(name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: NSWorkspace.shared)
+            guard !cover.blinking else { throw KajoError("The cursor blinks on without asking about Reduce Motion") }
+            try await wait("a blinking cursor after that") { cover.blinking }
+            window.makeFirstResponder(nil)
+            try await Task.sleep(for: .milliseconds(800))
+            guard !cover.blinking else { throw KajoError("The cursor blinks while keys go elsewhere") }
+            window.makeFirstResponder(pane)
+            try await wait("a blinking cursor with the keyboard back") { cover.blinking }
+        }
     }
 
     /// Keys for a program that asks for the Kitty keyboard protocol, as agents do, and

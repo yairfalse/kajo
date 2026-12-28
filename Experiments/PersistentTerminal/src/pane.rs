@@ -788,7 +788,8 @@ impl Pane {
         // Whether the view is above the running screen, by how many 256ths of a row
         // it starts below the top of one, and the row that shows at the bottom then.
         let (mut scrolled, mut part, mut below) = (false, 0, None);
-        let mut place = (0, 0);
+        // A host does not say yet, and its programs' shapes do not come through either.
+        let (mut place, mut blinks) = ((0, 0), true);
         // The match in view that a search stands on, and where it stands if it just ended.
         let (mut found, mut finds) = (None, None);
         // The number of the view, what it shows of the selection, and all its text if asked.
@@ -868,6 +869,7 @@ impl Pane {
                 }
                 (scrolled, part, found) = (cut.scrolled, cut.part, cut.found);
                 (view, marked, place) = (cut.view, cut.marked, cut.place);
+                blinks = cut.blinks;
                 let mut meta = cut.grid.meta;
                 if let Some(row) = cut.below {
                     if row.meta[5] == 1 {
@@ -932,6 +934,7 @@ impl Pane {
                 Source::Remote(h) => h.core.history.available,
             },
             "columns": m[0], "rows": m[1], "cursor": [m[2],m[3]], "cursor_visible": m[5]==1, "cursor_shape": cursor,
+            "cursor_blinks": blinks,
             "scrolled": scrolled, "part": part, "place": [place.0, place.1],
             "status": if ended {"ended"} else {"live"}, "text": text, "runs": lines,
         });
