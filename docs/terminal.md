@@ -2,26 +2,23 @@
 
 Kajo is moving to one terminal engine, libghostty-vt. A build from source on an Apple silicon Mac uses it for every pane. SwiftTerm is the engine on an Intel Mac and the way back on Apple silicon, and the released 0.2.1 still uses it. Linux uses VTE GTK 4 until its Ghostty tabs take over. SwiftTerm and VTE each own the PTY, terminal state, and rendering. Kajo supplies the explicit shell or agent command and starting directory; workspace loading and Git inspection are separate from terminal I/O. SwiftTerm is pinned in `Package.swift` and `Package.resolved` and builds with the macOS Command Line Tools. For now it comes from the `kajo-2` branch of the fork yairfalse/SwiftTerm: upstream's main at 00ff034 plus the curly underline fix proposed upstream as migueldeicaza/SwiftTerm#899, and nothing else; it is the head of #899 at the time. The fork's `kajo` branch holds what Kajo pinned before (upstream b3066961 plus the same fix). These branches are the only thing that keeps the pinned commits fetchable, so they are never rewritten or deleted, even if #899 changes. Once #899 is merged, Kajo goes back to upstream. Upstream's newer SwiftTerm lets a program in the terminal set the mouse pointer over it (OSC 22), as Ghostty 1.4.0 does, and Kajo takes that (the owner's choice, 2026-12-14). A shape stays until the program sets another, leaves the alternate screen, the terminal is reset, or the pane's shell exits. Kajo refuses one shape, `none`, which would hide the pointer: SwiftTerm hides it over the whole terminal view, Kajo's find bar and palette included, which sit on top of it, and Ghostty has no such shape either. `--terminal-probe` checks that a program can set the pointer and put it back, but not hide it.
 
-## Where Salomoniko stands — 27 December 2026
+## Where Salomoniko stands — 28 December 2026
 
 **Decision, by the owner: Ghostty's engine becomes the default.** On Apple silicon a build
-from source uses it now. Linux is next. An earlier version of this page, and a comment on
+from source uses it for every pane since [#219](https://github.com/yairfalse/kajo/pull/219).
+Linux is next: its Ghostty build opens every new pane with the engine
+([#228](https://github.com/yairfalse/kajo/pull/228)), but `make build`, `install` and
+`package` still use VTE. An earlier version of this page, and a comment on
 [#107](https://github.com/yairfalse/kajo/issues/107), said the owner had decided against a
-switch. That was recorded wrongly. This replaces the page of 19 December for
-[#107](https://github.com/yairfalse/kajo/issues/107) and describes the default branch at
-`6480dbc`, with the Linux font, color and cursor work since then
-([#211](https://github.com/yairfalse/kajo/pull/211),
-[#213](https://github.com/yairfalse/kajo/pull/213),
-[#217](https://github.com/yairfalse/kajo/pull/217)) and the Mac's keys, cursor, scrolling and Find
-([#220](https://github.com/yairfalse/kajo/pull/220),
-[#221](https://github.com/yairfalse/kajo/pull/221),
-[#222](https://github.com/yairfalse/kajo/pull/222),
-[#223](https://github.com/yairfalse/kajo/pull/223)). It releases nothing.
+switch. That was recorded wrongly.
+
+This describes the default branch at `33aa1ed`. The timings below are older and name their
+commit. It releases nothing.
 
 | Target | Default | What is left to do |
 |---|---|---|
 | macOS arm64 | **Ghostty**, in builds from source. The released 0.2.1 has SwiftTerm | Before a release: a day of real use by a person, the first with scrolling, Find and Option keys in a Ghostty pane. Also memory after output explained; an input method and VoiceOver tried by a person; an install on a Mac without developer tools |
-| Linux arm64 and x86_64 | VTE, until Ghostty takes over | The gaps in the next table; key echo on x86_64 timed again under X11, after #207; timings on a real screen; a package that contains the pane |
+| Linux arm64 and x86_64 | VTE, until Ghostty takes over | A screen reader; a package that contains the pane; the work since #225 tried by a person, on x86_64 and under Wayland; key echo on x86_64 timed again under X11, after #207; timings on a real screen |
 | Intel Mac | SwiftTerm only | An engine qualified for it. The build refuses the Apple silicon library |
 | iPhone | Experimental | A real iPhone and an independently powered host ([#103](https://github.com/yairfalse/kajo/issues/103), [#105](https://github.com/yairfalse/kajo/issues/105)). Everything so far ran in the simulator |
 
@@ -38,10 +35,12 @@ switch. That was recorded wrongly. This replaces the page of 19 December for
 | Select more than one screen | Yes | Yes, but not in a hosted shell | Yes | Yes | — |
 | Find | Yes | Yes | Yes | Yes | — |
 | Scroll bar | Yes | Yes, but not in a hosted shell | — | Yes | — |
+| After the shell ends: scroll, search, select, copy | Yes | Yes, but a hosted shell keeps only its last screen | Yes | Yes | — |
 | Mouse in programs | Yes | Yes | Yes | Yes | — |
 | Option or Alt as Meta | Yes | Yes, except where Option types an ASCII character | Yes | Yes | Yes |
 | Font, theme, text zoom | Yes | Yes | Yes | Yes | Yes |
 | Cursor shape, from the settings and from programs | Yes | Yes; a hosted shell from the settings only | Yes | Yes | From the settings |
+| Cursor blinks, unless a program wants it steady | Only with the System cursor (#157) | Yes; a hosted shell always blinks | Only with the System cursor (#157) | Yes | By the desktop's setting only |
 | Line spacing and history size from the settings | Yes | Yes, but a host decides how much history it keeps | Yes | Yes | Line spacing |
 | Commands on selected text | Yes | Yes, but not in a hosted shell | Yes | Yes | Not tested |
 | Splits of the same kind | Yes | Yes | Yes | Yes | —, adds a shell of the usual kind |
@@ -85,7 +84,7 @@ tabs and splits, on an M4 Pro with visible windows that someone was also using. 
 | Mac, app memory after that output | 166, 166 MiB | 181, 187 MiB | None set | **A bit more** |
 | Mac, another tab, p50 in four runs ([tabs and splits](performance/README.md#tabs-and-splits-in-both-engines)) | 11.9 to 13.4 ms | 8.3 to 8.7 ms | None set | Sooner, but see below |
 | Mac, a new split's first output, same runs | 25.3 to 26.6 ms | 36.8 to 38.7 ms | None set | **Later**, but see below |
-| Mac, a search in the history beside a busy pane, p50 in four runs ([commands](performance/README.md#commands-beside-a-pane-that-prints-without-end)) | 3.0 to 3.1 ms | 287.1 to 289.6 ms | None set | **Later**: it opens a sheet. The palette takes about 14 and 20 ms, the other pane 1 ms |
+| Mac, a search in the history beside a busy pane, p50 in four runs ([commands](performance/README.md#commands-beside-a-pane-that-prints-without-end)) | 3.0 to 3.1 ms | 287.1 to 289.6 ms | None set | **Later**. Timed when it still opened a sheet; since #222 a direct shell searches in place. The palette takes about 14 and 20 ms, the other pane 1 ms |
 | Linux arm64 VM, echo of a key, X11 without a GPU, two runs ([#94](persistent-v0/validation.md#a-ghostty-tab-beside-a-vte-tab-on-linux-94)) | 18.4 · 24.1, 18.4 · 26.0 ms | 4.1 · 7.1, 5.5 · 11.0 ms | 2 ms more | Passes |
 | Linux x86_64 PC, the same, GTK's own renderer, three runs, **before #207** (#203) | 19.3 · 23.4, 19.1 · 23.1, 19.0 · 22.7 ms | 21.0 · 30.3, 20.4 · 24.5, 20.4 · 24.7 ms | 2 ms more | **Does not pass**: the 95th percentile is 6.9 and 2.1 ms more in two of three runs. Not timed since |
 | Linux x86_64 PC, one typed letter, GNOME's compositor without a screen, two runs (#207) | 18.3 · 24.9, 17.3 · 25.7 ms | 3.7 · 4.3, 3.8 · 4.4 ms | 3 ms more | Passes |
