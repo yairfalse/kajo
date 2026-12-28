@@ -471,6 +471,24 @@ impl Direct {
     pub fn pid(&self) -> u32 {
         self.inner.as_ref().unwrap().child.id()
     }
+    /// A program may want Page Up and Page Down: one with the full screen or the cursor
+    /// keys for itself, or one in front of the shell that reads single keys.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn takes_pages(&self) -> Result<bool> {
+        let e = self.inner.as_ref().unwrap();
+        if e.term.screen()?.alternate || e.term.application_cursor()? {
+            return Ok(true);
+        }
+        let fd = e.master.as_raw_fd();
+        // SAFETY: the master is open, and both calls only read.
+        let (known, mode, front) = unsafe {
+            let mut mode: libc::termios = std::mem::zeroed();
+            let known = libc::tcgetattr(fd, &mut mode) == 0;
+            (known, mode, libc::tcgetpgrp(fd))
+        };
+        let reads_keys = known && mode.c_lflag & libc::ICANON == 0;
+        Ok(reads_keys && front > 0 && front as u32 != self.pid())
+    }
     /// The title the running program last set, empty until it sets one.
     pub fn title(&self) -> Result<std::borrow::Cow<'_, str>> {
         self.inner.as_ref().unwrap().term.title()

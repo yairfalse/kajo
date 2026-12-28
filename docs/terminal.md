@@ -54,8 +54,9 @@ In a Mac Ghostty pane, Option with a letter sends Escape and the letter, and Opt
 Left or Right goes back or forward by a word. A keyboard layout that needs Option for
 an ASCII character, such as `[` on a German one, types that character. Other characters
 that Option makes, such as `ß` or a dead `~`, cannot be typed that way, as in the
-installed app. Page Up and Page Down scroll at a shell's prompt, and go to a full-screen
-program.
+installed app. In a direct shell, Page Up and Page Down scroll at the prompt and while a
+program only prints, and go to a program that reads keys. In a hosted shell they always
+go to the program.
 
 ### Measured against today's engine
 

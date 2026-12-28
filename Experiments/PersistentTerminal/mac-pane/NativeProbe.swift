@@ -293,7 +293,22 @@ extension KajoApp {
         try press(121, [])
         try await wait("Page Down in less") { top() > rows && pane.cut?.screen.scrolled == false }
         pane.text("q")
-        try await wait("less exit") { !pane.content.contains("\n20\n") }
+        // Only the shell's screen shows the command.
+        try await wait("less exit") { pane.content.contains("less -P 'KAJO-WHEEL'") }
+        // It can also read keys without a screen of its own or a word about it.
+        pane.text("clear; seq 1 300 | less -X --no-keypad\r")
+        try await wait("less in the shell's screen") { top() == 1 && pane.content.contains("\n20\n") }
+        try press(121, [])
+        try await wait("Page Down in that less") { !pane.content.contains("\n20\n") && pane.cut?.screen.scrolled == false }
+        pane.text("q")
+        try await wait("the prompt after that less") { pane.content.contains("K>") }
+        // A program that only prints does not take the keys.
+        pane.text("printf 'BUILD%d' $((40+2)); sleep 1\r")
+        try await wait("a program that runs") { pane.content.contains("BUILD42") }
+        try press(116, [])
+        try await wait("Page Up while it runs") { pane.cut?.screen.scrolled == true }
+        pane.text("\r")
+        try await wait("the prompt after it") { pane.cut?.screen.scrolled == false }
         print("PASS earlier output scrolls in place by parts of a row, stays under new output, and a key returns to the prompt; less gets the wheel and the page keys")
     }
 

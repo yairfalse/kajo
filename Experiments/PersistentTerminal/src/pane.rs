@@ -276,8 +276,7 @@ impl Source {
                     }
                     return typed(d, pending, bytes);
                 } else if let (Some(page), Self::Local(d)) = (p.page, &mut *self)
-                    && !d.desktop().term.screen()?.alternate
-                    && !d.desktop().term.application_cursor()?
+                    && !d.takes_pages()?
                 {
                     d.seen();
                     return d.scroll(page);
