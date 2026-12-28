@@ -305,7 +305,38 @@ func verifyRemainingBridgeCalls(in dir: URL) throws {
     print("PASS every remaining Swift bridge call decodes under the core's strict request keys")
 }
 
+/// A selection in the pane, when the rows under it change.
+func verifyGrid() throws {
+    func grid(_ rows: [String], wrapped: Bool = false) -> GridText {
+        var screen = Screen()
+        screen.rows = rows.count
+        screen.columns = rows.map(\.count).max() ?? 0
+        screen.lines = rows.map { text in
+            var run = Run(x: 0, text: text)
+            if wrapped { run.flags = 1 << 15 }
+            return [run]
+        }
+        return GridText(screen)
+    }
+    let tall = grid(["one", "two", "three"])
+    let whole = NSRange(location: 4, length: 9)
+    guard let match = tall.match("", whole) else { throw KajoError("No match for two rows") }
+    try require(tall.range(of: match) == whole && tall.has(match, at: whole), "A selection is not where it was made")
+    for rows in [["one"], ["one", "two"], []] {
+        try require(grid(rows).range(of: match).location == NSNotFound, "\(rows.count) rows still have a selection of three")
+    }
+    // The same text at the same place in it, in other cells.
+    let wide = grid(["abcdefgh"], wrapped: true)
+    let narrow = grid(["abcd", "efgh"], wrapped: true)
+    let part = NSRange(location: 2, length: 4)
+    try require(wide.text == narrow.text, "A wrapped row is two lines")
+    try require(wide.has(wide.match("", part), at: part), "A selection is not where it was made")
+    try require(!narrow.has(wide.match("", part), at: part), "A new width left the highlight where it was")
+    print("PASS a selection in fewer rows is gone, and a new width moves its highlight")
+}
+
 func verify(in dir: URL, coreOnly: Bool) throws {
+    try verifyGrid()
     let previous = ProcessInfo.processInfo.environment["KAJO_DATA_DIR"]
     func resolveDirectory(_ path: String) throws -> URL {
         setenv("KAJO_DATA_DIR", path, 1)
