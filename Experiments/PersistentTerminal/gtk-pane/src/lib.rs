@@ -3,7 +3,7 @@
 use gtk::{gdk, glib, pango, prelude::*};
 use kajo_client_core::view::PaintedRow;
 use kajo_client_core::wire::{HOSTED_LIMIT, LOCAL_LIMIT};
-use kajo_host::{Direct, Hosted, KAJO_ANSI, Mark, PaneFrame as Frame, ROW};
+use kajo_host::{Direct, Hosted, KAJO_ANSI, Key as Pressed, Mark, PaneFrame as Frame, ROW};
 pub use kajo_host::{Matches, Shape};
 mod boxes;
 #[cfg(feature = "wayland-preview")]
@@ -221,6 +221,8 @@ enum Input {
     // Empty while GTK reads the clipboard. Later keys cannot pass this slot.
     Paste(Vec<u8>),
     Key(u8),
+    /// A whole key, for a program that asked for the Kitty keyboard protocol.
+    Press(Press),
     Resize(u16, u16),
     Mouse(Mouse),
     /// Rows turned on the wheel in a full-screen program, up when negative.
@@ -237,6 +239,18 @@ enum Input {
     Copy {
         primary: bool,
     },
+}
+
+/// A key as it went down or up. The program may have stopped asking for whole keys by the
+/// time this is written; then `otherwise` is sent.
+struct Press {
+    code: u16,
+    mods: u16,
+    text: String,
+    plain: u32,
+    /// Released 0, pressed 1, repeated 2.
+    action: i32,
+    otherwise: Option<Box<Input>>,
 }
 
 /// A pointer event for the program, in xterm's button codes.
@@ -319,6 +333,9 @@ struct Inbox {
     /// Something was typed, so the view goes back to the running screen. Not when the
     /// keys are sent: a search or the wheel may have moved the view since.
     home: bool,
+    /// The parts of the Kitty keyboard protocol that the program asked for. Always 0 for
+    /// a shell of a host, which does not say.
+    keyboard: u8,
     report: Report,
 }
 
@@ -392,7 +409,7 @@ impl Inbox {
     }
 
     fn offer(&mut self, input: Input) -> bool {
-        let typed = matches!(input, Input::Text(_) | Input::Paste(_) | Input::Key(_));
+        let typed = input.typed();
         let accepted = self.accept(input);
         if typed && accepted {
             // What moved the view before is over. Only a search's end still counts.
@@ -465,7 +482,7 @@ impl Inbox {
             (Input::Mouse(Mouse { up: false, .. }) | Input::Wheel(_), _) if full => {
                 return false;
             }
-            (Input::Mouse(Mouse { up: true, .. }), _) => {
+            (Input::Mouse(Mouse { up: true, .. }) | Input::Press(Press { action: 0, .. }), _) => {
                 self.pending.push_back(input);
                 return true;
             }
@@ -509,6 +526,14 @@ impl Input {
     fn waiting(&self) -> bool {
         matches!(self, Self::Paste(bytes) if bytes.is_empty())
     }
+
+    fn typed(&self) -> bool {
+        match self {
+            Self::Text(_) | Self::Paste(_) | Self::Key(_) => true,
+            Self::Press(press) => press.action != 0,
+            _ => false,
+        }
+    }
 }
 
 /// How long typing may hold the window for its answer.
@@ -526,6 +551,8 @@ struct Viewer {
     grid: Cell<(u16, u16)>,
     /// The view scrolls because the pointer is held above or below the pane.
     pulling: Cell<bool>,
+    /// The keys that a program was told are down, and what each types without modifiers.
+    held: RefCell<HashMap<u32, u32>>,
     #[cfg(feature = "wayland-preview")]
     preview: RefCell<Option<preview::Layer>>,
 }
@@ -542,6 +569,7 @@ impl Viewer {
                 over: Cell::default(),
                 grid: Cell::default(),
                 pulling: Cell::default(),
+                held: RefCell::default(),
                 #[cfg(feature = "wayland-preview")]
                 preview: RefCell::default(),
             },
@@ -565,11 +593,11 @@ impl Viewer {
 
     fn offer(&self, input: Input) -> bool {
         // Typing returns to the running screen. Nothing may carry on from there.
-        if matches!(input, Input::Key(_) | Input::Text(_) | Input::Paste(_)) {
+        if input.typed() {
             self.glide.set(Glide::default());
         }
         #[cfg(feature = "wayland-preview")]
-        let key = matches!(input, Input::Key(_) | Input::Text(_));
+        let key = input.typed() && !matches!(input, Input::Paste(_));
         let accepted = self.update(|inbox| inbox.offer(input));
         #[cfg(feature = "wayland-preview")]
         if accepted
@@ -592,6 +620,55 @@ impl Viewer {
             self.answered(ECHO);
         }
         accepted
+    }
+
+    fn keyboard(&self) -> u8 {
+        self.input.lock().unwrap().keyboard
+    }
+
+    /// The key of `event` for a program that wants whole keys: the `text` it types, or
+    /// what it sends to any other program.
+    fn whole(&self, event: &gdk::KeyEvent, key: gdk::Key, text: &str, input: Input) -> Input {
+        let code = event.keycode();
+        let plain = event
+            .display()
+            .and_then(|display| {
+                let bare = gdk::ModifierType::empty();
+                display.translate_key(code, bare, event.layout() as i32)
+            })
+            .and_then(|(plain, ..)| plain.to_unicode());
+        // Ctrl with a Hebrew or Russian letter: programs know it by the Latin one.
+        let plain = match (plain, key.to_unicode()) {
+            (Some(plain), Some(key)) if !plain.is_ascii() && key.is_ascii() => {
+                Some(key.to_ascii_lowercase())
+            }
+            (plain, _) => plain,
+        };
+        let plain = plain.map_or(0, u32::from);
+        let repeated = self.held.borrow_mut().insert(code, plain).is_some();
+        Input::Press(Press {
+            code: code as u16,
+            mods: key_modifiers(event.modifier_state()),
+            text: text.into(),
+            plain,
+            action: if repeated { 2 } else { 1 },
+            otherwise: Some(Box::new(input)),
+        })
+    }
+
+    /// A key went up. Tells a program that was told it went down and wants to know.
+    fn release(&self, code: u32, state: gdk::ModifierType, wanted: bool) {
+        let held = self.held.borrow_mut().remove(&code);
+        if let Some(plain) = held.filter(|_| wanted) {
+            self.offer(Input::Press(Press {
+                code: code as u16,
+                mods: key_modifiers(state),
+                text: String::new(),
+                plain,
+                action: 0,
+                otherwise: None,
+            }));
+        }
     }
 
     /// Whether the worker has news, waiting for it at most this long.
@@ -704,7 +781,7 @@ fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStrea
                 // The host keeps the scrollback. Its view cannot move yet.
                 Some(Input::Scroll(_) | Input::Keep(_)) | None => (),
                 // The pane does not offer these for a host yet.
-                Some(Input::Mouse(_) | Input::Wheel(_) | Input::Find(..)) => (),
+                Some(Input::Press(_) | Input::Mouse(_) | Input::Wheel(_) | Input::Find(..)) => (),
                 // Its frames have no number, so nothing asks.
                 Some(Input::Mark(..) | Input::Copy { .. }) => (),
             }
@@ -768,6 +845,8 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
         let mut interactive = std::mem::take(&mut initial);
         let mut report = false;
         if dirty {
+            // Before the viewer can see anything of this output, its title included.
+            rx.lock().unwrap().keyboard = direct.keyboard()?;
             let now = direct.title()?;
             if now != title {
                 title = now.into_owned();
@@ -835,6 +914,27 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                         }
                         Some(Input::Key(key)) => {
                             suffix = direct.cursor_bytes(key)?;
+                            offset = 0;
+                        }
+                        Some(Input::Press(press)) => {
+                            let whole = direct.press_bytes(&Pressed {
+                                code: press.code,
+                                mods: press.mods,
+                                consumed: if press.text.is_empty() {
+                                    0
+                                } else {
+                                    press.mods & 1
+                                },
+                                text: &press.text,
+                                plain: press.plain,
+                                action: press.action,
+                            })?;
+                            suffix = match (whole, press.otherwise.map(|input| *input)) {
+                                (Some(whole), _) => whole,
+                                (None, Some(Input::Key(key))) => direct.cursor_bytes(key)?,
+                                (None, Some(Input::Text(text))) => text,
+                                (None, _) => Vec::new(),
+                            };
                             offset = 0;
                         }
                         Some(Input::Mouse(Mouse { button, up, x, y })) => {
@@ -3686,6 +3786,21 @@ fn latin(key: gdk::Key, code: u32, state: gdk::ModifierType) -> gdk::Key {
         .unwrap_or(key)
 }
 
+/// The modifiers as the engine numbers them.
+fn key_modifiers(state: gdk::ModifierType) -> u16 {
+    use gdk::ModifierType as Mods;
+    [
+        (Mods::SHIFT_MASK, 1),
+        (Mods::CONTROL_MASK, 2),
+        (Mods::ALT_MASK, 4),
+        (Mods::LOCK_MASK, 16),
+    ]
+    .into_iter()
+    .filter(|(mask, _)| state.contains(*mask))
+    .map(|(_, number)| number)
+    .sum()
+}
+
 /// What a pressed key sends, in xterm's encoding. `None` leaves the key to
 /// the window. Plain text arrives through the input method instead.
 fn keystroke(key: gdk::Key, state: gdk::ModifierType) -> Option<Input> {
@@ -4457,6 +4572,77 @@ fn a_bell_is_reported_but_not_the_one_that_ends_a_title() {
 }
 
 #[test]
+fn a_whole_key_counts_as_typing_and_its_release_is_never_lost() {
+    let press = |action| {
+        Input::Press(Press {
+            code: 36,
+            mods: 1,
+            text: String::new(),
+            plain: 13,
+            action,
+            otherwise: None,
+        })
+    };
+    let mut inbox = Inbox {
+        access: Access::Writable,
+        ..Default::default()
+    };
+    // Typing returns to the running screen. Letting go of a key does not.
+    inbox.offer(press(0));
+    assert!(!inbox.home);
+    inbox.offer(press(1));
+    assert!(inbox.home);
+    while inbox.pending.len() < SLOTS {
+        assert!(inbox.offer(press(1)));
+    }
+    assert!(inbox.offer(press(0)) && !inbox.paused);
+    assert_eq!(inbox.pending.len(), SLOTS + 1);
+    assert!(!inbox.offer(press(1)) && inbox.paused);
+}
+
+#[test]
+fn a_program_that_stopped_asking_for_whole_keys_gets_the_usual_bytes() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        "stty raw -echo; printf READY; head -c 4 | od -An -tx1; read end",
+    ]);
+    let (viewer, socket) = Viewer::pair().unwrap();
+    let latest = Latest::default();
+    let (rx, output) = (viewer.input.clone(), latest.clone());
+    let worker = std::thread::spawn(move || drive(cmd, rx, output, socket));
+    let shows = |text: &str| {
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let frame = latest.lock().unwrap().clone().unwrap_or_default();
+            if frame.rows.iter().any(|row| row.text.contains(text)) {
+                return;
+            }
+            assert!(std::time::Instant::now() < until, "no {text}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    shows("READY");
+    // As sent while the last frame still said that a program wants them.
+    let press = |code, text: &str, action, otherwise: Option<Input>| {
+        viewer.offer(Input::Press(Press {
+            code,
+            mods: 0,
+            text: text.into(),
+            plain: 0,
+            action,
+            otherwise: otherwise.map(Box::new),
+        }))
+    };
+    assert!(press(53, "x", 1, Some(Input::Text(b"x".to_vec()))));
+    assert!(press(53, "", 0, None));
+    assert!(press(111, "", 1, Some(Input::Key(b'A'))));
+    shows("78 1b 5b 41");
+    assert!(viewer.offer(Input::Text(b"\n".to_vec())));
+    worker.join().unwrap().unwrap();
+}
+
+#[test]
 fn keys_send_what_xterm_sends() {
     use gdk::{Key, ModifierType as Mods};
     let none = Mods::empty();
@@ -4598,6 +4784,7 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
     });
     let sender = tx.clone();
     let banner = resume.clone();
+    let typing = keys.downgrade();
     im.connect_commit(move |_, s| {
         if sender.input.lock().unwrap().access != Access::Writable {
             gdk::Display::default().unwrap().beep();
@@ -4607,7 +4794,18 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
             sender.input.lock().unwrap().paused = true;
             false
         } else {
-            sender.type_in(Input::Text(s.as_bytes().to_vec()), hosted)
+            let mut input = Input::Text(s.as_bytes().to_vec());
+            // An input method that answers later has no key to tell of.
+            let event = typing.upgrade().and_then(|keys| keys.current_event());
+            if let Some(event) = event
+                .as_ref()
+                .and_then(|e| e.downcast_ref::<gdk::KeyEvent>())
+                && event.event_type() == gdk::EventType::KeyPress
+                && sender.keyboard() != 0
+            {
+                input = sender.whole(event, gdk::Key::VoidSymbol, s, input);
+            }
+            sender.type_in(input, hosted)
         };
         if !accepted {
             banner.set_visible(true);
@@ -4653,15 +4851,33 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
             }
             return glib::Propagation::Stop;
         }
-        let Some(input) = keystroke(key, state) else {
+        let Some(mut input) = keystroke(key, state) else {
             return glib::Propagation::Proceed;
         };
+        let event = controller.current_event();
+        if let Some(event) = event
+            .as_ref()
+            .and_then(|e| e.downcast_ref::<gdk::KeyEvent>())
+            && sender.keyboard() != 0
+        {
+            input = sender.whole(event, key, "", input);
+        }
         if !sender.type_in(input, hosted) {
             resume.set_visible(true);
             gdk::Display::default().unwrap().beep();
         }
         glib::Propagation::Stop
     });
+    let sender = tx.clone();
+    keys.connect_key_released(move |_, _, code, state| {
+        // Flag 2: the program wants to know when a key goes up.
+        let wanted = sender.keyboard() & 2 != 0;
+        sender.release(code, state, wanted);
+    });
+    let sender = tx.clone();
+    let focus = gtk::EventControllerFocus::new();
+    focus.connect_leave(move |_| sender.held.borrow_mut().clear());
+    area.add_controller(focus);
     let finished = Cell::new(false);
     let tell = notify.clone();
     let finish = Rc::new(move || {

@@ -1692,6 +1692,68 @@ fn a_ghostty_shell_takes_keys_beside_a_vte_tab_and_reports_its_directory_title_a
     });
     drop(russian);
     await_answer(&fixture.0, "ctrl+g");
+    // Whole keys for a program that asks for them, and only until it stops.
+    let asked = |name: &str, flags: &str, sent: &[u8], press: &dyn Fn()| {
+        send(&format!(
+            r#"stty raw -echo; printf '\033[>{flags}u\033]2;{name} on\007'; head -c {} > "$KAJO_TERMINAL_TEST_STATE/{name}"; printf '\033[<u'; stty sane; printf '\033]2;{name} off\007'"#,
+            sent.len()
+        ));
+        wait_for("a program that asks for keys", || {
+            visible_window(&format!("^Kajo — {name} on$"))
+        });
+        press();
+        // On a timeout, say what did arrive.
+        let until = Instant::now() + Duration::from_secs(10);
+        let read = || fs::read(fixture.0.join(name)).unwrap_or_default();
+        while read().len() < sent.len() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let read = read();
+        keys(&["keyup", "Up"]);
+        assert_eq!(
+            String::from_utf8_lossy(&read),
+            String::from_utf8_lossy(sent),
+            "{name}"
+        );
+        wait_for("the end of that program", || {
+            visible_window(&format!("^Kajo — {name} off$"))
+        });
+        await_answer(&fixture.0, "ctrl+g");
+    };
+    asked(
+        "told-apart",
+        "1",
+        b"\x1b[13;2u\ra\x1b[27u\x1b[A\x1b[105;5u",
+        &|| {
+            keys(&[
+                "key",
+                "shift+Return",
+                "Return",
+                "a",
+                "Escape",
+                "Up",
+                "ctrl+i",
+            ])
+        },
+    );
+    // Return, Tab and Backspace have no release here, so that a shell stays usable.
+    asked(
+        "releases",
+        "3",
+        b"\x1b[13;2ub\x1b[98;1:3u\x1b[1;1:1A\x1b[1;1:3A",
+        &|| keys(&["key", "shift+Return", "b", "Up"]),
+    );
+    asked(
+        "repeats",
+        "3",
+        b"\x1b[1;1:1A\x1b[1;1:2A\x1b[1;1:2A",
+        &|| keys(&["keydown", "Up"]),
+    );
+    // Programs know Ctrl+C by its Latin letter, whatever the key types.
+    asked("cyrillic", "1", b"\x1b[99;5u", &|| {
+        let _russian = RussianKeyboard::new();
+        keys(&["key", "ctrl+54"]);
+    });
     send(
         r#"printf '\033]2;Ghostty title\007'; read answer; print -r -- "$answer" > "$KAJO_TERMINAL_TEST_STATE/answer""#,
     );
