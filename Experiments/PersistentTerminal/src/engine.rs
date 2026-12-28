@@ -81,6 +81,11 @@ pub struct Engine {
     cells: H,
     /// Null until something is searched for.
     search: H,
+    /// The match that was gone to. The engine can choose one too, but only the next one in
+    /// an order that is not always that of the rows.
+    chosen: Option<Chosen>,
+    /// What is searched for.
+    needle: String,
     pixels: (u32, u32),
     /// The rows to keep above the screen, if a number was given.
     keep: Option<usize>,
@@ -88,6 +93,75 @@ pub struct Engine {
     #[cfg(test)]
     pub fail_after_resize: bool,
 }
+/// A cell that the engine follows through output, scrolling and new widths.
+pub struct Tracked(H);
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        // This is fine after the terminal is gone too.
+        unsafe { ghostty_tracked_grid_ref_free(self.0) }
+    }
+}
+
+/// The formatter's styled output as plain text, with spaces for what is concealed and none
+/// at the end of a line.
+fn unstyled(styled: &[u8]) -> String {
+    let mut text = String::with_capacity(styled.len());
+    let mut concealed = false;
+    // Cells hold no control characters, so an escape is always the formatter's.
+    for (i, piece) in styled.split(|byte| *byte == 0x1b).enumerate() {
+        let shown = match piece {
+            _ if i == 0 => piece,
+            [b'[', rest @ ..] => {
+                let end = rest.iter().position(|byte| (0x40..=0x7e).contains(byte));
+                let (codes, rest) = rest.split_at(end.unwrap_or(rest.len()));
+                let codes = std::str::from_utf8(codes).unwrap_or_default();
+                match rest.first() {
+                    Some(b'm') => conceals(codes, &mut concealed),
+                    // Cells that nothing was written to are stepped over.
+                    Some(b'C') => {
+                        let cells = codes.parse().unwrap_or(1);
+                        text.extend(std::iter::repeat_n(' ', cells));
+                    }
+                    _ => (),
+                }
+                rest.get(1..).unwrap_or_default()
+            }
+            // The end of a link's target. It can be any bytes, and is no text on the screen.
+            [b'\\', rest @ ..] => rest,
+            _ => &[],
+        };
+        for c in String::from_utf8_lossy(shown).chars() {
+            match c {
+                '\r' => (),
+                '\n' => {
+                    text.truncate(text.trim_end_matches(' ').len());
+                    text.push('\n');
+                }
+                _ => text.push(if concealed { ' ' } else { c }),
+            }
+        }
+    }
+    text.truncate(text.trim_end_matches(' ').len());
+    text
+}
+
+/// What the codes of a style say about concealing.
+fn conceals(style: &str, concealed: &mut bool) {
+    let mut codes = style.split(';');
+    while let Some(code) = codes.next() {
+        match code {
+            "" | "0" | "28" => *concealed = false,
+            "8" => *concealed = true,
+            // A colour: the numbers after it are no styles.
+            "38" | "48" | "58" => {
+                let rest = if codes.next() == Some("5") { 1 } else { 3 };
+                codes.by_ref().take(rest).for_each(drop);
+            }
+            _ => (),
+        }
+    }
+}
+
 impl Drop for Engine {
     fn drop(&mut self) {
         unsafe {
@@ -98,6 +172,15 @@ impl Drop for Engine {
             ghostty_terminal_free(self.term);
         }
     }
+}
+
+/// The first and last cell of a match, and its text.
+struct Chosen {
+    from: Tracked,
+    to: Tracked,
+    text: String,
+    /// It is on the alternate screen.
+    alternate: bool,
 }
 
 unsafe extern "C" fn response(_: H, user: H, p: *const u8, n: usize) {
@@ -152,6 +235,8 @@ impl Engine {
             iter: null_mut(),
             cells: null_mut(),
             search: null_mut(),
+            chosen: None,
+            needle: String::new(),
             pixels: c.cell_pixels,
             keep: None,
             #[cfg(test)]
@@ -518,6 +603,7 @@ impl Engine {
                 ))?;
             }
         }
+        text.clone_into(&mut self.needle);
         let needle = Str {
             ptr: text.as_ptr(),
             len: text.len(),
@@ -543,78 +629,267 @@ impl Engine {
         Ok(status == SEARCH_STATUS_COMPLETE)
     }
 
-    /// Show the terminal as it is now to the search, before `searched`.
+    /// Show the terminal as it is now to the search, if there is one.
     pub fn search_feed(&mut self) -> Result<()> {
+        if self.search.is_null() {
+            return Ok(());
+        }
         unsafe { check(ghostty_search_feed(self.search)) }
     }
 
-    /// Go to the next match, up or down, and around at the ends. The first one
-    /// is the newest. Moves the view if the match is not in it. False if there
-    /// is none.
-    pub fn search_select(&mut self, up: bool) -> Result<bool> {
-        let go = if up || self.searched()?.is_none() {
-            ghostty_search_select_next
-        } else {
-            ghostty_search_select_prev
-        };
-        match unsafe { go(self.search) } {
-            NO_VALUE => Ok(false),
-            code => check(code).map(|()| true),
+    /// Go to other matches, up (true) or down, and around at the ends. The first one is the
+    /// newest. Down from there is the oldest one, or nowhere if the search has not seen it
+    /// yet. Moves the view if the match is not in it. Returns which match it is now, from 1
+    /// for the newest or 0 for none, of how many, and whether it went to one.
+    pub fn search_go(&mut self, ways: &[bool], seen: bool) -> Result<(usize, usize, bool)> {
+        self.search_feed()?;
+        let all = self.matches()?;
+        let was = self.place_in(&all)?;
+        let (mut at, mut went) = (was, false);
+        for up in ways {
+            at = match at {
+                None if all.is_empty() => return Ok((0, 0, false)),
+                None => Some(0),
+                Some(at) if *up => Some((at + 1) % all.len()),
+                Some(0) if !seen => continue,
+                Some(at) => Some(at.checked_sub(1).unwrap_or(all.len() - 1)),
+            };
+            went = true;
         }
+        let Some(at) = at else {
+            return Ok((0, all.len(), false));
+        };
+        if !went {
+            return Ok((at + 1, all.len(), false));
+        }
+        let mut ends = Vec::with_capacity(2);
+        for cell in [&all[at].start, &all[at].end] {
+            let mut place = Place::default();
+            check(unsafe {
+                ghostty_terminal_point_from_grid_ref(self.term, cell, POINT_TAG_SCREEN, &mut place)
+            })?;
+            ends.push((place.y as usize, place.x.into()));
+        }
+        ends.sort_unstable();
+        let (from, to) = (self.track(ends[0])?, self.track(ends[1])?);
+        self.chosen = Some(Chosen {
+            text: self.text(&from, &to)?.unwrap_or_default(),
+            from,
+            to,
+            alternate: self.screen()?.alternate,
+        });
+        let (up, most) = self.scrolled()?;
+        let top = most - up;
+        if ends[0].0 < top || ends[1].0 >= top + usize::from(self.screen()?.rows) {
+            self.scroll((ends[0].0 as i64 - top as i64) as i32)?;
+        }
+        Ok((at + 1, all.len(), true))
     }
 
-    /// Which match is selected, counted from the newest, and how many there are.
-    pub fn search_count(&self) -> Result<(usize, usize)> {
-        let (mut at, mut total) = (0usize, 0usize);
+    /// Begin again at the newest match.
+    pub fn search_anew(&mut self) {
+        self.chosen = None;
+    }
+
+    /// Every match so far, the newest first. Only good until the terminal changes, so feed
+    /// the search before.
+    fn matches(&self) -> Result<Vec<Selection>> {
         if self.search.is_null() {
-            return Ok((at, total));
+            return Ok(Vec::new());
         }
-        unsafe {
-            check(ghostty_search_get(
-                self.search,
-                SEARCH_DATA_TOTAL_MATCHES,
-                out(&mut total),
-            ))?;
-            match ghostty_search_get(self.search, SEARCH_DATA_SELECTED_INDEX, out(&mut at)) {
-                NO_VALUE => return Ok((0, total)),
-                code => check(code)?,
+        let mut list = Matches::default();
+        let get = |list: &mut Matches| unsafe {
+            ghostty_search_get(self.search, SEARCH_DATA_MATCHES, out(list))
+        };
+        match get(&mut list) {
+            OUT_OF_SPACE => (),
+            code => return check(code).map(|()| Vec::new()),
+        }
+        let mut all: Vec<_> = (0..list.len).map(|_| Selection::default()).collect();
+        (list.ptr, list.cap) = (all.as_mut_ptr(), all.len());
+        check(get(&mut list))?;
+        all.truncate(list.len);
+        // The running screen can lie on more than one of the engine's pages. It lists what is
+        // on those from the oldest page to the newest, and only what is above them in order.
+        let mut pages = Vec::new();
+        for y in 0..self.screen()?.rows.into() {
+            let at = Point {
+                tag: POINT_TAG_ACTIVE,
+                value: Coordinate {
+                    x: 0,
+                    y,
+                    reserved: 0,
+                },
+            };
+            let mut cell = GridRef::default();
+            check(unsafe { ghostty_terminal_grid_ref(self.term, at, &mut cell) })?;
+            if pages.last() != Some(&cell.node) {
+                pages.push(cell.node);
             }
         }
-        Ok((at + 1, total))
+        let page = |found: &Selection| pages.iter().rposition(|page| *page == found.start.node);
+        let end = all.iter().position(|found| page(found).is_none());
+        let end = end.unwrap_or(all.len());
+        all[..end].sort_by_key(|found| std::cmp::Reverse(page(found)));
+        // One that wraps from the page above into the running screen stays in the list when
+        // its end is written over. Few are on two pages, so look at each of those.
+        let needle = self.needle.trim_end_matches(' ');
+        let mut gone = Vec::new();
+        for (i, found) in all.iter().enumerate() {
+            if found.start.node != found.end.node && !self.read(found)?.eq_ignore_ascii_case(needle)
+            {
+                gone.push(i);
+            }
+        }
+        for i in gone.into_iter().rev() {
+            all.remove(i);
+        }
+        Ok(all)
     }
 
-    /// The first and last cell of the selected match, as row and column. Rows
-    /// count from the oldest one kept. Call `search_feed` first if the terminal
-    /// changed.
-    pub fn searched(&self) -> Result<Option<[(usize, usize); 2]>> {
-        if self.search.is_null() {
+    /// Which of these is the match that was gone to.
+    fn place_in(&self, all: &[Selection]) -> Result<Option<usize>> {
+        let Some(chosen) = &self.chosen else {
+            return Ok(None);
+        };
+        if self.searched()?.is_none() {
             return Ok(None);
         }
-        let mut found = Selection::default();
-        unsafe {
-            match ghostty_search_get(self.search, SEARCH_DATA_SELECTED_MATCH, out(&mut found)) {
+        let mut now = Selection::default();
+        for (cell, end) in [(&chosen.from, &mut now.start), (&chosen.to, &mut now.end)] {
+            check(unsafe { ghostty_tracked_grid_ref_snapshot(cell.0, end) })?;
+        }
+        Ok(all.iter().position(|found| *found == now))
+    }
+
+    /// How many matches there are so far.
+    pub fn search_total(&self) -> Result<usize> {
+        let mut total = 0usize;
+        if !self.search.is_null() {
+            check(unsafe {
+                ghostty_search_get(self.search, SEARCH_DATA_TOTAL_MATCHES, out(&mut total))
+            })?;
+        }
+        Ok(total)
+    }
+
+    /// Which match was gone to, from 1 for the newest, or 0 for none. None if the search,
+    /// which begins again with a new width, has yet to come to it.
+    /// Feed the search before.
+    pub fn search_at(&self) -> Result<Option<usize>> {
+        if self.searched()?.is_none() {
+            return Ok(Some(0));
+        }
+        Ok(self.place_in(&self.matches()?)?.map(|at| at + 1))
+    }
+
+    /// The first and last cell of the match that was gone to, as row and column. Rows
+    /// count from the oldest one kept. None if other text is there now, perhaps only until
+    /// a program has drawn it anew, or if it is on the screen that is not shown.
+    pub fn searched(&self) -> Result<Option<[(usize, usize); 2]>> {
+        let Some(chosen) = &self.chosen else {
+            return Ok(None);
+        };
+        let (from, to) = (&chosen.from, &chosen.to);
+        let there = chosen.alternate == self.screen()?.alternate
+            && (self.text(from, to)?).is_some_and(|text| text.eq_ignore_ascii_case(&chosen.text));
+        if !there {
+            return Ok(None);
+        }
+        Ok(self
+            .tracked(from)?
+            .zip(self.tracked(to)?)
+            .map(<[_; 2]>::from))
+    }
+
+    /// Follow a cell, by its row from the oldest one kept and its column.
+    pub fn track(&self, (row, column): (usize, usize)) -> Result<Tracked> {
+        let at = Point {
+            tag: POINT_TAG_SCREEN,
+            value: Coordinate {
+                x: column as u16,
+                y: row as u32,
+                reserved: 0,
+            },
+        };
+        let mut cell = null_mut();
+        check(unsafe { ghostty_terminal_grid_ref_track(self.term, at, &mut cell) })?;
+        Ok(Tracked(cell))
+    }
+
+    /// Where a cell is now, or None if its row is no longer kept.
+    pub fn tracked(&self, cell: &Tracked) -> Result<Option<(usize, usize)>> {
+        let mut at = Place::default();
+        match unsafe { ghostty_tracked_grid_ref_point(cell.0, POINT_TAG_SCREEN, &mut at) } {
+            NO_VALUE => Ok(None),
+            code => check(code).map(|()| Some((at.y as usize, at.x.into()))),
+        }
+    }
+
+    /// The text from one cell through another. A wrapped line is one line, spaces at the
+    /// end of a line are left out, and concealed text is spaces.
+    pub fn text(&self, from: &Tracked, to: &Tracked) -> Result<Option<String>> {
+        let mut range = Selection::default();
+        for (cell, end) in [(from, &mut range.start), (to, &mut range.end)] {
+            match unsafe { ghostty_tracked_grid_ref_snapshot(cell.0, end) } {
                 NO_VALUE => return Ok(None),
                 code => check(code)?,
             }
         }
-        let mut ends = [(0, 0); 2];
-        for (cell, end) in [&found.start, &found.end].into_iter().zip(&mut ends) {
-            let mut at = Place::default();
-            unsafe {
-                match ghostty_terminal_point_from_grid_ref(
-                    self.term,
-                    cell,
-                    POINT_TAG_SCREEN,
-                    &mut at,
-                ) {
-                    NO_VALUE => return Ok(None),
-                    code => check(code)?,
-                }
+        self.read(&range).map(Some)
+    }
+
+    fn read(&self, range: &Selection) -> Result<String> {
+        struct Formatter(H);
+        impl Drop for Formatter {
+            fn drop(&mut self) {
+                unsafe { ghostty_formatter_free(self.0) }
             }
-            *end = (at.y as usize, at.x.into());
         }
-        ends.sort_unstable();
-        Ok(Some(ends))
+        let mut made = Formatter(null_mut());
+        // Plain output would have the concealed text in it, without a sign of that.
+        let (joined, styled, mut size) = (true, FORMATTER_FORMAT_VT, 0);
+        let extras = 0u32;
+        unsafe {
+            check(ghostty_formatter_terminal_new(
+                null(),
+                &mut made.0,
+                self.term,
+            ))?;
+            check(ghostty_formatter_set(
+                made.0,
+                FORMATTER_OPT_UNWRAP,
+                (&raw const joined).cast(),
+            ))?;
+            check(ghostty_formatter_set(
+                made.0,
+                FORMATTER_OPT_EMIT,
+                (&raw const styled).cast(),
+            ))?;
+            check(ghostty_formatter_set(
+                made.0,
+                FORMATTER_OPT_EXTRAS,
+                (&raw const extras).cast(),
+            ))?;
+            check(ghostty_formatter_set(
+                made.0,
+                FORMATTER_OPT_SELECTION,
+                (range as *const Selection).cast(),
+            ))?;
+            match ghostty_formatter_format_buf(made.0, null_mut(), 0, &mut size) {
+                OUT_OF_SPACE => (),
+                code => return check(code).map(|()| String::new()),
+            }
+            let mut text = vec![0; size];
+            check(ghostty_formatter_format_buf(
+                made.0,
+                text.as_mut_ptr(),
+                size,
+                &mut size,
+            ))?;
+            text.truncate(size);
+            Ok(unstyled(&text))
+        }
     }
 
     pub fn screen(&self) -> Result<Screen> {
@@ -1025,16 +1300,22 @@ mod abi {
         CELL_WIDE_SPACER_TAIL = 2;
         CELL_WIDE_WIDE = 1;
         STYLE_FLAG_INVISIBLE = 32;
+        POINT_TAG_ACTIVE = 0;
         POINT_TAG_SCREEN = 2;
         POINT_TAG_HISTORY = 3;
         SEARCH_STATUS_FEED_REQUIRED = 1;
         SEARCH_STATUS_COMPLETE = 2;
         SEARCH_OPT_NEEDLE = 1;
         SEARCH_DATA_TOTAL_MATCHES = 3;
-        SEARCH_DATA_SELECTED_INDEX = 4;
-        SEARCH_DATA_SELECTED_MATCH = 5;
+        SEARCH_DATA_MATCHES = 6;
         TERMINAL_SCROLL_VIEWPORT_DELTA = 2;
+        FORMATTER_FORMAT_VT = 1;
+        FORMATTER_OPT_EMIT = 1;
+        FORMATTER_OPT_UNWRAP = 2;
+        FORMATTER_OPT_EXTRAS = 5;
+        FORMATTER_OPT_SELECTION = 4;
         NO_VALUE = -4;
+        OUT_OF_SPACE = -3;
         UNSUPPORTED = -8;
     }
 
@@ -1073,8 +1354,12 @@ mod abi {
         layout!(Coordinate, GhosttyPointValue);
         layout!(GridRef, GhosttyGridRef, node, x, y);
         layout!(Selection, GhosttySelection, start, end, rectangle);
+        layout!(Matches, GhosttySelectionBuffer, ptr, cap, len);
         layout!(Place, GhosttyPointCoordinate, x, y);
         layout!(i32, GhosttySearchStatus);
+        layout!(i32, GhosttyFormatterFormat);
+        layout!(i32, GhosttyFormatterOption);
+        layout!(u32, GhosttyFormatterExtras);
         layout!(i32, GhosttyPointTag);
         {
             layout!(Scroll, GhosttyTerminalScrollViewport, tag, value);
@@ -1140,18 +1425,26 @@ mod abi {
         pub value: Coordinate,
     }
     #[repr(C)]
-    #[derive(Default)]
+    #[derive(Default, PartialEq)]
     pub(super) struct GridRef {
-        node: H,
+        /// The page. Only good for telling whether two cells are in the same one.
+        pub node: H,
         x: u16,
         y: u16,
     }
     #[repr(C)]
-    #[derive(Default)]
+    #[derive(Default, PartialEq)]
     pub(super) struct Selection {
         pub start: GridRef,
         pub end: GridRef,
         rectangle: bool,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct Matches {
+        pub ptr: *mut Selection,
+        pub cap: usize,
+        pub len: usize,
     }
     #[repr(C)]
     #[derive(Default)]
@@ -1196,8 +1489,6 @@ mod abi {
         pub(super) fn ghostty_search_free(s: H);
         pub(super) fn ghostty_search_tick(s: H, status: *mut i32) -> R;
         pub(super) fn ghostty_search_feed(s: H) -> R;
-        pub(super) fn ghostty_search_select_next(s: H) -> R;
-        pub(super) fn ghostty_search_select_prev(s: H) -> R;
         pub(super) fn ghostty_search_set(s: H, key: i32, value: *const c_void) -> R;
         pub(super) fn ghostty_search_get(s: H, key: i32, value: *mut c_void) -> R;
         pub(super) fn ghostty_terminal_point_from_grid_ref(
@@ -1206,6 +1497,10 @@ mod abi {
             tag: i32,
             out: *mut Place,
         ) -> R;
+        pub(super) fn ghostty_terminal_grid_ref_track(t: H, p: Point, r: *mut H) -> R;
+        pub(super) fn ghostty_tracked_grid_ref_free(r: H);
+        pub(super) fn ghostty_tracked_grid_ref_point(r: H, tag: i32, out: *mut Place) -> R;
+        pub(super) fn ghostty_tracked_grid_ref_snapshot(r: H, out: *mut GridRef) -> R;
         pub(super) fn ghostty_terminal_scroll_viewport(t: H, to: Scroll) -> R;
         pub(super) fn ghostty_terminal_new(
             a: *const c_void,
@@ -1238,6 +1533,15 @@ mod abi {
         pub(super) fn ghostty_row_get(row: u64, key: i32, out: H) -> i32;
         pub(super) fn ghostty_cell_get(cell: u64, key: i32, out: H) -> i32;
         pub(super) fn ghostty_terminal_grid_ref(t: H, p: Point, r: *mut GridRef) -> i32;
+        pub(super) fn ghostty_formatter_terminal_new(a: *const c_void, f: *mut H, t: H) -> R;
+        pub(super) fn ghostty_formatter_set(f: H, key: i32, value: *const c_void) -> R;
+        pub(super) fn ghostty_formatter_format_buf(
+            f: H,
+            buf: *mut u8,
+            n: usize,
+            written: *mut usize,
+        ) -> R;
+        pub(super) fn ghostty_formatter_free(f: H);
         pub(super) fn ghostty_grid_ref_graphemes(
             r: *const GridRef,
             buf: *mut u32,
