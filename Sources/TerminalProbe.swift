@@ -283,6 +283,13 @@ extension KajoApp {
             }
             let pid = view.process.shellPid
             var settings = TerminalPreferences.defaults
+            // SwiftTerm does not say how many lines it keeps, but its thumb shows it.
+            view.send(txt: "seq 2000\n")
+            guard await waitFor({ view.scrollThumbsize < CGFloat(normalGrid.rows) / 1500 }) else {
+                fputs("FAIL: A new terminal keeps fewer than \(settings.scrollbackLines) lines: thumb \(view.scrollThumbsize).\n", stderr)
+                model.terminals.stopAll()
+                exit(1)
+            }
             settings.fontSize = 22
             settings.theme = .light
             settings.cursor = .bar

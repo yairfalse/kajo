@@ -1818,7 +1818,11 @@ fn a_ghostty_shell_takes_keys_beside_a_vte_tab_and_reports_its_directory_title_a
     keys(&["key", "ctrl+shift+k"]);
     send("New VTE Shell");
     assert_eq!(opened(3), "/");
-    assert_ne!(engine("third"), "ghostty truecolor Kajo 32");
+    // VTE has its own version there, and both say that this is Kajo.
+    let third = engine("third");
+    let (version, rest) = third.split_once(' ').unwrap();
+    assert!(version.parse::<u32>().is_ok(), "{third}");
+    assert_eq!(rest, "truecolor Kajo 32");
     let grid = |marker: &str| {
         send(&format!(
             r#"stty size > "$KAJO_TERMINAL_TEST_STATE/{marker}""#

@@ -211,11 +211,17 @@ unsafe extern "C" fn scheme(_: H, user: H, told: *mut i32) -> bool {
     if user.is_null() || told.is_null() {
         return false;
     }
-    let dark = unsafe { &*user.cast::<RefCell<Replies>>() }.borrow().dark;
-    if dark == Some(true) {
-        unsafe { *told = COLOR_SCHEME_DARK };
-    }
-    dark.is_some()
+    let Some(dark) = unsafe { &*user.cast::<RefCell<Replies>>() }.borrow().dark else {
+        return false;
+    };
+    unsafe {
+        *told = if dark {
+            COLOR_SCHEME_DARK
+        } else {
+            COLOR_SCHEME_LIGHT
+        }
+    };
+    true
 }
 
 fn check(code: i32) -> Result<()> {
@@ -1398,6 +1404,7 @@ mod abi {
         RENDER_STATE_DATA_ROW_ITERATOR = 4;
         RENDER_STATE_DATA_CURSOR_VISUAL_STYLE = 10;
         RENDER_STATE_DATA_CURSOR_BLINKING = 12;
+        COLOR_SCHEME_LIGHT = 0;
         COLOR_SCHEME_DARK = 1;
         CURSOR_STYLE_BAR = 0;
         CURSOR_STYLE_BLOCK = 1;

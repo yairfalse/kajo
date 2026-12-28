@@ -61,6 +61,7 @@ fn run() -> Result<()> {
     let view = window.downgrade();
     let pane = Pane::open(
         handle.map_or_else(Source::shell, Source::Attached),
+        kajo_gtk_pane::Look::default(),
         move |event| {
             let title = match event {
                 Event::Started(_) | Event::Title(_) | Event::Bell | Event::Exited(_) => return,
