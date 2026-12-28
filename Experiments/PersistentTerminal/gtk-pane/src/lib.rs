@@ -1484,10 +1484,11 @@ impl Viewport {
         true
     }
 
-    /// The engine is gone. What it has not answered it never will, but what is in view can
-    /// still be copied.
+    /// The engine is gone. What it has not answered it never will, and the text may have
+    /// moved since, so nothing is selected then. The pane can select what is in view.
     fn alone(&mut self) {
-        if self.frame.marks != self.marks {
+        if self.marking && self.frame.marks != self.marks {
+            self.selection = None;
             self.unmark();
         }
     }
@@ -1500,6 +1501,10 @@ impl Viewport {
         let Some(mut hit) = self.hit(x, y, w, h) else {
             return;
         };
+        if tx.input.lock().unwrap().gone {
+            self.alone();
+            self.unmark();
+        }
         if let Some(from) = self.anchor {
             self.selection = Some((from.min(hit), from.max(hit)));
         }
@@ -1510,11 +1515,7 @@ impl Viewport {
             hit.1 = usize::from(self.frame.meta[0]) - 1;
         }
         let view = self.frame.view;
-        if self.mark(tx, Mark::To { view, at: [hit; 2] }) {
-            self.marking = true;
-        } else {
-            self.unmark();
-        }
+        self.marking |= self.mark(tx, Mark::To { view, at: [hit; 2] });
     }
 
     /// The text can come after the next selection was made.
@@ -4390,11 +4391,12 @@ fn a_drag_that_outlives_the_shell_still_copies_what_is_in_view() {
         assert_eq!(view.whole(), None, "the engine has not answered");
         view
     };
-    // The answer never comes.
+    // The answer never comes, so nobody knows what is selected.
     let mut view = drag();
     view.alone();
-    assert_eq!(view.whole().as_deref(), Some("irst\not"));
+    assert_eq!((view.marking, view.whole()), (false, None));
     // The answer is there, and the pointer moves on after the end.
+    let mut late = drag();
     let mut view = drag();
     view.frame.marks = 2;
     view.beyond = true;
@@ -4405,6 +4407,11 @@ fn a_drag_that_outlives_the_shell_still_copies_what_is_in_view() {
     view.extend(&viewer, (10., 20.), 40.);
     assert_eq!(view.whole().as_deref(), Some("irst\nothe"));
     assert_eq!(view.marks, 2);
+    // There is no answer, and the last output took the place where the drag began.
+    late.anchor = None;
+    late.dragging = Some((35., 25.));
+    late.extend(&viewer, (10., 20.), 40.);
+    assert_eq!((late.marking, late.whole()), (false, None));
 }
 
 #[test]
