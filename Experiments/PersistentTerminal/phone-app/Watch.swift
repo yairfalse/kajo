@@ -1,4 +1,3 @@
-import KajoClient
 import UIKit
 
 /// One terminal: the host's screen as it is, read only until the person writes
@@ -679,10 +678,10 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         refresh()
     }
 
-    /// Attaches on a thread of its own, shows each screen as it arrives and hands every
-    /// event to the main thread.
+    /// Watches the terminal until this screen is left. The session thread holds the screen
+    /// only weakly, so it never keeps one alive that was left.
     private func watch(_ model: ScreenModel) {
-        let (machine, handle, shared, drawing) = (self.machine, self.handle, self.shared, self.drawing)
+        let machine = self.machine
 #if targetEnvironment(simulator)
         let probeRoute = self.probeRoute
 #endif
@@ -692,80 +691,15 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
 #endif
             return try machine.route()
         }
-        Thread.detachNewThread { [weak self] in
-            let tell = { (event: SessionEvent) in
-                DispatchQueue.main.async { self?.take(event) }
-            }
-            // One attachment after another until the screen is left or it says to stop.
-            // Each is new: it observes, and nothing from the one before is sent again.
-            repeat {
-                autoreleasepool {
-                    let session: Session
-                    do {
-                        session = try Session(handle: handle, route: ["ssh": try route()])
-                    } catch {
-                        let failure = error as? Failure
-                        return tell(SessionEvent(["event": "failed", "why": failure?.why ?? "\(error)",
-                                                  "retry": (failure?.retry ?? .stop).rawValue]))
-                    }
-                    let lane = ActionLane(write: session.act, close: { kajo_client_cancel(session.id) })
-                    shared.open(lane)
-                    defer { shared.open(nil) }
-                    var refresh: RefreshGroup?
-                    var lostDisplay = false
-                    func disconnected(_ event: SessionEvent) {
-                        // The reader can be inside next() as cancellation
-                        // discards a queued draft. Deliver its refusal first.
-                        if let failure = lane.finish(after: event) { tell(failure) }
-                        drawing.withLock { model.retire() }
-                        tell(lostDisplay ? .displayLost : event)
-                    }
-                    while !shared.isGone {
-                        if !lostDisplay && drawing.withLock({ model.paintFailed }) {
-                            lostDisplay = true
-                            lane.retire()
-                        }
-                        let event = lane.takeFailure() ?? session.next(250)
-                        let kind = event.kind
-                        if event.rejectedFrame {
-                            lostDisplay = true
-                            lane.retire()
-                            continue
-                        }
-                        if kind == .disconnected || kind == .failed {
-                            return disconnected(event)
-                        }
-                        if lostDisplay && kind != .receipt { continue }
-                        // Cancel the transport, not its event queue. A written
-                        // receipt may already be ahead of the disconnect.
-                        if kind != .receipt && lane.expired() { lane.retire() }
-                        lane.observed(event)
-                        if kind == .screen {
-                            guard drawing.withLock({ model.show(event, decoded: session.decoded) }) else {
-                                lostDisplay = true
-                                lane.retire()
-                                continue
-                            }
-                            let (screen, lines) = (model.screen, model.rows)
-                            let status = event.screen
-                            let group = refresh.flatMap { $0.status == status ? $0 : nil } ?? RefreshGroup(status)
-                            refresh = group
-                            group.replace { [weak self] in
-                                self?.saw(
-                                    columns: screen.columns, rows: screen.rows, cursorRow: screen.cursorY, lines: lines,
-                                    live: screen.live)
-                                self?.take(SessionEvent(["event": "screen", "status": status.rawValue]))
-                            }
-                        } else if kind != .none {
-                            refresh = nil
-                            tell(event)
-                        }
-                    }
-                }
-                guard shared.turn.waitToTryAgain() else { return }
-                DispatchQueue.main.async { self?.trying() }
-            } while !shared.isGone
-        }
+        shared.watch(
+            handle, route: route, model: model, drawing: drawing,
+            take: { [weak self] in self?.take($0) },
+            saw: { [weak self] screen, lines in
+                self?.saw(
+                    columns: screen.columns, rows: screen.rows, cursorRow: screen.cursorY, lines: lines,
+                    live: screen.live)
+            },
+            trying: { [weak self] in self?.trying() })
     }
 }
 
