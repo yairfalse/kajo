@@ -1793,10 +1793,15 @@ fn resize_and_typing_after_leader_exit_do_not_discard_descendant_output() {
         for event in events {
             assert!(tx.offer(event));
         }
+        // A size that waited behind the letter comes in a frame after the end.
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while resized && grid(&latest) != (91, 27) {
+            assert!(std::time::Instant::now() < until, "the size is lost");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         join(&tx, worker).unwrap();
         assert!(shows(&latest, "FINAL"), "lost the final child output");
         if resized {
-            assert_eq!(grid(&latest), (91, 27));
             assert!(shows(&latest, "27 91"), "the program was not told");
         }
     }
