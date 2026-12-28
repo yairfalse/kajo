@@ -3439,6 +3439,7 @@ fn check_scroll_bar() {
     // Following a turn of the wheel, it does not stop the view on its way.
     glide(&pane.area, &pane.tx, |glide| glide.rest -= 20.);
     pump("the bar stopped the view", &|| place().0 == 26);
+    pump("the bar stays after the wheel", &|| !bar.widget.is_visible());
 
     // The pointer brings it, holds it there, and drags it to the oldest output.
     let (width, height) = (pane.area.width(), pane.area.height());
