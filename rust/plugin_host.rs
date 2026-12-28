@@ -50,6 +50,7 @@ impl PluginHost {
         &self.bench.deck
     }
 
+    #[allow(deprecated)]
     pub(crate) fn repo(&self) -> &gtk::ComboBoxText {
         &self.bench.panel.repo
     }
@@ -72,6 +73,7 @@ pub(crate) fn open_plugin(host: &PluginHost, provider: Manifest, command: Plugin
 /// focused shell's live directory, then its registered worktree or
 /// Workshop's selection, and outside a checkout offers the repositories Kajo
 /// knows about.
+#[allow(deprecated)]
 pub(crate) fn open_plugin_at(
     host: &PluginHost,
     provider: Manifest,

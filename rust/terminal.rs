@@ -551,6 +551,7 @@ impl Deck {
 
     /// Start a shell for `open`. With `page`, it joins that tab: as its
     /// first pane when the page is empty, otherwise as the split.
+    #[allow(deprecated)]
     fn start_in(
         &self,
         engine: Engine,
@@ -1236,6 +1237,7 @@ impl Deck {
         }
     }
 
+    #[allow(deprecated)]
     pub fn rename_tab(&self, window: &gtk::ApplicationWindow) {
         let Some(id) = self.active_id() else {
             return;

@@ -14,6 +14,7 @@ pub(crate) async fn git_context(path: String) -> Result<AgentContext> {
         .map_err(|_| Error::new("Could not verify the worktree."))?
 }
 
+#[allow(deprecated)]
 pub(crate) async fn launch_agent(
     window: &gtk::ApplicationWindow,
     deck: &Deck,
@@ -104,11 +105,13 @@ pub(crate) fn local_tool(program: &str) -> Option<PathBuf> {
     })
 }
 
+#[allow(deprecated)]
 pub(crate) async fn show_sessions(
     window: &gtk::ApplicationWindow,
     deck: &Deck,
     report: &WorkSessions,
 ) -> bool {
+    #[allow(deprecated)]
     fn line(parent: &gtk::Box, text: &str, dim: bool) {
         let label = gtk::Label::new(Some(&safe(text)));
         label.set_xalign(0.0);

@@ -155,90 +155,92 @@ impl Page {
         &self.text[self.rows[y]..end]
     }
 
-    /// Where a row begins, also the one after the last.
-    fn start(&self, y: usize) -> usize {
-        self.rows.get(y).copied().unwrap_or(self.len())
+    /// What turns this text into the next, from the top down. Rows that stayed or only moved
+    /// are not told again, unless that leaves so many pieces that it is a new page.
+    pub fn changes(&self, next: &Page) -> Vec<Change> {
+        let mut kept = vec![];
+        let (old, new) = (self.lines(), next.lines());
+        keep((0, &old), (0, &new), &mut kept);
+        let pieces = self.apart(next, &kept);
+        if pieces.len() > PIECES {
+            return self.apart(next, &[]);
+        }
+        pieces
     }
 
-    /// What turns this text into the next. Rows that only moved are not told again.
-    pub fn changes(&self, next: &Page) -> Vec<Change> {
-        let same = |a: &[char], b: &[char]| {
-            let blank = |c: &&char| matches!(**c, ' ' | '\n');
-            a.iter()
-                .rev()
-                .skip_while(blank)
-                .eq(b.iter().rev().skip_while(blank))
+    /// The rows without the blanks and the line break at their ends.
+    fn lines(&self) -> Vec<&[char]> {
+        let text = |c: &char| !matches!(c, ' ' | '\n');
+        (0..self.rows.len())
+            .map(|y| self.row(y))
+            .map(|row| &row[..row.iter().rposition(text).map_or(0, |at| at + 1)])
+            .collect()
+    }
+
+    /// What differs between rows that were kept, given as pairs from the top down.
+    fn apart(&self, next: &Page, kept: &[(usize, usize)]) -> Vec<Change> {
+        let mut changes = vec![];
+        let (mut old, mut new) = (0, 0);
+        let mut differs = |old: Range<usize>, new: Range<usize>| {
+            let (gone, came) = (&self.text[old], &next.text[new.clone()]);
+            let front = gone.iter().zip(came).take_while(|(a, b)| a == b).count();
+            let (gone, came) = (&gone[front..], &came[front..]);
+            let ends = gone.iter().rev().zip(came.iter().rev());
+            let back = ends.take_while(|(a, b)| a == b).count();
+            let change = Change {
+                at: new.start + front,
+                gone: gone.len() - back,
+                new: came[..came.len() - back].to_vec(),
+            };
+            if change.gone > 0 || !change.new.is_empty() {
+                changes.push(change);
+            }
         };
-        let top = (0..self.rows.len().min(next.rows.len()))
-            .take_while(|&y| self.row(y) == next.row(y))
-            .count();
-        // How much text stands still if so many rows leave at the top, or come there.
-        let still = |gone: usize, new: usize| {
-            (top + gone..self.rows.len())
-                .zip(top + new..next.rows.len())
-                .take_while(|&(a, b)| same(self.row(a), next.row(b)))
-                .map(|(a, _)| {
-                    self.row(a)
-                        .iter()
-                        .filter(|&&c| !matches!(c, ' ' | '\n'))
-                        .count()
-                })
-                .sum::<usize>()
-        };
-        let up = (1..self.rows.len().saturating_sub(top)).map(|rows| (rows, 0));
-        let down = (1..next.rows.len().saturating_sub(top)).map(|rows| (0, rows));
-        let moved = up
-            .chain(down)
-            .map(|(gone, new)| (still(gone, new), gone, new))
-            .filter(|&(text, ..)| text > 0)
-            // Of equals the first: the fewest rows, and up before down.
-            .reduce(|best, next| if next.0 > best.0 { next } else { best });
-        let plain = self.apart(next, top, 0, 0);
-        let Some((_, gone, new)) = moved else {
-            return plain;
-        };
-        let shifted = self.apart(next, top, gone, new);
-        let told = |changes: &[Change]| {
-            changes
-                .iter()
-                .map(|change| change.gone + change.new.len())
-                .sum::<usize>()
-        };
-        if told(&shifted) < told(&plain) {
-            shifted
-        } else {
-            plain
+        for &(a, b) in kept {
+            differs(old..self.rows[a], new..next.rows[b]);
+            let same = self.row(a).iter().zip(next.row(b));
+            let same = same.take_while(|(a, b)| a == b).count();
+            (old, new) = (self.rows[a] + same, next.rows[b] + same);
+        }
+        differs(old..self.len(), new..next.len());
+        changes
+    }
+}
+
+/// More changes than this at once are a new page.
+const PIECES: usize = 8;
+
+/// Find the rows that are in both, in one order: those at the top, then the run with the most
+/// text, and the same above and below it. The numbers count the rows before these.
+fn keep(old: (usize, &[&[char]]), new: (usize, &[&[char]]), kept: &mut Vec<(usize, usize)>) {
+    let ((first, old), (start, new)) = (old, new);
+    let top = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    kept.extend((0..top).map(|y| (first + y, start + y)));
+    let (first, old) = (first + top, &old[top..]);
+    let (start, new) = (start + top, &new[top..]);
+    let mut best = (0, 0, 0, 0);
+    for a in 0..old.len() {
+        for b in 0..new.len() {
+            // Within a run, another cannot be longer.
+            if old[a] != new[b] || (a > 0 && b > 0 && old[a - 1] == new[b - 1]) {
+                continue;
+            }
+            let run = old[a..].iter().zip(&new[b..]);
+            let run = run.take_while(|(a, b)| a == b);
+            let (rows, text) = run.fold((0, 0), |(rows, text), (row, _)| {
+                (rows + 1, text + row.len())
+            });
+            if text > best.0 {
+                best = (text, a, b, rows);
+            }
         }
     }
-
-    /// Below the rows that are the same, so many leave, so many come, and then what differs
-    /// is one more change.
-    fn apart(&self, next: &Page, top: usize, gone: usize, new: usize) -> Vec<Change> {
-        let base = self.start(top);
-        let (old, now) = (self.start(top + gone), next.start(top + new));
-        let shift = Change {
-            at: base,
-            gone: old - base,
-            new: next.text[base..now].to_vec(),
-        };
-        let (old, new) = (&self.text[old..], &next.text[now..]);
-        let front = old.iter().zip(new).take_while(|(a, b)| a == b).count();
-        let (old, new) = (&old[front..], &new[front..]);
-        let back = old
-            .iter()
-            .rev()
-            .zip(new.iter().rev())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let rest = Change {
-            at: now + front,
-            gone: old.len() - back,
-            new: new[..new.len() - back].to_vec(),
-        };
-        [shift, rest]
-            .into_iter()
-            .filter(|change| change.gone > 0 || !change.new.is_empty())
-            .collect()
+    let (_, a, b, rows) = best;
+    if rows > 0 {
+        keep((first, &old[..a]), (start, &new[..b]), kept);
+        kept.extend((0..rows).map(|y| (first + a + y, start + b + y)));
+        let (a, b) = (a + rows, b + rows);
+        keep((first + a, &old[a..]), (start + b, &new[b..]), kept);
     }
 }
 
@@ -322,6 +324,30 @@ mod tests {
         let after = page(&["TOP", "two", "three", "four", "BAR"], (3, 4));
         assert_eq!(told(&bars, &after), ["-one\n", "+four\n"]);
         assert_eq!(told(&after, &bars), ["+one\n", "-four\n"]);
+    }
+
+    #[test]
+    fn rows_between_two_changes_are_not_told() {
+        let old = page(&["12:01", "one", "", "two", "$ l"], (4, 3));
+        let new = page(&["12:02", "one", "", "two", "$ ls"], (4, 4));
+        assert_eq!(told(&old, &new), ["-1", "+2", "+s"]);
+        // Also if the rows between them move up.
+        let new = page(&["12:02", "", "two", "$ l", "$"], (4, 2));
+        assert_eq!(told(&old, &new), ["-1\none", "+2", "+\n$ "]);
+    }
+
+    #[test]
+    fn many_changes_at_once_are_a_new_page() {
+        let rows = |odd: &str, changed: usize| {
+            let text = |y: usize| match y % 2 {
+                1 if y / 2 < changed => format!("{odd} {y}"),
+                _ => format!("same {y}"),
+            };
+            let rows: Vec<_> = (0..40).map(|y| row(&text(y))).collect();
+            Page::new(&rows, None, None)
+        };
+        assert_eq!(rows("old", 8).changes(&rows("new", 8)).len(), 8);
+        assert_eq!(rows("old", 9).changes(&rows("new", 9)).len(), 1);
     }
 
     #[test]

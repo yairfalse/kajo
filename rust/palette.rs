@@ -593,6 +593,7 @@ pub fn chord(key: gdk::Key, mods: gdk::ModifierType) -> Option<String> {
 
 /// Show a command's help as the core words it; true when the person chose
 /// Set Shortcut.
+#[allow(deprecated)]
 pub async fn show_help(window: &gtk::ApplicationWindow, help: &kajo::commands::Help) -> bool {
     let dialog = gtk::MessageDialog::builder()
         .transient_for(window)
@@ -609,6 +610,7 @@ pub async fn show_help(window: &gtk::ApplicationWindow, help: &kajo::commands::H
     response == gtk::ResponseType::Accept
 }
 
+#[allow(deprecated)]
 pub async fn record(window: &gtk::ApplicationWindow, title: &str) -> Option<Option<String>> {
     let dialog = gtk::MessageDialog::builder()
         .transient_for(window)

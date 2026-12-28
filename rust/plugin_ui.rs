@@ -1213,6 +1213,7 @@ impl Pane {
         });
     }
 
+    #[allow(deprecated)]
     async fn confirm(&self, label: &str, row: Option<&str>) -> bool {
         let Some(window) = self.window.upgrade() else {
             return false;
@@ -1367,6 +1368,7 @@ fn plain(text: &str) -> String {
         .collect()
 }
 
+#[allow(deprecated)]
 fn graph_lane(
     lines: Vec<String>,
     columns: usize,

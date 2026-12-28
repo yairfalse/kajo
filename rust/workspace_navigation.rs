@@ -168,6 +168,7 @@ impl Navigator {
         self.deck.focus();
     }
 
+    #[allow(deprecated)]
     async fn choose(&self, window: &gtk::ApplicationWindow) -> Result<()> {
         loop {
             let data = self.data.clone();
@@ -236,6 +237,7 @@ impl Navigator {
         self.deck.focus();
     }
 
+    #[allow(deprecated)]
     async fn save_layout(&self, window: &gtk::ApplicationWindow) -> Result<()> {
         let root = self
             .deck
@@ -325,6 +327,7 @@ fn safe(value: &str) -> String {
     value.replace('\0', "�")
 }
 
+#[allow(deprecated)]
 fn dialog(window: &gtk::ApplicationWindow, title: &str, width: i32) -> gtk::Dialog {
     let dialog = gtk::Dialog::builder()
         .transient_for(window)
@@ -348,6 +351,7 @@ fn label(text: &str) -> gtk::Label {
     label
 }
 
+#[allow(deprecated)]
 async fn select(
     window: &gtk::ApplicationWindow,
     entries: &[Entry],
@@ -556,6 +560,7 @@ mod tests {
     use std::{cell::RefCell, rc::Rc};
 
     #[test]
+    #[allow(deprecated)]
     fn picker_marks_attention_and_can_open_with_status_unavailable() {
         gtk::test_synced(|| {
             let window = gtk::ApplicationWindow::builder().build();

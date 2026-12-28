@@ -28,6 +28,7 @@ pub(crate) fn command_registry(
     Registry::new(Platform::Linux, &ids, manifests, bindings)
 }
 
+#[allow(deprecated)]
 pub(crate) fn wire_plugins(
     window: &gtk::ApplicationWindow,
     controls: &[gtk::Button; 2],

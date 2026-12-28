@@ -1,7 +1,6 @@
-// The Ghostty pane needs GTK 4.14's interface for screen readers, and with it the compiler
-// knows that GTK replaced these dialogs, lists and trees in 4.10. They still work.
-#![cfg_attr(feature = "ghostty-pane", allow(deprecated))]
-
+// The Ghostty pane needs GTK 4.14's interface for screen readers. With it the compiler knows
+// that GTK replaced the dialogs, lists and trees in 4.10. Each function that still uses one
+// allows it, so that the check stays on for all others.
 #[cfg(not(target_os = "linux"))]
 fn main() {
     eprintln!("Use make run to start the native macOS app.");
@@ -58,6 +57,7 @@ mod linux {
         rc::Rc,
     };
 
+    #[allow(deprecated)]
     pub fn run() -> glib::ExitCode {
         // A refusal must not claim the shared application ID. A separate
         // launch from the app menu can then proceed while this is visible.
