@@ -222,7 +222,7 @@ extension KajoApp {
 #endif
         }
         let pidFile = FileManager.default.temporaryDirectory
-            .appendingPathComponent("kajo-probe-wait-\(ProcessInfo.processInfo.processIdentifier)")
+            .appendingPathComponent("kajo-probe-wait-\(UUID().uuidString)")
         let remove = try addProbePlugins([("probe-wait", "echo $$ > \"$0\"; exec sleep 50")], path: pidFile.path)
         defer {
             remove()
