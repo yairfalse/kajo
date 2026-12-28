@@ -381,4 +381,22 @@ mod tests {
         assert_eq!(see(&mut d)?.1, None);
         Ok(())
     }
+
+    #[test]
+    fn concealed_text_is_not_copied() -> Result<()> {
+        let mut d = lines(0..3)?;
+        write(&mut d, "\r\nkey \x1b[8msecret\x1b[0m end");
+        // Colour 8 is not that style, and other styles can come with it.
+        let grey = "\x1b[38;5;8;48;2;8;8;8;58;5;8mgrey";
+        write(
+            &mut d,
+            &format!("\r\n{grey} \x1b[1;4;8;31mhide\x1b[28m end"),
+        );
+        write(&mut d, "\x1b[0m\r\n[8m stays\r\n\x1b[8mall\x1b[0m\r\nend");
+        d.mark(Mark::All)?;
+        let text = d.marked_text()?.unwrap();
+        let shown = "key        end\ngrey      end\n[8m stays\n\nend";
+        assert_eq!(text, format!("\nline 0\nline 1\nline 2\n{shown}"));
+        Ok(())
+    }
 }

@@ -97,6 +97,47 @@ impl Drop for Tracked {
     }
 }
 
+/// The formatter's styled output as plain text, with spaces for what is concealed and none
+/// at the end of a line.
+fn unstyled(styled: &str) -> String {
+    let mut text = String::with_capacity(styled.len());
+    let mut concealed = false;
+    for (i, piece) in styled.split('\x1b').enumerate() {
+        // Cells hold no control characters, so an escape is always the formatter's.
+        let piece = match piece.strip_prefix('[').and_then(|s| s.split_once('m')) {
+            Some((style, rest)) if i > 0 => {
+                let mut codes = style.split(';');
+                while let Some(code) = codes.next() {
+                    match code {
+                        "" | "0" | "28" => concealed = false,
+                        "8" => concealed = true,
+                        // A colour: the numbers after it are no styles.
+                        "38" | "48" | "58" => {
+                            let rest = if codes.next() == Some("5") { 1 } else { 3 };
+                            codes.by_ref().take(rest).for_each(drop);
+                        }
+                        _ => (),
+                    }
+                }
+                rest
+            }
+            _ => piece,
+        };
+        for c in piece.chars() {
+            match c {
+                '\r' => (),
+                '\n' => {
+                    text.truncate(text.trim_end_matches(' ').len());
+                    text.push('\n');
+                }
+                _ => text.push(if concealed { ' ' } else { c }),
+            }
+        }
+    }
+    text.truncate(text.trim_end_matches(' ').len());
+    text
+}
+
 impl Drop for Engine {
     fn drop(&mut self) {
         unsafe {
@@ -650,8 +691,8 @@ impl Engine {
         }
     }
 
-    /// The text from one cell through another, as Ghostty copies it: a wrapped line is
-    /// one line, and spaces at the end of a line are left out.
+    /// The text from one cell through another. A wrapped line is one line, spaces at the
+    /// end of a line are left out, and concealed text is spaces.
     pub fn text(&self, from: &Tracked, to: &Tracked) -> Result<Option<String>> {
         let mut range = Selection::default();
         for (cell, end) in [(from, &mut range.start), (to, &mut range.end)] {
@@ -667,7 +708,9 @@ impl Engine {
             }
         }
         let mut made = Formatter(null_mut());
-        let (joined, mut size) = (true, 0);
+        // Plain output would have the concealed text in it, without a sign of that.
+        let (joined, styled, mut size) = (true, FORMATTER_FORMAT_VT, 0);
+        let extras = 0u32;
         unsafe {
             check(ghostty_formatter_terminal_new(
                 null(),
@@ -678,6 +721,16 @@ impl Engine {
                 made.0,
                 FORMATTER_OPT_UNWRAP,
                 (&raw const joined).cast(),
+            ))?;
+            check(ghostty_formatter_set(
+                made.0,
+                FORMATTER_OPT_EMIT,
+                (&raw const styled).cast(),
+            ))?;
+            check(ghostty_formatter_set(
+                made.0,
+                FORMATTER_OPT_EXTRAS,
+                (&raw const extras).cast(),
             ))?;
             check(ghostty_formatter_set(
                 made.0,
@@ -696,8 +749,8 @@ impl Engine {
                 &mut size,
             ))?;
             text.truncate(size);
-            String::from_utf8(text)
-                .map(Some)
+            let text = std::str::from_utf8(&text);
+            text.map(|text| Some(unstyled(text)))
                 .map_err(|e| Error::new(ErrorKind::InvalidData, e))
         }
     }
@@ -1119,7 +1172,10 @@ mod abi {
         SEARCH_DATA_SELECTED_INDEX = 4;
         SEARCH_DATA_SELECTED_MATCH = 5;
         TERMINAL_SCROLL_VIEWPORT_DELTA = 2;
+        FORMATTER_FORMAT_VT = 1;
+        FORMATTER_OPT_EMIT = 1;
         FORMATTER_OPT_UNWRAP = 2;
+        FORMATTER_OPT_EXTRAS = 5;
         FORMATTER_OPT_SELECTION = 4;
         NO_VALUE = -4;
         OUT_OF_SPACE = -3;
