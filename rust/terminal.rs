@@ -78,6 +78,18 @@ enum Engine {
     Lasting(String),
 }
 
+impl Engine {
+    /// What draws every new pane, as the build says: a first shell, a split, a pane of a
+    /// saved workspace and an agent alike.
+    const STANDARD: Self = {
+        #[cfg(feature = "ghostty-pane")]
+        let engine = Self::Ghostty;
+        #[cfg(not(feature = "ghostty-pane"))]
+        let engine = Self::Vte;
+        engine
+    };
+}
+
 /// What a new pane runs, and where its process is reported.
 struct Run {
     id: PaneId,
@@ -340,10 +352,11 @@ impl Deck {
         self.start(window, open, status, self.shell_args()?, None)
     }
 
+    /// A shell drawn by VTE, to compare with or to go back to.
     #[cfg(feature = "ghostty-pane")]
-    pub fn open_ghostty(&self, window: &gtk::ApplicationWindow, status: &gtk::Label) -> Result<()> {
+    pub fn open_vte(&self, window: &gtk::ApplicationWindow, status: &gtk::Label) -> Result<()> {
         self.start_in(
-            Engine::Ghostty,
+            Engine::Vte,
             window,
             self.inherited(None)?,
             status,
@@ -534,7 +547,7 @@ impl Deck {
         argv: Vec<String>,
         page: Option<gtk::Paned>,
     ) -> Result<()> {
-        self.start_in(Engine::Vte, window, open, status, argv, page)
+        self.start_in(Engine::STANDARD, window, open, status, argv, page)
     }
 
     /// Start a shell for `open`. With `page`, it joins that tab: as its
@@ -837,10 +850,7 @@ impl Deck {
         });
         let program = argv[0].clone();
         let assignments = tokens.map(|(name, value)| format!("{name}={value}"));
-        let launched_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .map(|now| now.as_secs());
+        let launched_at = seconds_now();
         let deck = self.downgrade();
         let terminal_ref = terminal.downgrade();
         terminal.spawn_async(
@@ -944,12 +954,17 @@ impl Deck {
             .envs(run.tokens);
         let deck = self.downgrade();
         let (id, program) = (run.id, run.argv[0].clone());
+        let launched_at = seconds_now().filter(|_| run.is_agent);
         let pane = Pane::open(Source::Shell(command), move |event| {
             let Some(deck) = deck.upgrade() else {
                 return;
             };
             match event {
-                Event::Started(pid) => run.child_pid.set(i32::try_from(pid).ok()),
+                Event::Started(pid) => {
+                    let pid = i32::try_from(pid).ok();
+                    run.child_pid.set(pid);
+                    run.launcher.set(pid.zip(launched_at));
+                }
                 Event::Title(title) => deck.titled(id, &title),
                 Event::Bell => deck.rang(id),
                 Event::Exited(code) => deck.exited(id, &run.workspace, code),
@@ -1761,6 +1776,11 @@ fn bind_tab_title(name: &gtk::Label, automatic: &gtk::Label) {
         .build();
 }
 
+fn seconds_now() -> Option<u64> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    Some(now.as_secs())
+}
+
 fn login_shell() -> Result<String> {
     if let Some(shell) = env::var_os("SHELL") {
         let shell = shell
@@ -1825,7 +1845,8 @@ mod tests {
                 ..Open::default()
             };
             let start = Instant::now();
-            deck.start(
+            deck.start_in(
+                Engine::Vte,
                 &window,
                 open(None),
                 &status,
@@ -1838,7 +1859,8 @@ mod tests {
             println!("history_pane_to_exit_us,{}", start.elapsed().as_micros());
             let page = left.parent().and_downcast::<gtk::Paned>().unwrap();
             let start = Instant::now();
-            deck.start(
+            deck.start_in(
+                Engine::Vte,
                 &window,
                 open(Some(Split::Beside)),
                 &status,
@@ -1953,10 +1975,8 @@ mod tests {
             // falls back to the active shell instead of staying in it.
             palette.dismiss();
             let focus = gtk::prelude::GtkWindowExt::focus(&window);
-            assert!(focus
-                .as_ref()
-                .is_some_and(|widget| widget.is::<vte::Terminal>()));
-            assert_eq!(focus, deck.active());
+            assert!(focus.is_some());
+            assert_eq!(focus, deck.active().map(|pane| screen::focus_target(&pane)));
             window.close();
         });
     }
@@ -2008,7 +2028,7 @@ mod tests {
 
             let context = glib::MainContext::default();
             let deadline = Instant::now() + Duration::from_secs(3);
-            while vte(&terminal).is_input_enabled() {
+            while !deck.model.borrow().panes()[0].finished {
                 assert!(Instant::now() < deadline, "The fixture PTY did not exit");
                 while context.pending() {
                     context.iteration(false);
@@ -2016,6 +2036,68 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
             assert!(deck.source_route(&terminal).is_none());
+            window.close();
+        });
+    }
+
+    #[test]
+    fn every_new_pane_has_the_builds_engine_and_an_agent_its_launch() {
+        gtk::test_synced(|| {
+            let deck = Deck::new(&gtk::Label::new(None), Preferences::default());
+            let window = gtk::ApplicationWindow::builder()
+                .child(&deck.widget)
+                .build();
+            window.present();
+            let status = gtk::Label::new(None);
+            deck.open_initial(&window, &status).unwrap();
+            deck.split(&window, &status, false).unwrap();
+            let tab = |split: Option<&str>| Tab {
+                title: None,
+                directory: "/".into(),
+                split_directory: split.map(Into::into),
+                stacked: false,
+            };
+            let entry = Entry {
+                root: "/".into(),
+                name: None,
+                tabs: vec![tab(Some("/")), tab(None)],
+            };
+            let layout = WorkspaceLayout::prepare(entry).unwrap();
+            deck.restore_workspace(&window, layout, &status).unwrap();
+            let before = seconds_now().unwrap();
+            let agent = Open {
+                directory: "/".into(),
+                worktree: Some("/".into()),
+                agent: Some("Agent".into()),
+                ..Open::default()
+            };
+            let argv = vec!["/bin/sh".into(), "-c".into(), "sleep 20".into()];
+            deck.start(&window, agent, &status, argv, None).unwrap();
+
+            let context = glib::MainContext::default();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while deck
+                .panes
+                .borrow()
+                .iter()
+                .any(|p| p.child_pid.get().is_none())
+            {
+                assert!(Instant::now() < deadline, "A pane has no process");
+                context.iteration(false);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let panes = deck.panes.borrow();
+            assert_eq!(panes.len(), 6);
+            for pane in panes.iter() {
+                let is_vte = pane.terminal.upgrade().unwrap().is::<vte::Terminal>();
+                assert_eq!(is_vte, !cfg!(feature = "ghostty-pane"));
+            }
+            let (agent, shells) = panes.split_last().unwrap();
+            let (pid, launched_at) = agent.launcher.get().expect("the agent's launch");
+            assert_eq!(Some(pid), agent.child_pid.get());
+            assert!((before..=seconds_now().unwrap()).contains(&launched_at));
+            assert!(shells.iter().all(|shell| shell.launcher.get().is_none()));
+            drop(panes);
             window.close();
         });
     }
@@ -2191,7 +2273,7 @@ mod tests {
             assert!(page.end_child().is_none());
             assert_eq!(
                 gtk::prelude::GtkWindowExt::focus(&window).as_ref(),
-                Some(survivor.upcast_ref()),
+                Some(&screen::focus_target(&survivor)),
                 "closing the other pane must leave the shell ready to type"
             );
             window.close();
