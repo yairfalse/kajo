@@ -198,6 +198,7 @@ impl Form {
     }
 }
 
+#[allow(deprecated)]
 pub fn open(window: &gtk::ApplicationWindow, deck: Deck, data: PathBuf) -> gtk::Dialog {
     let dialog = gtk::Dialog::builder()
         .transient_for(window)
@@ -446,6 +447,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn settings_preview_on_open_panes_and_cancel_restores_the_saved_look() {
         gtk::test_synced(|| {
             let data = std::env::temp_dir().join(format!("kajo-settings-{}", std::process::id()));

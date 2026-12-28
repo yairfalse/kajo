@@ -131,6 +131,7 @@ pub(crate) fn button(label: &str, row: &gtk::Box) -> gtk::Button {
     button
 }
 
+#[allow(deprecated)]
 pub(crate) async fn choose_path(window: &impl IsA<gtk::Window>, folder: bool) -> Option<PathBuf> {
     let (title, action) = if folder {
         (
