@@ -199,6 +199,8 @@ extension KajoApp {
         }
         func top() -> Int { Int(pane.cut?.text.first?.trimmingCharacters(in: .whitespaces) ?? "") ?? -1 }
         func picture() throws -> NSBitmapImageRep {
+            // It lies over the text, and is somewhere else in each picture.
+            pane.bar.isHidden = true
             guard let image = pane.bitmapImageRepForCachingDisplay(in: pane.bounds) else { throw KajoError("No picture") }
             pane.cacheDisplay(in: pane.bounds, to: image)
             return image
@@ -319,6 +321,42 @@ extension KajoApp {
         pane.text("exit\r")
         try await wait("the outer shell") { pane.cut?.screen.scrolled == false && pane.content.contains("K>") }
         print("PASS earlier output scrolls in place by parts of a row, stays under new output, and a key returns to the prompt; less gets the wheel and the page keys")
+    }
+
+    /// A scroll bar shows for a moment when the view moves, says where that is, and moves it.
+    private func checkScrollBar(_ pane: GhostPane) async throws {
+        func turn(_ rows: CGFloat) throws {
+            let points = Int32((rows * pane.painter.cell.height).rounded())
+            guard let made = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: points, wheel2: 0, wheel3: 0),
+                  let event = NSEvent(cgEvent: made) else { throw KajoError("No wheel event") }
+            pane.scrollWheel(with: event)
+        }
+        func drag(to value: Double) {
+            pane.bar.doubleValue = value
+            pane.bar.sendAction(pane.bar.action, to: pane.bar.target)
+        }
+        let edge = NSPoint(x: pane.frame.maxX - 2, y: pane.frame.midY)
+        pane.text("seq 2001 2300; printf 'BAR%d' $((40+2)); read -r reply\r")
+        try await wait("output for the scroll bar") { pane.content.contains("BAR42") }
+        try await wait("no scroll bar for output that the view follows") { pane.bar.isHidden }
+        guard pane.hitTest(edge) === pane else { throw KajoError("A hidden scroll bar takes the pointer") }
+        try turn(5)
+        try await wait("the scroll bar") { !pane.bar.isHidden && pane.cut?.screen.scrolled == true }
+        guard pane.hitTest(edge) === pane.bar, pane.bar.doubleValue > 0.9, pane.bar.doubleValue < 1, pane.bar.knobProportion < 0.2 else {
+            throw KajoError("The scroll bar is at \(pane.bar.doubleValue), \(pane.bar.knobProportion) high, over \(String(describing: pane.hitTest(edge)))")
+        }
+        let last = pane.content
+        drag(to: 0)
+        try await wait("the oldest output") { pane.content != last && pane.bar.doubleValue == 0 }
+        try turn(3)
+        try await Task.sleep(for: .milliseconds(100))
+        guard pane.bar.doubleValue == 0 else { throw KajoError("Something is above the oldest output") }
+        try await wait("no scroll bar when nothing moves") { pane.bar.isHidden }
+        guard pane.cut?.screen.scrolled == true else { throw KajoError("The view left with the scroll bar") }
+        drag(to: 1)
+        try await wait("the running screen") { pane.cut?.screen.scrolled == false && pane.content.contains("BAR42") }
+        pane.text("\r")
+        print("PASS a scroll bar shows where the view is when it moves, moves it, and leaves the edge to the text after that")
     }
 
     /// A program that follows the mouse gets the middle and the right button. Copy is
@@ -569,7 +607,41 @@ extension KajoApp {
         try expect("outline", "of a pane without the keyboard")
         window.makeFirstResponder(pane)
         try expect("underline", "of a pane with the keyboard back")
+        try await checkBlinking(pane, window)
         print("PASS the cursor has the shape a program asks for, else the one in the settings, and is an outline while keys go elsewhere")
+    }
+
+    /// A cursor that is still blinks, unless a program or Reduce Motion wants it steady. That
+    /// draws nothing: the cells without the cursor lie over it, and Core Animation shows them.
+    private func checkBlinking(_ pane: GhostPane, _ window: NSWindow) async throws {
+        let moves = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        for (index, asked) in [(1, true), (2, false), (5, true), (6, false), (0, true)].enumerated() {
+            pane.text("printf '\\033[\(asked.0) qBLINK\(index)%d\\n' $((40+2))\r")
+            try await wait("cursor \(asked.0)") { pane.content.contains("BLINK\(index)42") }
+            guard !pane.cover.blinking else { throw KajoError("The cursor blinks while output arrives") }
+            try await Task.sleep(for: .milliseconds(800))
+            guard pane.cover.blinking == (asked.1 && moves) else {
+                throw KajoError("Cursor \(asked.0) \(pane.cover.blinking ? "blinks" : "is steady")")
+            }
+        }
+        if moves {
+            pane.displayIfNeeded()
+            let (draws, cover) = (pane.traceCount, pane.cover)
+            guard cover.frame.contains(pane.cursor), cover.hitTest(.zero) == nil,
+                  let image = cover.bitmapImageRepForCachingDisplay(in: cover.bounds) else { throw KajoError("Nothing covers the cursor") }
+            cover.cacheDisplay(in: cover.bounds, to: image)
+            for x in 0..<image.pixelsWide {
+                guard let color = image.colorAt(x: x, y: image.pixelsHigh / 2)?.usingColorSpace(.sRGB), color.redComponent < 0.6
+                else { throw KajoError("The cursor is in the picture that hides it") }
+            }
+            try await Task.sleep(for: .milliseconds(1200))
+            guard cover.blinking, pane.traceCount == draws else { throw KajoError("A blink drew the pane \(pane.traceCount - draws) times") }
+            window.makeFirstResponder(nil)
+            try await Task.sleep(for: .milliseconds(800))
+            guard !cover.blinking else { throw KajoError("The cursor blinks while keys go elsewhere") }
+            window.makeFirstResponder(pane)
+            try await wait("a blinking cursor with the keyboard back") { cover.blinking }
+        }
     }
 
     /// Keys for a program that asks for the Kitty keyboard protocol, as agents do, and
@@ -1213,6 +1285,7 @@ extension KajoApp {
         try await checkCursor(pane, window)
         try await checkSettings(pane)
         try await checkScrolling(pane, window)
+        try await checkScrollBar(pane)
         try await checkSelecting(pane, window)
         try await checkLongSelection(pane, window)
 

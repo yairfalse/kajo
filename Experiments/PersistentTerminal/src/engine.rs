@@ -785,6 +785,19 @@ impl Engine {
             },
         })
     }
+    /// Whether the cursor is to blink, as of the last `rows`. A program can ask for a
+    /// steady one. The one that no program asked for blinks.
+    pub fn cursor_blinks(&self) -> Result<bool> {
+        let mut blinks = false;
+        unsafe {
+            check(ghostty_render_state_get(
+                self.state,
+                RENDER_STATE_DATA_CURSOR_BLINKING,
+                out(&mut blinks),
+            ))?
+        }
+        Ok(blinks || self.cursor_shape()?.is_none())
+    }
     /// The cursor a program asked for, as of the last `rows`.
     pub fn cursor_shape(&self) -> Result<Option<Shape>> {
         let mut style = 0i32;
@@ -1147,6 +1160,7 @@ mod abi {
         TERMINAL_DATA_MOUSE_SHAPE = 41;
         RENDER_STATE_DATA_ROW_ITERATOR = 4;
         RENDER_STATE_DATA_CURSOR_VISUAL_STYLE = 10;
+        RENDER_STATE_DATA_CURSOR_BLINKING = 12;
         CURSOR_STYLE_BAR = 0;
         CURSOR_STYLE_BLOCK = 1;
         CURSOR_STYLE_UNDERLINE = 2;

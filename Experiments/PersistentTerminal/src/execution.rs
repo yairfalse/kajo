@@ -246,6 +246,8 @@ pub struct Presentation<'a> {
     pub(crate) damage: RowSet,
     /// The view is above the running screen.
     pub scrolled: bool,
+    /// How many rows it is above it, and how many it can be.
+    pub place: (usize, usize),
     /// How far the first row is above the top edge, in parts of a [`ROW`].
     pub part: u16,
     /// The row that comes into view at the bottom while `part` is not zero,
@@ -255,6 +257,8 @@ pub struct Presentation<'a> {
     pub found: Option<Found>,
     /// The cursor a program asked for. None is for the viewer to choose.
     pub shape: Option<super::Shape>,
+    /// That cursor, or the viewer's own, is to blink.
+    pub blinks: bool,
     /// The number of this view, for [`Mark`]. It stays until other rows are on top.
     pub view: u32,
     /// What this view shows of the selection.
@@ -315,10 +319,12 @@ struct Surface {
     damage: RowSet,
     valid: bool,
     scrolled: bool,
+    place: (usize, usize),
     part: u16,
     below: Option<super::wire::View>,
     found: Option<Found>,
     shape: Option<super::Shape>,
+    blinks: bool,
     marks: super::marks::Marks,
     view: u32,
     marked: Option<super::Marked>,
@@ -335,7 +341,8 @@ impl Surface {
             let next = [
                 meta[0], 1, meta[2], 0, meta[4], 0, meta[6], meta[7], 0, meta[9],
             ];
-            let (up, _) = term.scrolled()?;
+            self.place = term.scrolled()?;
+            let up = self.place.0;
             self.scrolled = up > 0;
             if up == 0 {
                 self.part = 0;
@@ -359,6 +366,7 @@ impl Surface {
             return Err(bad("incomplete viewport"));
         }
         let shape = term.cursor_shape()?;
+        self.blinks = term.cursor_blinks()?;
         let changed = self.grid.apply_rows(meta, rows).map_err(bad)?;
         if full {
             self.damage = RowSet::first(meta[1]);
@@ -397,9 +405,11 @@ impl Surface {
             grid: &self.grid,
             damage: std::mem::take(&mut self.damage),
             scrolled: self.scrolled,
+            place: self.place,
             part: self.part,
             below: self.below.as_ref(),
             shape: self.shape,
+            blinks: self.blinks,
             view: self.view,
             marked: self.marked,
             found: self.found.and_then(|[from, to]| {
@@ -803,6 +813,15 @@ impl Direct {
     /// Scroll the view by parts of a [`ROW`], up when negative. True if it
     /// moved. Works after the shell has ended, because it sends nothing.
     pub fn scroll(&mut self, by: i32) -> Result<bool> {
+        self.move_view(|from| from - i64::from(by))
+    }
+
+    /// Move the view to a place above the running screen, in parts of a [`ROW`].
+    pub fn scroll_to(&mut self, up: i64) -> Result<bool> {
+        self.move_view(|_| up)
+    }
+
+    fn move_view(&mut self, to: impl FnOnce(i64) -> i64) -> Result<bool> {
         let term = &mut self.inner.as_mut().unwrap().term;
         let row = i64::from(ROW);
         let (up, most) = term.scrolled()?;
@@ -810,7 +829,7 @@ impl Direct {
         // it. So even a view less than a row up is held still.
         let part = if up == 0 { 0 } else { self.surface.part };
         let from = up as i64 * row - i64::from(part);
-        let to = (from - i64::from(by)).clamp(0, most as i64 * row);
+        let to = to(from).clamp(0, most as i64 * row);
         let rows = (to + row - 1) / row;
         term.scroll((up as i64 - rows) as i32)?;
         self.surface.part = (rows * row - to) as u16;
@@ -1501,6 +1520,30 @@ fn a_program_with_the_screen_or_the_cursor_keys_takes_the_page_keys() -> Result<
     Ok(())
 }
 
+#[test]
+fn a_scroll_bar_moves_the_view_to_a_place() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.resize(20, 5)?;
+    d.keep_rows(1000)?;
+    (d.inner.as_mut().unwrap().term).feed(&b"row\r\n".repeat(60));
+    let most = d.present()?.place.1;
+    assert!(most >= 50);
+    let row = i64::from(ROW);
+    // The engine stands on whole rows. A view between two is a part below the upper one.
+    for (to, place, part, moves) in [
+        (10 * row + 64, 11, 192, true),
+        (10 * row + 64, 11, 192, false),
+        (3 * row, 3, 0, true),
+        (i64::MAX, most, 0, true),
+        (-5, 0, 0, true),
+    ] {
+        assert_eq!(d.scroll_to(to)?, moves, "to {to}");
+        let shown = d.present()?;
+        assert_eq!((shown.place, shown.part), ((place, most), part), "to {to}");
+    }
+    Ok(())
+}
+
 /// It reads single keys in front of the first one, as a program that wants them does.
 #[cfg(target_os = "macos")]
 #[test]
@@ -1715,24 +1758,25 @@ fn a_program_chooses_its_cursor_and_gives_the_choice_back() -> Result<()> {
     use super::Shape::{Bar, Block, Underline};
     let mut d = Direct::spawn(Command::new("/bin/cat"))?;
     d.resize(20, 5)?;
-    assert_eq!(d.present()?.shape, None);
-    for (sent, shape) in [
-        ("\x1b[6 q", Some(Bar)),
-        ("\x1b[4 q", Some(Underline)),
-        ("\x1b[2 q", Some(Block)),
-        ("\x1b[5 q", Some(Bar)),
-        ("\x1b[0 q", None),
-        ("\x1b[3 q", Some(Underline)),
-        ("\x1b[1 q", Some(Block)),
-        ("\x1b[ q", None),
-        ("\x1b[6 q", Some(Bar)),
+    let own = d.present()?;
+    assert_eq!((own.shape, own.blinks), (None, true));
+    for (sent, shape, blinks) in [
+        ("\x1b[6 q", Some(Bar), false),
+        ("\x1b[4 q", Some(Underline), false),
+        ("\x1b[2 q", Some(Block), false),
+        ("\x1b[5 q", Some(Bar), true),
+        ("\x1b[0 q", None, true),
+        ("\x1b[3 q", Some(Underline), true),
+        ("\x1b[1 q", Some(Block), true),
+        ("\x1b[ q", None, true),
+        ("\x1b[6 q", Some(Bar), false),
         // A full reset.
-        ("\x1bc", None),
+        ("\x1bc", None, true),
     ] {
         d.inner.as_mut().unwrap().term.feed(sent.as_bytes());
         let before = d.surface.shape;
         let cut = d.present()?;
-        assert_eq!(cut.shape, shape, "{sent:?}");
+        assert_eq!((cut.shape, cut.blinks), (shape, blinks), "{sent:?}");
         // A viewer that repaints only what changed must draw it anew.
         assert_eq!(cut.repaint().any(|y| y == 0), before != shape, "{sent:?}");
     }
