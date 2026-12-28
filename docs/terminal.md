@@ -1,14 +1,15 @@
 # Terminal integration decision
 
-Kajo is moving to one terminal engine, libghostty-vt. The Mac app has it since 0.3.0, and a build from source uses it for every new pane, on an Apple silicon Mac and on Linux. SwiftTerm is the engine on an Intel Mac and the way back on Apple silicon; VTE GTK 4 is the way back on Linux, and the engine of the Linux packages for now. SwiftTerm and VTE each own the PTY, terminal state, and rendering. Kajo supplies the explicit shell or agent command and starting directory; workspace loading and Git inspection are separate from terminal I/O. SwiftTerm is pinned in `Package.swift` and `Package.resolved` and builds with the macOS Command Line Tools. For now it comes from the `kajo-2` branch of the fork yairfalse/SwiftTerm: upstream's main at 00ff034 plus the curly underline fix proposed upstream as migueldeicaza/SwiftTerm#899, and nothing else; it is the head of #899 at the time. The fork's `kajo` branch holds what Kajo pinned before (upstream b3066961 plus the same fix). These branches are the only thing that keeps the pinned commits fetchable, so they are never rewritten or deleted, even if #899 changes. Once #899 is merged, Kajo goes back to upstream. Upstream's newer SwiftTerm lets a program in the terminal set the mouse pointer over it (OSC 22), as Ghostty 1.4.0 does, and Kajo takes that (the owner's choice, 2026-12-14). A shape stays until the program sets another, leaves the alternate screen, the terminal is reset, or the pane's shell exits. Kajo refuses one shape, `none`, which would hide the pointer: SwiftTerm hides it over the whole terminal view, Kajo's find bar and palette included, which sit on top of it, and Ghostty has no such shape either. `--terminal-probe` checks that a program can set the pointer and put it back, but not hide it.
+Kajo is moving to one terminal engine, libghostty-vt. Since 0.3.0 every new pane uses it, on an Apple silicon Mac and on Linux, in the downloads and in builds from source. SwiftTerm is the engine on an Intel Mac and the way back on Apple silicon; VTE GTK 4 is the way back on Linux. SwiftTerm and VTE each own the PTY, terminal state, and rendering. Kajo supplies the explicit shell or agent command and starting directory; workspace loading and Git inspection are separate from terminal I/O. SwiftTerm is pinned in `Package.swift` and `Package.resolved` and builds with the macOS Command Line Tools. For now it comes from the `kajo-2` branch of the fork yairfalse/SwiftTerm: upstream's main at 00ff034 plus the curly underline fix proposed upstream as migueldeicaza/SwiftTerm#899, and nothing else; it is the head of #899 at the time. The fork's `kajo` branch holds what Kajo pinned before (upstream b3066961 plus the same fix). These branches are the only thing that keeps the pinned commits fetchable, so they are never rewritten or deleted, even if #899 changes. Once #899 is merged, Kajo goes back to upstream. Upstream's newer SwiftTerm lets a program in the terminal set the mouse pointer over it (OSC 22), as Ghostty 1.4.0 does, and Kajo takes that (the owner's choice, 2026-12-14). A shape stays until the program sets another, leaves the alternate screen, the terminal is reset, or the pane's shell exits. Kajo refuses one shape, `none`, which would hide the pointer: SwiftTerm hides it over the whole terminal view, Kajo's find bar and palette included, which sit on top of it, and Ghostty has no such shape either. `--terminal-probe` checks that a program can set the pointer and put it back, but not hide it.
 
 ## Where Salomoniko stands — 28 December 2026
 
 **Decision, by the owner: Ghostty's engine becomes the default.** On Apple silicon a build
 from source uses it for every pane since [#219](https://github.com/yairfalse/kajo/pull/219),
-and on Linux, on arm64 and x86_64, `make build`, `run` and `install` do the same now.
-`make package` and the Debian and Fedora recipes still use VTE there: what a package may
-contain is a decision of its own. An earlier version of this page, and a comment on
+and on Linux, on arm64 and x86_64, `make build`, `run` and `install` do the same. On the
+evening of 28 December the owner decided that the Linux packages contain it too:
+`make package` and the Debian and Fedora recipes put the approved library in them, with
+the notices of every project compiled into it. An earlier version of this page, and a comment on
 [#107](https://github.com/yairfalse/kajo/issues/107), said the owner had decided against a
 switch. That was recorded wrongly.
 
@@ -17,7 +18,7 @@ This describes 0.3.0. The timings below are older and name their commit.
 | Target | Default | What is left to do |
 |---|---|---|
 | macOS arm64 | **Ghostty**, in 0.3.0 and in builds from source | Not done before 0.3.0, by the owner's decision to release: a day of real use by a person, the first with scrolling, Find and Option keys in a Ghostty pane. Also memory after output explained; an input method and VoiceOver tried by a person; an install on a Mac without developer tools |
-| Linux arm64 and x86_64 | **Ghostty**, in builds from source. The packages have VTE | A decision on packages that contain the engine; an archive with it works on arm64; the work since #225 and a screen reader tried by a person, on x86_64 and under Wayland; key echo on x86_64 timed again under X11, after #207; timings on a real screen |
+| Linux arm64 and x86_64 | **Ghostty**, in the packages and in builds from source | The work since #225 and a screen reader tried by a person, on x86_64 and under Wayland; key echo on x86_64 timed again under X11, after #207; timings on a real screen |
 | Intel Mac | SwiftTerm only | An engine qualified for it. The build refuses the Apple silicon library |
 | iPhone | Experimental | A real iPhone and an independently powered host ([#103](https://github.com/yairfalse/kajo/issues/103), [#105](https://github.com/yairfalse/kajo/issues/105)). Everything measured so far ran in the simulator |
 
@@ -25,7 +26,7 @@ This describes 0.3.0. The timings below are older and name their commit.
 
 A dash means it is missing.
 
-| | Mac 0.2.1, SwiftTerm | Mac 0.3.0, Ghostty | Linux packages, VTE | Linux Ghostty tab | Linux lasting shell |
+| | Mac 0.2.1, SwiftTerm | Mac 0.3.0, Ghostty | Linux VTE tab | Linux Ghostty tab | Linux lasting shell |
 |---|---|---|---|---|---|
 | Works offline, needs no service | Yes | Yes | Yes | Yes | Its own host process, on this computer |
 | Keeps running when Kajo closes | — | Only a hosted shell opened with `--attach` | — | — | Yes, until a restart; logging out may end it |
@@ -136,7 +137,7 @@ content on macOS and on Linux arm64. On x86_64 it is not rebuilt, but the
 ready-made one gives the same replay (#201). [Going back](install.md#ghostty-desktop-build)
 means opening the other build: settings and workspaces are shared, live shells do not move.
 
-The Linux archive with the engine, `make KAJO_ENGINE=ghostty package`, was tried on
+The Linux archive with the engine was tried on
 28 December in a new Ubuntu 24.04 arm64 VM with GTK 4 and VTE from its packages, and no
 compiler or engine library. Extracted under `~/.local` it found its own engine, ran a shell
 and showed published JSON. Without the library, or with a file that is none, the app does not
@@ -301,8 +302,9 @@ separately to check the shipping app.
 This is the default build on arm64 and x86_64. Provision the pinned library,
 `libghostty-vt.so`, per the
 [qualification notes](persistent-v0/validation.md#qualification-and-rollback), in
-`.build/persistent-vt` or in a folder that `KAJO_VT_LIB_DIR` names. **The qualified Linux
-files are not published yet**, and the build refuses any other, also one built from the
+`.build/persistent-vt` or in a folder that `KAJO_VT_LIB_DIR` names. The qualified
+files come with each release from 0.3.0 on, as `libghostty-vt-linux-aarch64.tar.gz` and
+`libghostty-vt-linux-x86_64.tar.gz`; the build refuses any other, also one built from the
 same source. Without them, use `make KAJO_ENGINE=vte build`. With them, the normal commands
 build the app:
 
@@ -316,12 +318,12 @@ make install PREFIX="$HOME/.local"
 not mix in one place: `make install` refuses to put VTE over the engine's files. The
 app, its command line and `kajo-host` are in `.build/ghostty-linux`, with the library
 beside them. Installed, the library is in `lib/kajo` and nothing else uses it.
-`make package` builds the VTE archive unless `KAJO_ENGINE=ghostty` asks for the other,
-whose name ends in `-ghostty`. `make run-ghostty` runs the app with a profile of its own
+`make package` puts the library in the archive too; the VTE archive's name ends in `-vte`.
+`make run-ghostty` runs the app with a profile of its own
 under `.build/ghostty-linux`, to try it beside the one you use.
 
 Every new pane is a Ghostty one: a first shell, a split, a pane of a saved workspace and
-an agent. **New VTE Shell** opens one as in the packages.
+an agent. **New VTE Shell** opens one of the older kind.
 
 A Ghostty tab follows its shell's directory, title and exit, and the app's
 shortcuts work from it, as do commands that act on selected text. Lines and

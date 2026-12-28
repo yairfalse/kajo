@@ -255,6 +255,7 @@ OS = $(shell uname -s)
 ARCH = $(shell uname -m)
 # The one version, from Cargo.toml; archives and packages are named with it.
 VERSION = $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+ARCHIVE_SUFFIX =
 # Distribution builds name their packaged Rust, such as cargo-1.97.
 CARGO ?= cargo
 PREFIX ?= $(HOME)/.local
@@ -289,6 +290,8 @@ DESKTOP_TEST = LD_LIBRARY_PATH="$(LINUX_DIR)" $(CARGO) test
 build: ghostty-desktop
 else ifeq ($(KAJO_ENGINE),vte)
 LINUX_DIR = $(abspath .build)
+# Only the default build carries the plain archive name.
+ARCHIVE_SUFFIX = $(if $(filter ghostty,$(QUALIFIED_ENGINE)),-vte)
 DESKTOP_FEATURE = linux-desktop
 DESKTOP_TEST = $(CARGO) test
 build: $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN) .build/kajo-desktop
@@ -313,10 +316,14 @@ ghostty-library:
 
 ghostty-desktop: ghostty-library $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN)
 	$(CARGO) rustc --locked --release --features ghostty-pane --bin kajo-desktop -- $(GHOSTTY_RPATH)
-	$(CARGO) rustc --locked --release --manifest-path Experiments/PersistentTerminal/Cargo.toml --bin kajo-host -- $(GHOSTTY_RPATH)
+	KAJO_VT_BESIDE_APP=1 $(CARGO) rustc --locked --release --manifest-path Experiments/PersistentTerminal/Cargo.toml --bin kajo-host -- $(GHOSTTY_RPATH)
 	install -d "$(GHOSTTY_DESKTOP)"
 	install -m 755 "$(CARGO_TARGET_DIR)/release/kajo-desktop" "$(CARGO_TARGET_DIR)/release/kajo-host" $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN) "$(GHOSTTY_DESKTOP)/"
 	install -m 755 "$(KAJO_VT_LIB_DIR)/libghostty-vt.so" "$(GHOSTTY_DESKTOP)/libghostty-vt.so.1"
+	@for program in kajo-desktop kajo-host; do \
+		folders=$$(readelf -d "$(GHOSTTY_DESKTOP)/$$program" | sed -n 's/.*R[UN]*PATH.*\[\(.*\)\]/\1/p'); \
+		test "$$folders" = '$$ORIGIN:$$ORIGIN/../lib/kajo' || { \
+		echo "$$program looks for the engine in '$$folders', not only beside itself" >&2; exit 1; }; done
 
 run-ghostty: ghostty-desktop
 	install -d -m 700 "$(GHOSTTY_DESKTOP)/profile"
@@ -343,19 +350,12 @@ endif
 	done
 	install -m 644 LICENSE "$(PREFIX)/share/doc/kajo/"
 
-# What is released has VTE until a package with the engine in it is approved (#106).
-# Ask for one by name: make KAJO_ENGINE=ghostty package.
-ifeq ($(origin KAJO_ENGINE),file)
-package:
-	$(MAKE) KAJO_ENGINE=vte package
-else
 package: build
 	@set -e; stage=$$(mktemp -d "$(abspath .build)/package.XXXXXX"); \
 		trap 'rm -rf "$$stage"' EXIT; \
 		$(MAKE) install PREFIX="$$stage"; \
 		tar -czf "$$stage/kajo.tar.gz" -C "$$stage" bin share $(if $(filter ghostty,$(KAJO_ENGINE)),lib); \
-		mv "$$stage/kajo.tar.gz" ".build/kajo-$(VERSION)-linux-$(ARCH)$(if $(filter ghostty,$(KAJO_ENGINE)),-ghostty).tar.gz"
-endif
+		mv "$$stage/kajo.tar.gz" ".build/kajo-$(VERSION)-linux-$(ARCH)$(ARCHIVE_SUFFIX).tar.gz"
 
 test-core test:
 	$(CARGO) test --locked --lib --test git_plugin --test contract --test plugin_host
@@ -382,14 +382,13 @@ KAJO_ENGINE ?= $(QUALIFIED_ENGINE)
 ifeq ($(KAJO_ENGINE),ghostty)
 MAC_DIR = .build/ghostty
 MAC_TOOLS = kajo kajo-git kajo-workflow kajo-host
-MAC_SUFFIX =
 VENDOR_SYNC = --sync Experiments/PersistentTerminal/Cargo.toml
 build: desktop
 else ifeq ($(KAJO_ENGINE),swiftterm)
 MAC_DIR = .build
 MAC_TOOLS = kajo kajo-git kajo-workflow
 # Only the default build carries the plain archive name.
-MAC_SUFFIX = $(if $(filter ghostty,$(QUALIFIED_ENGINE)),-swiftterm)
+ARCHIVE_SUFFIX = $(if $(filter ghostty,$(QUALIFIED_ENGINE)),-swiftterm)
 build: $(APP_EXECUTABLE) $(CLI)
 else
 $(error Set KAJO_ENGINE to swiftterm or ghostty)
@@ -530,7 +529,7 @@ package: build
 	@set -e; archive=$$(mktemp "$(abspath .build)/package.XXXXXX"); \
 		trap 'rm -f "$$archive"' EXIT; \
 		COPYFILE_DISABLE=1 tar --no-xattrs -czf "$$archive" -C $(MAC_DIR) Kajo.app $(MAC_TOOLS); \
-		mv "$$archive" ".build/kajo-$(VERSION)-macos-$(ARCH)$(MAC_SUFFIX).tar.gz"
+		mv "$$archive" ".build/kajo-$(VERSION)-macos-$(ARCH)$(ARCHIVE_SUFFIX).tar.gz"
 
 # The pane's text and places need no window.
 GRID_SOURCES = $(PANE_DIR)/GridText.swift Experiments/PersistentTerminal/client-app/Screen.swift
@@ -545,7 +544,7 @@ cli: $(CLI)
 # network (Copr, Launchpad): .build/kajo-$(VERSION).tar.gz.
 source:
 	mkdir -p .build
-	CARGO="$(CARGO)" packaging/source.sh "$(VERSION)" "$(abspath .build)/kajo-$(VERSION)$(MAC_SUFFIX).tar.gz" $(VENDOR_SYNC)
+	CARGO="$(CARGO)" packaging/source.sh "$(VERSION)" "$(abspath .build)/kajo-$(VERSION)$(ARCHIVE_SUFFIX).tar.gz" $(VENDOR_SYNC)
 
 $(CLI): $(RUST_SOURCES) Makefile
 	mkdir -p .build

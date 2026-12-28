@@ -11,8 +11,9 @@ Each release has:
 | --- | --- |
 | `kajo-VERSION-macos-arm64.tar.gz` | macOS 14 or later on Apple silicon: `Kajo.app` with Ghostty's engine, the `kajo` command line and the bundled `kajo-git`, `kajo-workflow` and `kajo-host` |
 | `kajo_VERSION_ubuntu-24.04_arm64.deb` | Ubuntu 24.04 on arm64 |
-| `kajo-VERSION-linux-aarch64.tar.gz` | Other Linux on arm64, with GTK 4 and VTE GTK 4 (0.76 or later) installed |
-| `kajo-VERSION.tar.gz` | The source the Linux packages are built from, with every crate for `KAJO_ENGINE=vte`: Linux builds need no network. For a build with Ghostty's engine, use a checkout |
+| `kajo-VERSION-linux-aarch64.tar.gz` | Other Linux on arm64, with GTK 4 and VTE GTK 4 (0.76 or later) installed. Ghostty's engine is inside; VTE is the other kind of pane |
+| `kajo-VERSION.tar.gz` | The source, with every crate it needs: with the engine below, Linux builds need no network (macOS still fetches SwiftTerm) |
+| `libghostty-vt-linux-ARCH.tar.gz` | Ghostty's engine as Kajo uses it, to [build from source](terminal.md#ghostty-desktop-on-linux) on that Linux. You do not need it to run Kajo |
 | `SHA256SUMS` | The checksum of each |
 
 **macOS, with Homebrew:**
@@ -77,13 +78,13 @@ executables to a directory on your `PATH`, such as `~/.local/bin`. `make
 install` uses those locations by default. On Apple silicon there is a fourth
 executable, `kajo-host`; keep it beside the others.
 On Linux, extract the archive relative to the prefix (usually `~/.local`),
-or run `make install PREFIX="$HOME/.local"`. The two differ for now: a build has
-[Ghostty's engine](terminal.md#ghostty-desktop-on-linux), an archive has VTE.
+or run `make install PREFIX="$HOME/.local"`. Both have
+[Ghostty's engine](terminal.md#ghostty-desktop-on-linux), in `lib/kajo`.
 To go back to a VTE build, move `bin/kajo-host` and `lib/kajo` aside in that prefix,
 then run `make KAJO_ENGINE=vte install`. Settings and workspaces are shared. The desktop session must have
 that prefix's `bin` directory on `PATH` for the menu entry to appear.
 
-`packaging/` builds the distribution packages from the source archive:
+`packaging/` builds the distribution packages from the source archive and the engine:
 `rpm/kajo.spec` for Fedora, `debian/` for Ubuntu (with `rustc-1.97` and
 `cargo-1.97` from noble-updates), and `homebrew/kajo.rb` for the tap, whose
 checksum `packaging/cask.sh` fills in.
@@ -92,7 +93,7 @@ checksum `packaging/cask.sh` fills in.
 
 On Apple silicon `make package` [builds the Ghostty desktop](terminal.md#ghostty-desktop-on-macos)
 into `.build/kajo-VERSION-macos-arm64.tar.gz`. The SwiftTerm build's archive
-ends in `-swiftterm.tar.gz`. To try one without installing it, extract it to a new folder. Keep `Kajo.app`, `kajo`, `kajo-git`,
+ends in `-swiftterm.tar.gz`, and VTE's on Linux in `-vte.tar.gz`. To try one without installing it, extract it to a new folder. Keep `Kajo.app`, `kajo`, `kajo-git`,
 `kajo-workflow` and `kajo-host` together. The engine is linked into the
 app and host. No Ghostty.app or developer library directory is needed
 to run them. The local signature is ad hoc, not notarization.
@@ -106,8 +107,7 @@ digest to accept a local build is not qualification.
 `make source` vendors the crates of both the desktop and the host, on Apple
 silicon and on Linux. With `KAJO_ENGINE=swiftterm` or `KAJO_ENGINE=vte` it vendors
 only the desktop's, and what is built from such an archive needs the same setting.
-The Debian package is built from a `vte` one: its copyright file names no other
-crates. Building from source still requires the qualified VT library, and SwiftTerm
+Building from source still requires the qualified VT library, and SwiftTerm
 on a Mac; neither is fetched by Cargo.
 
 To try it without installing, quit Kajo, then run `./kajo open` in the
@@ -140,7 +140,8 @@ Quit Kajo first. Remove only the installed files if you no longer need them:
 - macOS by hand: `~/Applications/Kajo.app`, and `~/.local/bin/kajo`, `kajo-git`,
   `kajo-workflow` and, with a Ghostty build, `kajo-host`. Unpin the icon from the Dock if you pinned it.
 - Linux: `bin/kajo`, `bin/kajo-desktop`, `bin/kajo-git`, `bin/kajo-workflow`,
-  `share/applications/app.kajo.instrument.desktop`, `share/doc/kajo/LICENSE`,
+  `bin/kajo-host`, `lib/kajo`,
+  `share/applications/app.kajo.instrument.desktop`, `share/doc/kajo`,
   and the `app.kajo.instrument.png` icons in the installed
   `share/icons/hicolor/<size>x<size>/apps/` directories for sizes
   16, 32, 48, 64, 128, 256, and 512,

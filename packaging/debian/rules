@@ -1,6 +1,9 @@
 #!/usr/bin/make -f
-# Built by Launchpad from the source archive `make KAJO_ENGINE=vte source` writes: its
-# vendored crates let Ubuntu's packaged Rust build it without a network.
+# Built from the source archive `make source` writes, without a network: its crates are
+# vendored for Ubuntu's packaged Rust. Put the approved libghostty-vt.so for this CPU in
+# engine/ first, or name its folder in KAJO_VT_LIB_DIR.
+export KAJO_ENGINE = ghostty
+export KAJO_VT_LIB_DIR ?= $(CURDIR)/engine
 export CARGO = cargo-1.97
 export RUSTC = rustc-1.97
 export RUSTDOC = rustdoc-1.97
@@ -11,10 +14,24 @@ export CARGO_TARGET_DIR = $(CURDIR)/target
 	dh $@
 
 override_dh_auto_build:
-	$(MAKE) build KAJO_ENGINE=vte
+	$(MAKE) build
 
 override_dh_auto_install:
-	$(MAKE) install KAJO_ENGINE=vte PREFIX=$(CURDIR)/debian/kajo/usr
+	$(MAKE) install PREFIX=$(CURDIR)/debian/kajo/usr
+
+# The engine stays the approved file, byte for byte, and Kajo's own: no other package
+# may link to it.
+override_dh_dwz:
+	dh_dwz -Xlibghostty-vt
+
+override_dh_strip:
+	dh_strip -Xlibghostty-vt
+
+override_dh_makeshlibs:
+	dh_makeshlibs -Xlibghostty-vt
+
+override_dh_shlibdeps:
+	dh_shlibdeps -l$(CURDIR)/debian/kajo/usr/lib/kajo
 
 # The tests need a graphical session and a Git checkout; the release is
 # proven before its source archive is made.

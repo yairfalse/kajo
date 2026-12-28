@@ -8,7 +8,7 @@
 
 For the proposed iPhone experience, open the [offline design walkthrough](iphone/index.html) or read the [interaction notes](iphone/README.md). It uses sample data, not a running host.
 
-Build on **each execution platform**; the two binaries must be siblings. On Apple silicon and on Linux `make build` does this too, into `.build/ghostty` and `.build/ghostty-linux`; the Mac release has both since 0.3.0, the Linux packages do not. Use a trusted, private engine installation; see [verified engine artifacts](validation.md#engine). From the repository root:
+Build on **each execution platform**; the two binaries must be siblings. On Apple silicon and on Linux `make build` does this too, into `.build/ghostty` and `.build/ghostty-linux`; the releases have both since 0.3.0. Use a trusted, private engine installation; see [verified engine artifacts](validation.md#engine). From the repository root:
 
 ```sh
 export KAJO_VT_LIB_DIR=/absolute/path/to/verified/library-directory

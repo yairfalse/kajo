@@ -2,7 +2,8 @@ Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: kajo
 Source: https://github.com/yairfalse/kajo
 Comment: The vendored crates' stanzas are generated from `cargo metadata
- --all-features`; each crate's own license files are under vendor/.
+ --all-features` of both Cargo.lock files; each crate's own license files are
+ under vendor/.
 
 Files: *
 Copyright: 2026 Kajo contributors
@@ -105,6 +106,141 @@ Files: vendor/memchr-*
 Copyright: The authors of each crate, as its own files say
 License: Unlicense or MIT
 
+Files: engine/libghostty-vt.so
+Copyright: 2024 Mitchell Hashimoto, Ghostty contributors, and the authors that
+ packaging/Ghostty-LICENSE names
+License: MIT and BSD-3-clause and Unicode-3.0
+Comment: Not in the source archive; the package installs it in usr/lib/kajo. Each
+ project's own notice is in usr/share/doc/kajo/Ghostty-LICENSE.
+
+Files: vendor/pageant-*
+       vendor/russh-*
+       vendor/russh-cryptovec-*
+       vendor/russh-util-*
+Copyright: The authors of each crate, as its own files say
+License: Apache-2.0
+
+Files: vendor/ring-*
+Copyright: The authors of each crate, as its own files say
+License: Apache-2.0 and ISC
+
+Files: vendor/wasi-*
+Copyright: The authors of each crate, as its own files say
+License: Apache-2.0 with LLVM exception or Apache-2.0 or MIT
+
+Files: vendor/untrusted-*
+Copyright: The authors of each crate, as its own files say
+License: ISC
+
+Files: vendor/bytes-*
+       vendor/cfg_aliases-*
+       vendor/data-encoding-*
+       vendor/mio-*
+       vendor/nix-*
+       vendor/tokio-*
+       vendor/tokio-macros-*
+Copyright: The authors of each crate, as its own files say
+License: MIT
+
+Files: vendor/aead-*
+       vendor/aes-*
+       vendor/aes-gcm-*
+       vendor/base16ct-*
+       vendor/base64ct-*
+       vendor/block-buffer-*
+       vendor/bumpalo-*
+       vendor/cc-*
+       vendor/cfg-if-*
+       vendor/chacha20-*
+       vendor/cipher-*
+       vendor/cmov-*
+       vendor/const-oid-*
+       vendor/cpubits-*
+       vendor/cpufeatures-*
+       vendor/crypto-common-*
+       vendor/ctr-*
+       vendor/ctutils-*
+       vendor/curve25519-dalek-derive-*
+       vendor/delegate-*
+       vendor/der-*
+       vendor/des-*
+       vendor/digest-*
+       vendor/ed25519-*
+       vendor/enum_dispatch-*
+       vendor/fiat-crypto-*
+       vendor/find-msvc-tools-*
+       vendor/futures-*
+       vendor/futures-sink-*
+       vendor/getrandom-*
+       vendor/ghash-*
+       vendor/hex-literal-*
+       vendor/hybrid-array-*
+       vendor/inout-*
+       vendor/js-sys-*
+       vendor/keccak-*
+       vendor/log-*
+       vendor/ml-dsa-*
+       vendor/module-lattice-*
+       vendor/num-traits-*
+       vendor/once_cell-*
+       vendor/pem-rfc7468-*
+       vendor/pkcs8-*
+       vendor/poly1305-*
+       vendor/polyval-*
+       vendor/r-efi-*
+       vendor/rand-*
+       vendor/rand_core-*
+       vendor/rustversion-*
+       vendor/sec1-*
+       vendor/sha2-*
+       vendor/shake-*
+       vendor/shlex-*
+       vendor/signature-*
+       vendor/socket2-*
+       vendor/spki-*
+       vendor/sponge-cursor-*
+       vendor/ssh-cipher-*
+       vendor/ssh-encoding-*
+       vendor/ssh-key-*
+       vendor/thiserror-*
+       vendor/thiserror-impl-*
+       vendor/typenum-*
+       vendor/universal-hash-*
+       vendor/wasm-bindgen-*
+       vendor/wasm-bindgen-futures-*
+       vendor/wasm-bindgen-macro-*
+       vendor/wasm-bindgen-macro-support-*
+       vendor/wasm-bindgen-shared-*
+       vendor/web-time-*
+       vendor/windows-*
+       vendor/windows-collections-*
+       vendor/windows-core-*
+       vendor/windows-future-*
+       vendor/windows-implement-*
+       vendor/windows-interface-*
+       vendor/windows-link-*
+       vendor/windows-numerics-*
+       vendor/windows-result-*
+       vendor/windows-strings-*
+       vendor/windows-threading-*
+       vendor/zeroize-*
+Copyright: The authors of each crate, as its own files say
+License: MIT or Apache-2.0
+
+Files: vendor/byteorder-*
+Copyright: The authors of each crate, as its own files say
+License: Unlicense or MIT
+
+Files: vendor/curve25519-dalek-*
+       vendor/ed25519-dalek-*
+       vendor/subtle-*
+Copyright: The authors of each crate, as its own files say
+License: BSD-3-clause
+
+Files: vendor/curve25519-dalek-derive-*
+Copyright: The authors of each crate, as its own files say
+License: MIT or Apache-2.0
+
 License: MIT
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -157,3 +293,42 @@ License: Unlicense
 
 License: Unicode-3.0
  The text is in vendor/unicode-ident-*/LICENSE-UNICODE.
+
+License: BSD-3-clause
+ Redistribution and use in source and binary forms, with or without modification,
+ are permitted provided that the following conditions are met:
+ .
+ 1.  Redistributions of source code must retain the above copyright notice, this
+     list of conditions and the following disclaimer.
+ .
+ 2.  Redistributions in binary form must reproduce the above copyright notice,
+     this list of conditions and the following disclaimer in the documentation
+     and/or other materials provided with the distribution.
+ .
+ 3.  Neither the name of the copyright holder nor the names of its
+     contributors may be used to endorse or promote products derived from
+     this software without specific prior written permission.
+ .
+ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+ FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+License: ISC
+ Permission to use, copy, modify, and/or distribute this software for any
+ purpose with or without fee is hereby granted, provided that the above
+ copyright notice and this permission notice appear in all copies.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHORS DISCLAIM ALL WARRANTIES WITH
+ REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
+ FITNESS. IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY SPECIAL, DIRECT,
+ INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS
+ OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+ TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+ THIS SOFTWARE.

@@ -14,9 +14,10 @@ Homepage: https://github.com/yairfalse/kajo
 Rules-Requires-Root: no
 
 Package: kajo
-Architecture: any
+Architecture: amd64 arm64
 Depends: ${shlibs:Depends}, ${misc:Depends}, git
 Description: terminal workbench: your shell, and native instruments beside it
- Kajo is a terminal workbench on GTK 4 and VTE: your shell first, with native
+ Kajo is a terminal workbench on GTK 4 and Ghostty's terminal engine,
+ libghostty-vt, which it brings along: your shell first, with native
  instruments beside it. Plugins add commands to it with one manifest file;
  Git and Workflow come with it.
