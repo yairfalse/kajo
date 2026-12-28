@@ -1363,7 +1363,7 @@ extension KajoApp {
         try await checkHandoff(pane)
         try await checkStartupHandoff(origin)
         // Programs leave such modes on when they die.
-        pane.text("printf '\\033[?1002h'; seq -f 'end-%.0f' 1 200; printf 'exit-%d\\n' 42; exit 7\r")
+        pane.text("printf '\\033[?1002h\\033]22;pointer\\007'; seq -f 'end-%.0f' 1 200; printf 'exit-%d\\n' 42; exit 7\r")
         try await wait("last rows and direct child cleanup") {
             pane.worker.finished && origin.finished && pane.content.contains("exit-42")
         }
@@ -1385,6 +1385,7 @@ extension KajoApp {
         }
         try press(116)
         try await wait("Page Up after the end") { pane.cut?.screen.scrolled == true && !pane.content.contains("exit-42") }
+        guard pane.shape == 8, pane.mouseMode == 0 else { throw KajoError("The program that is gone has the pointer") }
         let board = NSPasteboard(name: .init("com.falsesystems.kajo.finished-probe"))
         defer { board.releaseGlobally() }
         board.clearContents()

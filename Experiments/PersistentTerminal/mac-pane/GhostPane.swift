@@ -568,7 +568,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
             }
         }
         pid = (event["pid"] as? NSNumber)?.int32Value ?? 0
-        // A program that is gone wants no mouse, whatever it left switched on.
+        // A program that is gone wants no mouse and no pointer of its own, whatever it left.
         mouseMode = next.screen.live ? event["mouse"] as? Int ?? 0 : 0
         keyboard = event["keyboard"] as? Int ?? 0
         scrollback = depth
@@ -576,7 +576,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         revision = (event["history_sequence"] as? NSNumber)?.uint64Value
         alternate = event["alternate"] as? Bool ?? false
         if mouseMode == 0 { reportLeft = false; reported = [] }
-        let pointer = event["pointer"] as? Int ?? 8
+        let pointer = next.screen.live ? event["pointer"] as? Int ?? 8 : 8
         if pointer != shape {
             shape = pointer
             window?.invalidateCursorRects(for: self)

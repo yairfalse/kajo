@@ -713,13 +713,19 @@ impl Direct {
         self.live()
     }
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
-        if self.ended() {
-            // There is nobody to tell. What it left wraps anew.
+        let e = self.inner.as_mut().unwrap();
+        e.reap()?;
+        if e.eof || e.status.is_some() && !e.retired {
             let limits = (10..=LOCAL_LIMIT[0], 2..=LOCAL_LIMIT[1]);
             if !limits.0.contains(&cols) || !limits.1.contains(&rows) {
                 return Err(bad("size outside limits"));
             }
-            return self.inner.as_mut().unwrap().term.resize(cols, rows);
+            // The shell is gone. Another program may still use its terminal; if none does,
+            // there is nobody to tell. What they leave wraps anew either way.
+            if !e.eof {
+                let _ = io::size(&e.master, cols, rows);
+            }
+            return e.term.resize(cols, rows);
         }
         self.idle()?.resize(cols, rows, LOCAL_LIMIT)
     }
