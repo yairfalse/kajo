@@ -1510,10 +1510,16 @@ fn wait_for(latest: &Latest, needle: &str) {
 /// The worker of a shell that ended stays with what the shell left. Close the pane then.
 #[cfg(test)]
 fn close_at_the_end(viewer: &Viewer) {
+    close_once(viewer, || true);
+}
+
+/// Close the pane of a shell that ended, but not before it shows this.
+#[cfg(test)]
+fn close_once(viewer: &Viewer, shown: impl Fn() -> bool + Send + 'static) {
     let (input, socket) = (viewer.input.clone(), viewer.socket.try_clone().unwrap());
     std::thread::spawn(move || {
         let until = std::time::Instant::now() + Duration::from_secs(20);
-        while !input.lock().unwrap().over && std::time::Instant::now() < until {
+        while !(input.lock().unwrap().over && shown()) && std::time::Instant::now() < until {
             std::thread::sleep(Duration::from_millis(1));
         }
         let _ = socket.shutdown(Shutdown::Both);
@@ -1909,7 +1915,10 @@ fn a_paste_that_waits_for_the_clipboard_at_the_end_holds_up_nothing() {
         }
         std::thread::sleep(Duration::from_millis(1));
     }
-    join(&tx, worker).unwrap();
+    // The shell is over a moment before the last picture is there.
+    let shown = latest.clone();
+    close_once(&tx, move || grid(&shown) == (91, 27));
+    worker.join().unwrap().unwrap();
     assert_eq!(grid(&latest), (91, 27));
 }
 
@@ -3437,13 +3446,24 @@ fn check_other_owners(
 ) {
     let app = gdk::Display::open(None::<&str>).unwrap();
     let theirs = app.clipboard();
-    let hear = |local: bool| {
+    let changes = Rc::new(Cell::new(0));
+    let count = changes.clone();
+    let changed = clipboard.connect_changed(move |_| count.set(count.get() + 1));
+    // GTK tells of a new owner first and of what it has after that.
+    let hear = |kind: Option<&str>| {
         app.sync();
         let start = std::time::Instant::now();
-        while clipboard.is_local() != local || start.elapsed() < Duration::from_millis(50) {
-            assert!(start.elapsed() < Duration::from_secs(3), "no new owner");
+        let there = || {
+            let formats = clipboard.formats();
+            changes.get() > 0
+                && !clipboard.is_local()
+                && kind.map_or(is_empty(clipboard), |kind| formats.contain_mime_type(kind))
+        };
+        while !there() {
+            assert!(start.elapsed() < Duration::from_secs(8), "no new owner");
             glib::MainContext::default().iteration(false);
         }
+        changes.set(0);
     };
     let bytes = |kind: &str, text: &str| {
         let bytes = glib::Bytes::from_owned(text.to_owned());
@@ -3451,27 +3471,28 @@ fn check_other_owners(
     };
     let text = |text: &str| bytes("text/plain;charset=utf-8", text);
     theirs.set_content(Some(&text("theirs"))).unwrap();
-    hear(false);
+    hear(Some("text/plain;charset=utf-8"));
     assert_eq!(read(clipboard.clone()).unwrap(), b"theirs");
     let long = "x".repeat(HOSTED_PASTE + 1);
     theirs.set_content(Some(&text(&long))).unwrap();
-    hear(false);
+    hear(Some("text/plain;charset=utf-8"));
     assert_eq!(read(clipboard.clone()), None, "too long");
     theirs
         .set_content(Some(&bytes("image/png", "no text")))
         .unwrap();
-    hear(false);
+    hear(Some("image/png"));
     assert_eq!(read(clipboard.clone()), None, "a picture");
     theirs.set_content(None::<&gdk::ContentProvider>).unwrap();
-    hear(false);
+    hear(None);
     assert_eq!(read(clipboard.clone()).as_deref(), Some(&[][..]), "empty");
     // There was something, but it is gone by the time we ask for it.
     theirs.set_content(Some(&text("gone"))).unwrap();
-    hear(false);
+    hear(Some("text/plain;charset=utf-8"));
     assert!(!is_empty(clipboard));
     theirs.set_content(None::<&gdk::ContentProvider>).unwrap();
     app.sync();
     assert_eq!(read(clipboard.clone()), None, "gone");
+    clipboard.disconnect(changed);
     app.close();
 }
 
@@ -3866,10 +3887,11 @@ fn check_scroll_bar() {
     // Back at the end, the bar goes at once.
     pane.tx.offer(Input::Scroll(-5 * ROW));
     pump("no bar over earlier output", &|| bar.widget.is_visible());
+    bar.rest();
     pane.tx.offer(Input::Place(0));
     pump("not back at the end", &|| place().0 == 0);
-    let gone = turn(Duration::from_millis(300), &|| !bar.widget.is_visible());
-    assert!(gone, "the bar is over a program's screen");
+    pump("the bar stays", &|| !bar.widget.is_visible());
+    assert!(!bar.rested(), "the bar is over a program's screen");
     // Unless the pointer holds it. Then it goes with the button.
     pane.tx.offer(Input::Scroll(-50 * ROW));
     pump("no bar to drag", &|| bar.widget.is_visible());
@@ -3888,8 +3910,8 @@ fn check_scroll_bar() {
     turn(Duration::from_millis(100), &|| false);
     assert!(bar.widget.is_visible(), "the bar left the pointer's hand");
     pointer("mouseup 1");
-    let gone = turn(Duration::from_millis(300), &|| !bar.widget.is_visible());
-    assert!(gone, "the bar stays over a program's screen");
+    pump("the bar stays", &|| !bar.widget.is_visible());
+    assert!(!bar.rested(), "the bar stays over a program's screen");
 
     // A program takes the whole screen while the pointer holds the bar.
     pane.tx.offer(Input::Scroll(-5 * ROW));
