@@ -610,7 +610,7 @@ extension KajoApp {
         pane.text("\r")
         try await wait("output under a held button") { pane.content.contains("HELD42") }
         try await Task.sleep(for: .milliseconds(100))
-        guard pane.selection == nil else { throw KajoError("Output selected \(pane.selection?.count ?? 0) characters under a held button") }
+        guard !pane.validateUserInterfaceItem(item) else { throw KajoError("Output selected text under a held button") }
         try mouse(.leftMouseUp, 0, 3)
         pane.text("\r")
         print("PASS a drag past the edge scrolls and selects, and Copy takes everything selected above and below the view")
