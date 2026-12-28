@@ -698,6 +698,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         pull()
         NSObject.cancelPreviousPerformRequests(withTarget: self)
         bar.isHidden = true
+        hiding = false
         settling = false
         cover.stop()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
@@ -714,6 +715,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         drawn = 0
         needsDisplay = true
         guard let window else { return }
+        if NSScroller.preferredScrollerStyle == .legacy, place.up > 0 { showBar() }
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
             NotificationCenter.default.addObserver(self, selector: #selector(windowFocusChanged), name: name, object: window)
         }
@@ -1068,10 +1070,11 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     }
     override func mouseExited(with event: NSEvent) { if !bar.isHidden { hideBarSoon() } }
     override func mouseMoved(with event: NSEvent) {
-        if !bar.isHidden {
+        if hasBar, bar.frame.contains(convert(event.locationInWindow, from: nil)) {
+            if bar.isHidden { showBar() } else { hideBarSoon() }
+        } else if !bar.isHidden, !hiding {
+            // It rested on the bar until now. Later moves do not keep the bar up.
             hideBarSoon()
-        } else if hasBar, bar.frame.contains(convert(event.locationInWindow, from: nil)) {
-            showBar()
         }
         if mouseMode == 3 && !event.modifierFlags.contains(.shift) { _ = pointer(event, button: 35) }
     }
@@ -1126,12 +1129,16 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         bar.isHidden = false
         hideBarSoon()
     }
+    /// The bar is about to hide.
+    private var hiding = false
     private func hideBarSoon() {
+        hiding = true
         NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(hideBar), object: nil)
         perform(#selector(hideBar), with: nil, afterDelay: 1, inModes: [.common])
     }
     @objc private func hideBar() {
         if bar.held { return hideBarSoon() }
+        hiding = false
         // The next move of the pointer asks again, and so does the view.
         if hasBar, let window, window.isKeyWindow,
            bar.frame.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil)) { return }
