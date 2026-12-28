@@ -1362,7 +1362,8 @@ extension KajoApp {
         print("PASS no new frames during one idle second")
         try await checkHandoff(pane)
         try await checkStartupHandoff(origin)
-        pane.text("printf 'exit-%d\\n' 42; exit 7\r")
+        // Programs leave such modes on when they die.
+        pane.text("printf '\\033[?1002h'; seq -f 'end-%.0f' 1 200; printf 'exit-%d\\n' 42; exit 7\r")
         try await wait("last rows and direct child cleanup") {
             pane.worker.finished && origin.finished && pane.content.contains("exit-42")
         }
@@ -1370,6 +1371,41 @@ extension KajoApp {
             throw KajoError("Direct terminal lost its final state")
         }
         print("PASS final screen retained after direct exit")
+        try await checkFinished(pane)
+    }
+
+    /// What a shell left can be scrolled, selected, searched and copied like that of a running one.
+    private func checkFinished(_ pane: GhostPane) async throws {
+        guard let window = pane.window else { throw KajoError("No window") }
+        func press(_ code: UInt16) throws {
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "",
+                isARepeat: false, keyCode: code) else { throw KajoError("No key") }
+            pane.keyDown(with: event)
+        }
+        try press(116)
+        try await wait("Page Up after the end") { pane.cut?.screen.scrolled == true && !pane.content.contains("exit-42") }
+        let board = NSPasteboard(name: .init("com.falsesystems.kajo.finished-probe"))
+        defer { board.releaseGlobally() }
+        board.clearContents()
+        pane.selectAll(nil)
+        pane.copySelection(to: board)
+        try await wait("all of it copied") {
+            board.string(forType: .string).map { $0.contains("end-1\n") && $0.contains("end-200\nexit-42") } == true
+        }
+        guard pane.search("end-77", up: true) else { throw KajoError("No search after the end") }
+        try await wait("a match after the end") { pane.selection == "end-77" }
+        pane.endSearch()
+        // Another size wraps it anew, also with the program gone.
+        let frame = window.frame
+        let columns = pane.cut?.screen.columns ?? 0
+        window.setFrame(NSRect(x: frame.minX, y: frame.minY, width: frame.width - 120, height: frame.height), display: true)
+        try await wait("fewer columns after the end") { pane.cut.map { $0.screen.columns < columns } == true }
+        window.setFrame(frame, display: true)
+        try await wait("the columns back") { pane.cut?.screen.columns == columns }
+        try press(121)
+        guard !pane.worker.closed, pane.cut?.screen.live == false else { throw KajoError("The finished pane changed") }
+        print("PASS a finished shell scrolls, searches, copies and wraps anew")
     }
 
     private func checkLiveFind(_ pane: GhostPane) async throws {

@@ -717,7 +717,24 @@ impl Direct {
         self.live()
     }
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
+        if self.ended() {
+            // There is nobody to tell. What it left wraps anew.
+            let limits = (10..=LOCAL_LIMIT[0], 2..=LOCAL_LIMIT[1]);
+            if !limits.0.contains(&cols) || !limits.1.contains(&rows) {
+                return Err(bad("size outside limits"));
+            }
+            return self.inner.as_mut().unwrap().term.resize(cols, rows);
+        }
         self.idle()?.resize(cols, rows, LOCAL_LIMIT)
+    }
+
+    /// After the end: let go of the terminal and of its program, and keep what it left to
+    /// scroll, search and copy.
+    pub fn retire(&mut self) -> Result<()> {
+        let e = self.inner.as_mut().unwrap();
+        e.master = File::open("/dev/null")?;
+        end(&mut e.child);
+        Ok(())
     }
     /// One nonblocking input attempt. Advance only by the returned count.
     /// On a short write (including zero), pump output and retry just the
@@ -1050,29 +1067,33 @@ fn burst_retries_only_after_progress_and_counts_gaps_against_the_turn() -> Resul
     Ok(())
 }
 
+/// End a program whose terminal was closed. One that ignores the hangup cannot keep the
+/// worker waiting indefinitely for a voluntary exit.
+fn end(child: &mut std::process::Child) {
+    let until = std::time::Instant::now() + Duration::from_millis(250);
+    loop {
+        match child.try_wait() {
+            // In particular, ECHILD means the PID may no longer be ours.
+            Err(_) | Ok(Some(_)) => return,
+            Ok(None) if std::time::Instant::now() >= until => break,
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    if child.kill().is_ok() {
+        let _ = child.wait();
+    } else {
+        // A failed signal is not evidence that a blocking wait can finish.
+        let _ = child.try_wait();
+    }
+}
+
 impl Drop for Direct {
     fn drop(&mut self) {
         let Execution {
             master, mut child, ..
         } = self.inner.take().unwrap();
         drop(master);
-        // Normal terminal close first. A shell ignoring hangup cannot keep
-        // the worker waiting indefinitely for a voluntary exit.
-        let until = std::time::Instant::now() + Duration::from_millis(250);
-        loop {
-            match child.try_wait() {
-                // In particular, ECHILD means the PID may no longer be ours.
-                Err(_) | Ok(Some(_)) => return,
-                Ok(None) if std::time::Instant::now() >= until => break,
-                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            }
-        }
-        if child.kill().is_ok() {
-            let _ = child.wait();
-        } else {
-            // A failed signal is not evidence that a blocking wait can finish.
-            let _ = child.try_wait();
-        }
+        end(&mut child);
     }
 }
 

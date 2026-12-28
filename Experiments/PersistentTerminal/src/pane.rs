@@ -169,6 +169,8 @@ impl Source {
 
     fn wait(&mut self, wake: RawFd, pending: bool, frames: &Frames) -> Result<Drain> {
         let (fd, timeout) = match self {
+            // Only the viewer can want something now.
+            Self::Local(d) if d.ended() => (-1, -1),
             Self::Local(d) => {
                 let e = d.desktop();
                 let now = Instant::now();
@@ -660,6 +662,8 @@ struct Pane {
     /// The number of the last search, and of the last change to the selection.
     asked: u32,
     marks: u32,
+    /// The shell ended, and the viewer knows. Its text stays until the pane closes.
+    over: bool,
 }
 
 /// Action and wait work completed before a frame is rendered. `interactive` is
@@ -827,7 +831,9 @@ impl Pane {
                     let data = crate::history_reply(&d.desktop().term, self.history_sequence, q);
                     page = Some(history_event(q.read(&data)));
                 }
-                let lifecycle = ended || finds.is_some() || running != d.desktop().status.is_none();
+                let lifecycle = (ended && !self.over)
+                    || finds.is_some()
+                    || running != d.desktop().status.is_none();
                 let now = Instant::now();
                 let present = if wrote && !lifecycle {
                     self.frames.after_write(now, changed)
@@ -848,6 +854,10 @@ impl Pane {
                         thread::sleep(Duration::from_millis(5));
                         status = d.status()?;
                     }
+                }
+                if ended && !self.over {
+                    d.retire()?;
+                    self.over = true;
                 }
                 reaped = status.is_some();
                 exit = status.and_then(|s| s.code());
@@ -1029,6 +1039,7 @@ unsafe extern "C" fn kajo_pane_open(raw: *const c_char) -> *mut Pane {
         history_sequence: 0,
         asked: 0,
         marks: 0,
+        over: false,
     }))
 }
 
@@ -1093,6 +1104,7 @@ mod tests {
             history_sequence: 0,
             asked: 0,
             marks: 0,
+            over: false,
         }
     }
 
@@ -1421,6 +1433,67 @@ mod tests {
                 return Ok(());
             }
         }
+    }
+
+    #[test]
+    fn a_shell_that_ended_can_be_read_searched_and_copied() -> Result<()> {
+        let mut p = pane(shell("seq -f 'line %.0f' 1 200; printf last; exit 23")?);
+        let (reader, mut writer) = UnixStream::pair()?;
+        reader.set_nonblocking(true)?;
+        let fd = reader.as_raw_fd();
+        let until = Instant::now() + Duration::from_secs(8);
+        let end = loop {
+            assert!(Instant::now() < until, "it never ended");
+            match p.step(fd, None)? {
+                Some(frame) if frame["status"] == "ended" => break frame,
+                _ => (),
+            }
+        };
+        assert_eq!(end["pid"], 0);
+        // Nothing is left of the program, and nothing wakes the pane but its viewer.
+        let Ok(Source::Local(d)) = &mut p.source else {
+            unreachable!()
+        };
+        assert!(d.desktop().child.try_wait()?.is_some());
+        let device = |of: std::fs::Metadata| std::os::unix::fs::MetadataExt::rdev(&of);
+        assert_eq!(
+            device(d.desktop().master.metadata()?),
+            device(std::fs::metadata("/dev/null")?),
+            "the terminal is still open"
+        );
+        let asleep = Instant::now();
+        let viewer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(700));
+            writer.write_all(&[1]).map(|()| writer)
+        });
+        assert!(p.step(fd, None)?.is_none(), "a frame without news");
+        assert!(asleep.elapsed() >= Duration::from_millis(690), "it woke");
+        let _writer = viewer.join().unwrap()?;
+        assert_eq!((&reader).read(&mut [0])?, 1);
+
+        let up = p.step(fd, Some(Action::Scroll(-50 * 256)))?.unwrap();
+        assert_eq!(up["status"], "ended");
+        assert_eq!(up["place"][0], 50);
+        let rows = up["text"].as_array().unwrap();
+        assert!(rows.iter().any(|row| row == "line 140"), "{rows:?}");
+        p.step(fd, Some(Action::Mark(1, Marking::All)))?;
+        let told = p.step(fd, Some(Action::Mark(2, Marking::Text)))?.unwrap();
+        let text = told["marked_text"].as_str().unwrap();
+        assert!(text.starts_with("line 1\nline 2\n") && text.ends_with("line 200\nlast"));
+        // A narrower window wraps it anew.
+        let size = p.step(fd, Some(Action::Size(10, 30)))?.unwrap();
+        assert_eq!((&size["columns"], &size["rows"]), (&json!(10), &json!(30)));
+        let mut found = p.step(fd, Some(Action::Find("line 17".into(), true, 1, false)))?;
+        while found.as_ref().is_none_or(|frame| frame["finds"].is_null()) {
+            assert!(Instant::now() < until, "the search never ended");
+            found = p.step(fd, None)?;
+        }
+        // Lines 17 and 170 to 179.
+        assert_eq!(found.unwrap()["finds"], json!([1, 11, 0]));
+        // A key that was on its way when the shell ended.
+        p.step(fd, Some(Action::Paste("late".into())))?;
+        assert!(p.pending.is_empty());
+        Ok(())
     }
 
     #[test]
