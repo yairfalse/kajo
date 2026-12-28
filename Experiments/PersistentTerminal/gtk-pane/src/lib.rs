@@ -3284,6 +3284,9 @@ fn check_scroll_bar() {
         .build();
     window.present();
     let bar = pane._bar.clone();
+    // Without it, a bar stays as long as the view is scrolled.
+    let settings = bar.widget.settings();
+    settings.set_gtk_overlay_scrolling(true);
     let turn = |time: Duration, until: &dyn Fn() -> bool| {
         let start = std::time::Instant::now();
         while !until() && start.elapsed() < time {
@@ -3381,6 +3384,35 @@ fn check_scroll_bar() {
         !bar.widget.is_visible(),
         "the bar took the edge from a program"
     );
+
+    to(100, 100);
+    // Back at the end, the bar goes at once.
+    pane.tx.offer(Input::Scroll(-5 * ROW));
+    pump("no bar over earlier output", &|| bar.widget.is_visible());
+    pane.tx.offer(Input::Place(0));
+    pump("not back at the end", &|| place().0 == 0);
+    let gone = turn(Duration::from_millis(300), &|| !bar.widget.is_visible());
+    assert!(gone, "the bar is over a program's screen");
+    // Unless the pointer holds it. Then it goes with the button.
+    pane.tx.offer(Input::Scroll(-50 * ROW));
+    pump("no bar to drag", &|| bar.widget.is_visible());
+    turn(Duration::from_millis(100), &|| false);
+    let share = (bar.at.value() + bar.at.page_size() / 2.) / bar.at.upper();
+    let knob = (f64::from(height) * share) as i32;
+    to(width - 3, knob);
+    to(width - 4, knob);
+    pump("GTK missed the bar to drag", &|| {
+        bar.widget.has_css_class("hovering")
+    });
+    pointer("mousedown 1");
+    pump("not held for the drag", &|| bar.holds());
+    to(width - 3, height + 40);
+    pump("not dragged to the end", &|| place().0 == 0);
+    turn(Duration::from_millis(100), &|| false);
+    assert!(bar.widget.is_visible(), "the bar left the pointer's hand");
+    pointer("mouseup 1");
+    let gone = turn(Duration::from_millis(300), &|| !bar.widget.is_visible());
+    assert!(gone, "the bar stays over a program's screen");
 
     // A program takes the whole screen while the pointer holds the bar.
     pane.tx.offer(Input::Scroll(-5 * ROW));
