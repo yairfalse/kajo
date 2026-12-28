@@ -1,6 +1,6 @@
 # Persistent Terminal v0: keep the execution, detach the view
 
-**Experimental, not installed or released.** The opt-in CLI creates a named shell in a real PTY and attaches an interactive full-screen view inside an ordinary Kajo pane. Closing Kajo does not stop that owner. Reopening the view does not launch another shell. This works locally on macOS and Linux, and over system SSH to a Linux host. A direct local shell still makes no host, SSH connection or catalogue. The evidence supports trying this slice, not making it the default.
+**Experimental and not in a release yet.** On Apple silicon, a build from source installs the host beside `kajo`. The opt-in CLI creates a named shell in a real PTY and attaches an interactive full-screen view inside an ordinary Kajo pane. Closing Kajo does not stop that owner. Reopening the view does not launch another shell. This works locally on macOS and Linux, and over system SSH to a Linux host. A direct local shell still makes no host, SSH connection or catalogue. The evidence supports trying this slice, not making it the default.
 
 [Resource and attachment contract, decisions and failure semantics](contract.md) · [Measurements, reproduction and acceptance gaps](validation.md) · [Raw evidence](results/) · [Host, view and tests](../../Experiments/PersistentTerminal/)
 
@@ -8,7 +8,7 @@
 
 For the proposed iPhone experience, open the [offline design walkthrough](iphone/index.html) or read the [interaction notes](iphone/README.md). It uses sample data, not a running host.
 
-Build on **each execution platform**; the two binaries must be siblings. This is not part of a normal Kajo installation. Use a trusted, private engine installation; see [verified engine artifacts](validation.md#engine). From the repository root:
+Build on **each execution platform**; the two binaries must be siblings. On Apple silicon and on Linux `make build` does this too, into `.build/ghostty` and `.build/ghostty-linux`; it is not part of a released Kajo. Use a trusted, private engine installation; see [verified engine artifacts](validation.md#engine). From the repository root:
 
 ```sh
 export KAJO_VT_LIB_DIR=/absolute/path/to/verified/library-directory

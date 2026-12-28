@@ -235,7 +235,7 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
 #if KAJO_NATIVE
         // Only the SwiftTerm-specific measurement and renderer probes
         // need the reference widget. Workbench tests use the real pane.
-        if !isAgent && ![Probe.reference, .terminal, .typing, .tabs].contains(where: { $0 == Probe.current }) {
+        if ![Probe.reference, .terminal, .typing, .tabs].contains(where: { $0 == Probe.current }) {
             let view = GhostPane(session: self, attach: GhostPane.takeAttachment())
             native = view
             view.configure(preferences, palette)
@@ -576,6 +576,10 @@ final class TerminalDeck: ObservableObject {
 #if KAJO_NATIVE
         session.native?.shouldFocus = shouldFocus
         session.native?.clicked = clicked
+        session.native?.onFound = { [weak self, weak session] status in
+            guard let self, self.active === session, self.findVisible, !self.findQuery.isEmpty else { return }
+            self.findStatus = status
+        }
 #endif
         if let view = session.surface as? MountedTerminal {
             view.shouldFocusOnMount = shouldFocus
@@ -763,6 +767,11 @@ final class TerminalDeck: ObservableObject {
         }
         let found: Bool
 #if KAJO_NATIVE
+        if let native = active.native, native.search(findQuery, up: !forward) {
+            selectedFindMatch = true
+            return
+        }
+        // A host keeps the earlier output of its shells: the grid here, then a sheet.
         if let native = active.native {
             let hasHistory = native.historyAvailable && native.scrollback > 0 && !active.finished
             found = native.find(findQuery, forward: forward, wrap: !hasHistory)
@@ -795,6 +804,7 @@ final class TerminalDeck: ObservableObject {
     private func clearFindMatch() {
         if selectedFindMatch {
 #if KAJO_NATIVE
+            active?.native?.endSearch()
             active?.native?.clearSelection()
 #endif
             (active?.surface as? MountedTerminal)?.clearSearch()

@@ -88,8 +88,9 @@ extension KajoApp {
             deck.showFind()
             deck.findQuery = marker
             deck.find(forward: true)
-            guard deck.findVisible, deck.findStatus == "Match", session.probeSelectionActive else {
-                throw KajoError("Find did not select the marker (\(deck.findStatus)).")
+            // Ghostty's engine counts the matches, and answers later.
+            try await waitFor("Find to select the marker") {
+                deck.findVisible && session.probeSelectionActive && ["Match", "1 of 2"].contains(deck.findStatus)
             }
         }
         func openShell(_ directory: String, workspace: String, split: Bool = false) throws -> TerminalSession {
@@ -396,6 +397,19 @@ extension KajoApp {
             output(behind).contains("shown42") && drawn.withLock { $0 }
         }
         print("PASS Kajo.app: a tab that stays hidden gives back its drawing buffers, keeps running, and draws again when shown.")
+#else
+        // An agent's pane runs in the same engine as every shell: its program draws,
+        // reads a line and ends there.
+        try deck.openAgent(context: AgentContext(worktree: root, branch: "probe"), tool: "claude",
+                           command: ["sh", "-c", "echo agent$((40+2)); read -r line; echo got-$line; exit 3"])
+        guard let agent = deck.active, agent.isAgent, let agentPane = agent.native else {
+            throw KajoError("An agent pane did not open in the Ghostty engine.")
+        }
+        try await waitFor("an agent's output") { agentPane.content.contains("agent42") }
+        agent.probeType("typed\r")
+        try await waitFor("an agent to read a line and end") { agentPane.content.contains("got-typed") && agent.finished }
+        deck.close(agent)
+        print("PASS Kajo.app: an agent's pane runs in the Ghostty engine, takes input and ends with its program.")
 #endif
         // A small font in a large window: the shell gets every row and column the pane shows.
         // The command keeps running, because zsh clears the rows below a new prompt.

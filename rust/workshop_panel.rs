@@ -6,6 +6,7 @@ use kajo::{JsonNode, ViewData};
 use crate::ui::{button, safe};
 use crate::workspace_state::State;
 
+#[allow(deprecated)]
 pub(crate) fn refresh_projects(project: &gtk::ComboBoxText, state: &State, id: Option<&str>) {
     project.remove_all();
     for item in &state.workspace.projects {
@@ -16,6 +17,7 @@ pub(crate) fn refresh_projects(project: &gtk::ComboBoxText, state: &State, id: O
     }
 }
 
+#[allow(deprecated)]
 pub(crate) fn refresh_worktrees(
     repo: &gtk::ComboBoxText,
     state: &State,
@@ -40,6 +42,7 @@ pub(crate) fn refresh_worktrees(
     }
 }
 
+#[allow(deprecated)]
 pub(crate) struct Inspector {
     title: gtk::Label,
     stack: gtk::Stack,
@@ -49,6 +52,7 @@ pub(crate) struct Inspector {
 }
 
 impl Inspector {
+    #[allow(deprecated)]
     pub(crate) fn new(layout: &gtk::Box) -> Self {
         let title = gtk::Label::new(Some("No inspection yet"));
         title.set_xalign(0.0);
@@ -87,6 +91,7 @@ impl Inspector {
         }
     }
 
+    #[allow(deprecated)]
     pub(crate) fn present(&self, view: &ViewData) {
         let title = safe(&view.title);
         self.title.set_text(&title);
@@ -103,6 +108,7 @@ impl Inspector {
         }
     }
 
+    #[allow(deprecated)]
     pub(crate) fn fill(&self, parent: Option<&gtk::TreeIter>, node: &JsonNode) {
         let key = safe(&node.key);
         let value = safe(&node.value);
@@ -118,6 +124,7 @@ impl Inspector {
 /// The Workshop side panel's widgets: projects and their registered
 /// worktrees, a manual inspection row, the inspector and the status line
 /// the whole window shares.
+#[allow(deprecated)]
 pub(crate) struct Panel {
     pub(crate) layout: gtk::Box,
     pub(crate) project: gtk::ComboBoxText,
@@ -147,6 +154,7 @@ impl Panel {
         split
     }
 
+    #[allow(deprecated)]
     pub(crate) fn build() -> Self {
         let layout = gtk::Box::new(gtk::Orientation::Vertical, 8);
         layout.add_css_class("kajo-instrument");
@@ -243,6 +251,7 @@ impl Panel {
 }
 
 #[test]
+#[allow(deprecated)]
 fn long_names_leave_room_for_the_terminal_beside_the_inspector() {
     gtk::test_synced(|| {
         let panel = Panel::build();

@@ -414,6 +414,7 @@ Step 4, first slice: the Mac app's self-test in an iPhone app. The self-test, it
 | Case | Check | What it does not establish |
 |---|---|---|
 | Measured in the iOS simulator, three runs ([log](results/phone-app.log), [screenshot](results/phone-simulator.png)): the phone app, installed in an iPhone 18 Pro simulator on iOS 27.2, reaches a local `sshd` over SSH in its own process, observes, takes control, submits, gets a written receipt matching the host's count, paints the screen in its UIView and releases; the roles were observer, controller, observer; the file holds what the command wrote; what it drew is what `watch` sees at the same sequence, the command included; its view is the painted screen's size plus its margins, so the scroll view reaches every column and row. A screenshot of the simulator taken while the app holds its window shows, below the header, a screen mostly Kajo Ink with Paper text and Signal (the observer's cursor outline). | `ssh_route::the_phone_app_in_the_simulator_…` (ignored; `make phone-test`) | An iPhone: the simulator runs this Mac's processor, so the paint times (a whole screen 0.76 to 0.82 ms p50, a dense one 1.52 to 1.71 ms, one row 0.16 ms, submission to screen 4.2 to 5.3 ms) say nothing about a phone's. A network other than this Mac's loopback. Signing for a device, the Keychain, host-key confirmation, a composer: later slices. Not in the repository gate, which only builds the app. |
+| Measured in the iOS simulator, on an M4 Pro: the terminal screen itself, over SSH, while a relay holds everything the app sends. Beside a program that keeps printing, a send that gets no receipt is answered once, after 10.2 s ("May have been sent … it is not sent again"); the draft can be edited meanwhile and stays. The next connection hangs before its first screen, gives up, and a later one attaches as an observer and sends nothing. Going Back while control is asked for takes 0.5 s and frees the screen; what was held is then passed on to `sshd`, the connection ends, nothing is typed, and nobody has control. In four runs the main thread was away for at most 31 to 55 ms. The app's memory went from 40 to 20 MiB, once the program had stopped. | `make phone-test` | A real iPhone or network, a longer run, and why the memory fell. What was held is encrypted, so only its length is counted: that the host read a request for control in it is not shown. The relay holds bytes; a write that blocks in the app is tested only in `ActionLane` by itself. |
 | Verified: the app's binary imports none of the refused process-starting or dynamic-lookup functions; the gate's `phone-app` task builds it with Swift warnings as errors. | `make phone-app` | The same as for the Mac app: the list is a guard, not a proof. |
 | Verified: after the refactor the Mac app's seven tests pass unchanged, and its exit codes and ink counts are the same (the reviewer compared the old and new ink counts on a blank and a painted view); its usage text gains `--hold MS`, shared with the phone app. | the Mac app's tests | |
 
@@ -549,7 +550,8 @@ run shows neither an iPhone, a GPU nor the time until the screen lights up.
 Both kinds of tab in one Linux app, `make ghostty-desktop` at `68546a0`, opened the same
 way: a window with one VTE shell, then **New Shell** or **New Ghostty Shell** chosen in
 the command palette. The clock starts at Return, or at a key, and stops when a pixel of
-the window has the new colour. Medians and 95th percentiles in milliseconds, from
+the window has the new colour. (**New Shell** has since become the Ghostty one in that
+build, and **New VTE Shell** the other.) Medians and 95th percentiles in milliseconds, from
 [run 1](results/linux-tabs-1.raw) and [run 2](results/linux-tabs-2.raw), where the
 engines took turns:
 
@@ -815,7 +817,8 @@ rustc --edition 2024 -O "$lab/desktop.rs" -o "$out/desktop"
 For SSH, compile `remote-fixture.rs` **on the guest**, using only an empty private scratch directory containing guest kajo-host, kajo and the fixture executable; use a separate existing scratch worktree for JOBDIR. Build `remote.rs` on the client with the same rustc flags; invoke `remote LOCAL_KAJO SSH_CONFIG ALIAS ABS_REMOTE_FIXTURE JOBDIR`. The fixture never enrolls a key or loosens host-key checking. Reproduce client-power loss separately on an independently powered host, not via this VM.
 
 ```sh
-# On Linux, with GTK/VTE, X11 development libraries, libXtst, Xvfb, xdotool and tmux:
+# On Linux, with GTK/VTE, X11 development libraries, libXtst, Xvfb, xdotool and tmux.
+# .build/kajo-desktop is the VTE app: make KAJO_ENGINE=vte build
 rustc --edition 2024 -O "$lab/xframe.rs" -o "$out/xframe"
 export FRAME_PRIVATE_XVFB=1 KPT_BINARY="$PWD/.build/kajo-host"
 dbus-run-session -- xvfb-run -a "$out/xframe" "$PWD/.build/kajo-desktop" "$out/x11" > "$out/x11.raw"

@@ -1,4 +1,4 @@
-# Built by Fedora Copr from the source archive `make source` writes, whose
+# Built by Fedora Copr from the source archive `make KAJO_ENGINE=vte source` writes, whose
 # vendored crates let it build without a network.
 %global debug_package %{nil}
 
@@ -29,10 +29,10 @@ Git and Workflow come with it.
 %autosetup -n kajo-%{version}
 
 %build
-make build CARGO_TARGET_DIR=%{_builddir}/kajo-%{version}/target
+make build KAJO_ENGINE=vte CARGO_TARGET_DIR=%{_builddir}/kajo-%{version}/target
 
 %install
-make install PREFIX=%{buildroot}%{_prefix} CARGO_TARGET_DIR=%{_builddir}/kajo-%{version}/target
+make install KAJO_ENGINE=vte PREFIX=%{buildroot}%{_prefix} CARGO_TARGET_DIR=%{_builddir}/kajo-%{version}/target
 
 %files
 %license LICENSE

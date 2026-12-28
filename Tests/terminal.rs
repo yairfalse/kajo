@@ -127,12 +127,14 @@ impl Drop for RussianKeyboard {
 }
 
 fn keyboard() -> [String; 2] {
+    ["layout:", "variant:"].map(keyboard_setting)
+}
+
+fn keyboard_setting(name: &str) -> String {
     let query = Command::new("setxkbmap").arg("-query").output();
     let text = String::from_utf8(query.expect("install setxkbmap").stdout).unwrap();
-    ["layout:", "variant:"].map(|name| {
-        let value = text.lines().find_map(|line| line.strip_prefix(name));
-        value.unwrap_or_default().trim().to_owned()
-    })
+    let value = text.lines().find_map(|line| line.strip_prefix(name));
+    value.unwrap_or_default().trim().to_owned()
 }
 
 fn set_keyboard([layout, variant]: [&str; 2]) {
@@ -1639,7 +1641,7 @@ fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing
 
 #[cfg(feature = "ghostty-pane")]
 #[test]
-fn a_ghostty_shell_takes_keys_beside_vte_tabs_and_reports_its_directory_title_and_exit() {
+fn a_ghostty_shell_takes_keys_beside_a_vte_tab_and_reports_its_directory_title_and_exit() {
     let _display = DISPLAY.lock().unwrap_or_else(|error| error.into_inner());
     // The Ghostty pane sends no function keys yet, so ask with Ctrl+G.
     let root = PathBuf::from("/tmp").join(format!("kajo-ghostty-test-{}", std::process::id()));
@@ -1672,13 +1674,12 @@ fn a_ghostty_shell_takes_keys_beside_vte_tabs_and_reports_its_directory_title_an
         ));
         observed(&fixture.0, marker)
     };
-    assert_ne!(engine("first"), "ghostty truecolor 32");
+    assert_eq!(engine("first"), "ghostty truecolor 32");
 
-    // A new Ghostty shell inherits the active shell's directory.
+    // A new shell is a Ghostty one too, in the active shell's directory.
     send(&format!("cd '{}'", place.display()));
     await_answer(&fixture.0, "ctrl+g");
-    keys(&["key", "ctrl+shift+k"]);
-    send("New Ghostty Shell");
+    keys(&["key", "ctrl+shift+t"]);
     assert_eq!(opened(2), place.to_str().unwrap());
     assert_eq!(engine("second"), "ghostty truecolor 32");
     // Ctrl+C from a key without a Latin letter.
@@ -1693,6 +1694,115 @@ fn a_ghostty_shell_takes_keys_beside_vte_tabs_and_reports_its_directory_title_an
     });
     drop(russian);
     await_answer(&fixture.0, "ctrl+g");
+    // Whole keys for a program that asks for them, and only until it stops.
+    let asked = |name: &str, flags: &str, sent: &[u8], press: &dyn Fn()| {
+        send(&format!(
+            r#"stty raw -echo; printf '\033[>{flags}u\033]2;{name} on\007'; {{ head -c {}; timeout --foreground 0.3 cat; }} > "$KAJO_TERMINAL_TEST_STATE/{name}"; printf '\033[<u'; stty sane; printf '\033]2;{name} off\007'"#,
+            sent.len()
+        ));
+        wait_for("a program that asks for keys", || {
+            visible_window(&format!("^Kajo — {name} on$"))
+        });
+        press();
+        // On a timeout, say what did arrive.
+        let until = Instant::now() + Duration::from_secs(10);
+        let read = || fs::read(fixture.0.join(name)).unwrap_or_default();
+        while read().len() < sent.len() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(20));
+        }
+        keys(&["keyup", "Up"]);
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        let first = read();
+        let first = &first[..sent.len().min(first.len())];
+        assert_eq!(text(first), text(sent), "{name}");
+        wait_for("the end of that program", || {
+            visible_window(&format!("^Kajo — {name} off$"))
+        });
+        await_answer(&fixture.0, "ctrl+g");
+        // What else came, in the moment after.
+        text(&read()[sent.len()..])
+    };
+    let more = asked(
+        "told-apart",
+        "1",
+        b"\x1b[13;2u\ra\x1b[27u\x1b[A\x1b[105;5u",
+        &|| {
+            keys(&[
+                "key",
+                "shift+Return",
+                "Return",
+                "a",
+                "Escape",
+                "Up",
+                "ctrl+i",
+            ])
+        },
+    );
+    assert_eq!(more, "");
+    // Return, Tab and Backspace have no release here, so that a shell stays usable.
+    let more = asked(
+        "releases",
+        "3",
+        b"\x1b[13;2ub\x1b[98;1:3u\x1b[1;1:1A\x1b[1;1:3A",
+        &|| keys(&["key", "shift+Return", "b", "Up"]),
+    );
+    assert_eq!(more, "");
+    let more = asked(
+        "repeats",
+        "3",
+        b"\x1b[1;1:1A\x1b[1;1:2A\x1b[1;1:2A",
+        &|| keys(&["keydown", "Up"]),
+    );
+    assert_eq!(more.trim_start_matches("\x1b[1;1:2A"), "\x1b[1;1:3A");
+    // Two keys made this letter, so it is text and neither of them.
+    let more = asked("composed", "9", "é".as_bytes(), &|| {
+        keys(&["key", "dead_acute", "e"]);
+    });
+    assert_eq!(more, "");
+    // Programs know Ctrl+C by its Latin letter, whatever the key types.
+    let more = asked("cyrillic", "1", b"\x1b[99;5u", &|| {
+        let _russian = RussianKeyboard::new();
+        keys(&["key", "ctrl+54"]);
+    });
+    assert_eq!(more, "");
+    /// A keyboard with Escape and Caps Lock swapped, until this is dropped. Keeps the
+    /// options to put back.
+    struct SwappedEscape(String);
+
+    impl SwappedEscape {
+        fn new() -> Self {
+            let guard = Self(keyboard_setting("options:"));
+            set_options("caps:swapescape");
+            assert_eq!(keyboard_setting("options:"), "caps:swapescape");
+            guard
+        }
+    }
+
+    impl Drop for SwappedEscape {
+        fn drop(&mut self) {
+            set_options(&self.0);
+        }
+    }
+
+    /// Exactly these options, with commas between them.
+    fn set_options(options: &str) {
+        let mut set = Command::new("setxkbmap");
+        set.args(["-option", ""]);
+        for option in options.split(',').filter(|option| !option.is_empty()) {
+            set.args(["-option", option]);
+        }
+        let set = set.status();
+        assert!(
+            thread::panicking() || set.is_ok_and(|status| status.success()),
+            "could not set {options}"
+        );
+    }
+    // Escape is where Caps Lock was, also when it goes up.
+    let more = asked("swapped", "11", b"\x1b[27u\x1b[27;1:3u", &|| {
+        let _swapped = SwappedEscape::new();
+        keys(&["key", "66"]);
+    });
+    assert_eq!(more, "");
     send(
         r#"printf '\033]2;Ghostty title\007'; read answer; print -r -- "$answer" > "$KAJO_TERMINAL_TEST_STATE/answer""#,
     );
@@ -1702,10 +1812,11 @@ fn a_ghostty_shell_takes_keys_beside_vte_tabs_and_reports_its_directory_title_an
     send("typed");
     assert_eq!(observed(&fixture.0, "answer"), "typed");
 
-    // The app's own keys work from it, and a VTE shell inherits from it.
+    // The app's own keys work from it, and the way back to VTE inherits from it.
     send("cd /");
     await_answer(&fixture.0, "ctrl+g");
-    keys(&["key", "ctrl+shift+t"]);
+    keys(&["key", "ctrl+shift+k"]);
+    send("New VTE Shell");
     assert_eq!(opened(3), "/");
     assert_ne!(engine("third"), "ghostty truecolor 32");
     let grid = |marker: &str| {
@@ -2135,7 +2246,7 @@ fn a_commit_is_inspected_in_its_own_worktree_and_slow_or_failing_plugins_leave_a
             ready.lines().count()
         };
         let before = shells();
-        palette("New Ghostty Shell");
+        palette("New Shell");
         wait_for("a Ghostty shell", || (shells() > before).then_some(()));
         await_answer(&fixture.0, "ctrl+g");
         send(&format!("clear; repeat 12 print {commit}"));

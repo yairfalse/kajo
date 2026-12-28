@@ -4447,7 +4447,7 @@ mod ssh_route {
         net::{Shutdown, TcpListener, TcpStream},
         sync::{
             Arc, Mutex,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
     };
 
@@ -4582,6 +4582,8 @@ mod ssh_route {
     struct Proxy {
         port: u16,
         up: Arc<AtomicBool>,
+        /// Bytes passed on to sshd, over all connections.
+        sent: Arc<AtomicUsize>,
         down: Arc<AtomicBool>,
         closed: Arc<AtomicBool>,
         connections: Arc<Mutex<Vec<Relayed>>>,
@@ -4592,12 +4594,14 @@ mod ssh_route {
             let p = Proxy {
                 port: listener.local_addr()?.port(),
                 up: Default::default(),
+                sent: Default::default(),
                 down: Default::default(),
                 closed: Default::default(),
                 connections: Default::default(),
             };
-            let (up, down, closed, connections) = (
+            let (up, sent, down, closed, connections) = (
                 p.up.clone(),
+                p.sent.clone(),
                 p.down.clone(),
                 p.closed.clone(),
                 p.connections.clone(),
@@ -4620,8 +4624,8 @@ mod ssh_route {
                     };
                     let cut = Arc::new(AtomicBool::new(false));
                     connections.lock().unwrap().push((cut.clone(), c2, s2));
-                    pump(c3, server, up.clone(), cut.clone());
-                    pump(s3, client, down.clone(), cut);
+                    pump(c3, server, up.clone(), cut.clone(), sent.clone());
+                    pump(s3, client, down.clone(), cut, Default::default());
                 }
             });
             Ok(p)
@@ -4653,7 +4657,13 @@ mod ssh_route {
         }
     }
     /// Copies one direction; while `held`, keeps what it read instead of passing it on.
-    fn pump(mut from: TcpStream, mut to: TcpStream, held: Arc<AtomicBool>, cut: Arc<AtomicBool>) {
+    fn pump(
+        mut from: TcpStream,
+        mut to: TcpStream,
+        held: Arc<AtomicBool>,
+        cut: Arc<AtomicBool>,
+        sent: Arc<AtomicUsize>,
+    ) {
         thread::spawn(move || {
             let mut b = [0; 16384];
             loop {
@@ -4667,6 +4677,7 @@ mod ssh_route {
                 if cut.load(Ordering::SeqCst) || to.write_all(&b[..n]).is_err() {
                     break;
                 }
+                sent.fetch_add(n, Ordering::SeqCst);
             }
             let _ = to.shutdown(Shutdown::Write);
         });
@@ -5253,7 +5264,124 @@ mod ssh_route {
             report["submit_to_screen_ms"],
             report["warm_ms"]
         );
-        watch_cursor(&phone, &l, &s)
+        watch_cursor(&phone, &l, &s)?;
+        stalls(&phone, &l, &s)
+    }
+
+    /// The app's own terminal screen while what it sends is held on the way: nothing it says
+    /// is untrue, nothing is typed twice or after it was left, and control comes free.
+    #[cfg(target_os = "macos")]
+    fn stalls(phone: &str, l: &Lab, ssh: &Sshd) -> R<()> {
+        let id = l.cli(&["create", "stalls", l.d.to_str().unwrap()])?;
+        let _cleanup = Cleanup(l, &id);
+        // Output that goes on and on must not be taken for an answer.
+        let flood = bind(l, &id)?;
+        flood.act(serde_json::json!({"act":"control"}))?;
+        while flood.until("role")?["role"] != "controller" {}
+        flood.act(
+            serde_json::json!({"act":"submit","id":11,"text":"while [ ! -e enough ]; do yes kajo-flood-kajo-flood | head -5000; done\n"}),
+        )?;
+        assert_eq!(flood.until("receipt")?["state"], "written");
+        flood.act(serde_json::json!({"act":"release"}))?;
+        while flood.until("role")?["role"] != "observer" {}
+        drop(flood);
+        let proxy = Proxy::to(ssh.port)?;
+        let log = l.d.join("stalls.log");
+        let mut launch = Command::new("xcrun")
+            .args([
+                "simctl",
+                "launch",
+                "--console",
+                "--terminate-running-process",
+            ])
+            .args([phone, "app.kajo.phone", "--stall-probe", &id])
+            .arg(format!("127.0.0.1:{}", proxy.port))
+            .args([&ssh.user, &ssh.key_file, &ssh.host_key])
+            .arg(relay_command(l))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&log)?)
+            .spawn()?;
+        let said = || fs::read_to_string(&log).unwrap_or_default();
+        let check = (|| -> R<()> {
+            let mut until = |word: &str| -> R<()> {
+                let line = format!("stall: {word}\n");
+                wait_up_to(word, Duration::from_secs(60), || {
+                    said().contains(&line) || matches!(launch.try_wait(), Ok(Some(_)))
+                })?;
+                if !said().contains(&line) {
+                    return Err(format!("expected {word}: {}", said()).into());
+                }
+                Ok(())
+            };
+            let answer = |word: &str| fs::write(format!("{}.{word}", ssh.key_file), b"ok");
+            let clients = |n: &'static str| {
+                wait_for("the host to hear who is there", || {
+                    observed(l, &id, "clients").is_ok_and(|c| c == n)
+                })
+            };
+            let printed = || -> R<u64> { Ok(observed(l, &id, "bytes")?.parse()?) };
+            until("hold")?;
+            // The Tab that asked for control is the only thing typed so far.
+            let (before, output) = (submitted(l, &id)?, printed()?);
+            proxy.up.store(true, Ordering::SeqCst);
+            answer("hold")?;
+            until("pass")?;
+            let output = printed()? - output;
+            assert!(output > 1 << 20, "only {output} bytes printed meanwhile");
+            proxy.up.store(false, Ordering::SeqCst);
+            answer("pass")?;
+            until("hold-again")?;
+            // With the first attachment gone, what it sent has arrived, whole and once, or never
+            // will. The refused second send never may.
+            clients("1")?;
+            let first = submitted(l, &id)? - before;
+            assert!(
+                first == 0 || first == "first".len() as u64,
+                "{first} bytes typed"
+            );
+            // Quiet from here: the host drops a viewer that falls behind, and with it the
+            // request that must still arrive after the screen was left.
+            fs::write(l.d.join("enough"), b"")?;
+            let mut seen = 0;
+            wait_for("the output to end", || {
+                thread::sleep(Duration::from_millis(200));
+                let now = printed().unwrap_or(0);
+                std::mem::replace(&mut seen, now) == now && now > 0
+            })?;
+            proxy.up.store(true, Ordering::SeqCst);
+            answer("hold-again")?;
+            until("pass-again")?;
+            // The host still counts the screen that was left. What that sent last is now passed
+            // on to sshd: the only thing asked for since the hold was control.
+            assert_eq!(observed(l, &id, "clients")?, "1");
+            let sent = proxy.sent.load(Ordering::SeqCst);
+            proxy.up.store(false, Ordering::SeqCst);
+            clients("0")?;
+            assert!(proxy.sent.load(Ordering::SeqCst) > sent, "nothing was held");
+            assert_eq!(observed(l, &id, "controller_active")?, "false");
+            assert_eq!(
+                submitted(l, &id)?,
+                before + first,
+                "typed after it was left"
+            );
+            let desk = bind(l, &id)?;
+            desk.act(serde_json::json!({"act":"control"}))?;
+            while desk.until("role")?["role"] != "controller" {}
+            answer("pass-again")?;
+            until("passed")?;
+            println!(
+                "{} ({first} of 5 held bytes were typed)",
+                said().lines().rev().nth(1).unwrap_or("")
+            );
+            Ok(())
+        })();
+        if check.is_err() {
+            within(Command::new("xcrun").args(["simctl", "terminate", phone, "app.kajo.phone"]));
+            let _ = launch.kill();
+        }
+        let _ = launch.wait();
+        check
     }
 
     /// Exercise WatchController, not the self-test presenter. No echo and no

@@ -246,6 +246,8 @@ pub struct Presentation<'a> {
     pub(crate) damage: RowSet,
     /// The view is above the running screen.
     pub scrolled: bool,
+    /// How many rows it is above it, and how many it can be.
+    pub place: (usize, usize),
     /// How far the first row is above the top edge, in parts of a [`ROW`].
     pub part: u16,
     /// The row that comes into view at the bottom while `part` is not zero,
@@ -255,6 +257,34 @@ pub struct Presentation<'a> {
     pub found: Option<Found>,
     /// The cursor a program asked for. None is for the viewer to choose.
     pub shape: Option<super::Shape>,
+    /// That cursor, or the viewer's own, is to blink.
+    pub blinks: bool,
+    /// The number of this view, for [`Mark`]. It stays until other rows are on top.
+    pub view: u32,
+    /// What this view shows of the selection.
+    pub marked: Option<super::Marked>,
+}
+
+/// A change to the selection. Cells are a row and a column in the view with that number.
+/// Of a view that was not among the last few, they select nothing.
+#[derive(Clone, Debug)]
+pub enum Mark {
+    /// Begin at a cell, where nothing is selected until it extends. Or at the first and last
+    /// one of a word or a line, with its text in that view. If other text is there by now,
+    /// nothing is selected.
+    From {
+        view: u32,
+        at: Found,
+        text: Option<String>,
+    },
+    /// Select from there through these cells.
+    To {
+        view: u32,
+        at: Found,
+    },
+    /// Select everything, with all the earlier output.
+    All,
+    Clear,
 }
 
 /// Where a search stands. Zeros if it found nothing.
@@ -290,10 +320,15 @@ struct Surface {
     damage: RowSet,
     valid: bool,
     scrolled: bool,
+    place: (usize, usize),
     part: u16,
     below: Option<super::wire::View>,
     found: Option<Found>,
     shape: Option<super::Shape>,
+    blinks: bool,
+    marks: super::marks::Marks,
+    view: u32,
+    marked: Option<super::Marked>,
 }
 
 impl Surface {
@@ -307,7 +342,8 @@ impl Surface {
             let next = [
                 meta[0], 1, meta[2], 0, meta[4], 0, meta[6], meta[7], 0, meta[9],
             ];
-            let (up, _) = term.scrolled()?;
+            self.place = term.scrolled()?;
+            let up = self.place.0;
             self.scrolled = up > 0;
             if up == 0 {
                 self.part = 0;
@@ -331,6 +367,7 @@ impl Surface {
             return Err(bad("incomplete viewport"));
         }
         let shape = term.cursor_shape()?;
+        self.blinks = term.cursor_blinks()?;
         let changed = self.grid.apply_rows(meta, rows).map_err(bad)?;
         if full {
             self.damage = RowSet::first(meta[1]);
@@ -360,6 +397,7 @@ impl Surface {
                 self.below = Some(below);
             }
         }
+        (self.view, self.marked) = self.marks.show(term, &self.grid, self.below.as_ref())?;
         Ok(())
     }
 
@@ -368,9 +406,13 @@ impl Surface {
             grid: &self.grid,
             damage: std::mem::take(&mut self.damage),
             scrolled: self.scrolled,
+            place: self.place,
             part: self.part,
             below: self.below.as_ref(),
             shape: self.shape,
+            blinks: self.blinks,
+            view: self.view,
+            marked: self.marked,
             found: self.found.and_then(|[from, to]| {
                 let last = self.grid.rows.len() - usize::from(self.below.is_none());
                 let edge = (last, usize::from(self.grid.meta[0]) - 1);
@@ -411,11 +453,6 @@ impl FrameClock {
 
 /// Where the selected match is in the view, cut to its first row.
 fn found(term: &mut Engine) -> Result<Option<Found>> {
-    if term.search_count()?.0 == 0 {
-        return Ok(None);
-    }
-    // The terminal may have changed since the search last saw it.
-    term.search_feed()?;
     let Some([from, to]) = term.searched()? else {
         return Ok(None);
     };
@@ -439,13 +476,47 @@ pub struct Direct {
     finding: Vec<bool>,
     /// What the search is for, and whether it has seen everything.
     sought: (String, bool),
+    /// Where the view was before the first answer that the viewer has not shown: rows
+    /// above the running screen, of how many, and the part of one.
+    #[cfg(target_os = "macos")]
+    unseen: Option<((usize, usize), u16)>,
     // Taken only on drop, to close the master before waiting for the child.
     inner: Option<Execution>,
     // Keep reports behind a partial input, without owning a second copy.
     remaining: usize,
 }
 
+/// Whether nothing but shells runs in this process group, as at a prompt. A pager in a
+/// pipeline, in a script or in the place of a shell is something else.
+#[cfg(target_os = "macos")]
+fn only_shells(group: libc::pid_t) -> bool {
+    let mut members = [0 as libc::pid_t; 256];
+    let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: both calls write no more than they are told there is room for.
+    let count = unsafe {
+        let size = size_of_val(&members) as i32;
+        libc::proc_listpgrppids(group, members.as_mut_ptr().cast(), size)
+    };
+    let count = usize::try_from(count).unwrap_or(0).min(members.len());
+    members[..count].iter().all(|&pid| {
+        let length =
+            unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+        // One that is gone by now does not count.
+        let path = &path[..usize::try_from(length).unwrap_or(0)];
+        let name = path.rsplit(|&b| b == b'/').next().unwrap_or_default();
+        // Some are installed as zsh-5.9.
+        let name = name.split(|&b| b == b'-').next().unwrap_or_default();
+        let shells = "sh bash zsh fish ksh dash tcsh csh nu";
+        path.is_empty() || shells.split(' ').any(|shell| shell.as_bytes() == name)
+    })
+}
+
 impl Direct {
+    #[cfg(test)]
+    pub(crate) fn engine(&mut self) -> &mut Engine {
+        &mut self.inner.as_mut().unwrap().term
+    }
+
     #[cfg(target_os = "macos")]
     pub(super) fn desktop(&mut self) -> &mut Execution {
         self.inner.as_mut().unwrap()
@@ -459,15 +530,41 @@ impl Direct {
             deferred: false,
             finding: Vec::new(),
             sought: Default::default(),
+            #[cfg(target_os = "macos")]
+            unseen: None,
             remaining: 0,
         })
     }
     pub fn pid(&self) -> u32 {
         self.inner.as_ref().unwrap().child.id()
     }
+    /// A program may want Page Up and Page Down: one with the full screen or the cursor
+    /// keys for itself, or one that reads single keys. A shell at its prompt does that too,
+    /// but wants to be scrolled. So does one over ssh, which only its request for bracketed
+    /// paste gives away, and any program that asks for that and leaves the screen to all.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn takes_pages(&self) -> Result<bool> {
+        let e = self.inner.as_ref().unwrap();
+        if e.term.screen()?.alternate || e.term.application_cursor()? {
+            return Ok(true);
+        }
+        let fd = e.master.as_raw_fd();
+        // SAFETY: the master is open, and both calls only read.
+        let (known, mode, front) = unsafe {
+            let mut mode: libc::termios = std::mem::zeroed();
+            let known = libc::tcgetattr(fd, &mut mode) == 0;
+            (known, mode, libc::tcgetpgrp(fd))
+        };
+        let reads_keys = known && mode.c_lflag & libc::ICANON == 0;
+        Ok(reads_keys && !e.term.paste()? && !only_shells(front))
+    }
     /// The title the running program last set, empty until it sets one.
     pub fn title(&self) -> Result<std::borrow::Cow<'_, str>> {
         self.inner.as_ref().unwrap().term.title()
+    }
+    /// The parts of the Kitty keyboard protocol that the program asked for, 0 if none.
+    pub fn keyboard(&self) -> Result<u8> {
+        self.inner.as_ref().unwrap().term.keyboard()
     }
     /// Whether the terminal bell rang since the last call.
     pub fn take_bell(&mut self) -> bool {
@@ -504,6 +601,7 @@ impl Direct {
         writing: bool,
         listen: bool,
     ) -> Result<bool> {
+        let ended = self.ended();
         let e = self.inner.as_mut().unwrap();
         let replies = self.remaining == 0 && !e.term.pending_replies().is_empty();
         // A descendant can hold the PTY open silently after leader exit.
@@ -515,10 +613,15 @@ impl Direct {
         };
         let timeout = self.clock.timeout(Instant::now(), self.deferred, timeout);
         // A search goes on between two looks at the terminal and the viewer.
-        let timeout = if self.finding.is_empty() { timeout } else { 0 };
+        let timeout = match self.finding.is_empty() {
+            // Only the viewer can want something now.
+            true if ended => -1,
+            true => timeout,
+            false => 0,
+        };
         let mut fds = [
             libc::pollfd {
-                fd: e.master.as_raw_fd(),
+                fd: if ended { -1 } else { e.master.as_raw_fd() },
                 events: libc::POLLIN
                     | if writing && !replies {
                         libc::POLLOUT
@@ -642,7 +745,51 @@ impl Direct {
         self.live()
     }
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
-        self.idle()?.resize(cols, rows, LOCAL_LIMIT)
+        // The engine begins its search again.
+        self.sought.1 = false;
+        let (marks, e) = (&mut self.surface.marks, self.inner.as_mut().unwrap());
+        marks.end_if_changed(&e.term)?;
+        let gone = |e: &Execution| e.eof || e.status.is_some() && !e.retired;
+        if !gone(e) {
+            let told = if self.remaining != 0 {
+                Err(bad("complete the current input first"))
+            } else if e.retired {
+                Err(bad("terminal unavailable"))
+            } else {
+                e.resize(cols, rows, LOCAL_LIMIT)
+            };
+            if told.is_ok() {
+                return marks.resized(&e.term);
+            }
+            // The shell can end at any moment, also just now.
+            e.reap()?;
+            if !gone(e) {
+                return told;
+            }
+        }
+        let limits = (10..=LOCAL_LIMIT[0], 2..=LOCAL_LIMIT[1]);
+        if !limits.0.contains(&cols) || !limits.1.contains(&rows) {
+            return Err(bad("size outside limits"));
+        }
+        // Another program may still use its terminal. If none does, there is nobody to
+        // tell. What they leave wraps anew either way.
+        if !e.eof {
+            let _ = io::size(&e.master, cols, rows);
+        }
+        e.term.resize(cols, rows)?;
+        marks.resized(&e.term)
+    }
+
+    /// After the end: let go of the terminal and of its program, and keep what it left to
+    /// scroll, search and copy.
+    pub fn retire(&mut self) -> Result<()> {
+        if !self.ended() {
+            return Err(bad("the terminal has not ended"));
+        }
+        let e = self.inner.as_mut().unwrap();
+        e.master = File::open("/dev/null")?;
+        end(&mut e.child);
+        Ok(())
     }
     /// One nonblocking input attempt. Advance only by the returned count.
     /// On a short write (including zero), pump output and retry just the
@@ -681,6 +828,16 @@ impl Direct {
         self.idle()?.key_bytes(&[key])
     }
 
+    /// What a key sends to a program that asked for the Kitty keyboard protocol, or
+    /// `None` if the program in front did not.
+    pub fn press_bytes(&mut self, key: &super::Key) -> Result<Option<Vec<u8>>> {
+        let term = &self.idle()?.term;
+        if term.keyboard()? == 0 {
+            return Ok(None);
+        }
+        term.key(key).map(Some)
+    }
+
     /// A cursor key (A/B/C/D/H/F).
     pub fn key(&mut self, key: &[u8]) -> Result<()> {
         if key.len() != 1 {
@@ -717,8 +874,8 @@ impl Direct {
         let key = e.key_bytes(if rows < 0 { b"A" } else { b"B" })?;
         Ok(key.repeat(rows.unsigned_abs().min(60) as usize))
     }
-    /// Keep about this many rows above the screen. Fewer than before drops the
-    /// oldest at once.
+    /// Keep at least this many rows above the screen. Many fewer than before
+    /// drops the oldest at once.
     pub fn keep_rows(&mut self, rows: usize) -> Result<()> {
         // A view of dropped rows now shows others.
         self.surface.valid = false;
@@ -728,6 +885,15 @@ impl Direct {
     /// Scroll the view by parts of a [`ROW`], up when negative. True if it
     /// moved. Works after the shell has ended, because it sends nothing.
     pub fn scroll(&mut self, by: i32) -> Result<bool> {
+        self.move_view(|from| from - i64::from(by))
+    }
+
+    /// Move the view to a place above the running screen, in parts of a [`ROW`].
+    pub fn scroll_to(&mut self, up: i64) -> Result<bool> {
+        self.move_view(|_| up)
+    }
+
+    fn move_view(&mut self, to: impl FnOnce(i64) -> i64) -> Result<bool> {
         let term = &mut self.inner.as_mut().unwrap().term;
         let row = i64::from(ROW);
         let (up, most) = term.scrolled()?;
@@ -735,7 +901,7 @@ impl Direct {
         // it. So even a view less than a row up is held still.
         let part = if up == 0 { 0 } else { self.surface.part };
         let from = up as i64 * row - i64::from(part);
-        let to = (from - i64::from(by)).clamp(0, most as i64 * row);
+        let to = to(from).clamp(0, most as i64 * row);
         let rows = (to + row - 1) / row;
         term.scroll((up as i64 - rows) as i32)?;
         self.surface.part = (rows * row - to) as u16;
@@ -744,17 +910,69 @@ impl Direct {
         Ok(to != from)
     }
 
+    /// Change what is selected. The next view shows it.
+    pub fn mark(&mut self, mark: Mark) -> Result<()> {
+        let (marks, term) = (&mut self.surface.marks, &self.inner.as_ref().unwrap().term);
+        match mark {
+            Mark::From { view, at, text } => marks.begin(term, view, at, text.as_deref()),
+            Mark::To { view, at } => marks.extend(term, view, at),
+            Mark::All => marks.all(term),
+            Mark::Clear => {
+                marks.clear();
+                Ok(())
+            }
+        }
+    }
+
+    /// The selected text, with what is not in view.
+    pub fn marked_text(&mut self) -> Result<Option<String>> {
+        let term = &self.inner.as_ref().unwrap().term;
+        self.surface.marks.text(term)
+    }
+
     /// Go to the next match of `text`, up or down, once `find_step` has looked
     /// far enough. Asking again before that goes further. An empty text ends
     /// the search.
     pub fn find(&mut self, text: &str, up: bool) -> Result<()> {
         self.inner.as_mut().unwrap().term.search(text)?;
         if self.sought.0 != text {
+            self.inner.as_mut().unwrap().term.search_anew();
             self.sought = (text.to_owned(), false);
             self.finding.clear();
         }
         if !text.is_empty() {
             self.finding.push(up);
+        }
+        Ok(())
+    }
+
+    /// A search has no answer yet: `find_step` is due.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn searching(&self) -> bool {
+        !self.finding.is_empty()
+    }
+
+    /// The viewer has shown every answer up to now.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn seen(&mut self) {
+        self.unseen = None;
+    }
+
+    /// Go back to where the view was before the answers that the viewer never showed.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn go_back(&mut self) -> Result<()> {
+        if let Some(((up, most), part)) = self.unseen.take() {
+            let term = &mut self.inner.as_mut().unwrap().term;
+            let (now, all) = term.scrolled()?;
+            // Output since then is below a view that was scrolled up.
+            let to = if up == 0 {
+                0
+            } else {
+                (up + all).saturating_sub(most)
+            };
+            term.scroll((now as i64 - to as i64) as i32)?;
+            self.surface.part = part;
+            self.surface.valid = false;
         }
         Ok(())
     }
@@ -772,9 +990,17 @@ impl Direct {
         }
         let term = &mut self.inner.as_mut().unwrap().term;
         let start = Instant::now();
+        // It learns only here that there is more output, or a new width. After that this can
+        // be None until the search has come that far.
+        term.search_feed()?;
+        let at = term.search_at()?;
         loop {
-            let (at, total) = term.search_count()?;
-            if total - at > AHEAD.max(self.finding.len()) {
+            // The total can be less than before.
+            let ahead = at.map(|at| term.search_total().map(|total| total.saturating_sub(at)));
+            if ahead
+                .transpose()?
+                .is_some_and(|ahead| ahead > AHEAD.max(self.finding.len()))
+            {
                 break;
             }
             if term.search_step()? {
@@ -786,15 +1012,11 @@ impl Direct {
             }
         }
         let before = term.scrolled()?;
-        let mut moved = false;
-        for up in std::mem::take(&mut self.finding) {
-            // Down from the newest match goes around to the oldest. Until the
-            // search is complete, nobody knows which that is: stay.
-            if up || self.sought.1 || term.search_count()?.0 != 1 {
-                // This also looks at what arrived since, so do it with no match too.
-                moved |= term.search_select(up)?;
-            }
-        }
+        #[cfg(target_os = "macos")]
+        self.unseen.get_or_insert((before, self.surface.part));
+        // This also looks at what arrived since.
+        let ways = std::mem::take(&mut self.finding);
+        let (at, total, moved) = term.search_go(&ways, self.sought.1)?;
         if moved {
             // Rows line up with the top edge, so none of the match is cut off.
             self.surface.part = 0;
@@ -806,7 +1028,6 @@ impl Direct {
                 term.scroll(y as i32 - i32::from(term.screen()?.rows / 2))?;
             }
         }
-        let (at, total) = term.search_count()?;
         let more = !self.sought.1;
         Ok(Some(Matches { at, total, more }))
     }
@@ -903,29 +1124,33 @@ fn burst_retries_only_after_progress_and_counts_gaps_against_the_turn() -> Resul
     Ok(())
 }
 
+/// End a program whose terminal was closed. One that ignores the hangup cannot keep the
+/// worker waiting indefinitely for a voluntary exit.
+fn end(child: &mut std::process::Child) {
+    let until = std::time::Instant::now() + Duration::from_millis(250);
+    loop {
+        match child.try_wait() {
+            // In particular, ECHILD means the PID may no longer be ours.
+            Err(_) | Ok(Some(_)) => return,
+            Ok(None) if std::time::Instant::now() >= until => break,
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    if child.kill().is_ok() {
+        let _ = child.wait();
+    } else {
+        // A failed signal is not evidence that a blocking wait can finish.
+        let _ = child.try_wait();
+    }
+}
+
 impl Drop for Direct {
     fn drop(&mut self) {
         let Execution {
             master, mut child, ..
         } = self.inner.take().unwrap();
         drop(master);
-        // Normal terminal close first. A shell ignoring hangup cannot keep
-        // the worker waiting indefinitely for a voluntary exit.
-        let until = std::time::Instant::now() + Duration::from_millis(250);
-        loop {
-            match child.try_wait() {
-                // In particular, ECHILD means the PID may no longer be ours.
-                Err(_) | Ok(Some(_)) => return,
-                Ok(None) if std::time::Instant::now() >= until => break,
-                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            }
-        }
-        if child.kill().is_ok() {
-            let _ = child.wait();
-        } else {
-            // A failed signal is not evidence that a blocking wait can finish.
-            let _ = child.try_wait();
-        }
+        end(&mut child);
     }
 }
 
@@ -1321,6 +1546,209 @@ fn a_search_goes_up_from_the_newest_match_and_brings_each_into_view() -> Result<
 }
 
 #[test]
+fn a_shell_never_keeps_fewer_rows_than_were_asked_for() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.resize(200, 50)?;
+    d.keep_rows(500)?;
+    let line = [&[b'x'; 100][..], b"\r\n"].concat();
+    let mut before = 0;
+    for cols in [200, 80, 20, 10, 40, 512, 80] {
+        d.resize(cols, 50)?;
+        let term = &mut d.inner.as_mut().unwrap().term;
+        // A narrower grid wraps what was kept into more rows. A wider one joins
+        // them again, and what is gone does not come back.
+        let kept = term.screen()?.history;
+        assert!(
+            kept >= 500 || cols > before,
+            "{kept} from {before} to {cols}"
+        );
+        before = cols;
+        term.feed(&line.repeat(12_000));
+        let (mut low, mut high) = (usize::MAX, 0);
+        for _ in 0..6000 {
+            term.feed(b"line\r\n");
+            let rows = term.screen()?.history;
+            (low, high) = (low.min(rows), high.max(rows));
+        }
+        let page = 48_000 / usize::from(cols);
+        assert!(low >= 500, "{low} at {cols} columns");
+        assert!(high <= 501 + page, "{high} at {cols} columns");
+        // For the next width to wrap.
+        term.feed(&line.repeat(2000));
+    }
+    d.keep_rows(0)?;
+    let term = &mut d.inner.as_mut().unwrap().term;
+    term.feed(&b"line\r\n".repeat(100));
+    assert_eq!(term.screen()?.history, 0);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_program_with_the_screen_or_the_cursor_keys_takes_the_page_keys() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    assert!(!d.takes_pages()?);
+    for mode in [1049, 1] {
+        for (change, takes) in [('h', true), ('l', false)] {
+            let bytes = format!("\x1b[?{mode}{change}");
+            d.desktop().term.feed(bytes.as_bytes());
+            assert_eq!(d.takes_pages()?, takes, "{mode}{change}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_scroll_bar_moves_the_view_to_a_place() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.resize(20, 5)?;
+    d.keep_rows(1000)?;
+    (d.inner.as_mut().unwrap().term).feed(&b"row\r\n".repeat(60));
+    let most = d.present()?.place.1;
+    assert!(most >= 50);
+    let row = i64::from(ROW);
+    // The engine stands on whole rows. A view between two is a part below the upper one.
+    for (to, place, part, moves) in [
+        (10 * row + 64, 11, 192, true),
+        (10 * row + 64, 11, 192, false),
+        (3 * row, 3, 0, true),
+        (i64::MAX, most, 0, true),
+        (-5, 0, 0, true),
+    ] {
+        assert_eq!(d.scroll_to(to)?, moves, "to {to}");
+        let shown = d.present()?;
+        assert_eq!((shown.place, shown.part), ((place, most), part), "to {to}");
+    }
+    Ok(())
+}
+
+/// They read single keys, as a program that wants them does.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_shell_inside_a_shell_leaves_the_page_keys() -> Result<()> {
+    let mut cmd = Command::new("/bin/zsh");
+    cmd.args(["-f", "-i"])
+        .env("PS1", "OUTER> ")
+        .env("TERM", "xterm-256color");
+    let mut d = Direct::spawn(cmd)?;
+    d.resize(80, 24)?;
+    // The commands show too, so the quotes keep the words out of them.
+    fn after(d: &mut Direct, typed: &str, word: &str) -> Result<(bool, bool)> {
+        d.try_input(typed.as_bytes())?;
+        let end = Instant::now() + Duration::from_secs(8);
+        loop {
+            d.pump(Duration::from_millis(20))?;
+            let shown = d.present()?;
+            let rows = (0..shown.grid.rows.len())
+                .filter_map(|y| super::view::PaintedRow::at(shown.grid, y))
+                .map(|row| row.text.trim_end().to_owned())
+                .collect::<Vec<_>>();
+            if rows.iter().any(|row| row.contains(word)) {
+                break;
+            }
+            assert!(Instant::now() < end, "no {word} in {rows:#?}");
+        }
+        let fd = d.inner.as_ref().unwrap().master.as_raw_fd();
+        // SAFETY: the master is open.
+        let front = unsafe { libc::tcgetpgrp(fd) } as u32;
+        Ok((front != d.pid(), d.takes_pages()?))
+    }
+    // Leave a pager. Until the shell takes the terminal back, it eats what is typed.
+    fn quit(d: &mut Direct) -> Result<()> {
+        let fd = d.inner.as_ref().unwrap().master.as_raw_fd();
+        // SAFETY: the master is open.
+        let front = || unsafe { libc::tcgetpgrp(fd) };
+        let pager = front();
+        d.try_input(b"q")?;
+        let end = Instant::now() + Duration::from_secs(8);
+        while front() == pager {
+            d.pump(Duration::from_millis(20))?;
+            assert!(Instant::now() < end, "the pager stays");
+        }
+        Ok(())
+    }
+    // It reads keys and says nothing about it.
+    fn less(d: &mut Direct, command: &str, word: &str) -> Result<()> {
+        let less = "LESS= less -X --no-keypad";
+        let typed = command.replace("less", less) + "\r";
+        assert_eq!(after(d, &typed, word)?, (true, true), "{command}");
+        quit(d)
+    }
+    assert_eq!(after(&mut d, "", "OUTER>")?, (false, false));
+    let zsh = "PS1='IN''NER> ' /bin/zsh -f\r";
+    assert_eq!(after(&mut d, zsh, "INNER>")?, (true, false));
+    less(&mut d, "print 'ON''E' | less", "ONE")?;
+    // A shell feeds it here, and runs it there.
+    less(&mut d, "{ print 'TW''O'; sleep .2 } | less", "TWO")?;
+    less(
+        &mut d,
+        "/bin/sh -c \"echo 'THR''EE' | less; true\"",
+        "THREE",
+    )?;
+    // This shell says nothing about pasting.
+    let bash = "PS1='BA''SH> ' /bin/bash --norc --noprofile\r";
+    assert_eq!(after(&mut d, bash, "BASH>")?, (true, false));
+    less(&mut d, "echo 'FO''UR' | less", "FOUR")?;
+    // Over ssh a program is in front too, but the prompt behind it asks for pasting.
+    let ssh = "printf '\\033[?2004h'; echo 'FI''VE' | LESS= less -X --no-keypad\r";
+    assert_eq!(after(&mut d, ssh, "FIVE")?, (true, false));
+    quit(&mut d)?;
+    // It can also take the place of the first shell.
+    assert!(!after(&mut d, "exit\rexit\rprint 'BA''CK'\r", "BACK")?.0);
+    let file = std::env::temp_dir().join(format!("kajo-pager-{}", d.pid()));
+    std::fs::write(&file, "INSTEAD\n")?;
+    let exec = format!("exec env LESS= less -X --no-keypad '{}'\r", file.display());
+    let instead = after(&mut d, &exec, "INSTEAD");
+    std::fs::remove_file(&file)?;
+    assert_eq!(instead?, (false, true));
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_dropped_search_goes_back_to_the_view_before_its_unseen_answers() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.resize(20, 5)?;
+    d.keep_rows(1000)?;
+    let feed = |d: &mut Direct, bytes: &[u8]| d.inner.as_mut().unwrap().term.feed(bytes);
+    let top = |d: &mut Direct| -> Result<String> {
+        let cut = d.present()?;
+        let row = super::view::PaintedRow::at(cut.grid, 0).unwrap();
+        Ok(format!("{} {}", row.text.trim_end(), cut.part))
+    };
+    for i in 0..90 {
+        let kind = if i % 30 == 0 { "hit" } else { "row" };
+        feed(&mut d, format!("{kind}{i}\r\n").as_bytes());
+    }
+    for up in [0, 40 * ROW + 64] {
+        d.scroll(-up)?;
+        let before = top(&mut d)?;
+        d.seen();
+        // Two answers, one after the other, and output before they are dropped.
+        for _ in 0..2 {
+            found_text(&mut d, "hit", true)?;
+            assert_ne!(top(&mut d)?, before);
+        }
+        feed(&mut d, b"more\r\n");
+        d.find("", true)?;
+        d.go_back()?;
+        if up == 0 {
+            assert!(!d.present()?.scrolled);
+        } else {
+            assert_eq!(top(&mut d)?, before);
+        }
+        // An answer that was seen stays.
+        found_text(&mut d, "hit", true)?;
+        let there = top(&mut d)?;
+        d.seen();
+        d.go_back()?;
+        assert_eq!(top(&mut d)?, there);
+        d.scroll(i32::MAX)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn searching_again_finds_what_arrived_after_there_was_no_match() -> Result<()> {
     let mut d = Direct::spawn(Command::new("/bin/cat"))?;
     d.resize(20, 5)?;
@@ -1335,6 +1763,276 @@ fn searching_again_finds_what_arrived_after_there_was_no_match() -> Result<()> {
     feed(&mut d, b"gone\r\n");
     feed(&mut d, &b"fine\r\n".repeat(15_000));
     assert_eq!(found_text(&mut d, "gone", true)?, (1, 1, "gone".into()));
+    Ok(())
+}
+
+/// An empty terminal and no search. Many new terminals at once can fail to open.
+#[cfg(test)]
+fn start_over(d: &mut Direct) -> Result<()> {
+    d.inner.as_mut().unwrap().term.feed(b"\x1bc");
+    d.find("", true)?;
+    assert_eq!(d.inner.as_ref().unwrap().term.scrolled()?, (0, 0));
+    Ok(())
+}
+
+/// The engine keeps rows in pages, and the end of one can be anywhere on the screen.
+#[test]
+fn matches_are_in_order_wherever_the_engine_cuts_its_pages() -> Result<()> {
+    // Wide rows make for short pages, so the last screen lies on more than two.
+    for (size, most) in [((80, 24), 700), ((512, 256), 40)] {
+        let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+        d.resize(size.0, size.1)?;
+        d.keep_rows(20_000)?;
+        for before in (0..most).step_by(7) {
+            start_over(&mut d)?;
+            let mut text = "hit 9\r\n".to_owned() + &"row\r\n".repeat(before);
+            for n in (0..9).rev() {
+                text += &format!("hit {n}\r\n");
+                text += &"row\r\n".repeat(usize::from(size.1) / 5);
+            }
+            d.inner.as_mut().unwrap().term.feed(text.as_bytes());
+            let mut go = |up| -> Result<(usize, String)> {
+                let (at, total, _) = found_text(&mut d, "hit", up)?;
+                assert_eq!(total, 10);
+                let cut = d.present()?;
+                let row = cut.found.expect("the match is in view")[0].0;
+                let row = super::view::PaintedRow::at(cut.grid, row).unwrap();
+                Ok((at, row.text.trim_end().to_owned()))
+            };
+            for n in (0..10).chain([0]) {
+                assert_eq!(go(true)?, (n + 1, format!("hit {n}")), "{before}, {size:?}");
+            }
+            for n in (0..10).rev() {
+                assert_eq!(
+                    go(false)?,
+                    (n + 1, format!("hit {n}")),
+                    "{before}, {size:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_match_whose_text_is_gone_is_not_shown_and_the_next_one_is_the_newest() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.resize(20, 5)?;
+    let feed = |d: &mut Direct, bytes: &[u8]| d.inner.as_mut().unwrap().term.feed(bytes);
+    feed(&mut d, b"hit 2\r\nhit 1\r\nhit 0");
+    for at in 1..=2 {
+        assert_eq!(found_text(&mut d, "hit", true)?, (at, 3, "hit".into()));
+    }
+    // Another program draws over it.
+    feed(&mut d, b"\x1b[2;1Hrow");
+    assert_eq!(d.present()?.found, None);
+    // Or it only draws itself anew.
+    feed(&mut d, b"\x1b[2;1Hhit");
+    assert_eq!(d.present()?.found, Some([(1, 0), (1, 2)]));
+    feed(&mut d, b"\x1b[2;1Hrow");
+    assert_eq!(found_text(&mut d, "hit", true)?, (1, 2, "hit".into()));
+    assert_eq!(d.present()?.found, Some([(2, 0), (2, 2)]));
+    Ok(())
+}
+
+/// Its first row can be above the running screen, and on another page than its second one.
+#[test]
+fn a_wrapped_match_is_gone_when_either_of_its_rows_changes() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.resize(512, 6)?;
+    d.keep_rows(20_000)?;
+    let feed = |d: &mut Direct, bytes: &[u8]| d.inner.as_mut().unwrap().term.feed(bytes);
+    let mut seen = 0;
+    // So wide a page has 93 rows, so the two are on different ones at one of these.
+    for before in 60..140 {
+        // Rows below it, and what is written over which of its rows.
+        for (below, other) in [
+            (3, "\x1b[2;500Hsome other text"),
+            (3, "\x1b[3;1Hsome"),
+            (5, "\x1b[1;1Hsome"),
+        ] {
+            start_over(&mut d)?;
+            let text = "row\r\n".repeat(before) + &"x".repeat(510) + "hits";
+            feed(&mut d, (text + &"\r\nrow".repeat(below)).as_bytes());
+            // The engine does not find every one that is on two pages.
+            if found_text(&mut d, "hits", true)?.0 == 0 {
+                continue;
+            }
+            seen += 1;
+            assert!(d.present()?.found.is_some(), "{before}, {below}");
+            let later = [&b"\x1b[6;1H"[..], &b"\r\nrow".repeat(300)].concat();
+            for bytes in [other.as_bytes(), &later] {
+                feed(&mut d, bytes);
+                assert_eq!(d.present()?.found, None, "{before}, {other:?}");
+                // It can still be in the engine's list.
+                let now = found_text(&mut d, "hits", true)?;
+                assert_eq!(now, (0, 0, String::new()), "{before}, {other:?}");
+            }
+        }
+    }
+    assert!(seen > 230, "{seen} of 240");
+    Ok(())
+}
+
+/// A match on one screen is nowhere on the other.
+#[test]
+fn a_match_stays_on_its_own_screen() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.resize(20, 5)?;
+    let feed = |d: &mut Direct, bytes: &[u8]| d.inner.as_mut().unwrap().term.feed(bytes);
+    feed(&mut d, b"row\r\nhit");
+    found_text(&mut d, "hit", true)?;
+    let there = d.present()?.found;
+    feed(&mut d, b"\x1b[?1049h\x1b[2;1Hsome other text, hit");
+    assert_eq!(d.present()?.found, None);
+    feed(&mut d, b"\x1b[?1049l");
+    assert_eq!(d.present()?.found, there);
+    // And the other way around.
+    feed(&mut d, b"\x1b[?1049h\x1b[2;1Hsome other text, hit");
+    assert_eq!(found_text(&mut d, "hit", true)?, (1, 1, "hit".into()));
+    feed(&mut d, b"\x1b[?1049l");
+    assert_eq!(d.present()?.found, None);
+    // One that is above the running screen, as far down as a row of the other one.
+    start_over(&mut d)?;
+    feed(
+        &mut d,
+        &[&b"row\r\nhit"[..], &b"\r\nrow".repeat(2000)].concat(),
+    );
+    found_text(&mut d, "hit", true)?;
+    assert!(d.present()?.found.is_some());
+    feed(&mut d, b"\x1b[?1049h\x1b[2;1Hsome other text, hit");
+    assert_eq!(d.present()?.found, None);
+    Ok(())
+}
+
+/// Text up in the history does not change, so nothing looks there again.
+#[test]
+fn a_match_is_looked_at_once_more_when_it_leaves_the_screen() -> Result<()> {
+    // The last one leaves through the new size alone: so wide a page has few rows.
+    let sizes = [
+        ((20, 5), (20, 5)),
+        ((20, 5), (12, 5)),
+        ((20, 5), (30, 5)),
+        ((512, 256), (500, 2)),
+    ];
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.keep_rows(20_000)?;
+    for (gone, shown) in [(false, false), (false, true), (true, false), (true, true)] {
+        for (from, to) in sizes {
+            for more in [0, 5000] {
+                start_over(&mut d)?;
+                d.resize(from.0, from.1)?;
+                let feed = |d: &mut Direct, bytes: &[u8]| {
+                    d.inner.as_mut().unwrap().term.feed(bytes);
+                };
+                let below = "\r\nrow".repeat(usize::from(from.1) - 2);
+                feed(
+                    &mut d,
+                    format!("a row\r\na long row, hit{below}").as_bytes(),
+                );
+                found_text(&mut d, "hit", true)?;
+                if gone {
+                    feed(&mut d, b"\x1b[2;1Hsome other text\x1b[999;1H");
+                }
+                if shown {
+                    d.present()?;
+                }
+                // Without a new size, one frame can bring both the other text and the output.
+                if to != from {
+                    d.resize(to.0, to.1)?;
+                }
+                feed(&mut d, &b"\r\nrow".repeat(more));
+                for _ in 0..2 {
+                    d.present()?;
+                }
+                d.scroll(-i32::MAX)?;
+                let at = d.present()?.found;
+                let case = format!("{shown}, {from:?} to {to:?}, {more}: {at:?}");
+                assert_eq!(at.is_none(), gone, "{case}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_width_keeps_the_place_among_the_matches() -> Result<()> {
+    for (at, scrolled) in [(1, false), (3, true)] {
+        let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+        d.resize(20, 5)?;
+        d.keep_rows(20_000)?;
+        let mut text = String::new();
+        for n in (0..6).rev() {
+            text += &format!("a long row, hit {n}\r\n{}", "row\r\n".repeat(700 * n));
+        }
+        d.inner.as_mut().unwrap().term.feed(text.as_bytes());
+        let shown = |d: &mut Direct| -> Result<String> {
+            let cut = d.present()?;
+            let row = cut.found.expect("the match is in view")[1].0;
+            let row = super::view::PaintedRow::at(cut.grid, row).unwrap();
+            Ok(row.text.trim_end().to_owned())
+        };
+        for n in 1..=at {
+            assert_eq!(found_text(&mut d, "hit", true)?.0, n);
+        }
+        assert_eq!(d.present()?.scrolled, scrolled);
+        // Each long row takes two now, and the engine begins its search again.
+        d.resize(12, 5)?;
+        if !scrolled {
+            assert_eq!(shown(&mut d)?, format!("hit {}", at - 1));
+        }
+        let (now, total, _) = found_text(&mut d, "hit", true)?;
+        assert_eq!((now, total), (at + 1, 6));
+        assert_eq!(shown(&mut d)?, format!("hit {at}"));
+        // Around the newest one to the oldest, which it has to look for first.
+        for n in (1..=at).rev() {
+            assert_eq!(found_text(&mut d, "hit", false)?.0, n);
+        }
+        d.resize(20, 5)?;
+        for n in [6, 5] {
+            assert_eq!(found_text(&mut d, "hit", false)?.0, n);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_width_searches_as_far_as_the_place_and_no_further() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.resize(80, 24)?;
+    d.keep_rows(20_000)?;
+    let lines = "e\r\n".repeat(AHEAD * 5 / 2);
+    d.inner.as_mut().unwrap().term.feed(lines.as_bytes());
+    let step = |d: &mut Direct, ways: &[bool]| -> Result<(usize, bool)> {
+        for up in ways {
+            d.find("e", *up)?;
+        }
+        loop {
+            if let Some(found) = d.find_step()? {
+                return Ok((found.at, found.more));
+            }
+        }
+    };
+    let far = AHEAD * 2;
+    assert_eq!(step(&mut d, &vec![true; far])?, (far, true));
+    assert_eq!(step(&mut d, &[true])?, (far + 1, false));
+    d.resize(79, 24)?;
+    assert_eq!(step(&mut d, &[true])?, (far + 2, false));
+    assert_eq!(step(&mut d, &vec![false; far + 1])?, (1, false));
+    // It knew the oldest one, and has to look for it again.
+    d.resize(80, 24)?;
+    assert_eq!(step(&mut d, &[false])?, (1, true));
+    // The same when the match itself is gone.
+    for (ways, now) in [
+        (vec![true; far], (far + 1, true)),
+        (vec![true], (far + 2, false)),
+        (vec![false; far + 1], (1, false)),
+    ] {
+        assert_eq!(step(&mut d, &ways)?, now);
+    }
+    d.inner.as_mut().unwrap().term.feed(b"\x1b[H\x1b[J");
+    d.resize(79, 24)?;
+    assert_eq!(step(&mut d, &[true])?, (1, true));
     Ok(())
 }
 
@@ -1451,26 +2149,103 @@ fn a_program_chooses_its_cursor_and_gives_the_choice_back() -> Result<()> {
     use super::Shape::{Bar, Block, Underline};
     let mut d = Direct::spawn(Command::new("/bin/cat"))?;
     d.resize(20, 5)?;
-    assert_eq!(d.present()?.shape, None);
-    for (sent, shape) in [
-        ("\x1b[6 q", Some(Bar)),
-        ("\x1b[4 q", Some(Underline)),
-        ("\x1b[2 q", Some(Block)),
-        ("\x1b[5 q", Some(Bar)),
-        ("\x1b[0 q", None),
-        ("\x1b[3 q", Some(Underline)),
-        ("\x1b[1 q", Some(Block)),
-        ("\x1b[ q", None),
-        ("\x1b[6 q", Some(Bar)),
+    let own = d.present()?;
+    assert_eq!((own.shape, own.blinks), (None, true));
+    for (sent, shape, blinks) in [
+        ("\x1b[6 q", Some(Bar), false),
+        ("\x1b[4 q", Some(Underline), false),
+        ("\x1b[2 q", Some(Block), false),
+        ("\x1b[5 q", Some(Bar), true),
+        ("\x1b[0 q", None, true),
+        ("\x1b[3 q", Some(Underline), true),
+        ("\x1b[1 q", Some(Block), true),
+        ("\x1b[ q", None, true),
+        ("\x1b[6 q", Some(Bar), false),
         // A full reset.
-        ("\x1bc", None),
+        ("\x1bc", None, true),
+        // The blink alone.
+        ("\x1b[?12l", None, false),
+        ("\x1b[?12h", None, true),
+        ("\x1b[?12l\x1b[4 q\x1b[?12h", Some(Underline), true),
+        ("\x1b[?12l", Some(Underline), false),
+        ("\x1b[0 q", None, true),
     ] {
         d.inner.as_mut().unwrap().term.feed(sent.as_bytes());
         let before = d.surface.shape;
         let cut = d.present()?;
-        assert_eq!(cut.shape, shape, "{sent:?}");
+        assert_eq!((cut.shape, cut.blinks), (shape, blinks), "{sent:?}");
         // A viewer that repaints only what changed must draw it anew.
         assert_eq!(cut.repaint().any(|y| y == 0), before != shape, "{sent:?}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_program_that_asks_hears_which_key_was_pressed() -> Result<()> {
+    use super::engine::Key;
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.resize(20, 5)?;
+    let term = &mut d.inner.as_mut().unwrap().term;
+    let mac = cfg!(target_os = "macos");
+    let (enter, c, escape, up) = if mac {
+        (0x24, 8, 0x35, 0x7e)
+    } else {
+        (0x24, 0x36, 9, 0x6f)
+    };
+    let press = |code, mods, text, plain| Key {
+        code,
+        mods,
+        consumed: 0,
+        text,
+        plain,
+        action: 1,
+    };
+    let release = |code, plain| Key {
+        action: 0,
+        ..press(code, 0, "", plain)
+    };
+    assert_eq!(term.keyboard()?, 0);
+
+    // What Claude Code asks for.
+    term.feed(b"\x1b[>5u");
+    assert_eq!(term.keyboard()?, 5);
+    assert_eq!(term.key(&press(enter, 0, "", 13))?, b"\r");
+    assert_eq!(term.key(&press(enter, 1, "", 13))?, b"\x1b[13;2u");
+    assert_eq!(term.key(&press(c, 0, "c", 99))?, b"c");
+    assert_eq!(term.key(&press(c, 2, "", 99))?, b"\x1b[99;5u");
+    assert_eq!(term.key(&press(escape, 0, "", 27))?, b"\x1b[27u");
+    assert_eq!(term.key(&press(up, 1, "", 0))?, b"\x1b[1;2A");
+    assert_eq!(
+        term.key(&release(c, 99))?,
+        b"",
+        "it did not ask for releases"
+    );
+    // Shift and Option that went into the text are not modifiers of it.
+    for (mods, text) in [(1, "C"), (4, "\u{e7}")] {
+        let mut typed = press(c, mods, text, 99);
+        typed.consumed = mods;
+        assert_eq!(term.key(&typed)?, text.as_bytes());
+    }
+
+    // What Codex asks for: also releases and repeats.
+    term.feed(b"\x1b[<u\x1b[>7u");
+    assert_eq!(term.key(&release(c, 99))?, b"\x1b[99;1:3u");
+    assert_eq!(term.key(&press(c, 2, "", 99))?, b"\x1b[99;5u");
+    let mut up_with_ctrl = release(c, 99);
+    up_with_ctrl.mods = 2;
+    assert_eq!(term.key(&up_with_ctrl)?, b"\x1b[99;5:3u");
+    assert_eq!(term.key(&press(up, 0, "", 0))?, b"\x1b[1;1:1A");
+    assert_eq!(term.key(&release(up, 0))?, b"\x1b[1;1:3A");
+    let mut held = press(up, 0, "", 0);
+    held.action = 2;
+    assert_eq!(term.key(&held)?, b"\x1b[1;1:2A");
+
+    // Every key as a code, with its text: the longest answer still fits.
+    term.feed(b"\x1b[<u\x1b[>31u");
+    let long = "\u{10ffff}".repeat(200);
+    assert!(term.key(&press(c, 0, &long, 99))?.len() > 1400);
+
+    term.feed(b"\x1b[<u");
+    assert_eq!(term.keyboard()?, 0, "and gives the keyboard back");
     Ok(())
 }

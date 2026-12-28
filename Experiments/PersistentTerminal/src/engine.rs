@@ -27,6 +27,21 @@ pub enum Shape {
     Underline,
 }
 
+/// A key as a desktop saw it.
+pub struct Key<'a> {
+    /// Where it is on the keyboard: a macOS key code, or an XKB one on Linux.
+    pub code: u16,
+    /// Shift 1, Ctrl 2, Alt 4, Super 8, Caps Lock 16.
+    pub mods: u16,
+    /// The modifiers that went into making `text`.
+    pub consumed: u16,
+    pub text: &'a str,
+    /// What the key types without modifiers, or 0.
+    pub plain: u32,
+    /// Released 0, pressed 1, repeated 2.
+    pub action: i32,
+}
+
 pub struct Screen {
     pub cols: u16,
     pub rows: u16,
@@ -66,11 +81,87 @@ pub struct Engine {
     cells: H,
     /// Null until something is searched for.
     search: H,
+    /// The match that was gone to. The engine can choose one too, but only the next one in
+    /// an order that is not always that of the rows.
+    chosen: Option<Chosen>,
+    /// What is searched for.
+    needle: String,
     pixels: (u32, u32),
+    /// The rows to keep above the screen, if a number was given.
+    keep: Option<usize>,
     replies: Rc<RefCell<Replies>>,
     #[cfg(test)]
     pub fail_after_resize: bool,
 }
+/// A cell that the engine follows through output, scrolling and new widths.
+pub struct Tracked(H);
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        // This is fine after the terminal is gone too.
+        unsafe { ghostty_tracked_grid_ref_free(self.0) }
+    }
+}
+
+/// The formatter's styled output as plain text, with spaces for what is concealed and none
+/// at the end of a line.
+fn unstyled(styled: &[u8]) -> String {
+    let mut text = String::with_capacity(styled.len());
+    let mut concealed = false;
+    // Cells hold no control characters, so an escape is always the formatter's.
+    for (i, piece) in styled.split(|byte| *byte == 0x1b).enumerate() {
+        let shown = match piece {
+            _ if i == 0 => piece,
+            [b'[', rest @ ..] => {
+                let end = rest.iter().position(|byte| (0x40..=0x7e).contains(byte));
+                let (codes, rest) = rest.split_at(end.unwrap_or(rest.len()));
+                let codes = std::str::from_utf8(codes).unwrap_or_default();
+                match rest.first() {
+                    Some(b'm') => conceals(codes, &mut concealed),
+                    // Cells that nothing was written to are stepped over.
+                    Some(b'C') => {
+                        let cells = codes.parse().unwrap_or(1);
+                        text.extend(std::iter::repeat_n(' ', cells));
+                    }
+                    _ => (),
+                }
+                rest.get(1..).unwrap_or_default()
+            }
+            // The end of a link's target. It can be any bytes, and is no text on the screen.
+            [b'\\', rest @ ..] => rest,
+            _ => &[],
+        };
+        for c in String::from_utf8_lossy(shown).chars() {
+            match c {
+                '\r' => (),
+                '\n' => {
+                    text.truncate(text.trim_end_matches(' ').len());
+                    text.push('\n');
+                }
+                _ => text.push(if concealed { ' ' } else { c }),
+            }
+        }
+    }
+    text.truncate(text.trim_end_matches(' ').len());
+    text
+}
+
+/// What the codes of a style say about concealing.
+fn conceals(style: &str, concealed: &mut bool) {
+    let mut codes = style.split(';');
+    while let Some(code) = codes.next() {
+        match code {
+            "" | "0" | "28" => *concealed = false,
+            "8" => *concealed = true,
+            // A colour: the numbers after it are no styles.
+            "38" | "48" | "58" => {
+                let rest = if codes.next() == Some("5") { 1 } else { 3 };
+                codes.by_ref().take(rest).for_each(drop);
+            }
+            _ => (),
+        }
+    }
+}
+
 impl Drop for Engine {
     fn drop(&mut self) {
         unsafe {
@@ -81,6 +172,15 @@ impl Drop for Engine {
             ghostty_terminal_free(self.term);
         }
     }
+}
+
+/// The first and last cell of a match, and its text.
+struct Chosen {
+    from: Tracked,
+    to: Tracked,
+    text: String,
+    /// It is on the alternate screen.
+    alternate: bool,
 }
 
 unsafe extern "C" fn response(_: H, user: H, p: *const u8, n: usize) {
@@ -135,7 +235,10 @@ impl Engine {
             iter: null_mut(),
             cells: null_mut(),
             search: null_mut(),
+            chosen: None,
+            needle: String::new(),
             pixels: c.cell_pixels,
+            keep: None,
             #[cfg(test)]
             fail_after_resize: false,
             replies: Rc::new(RefCell::new(Replies {
@@ -170,6 +273,13 @@ impl Engine {
                 h,
                 TERMINAL_OPT_DEFAULT_CURSOR_STYLE,
                 val(&CURSOR_STYLE_BLOCK_HOLLOW),
+            ))?;
+
+            // Of a cursor that no program asked for.
+            check(ghostty_terminal_set(
+                h,
+                TERMINAL_OPT_DEFAULT_CURSOR_BLINK,
+                val(&true),
             ))?;
             check(ghostty_terminal_set(
                 h,
@@ -281,6 +391,10 @@ impl Engine {
         self.replies.borrow().omitted
     }
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
+        // A narrower grid wraps into more rows, on longer pages.
+        if self.keep.is_some() {
+            self.limit_rows(cols.min(self.screen()?.cols))?;
+        }
         unsafe {
             check(ghostty_terminal_resize(
                 self.term,
@@ -293,6 +407,9 @@ impl Engine {
         #[cfg(test)]
         if self.fail_after_resize {
             return Err(Error::other("injected failure after VT resize"));
+        }
+        if self.keep.is_some() {
+            self.limit_rows(cols)?;
         }
         Ok(())
     }
@@ -317,6 +434,61 @@ impl Engine {
     }
     pub fn application_cursor(&self) -> Result<bool> {
         self.mode(1)
+    }
+    /// The Kitty keyboard flags of the running program. 0 if it asked for none.
+    pub fn keyboard(&self) -> Result<u8> {
+        let mut flags = 0u8;
+        unsafe {
+            check(ghostty_terminal_get(
+                self.term,
+                TERMINAL_DATA_KITTY_KEYBOARD_FLAGS,
+                out(&mut flags),
+            ))?;
+        }
+        Ok(flags)
+    }
+    /// What `key` sends to a program that asked for the Kitty keyboard
+    /// protocol. Empty if that program does not want to hear of it.
+    pub fn key(&self, key: &Key) -> Result<Vec<u8>> {
+        struct Handles(H, H);
+        impl Drop for Handles {
+            fn drop(&mut self) {
+                unsafe {
+                    ghostty_key_event_free(self.1);
+                    ghostty_key_encoder_free(self.0);
+                }
+            }
+        }
+        let mut handles = Handles(null_mut(), null_mut());
+        // The associated text comes as numbers, up to seven digits and a colon each.
+        let mut bytes = vec![0u8; 64 + key.text.len() * 8];
+        let mut written = 0;
+        unsafe {
+            handles.0 = allocate(|out| ghostty_key_encoder_new(null(), out))?;
+            handles.1 = allocate(|out| ghostty_key_event_new(null(), out))?;
+            let Handles(encoder, event) = handles;
+            check(ghostty_key_encoder_set_from_terminal(encoder, self.term))?;
+            check(ghostty_key_event_set_action(event, key.action))?;
+            check(ghostty_key_event_set_key(event, engine_key(key.code)))?;
+            check(ghostty_key_event_set_mods(event, key.mods))?;
+            check(ghostty_key_event_set_consumed_mods(event, key.consumed))?;
+            check(ghostty_key_event_set_unshifted_codepoint(event, key.plain))?;
+            // The event borrows the text until it is encoded, below.
+            let text = Str {
+                ptr: key.text.as_ptr(),
+                len: key.text.len(),
+            };
+            check(ghostty_key_event_set_utf8(event, text))?;
+            check(ghostty_key_encoder_encode(
+                encoder,
+                event,
+                bytes.as_mut_ptr(),
+                bytes.len(),
+                &mut written,
+            ))?;
+        }
+        bytes.truncate(written);
+        Ok(bytes)
     }
     pub fn sgr_mouse(&self) -> Result<bool> {
         self.mode(1006)
@@ -363,9 +535,24 @@ impl Engine {
         self.mode(1004)
     }
 
-    /// Keep about this many rows above the screen, instead of a number of
-    /// bytes. The engine drops whole pages, so the number is not exact.
+    /// Keep at least this many rows above the screen, instead of a number of
+    /// bytes. Zero keeps none.
     pub fn keep_rows(&mut self, rows: usize) -> Result<()> {
+        self.keep = Some(rows);
+        self.limit_rows(self.screen()?.cols)
+    }
+
+    /// Tell the engine how many rows to keep on a grid this wide. Its number is
+    /// the most it keeps, and it drops whole pages: one page more, and what is
+    /// left is never less than was asked for.
+    fn limit_rows(&mut self, cols: u16) -> Result<()> {
+        // Measured from 10 to 512 columns: 43,610 to 47,750 cells.
+        const PAGE_CELLS: usize = 48_000;
+        let rows = match self.keep {
+            None => return Ok(()),
+            Some(0) => 0,
+            Some(rows) => rows.saturating_add(PAGE_CELLS.div_ceil(cols.max(1).into())),
+        };
         // No bytes at all is what turns the scrollback off.
         let bytes = if rows == 0 { 0 } else { usize::MAX };
         unsafe {
@@ -423,6 +610,7 @@ impl Engine {
                 ))?;
             }
         }
+        text.clone_into(&mut self.needle);
         let needle = Str {
             ptr: text.as_ptr(),
             len: text.len(),
@@ -448,78 +636,300 @@ impl Engine {
         Ok(status == SEARCH_STATUS_COMPLETE)
     }
 
-    /// Show the terminal as it is now to the search, before `searched`.
+    /// Show the terminal as it is now to the search, if there is one.
     pub fn search_feed(&mut self) -> Result<()> {
+        if self.search.is_null() {
+            return Ok(());
+        }
         unsafe { check(ghostty_search_feed(self.search)) }
     }
 
-    /// Go to the next match, up or down, and around at the ends. The first one
-    /// is the newest. Moves the view if the match is not in it. False if there
-    /// is none.
-    pub fn search_select(&mut self, up: bool) -> Result<bool> {
-        let go = if up || self.searched()?.is_none() {
-            ghostty_search_select_next
-        } else {
-            ghostty_search_select_prev
-        };
-        match unsafe { go(self.search) } {
-            NO_VALUE => Ok(false),
-            code => check(code).map(|()| true),
+    /// Go to other matches, up (true) or down, and around at the ends. The first one is the
+    /// newest. Down from there is the oldest one, or nowhere if the search has not seen it
+    /// yet. Moves the view if the match is not in it. Returns which match it is now, from 1
+    /// for the newest or 0 for none, of how many, and whether it went to one.
+    pub fn search_go(&mut self, ways: &[bool], seen: bool) -> Result<(usize, usize, bool)> {
+        self.search_feed()?;
+        let all = self.matches()?;
+        let was = self.place_in(&all)?;
+        let (mut at, mut went) = (was, false);
+        for up in ways {
+            at = match at {
+                None if all.is_empty() => return Ok((0, 0, false)),
+                None => Some(0),
+                Some(at) if *up => Some((at + 1) % all.len()),
+                Some(0) if !seen => continue,
+                Some(at) => Some(at.checked_sub(1).unwrap_or(all.len() - 1)),
+            };
+            went = true;
         }
+        let Some(at) = at else {
+            return Ok((0, all.len(), false));
+        };
+        if !went {
+            return Ok((at + 1, all.len(), false));
+        }
+        let mut ends = Vec::with_capacity(2);
+        for cell in [&all[at].start, &all[at].end] {
+            let mut place = Place::default();
+            check(unsafe {
+                ghostty_terminal_point_from_grid_ref(self.term, cell, POINT_TAG_SCREEN, &mut place)
+            })?;
+            ends.push((place.y as usize, place.x.into()));
+        }
+        ends.sort_unstable();
+        let (from, to) = (self.track(ends[0])?, self.track(ends[1])?);
+        self.chosen = Some(Chosen {
+            text: self.text(&from, &to)?.unwrap_or_default(),
+            from,
+            to,
+            alternate: self.screen()?.alternate,
+        });
+        let (up, most) = self.scrolled()?;
+        let top = most - up;
+        if ends[0].0 < top || ends[1].0 >= top + usize::from(self.screen()?.rows) {
+            self.scroll((ends[0].0 as i64 - top as i64) as i32)?;
+        }
+        Ok((at + 1, all.len(), true))
     }
 
-    /// Which match is selected, counted from the newest, and how many there are.
-    pub fn search_count(&self) -> Result<(usize, usize)> {
-        let (mut at, mut total) = (0usize, 0usize);
+    /// Begin again at the newest match.
+    pub fn search_anew(&mut self) {
+        self.chosen = None;
+    }
+
+    /// Every match so far, the newest first. Only good until the terminal changes, so feed
+    /// the search before.
+    fn matches(&self) -> Result<Vec<Selection>> {
         if self.search.is_null() {
-            return Ok((at, total));
+            return Ok(Vec::new());
         }
-        unsafe {
-            check(ghostty_search_get(
-                self.search,
-                SEARCH_DATA_TOTAL_MATCHES,
-                out(&mut total),
-            ))?;
-            match ghostty_search_get(self.search, SEARCH_DATA_SELECTED_INDEX, out(&mut at)) {
-                NO_VALUE => return Ok((0, total)),
-                code => check(code)?,
+        let mut list = Matches::default();
+        let get = |list: &mut Matches| unsafe {
+            ghostty_search_get(self.search, SEARCH_DATA_MATCHES, out(list))
+        };
+        match get(&mut list) {
+            OUT_OF_SPACE => (),
+            code => return check(code).map(|()| Vec::new()),
+        }
+        let mut all: Vec<_> = (0..list.len).map(|_| Selection::default()).collect();
+        (list.ptr, list.cap) = (all.as_mut_ptr(), all.len());
+        check(get(&mut list))?;
+        all.truncate(list.len);
+        // The running screen can lie on more than one of the engine's pages. It lists what is
+        // on those from the oldest page to the newest, and only what is above them in order.
+        let mut pages = Vec::new();
+        for y in 0..self.screen()?.rows.into() {
+            let at = Point {
+                tag: POINT_TAG_ACTIVE,
+                value: Coordinate {
+                    x: 0,
+                    y,
+                    reserved: 0,
+                },
+            };
+            let mut cell = GridRef::default();
+            check(unsafe { ghostty_terminal_grid_ref(self.term, at, &mut cell) })?;
+            if pages.last() != Some(&cell.node) {
+                pages.push(cell.node);
             }
         }
-        Ok((at + 1, total))
+        let page = |found: &Selection| pages.iter().rposition(|page| *page == found.start.node);
+        let end = all.iter().position(|found| page(found).is_none());
+        let end = end.unwrap_or(all.len());
+        all[..end].sort_by_key(|found| std::cmp::Reverse(page(found)));
+        // One that wraps from the page above into the running screen stays in the list when
+        // its end is written over. Few are on two pages, so look at each of those.
+        let needle = self.needle.trim_end_matches(' ');
+        let mut gone = Vec::new();
+        for (i, found) in all.iter().enumerate() {
+            if found.start.node != found.end.node
+                && !self.read(found, true)?.eq_ignore_ascii_case(needle)
+            {
+                gone.push(i);
+            }
+        }
+        for i in gone.into_iter().rev() {
+            all.remove(i);
+        }
+        Ok(all)
     }
 
-    /// The first and last cell of the selected match, as row and column. Rows
-    /// count from the oldest one kept. Call `search_feed` first if the terminal
-    /// changed.
-    pub fn searched(&self) -> Result<Option<[(usize, usize); 2]>> {
-        if self.search.is_null() {
+    /// Which of these is the match that was gone to.
+    fn place_in(&self, all: &[Selection]) -> Result<Option<usize>> {
+        let Some(chosen) = &self.chosen else {
+            return Ok(None);
+        };
+        if self.searched()?.is_none() {
             return Ok(None);
         }
-        let mut found = Selection::default();
-        unsafe {
-            match ghostty_search_get(self.search, SEARCH_DATA_SELECTED_MATCH, out(&mut found)) {
+        let mut now = Selection::default();
+        for (cell, end) in [(&chosen.from, &mut now.start), (&chosen.to, &mut now.end)] {
+            check(unsafe { ghostty_tracked_grid_ref_snapshot(cell.0, end) })?;
+        }
+        Ok(all.iter().position(|found| *found == now))
+    }
+
+    /// How many matches there are so far.
+    pub fn search_total(&self) -> Result<usize> {
+        let mut total = 0usize;
+        if !self.search.is_null() {
+            check(unsafe {
+                ghostty_search_get(self.search, SEARCH_DATA_TOTAL_MATCHES, out(&mut total))
+            })?;
+        }
+        Ok(total)
+    }
+
+    /// Which match was gone to, from 1 for the newest, or 0 for none. None if the search,
+    /// which begins again with a new width, has yet to come to it.
+    /// Feed the search before.
+    pub fn search_at(&self) -> Result<Option<usize>> {
+        if self.searched()?.is_none() {
+            return Ok(Some(0));
+        }
+        Ok(self.place_in(&self.matches()?)?.map(|at| at + 1))
+    }
+
+    /// The first and last cell of the match that was gone to, as row and column. Rows
+    /// count from the oldest one kept. None if other text is there now, perhaps only until
+    /// a program has drawn it anew, or if it is on the screen that is not shown.
+    pub fn searched(&self) -> Result<Option<[(usize, usize); 2]>> {
+        let Some(chosen) = &self.chosen else {
+            return Ok(None);
+        };
+        let (from, to) = (&chosen.from, &chosen.to);
+        let there = chosen.alternate == self.screen()?.alternate
+            && (self.text(from, to)?).is_some_and(|text| text.eq_ignore_ascii_case(&chosen.text));
+        if !there {
+            return Ok(None);
+        }
+        Ok(self
+            .tracked(from)?
+            .zip(self.tracked(to)?)
+            .map(<[_; 2]>::from))
+    }
+
+    /// Follow a cell, by its row from the oldest one kept and its column.
+    pub fn track(&self, (row, column): (usize, usize)) -> Result<Tracked> {
+        let at = Point {
+            tag: POINT_TAG_SCREEN,
+            value: Coordinate {
+                x: column as u16,
+                y: row as u32,
+                reserved: 0,
+            },
+        };
+        let mut cell = null_mut();
+        check(unsafe { ghostty_terminal_grid_ref_track(self.term, at, &mut cell) })?;
+        Ok(Tracked(cell))
+    }
+
+    /// Where a cell is now, or None if its row is no longer kept.
+    pub fn tracked(&self, cell: &Tracked) -> Result<Option<(usize, usize)>> {
+        let mut at = Place::default();
+        match unsafe { ghostty_tracked_grid_ref_point(cell.0, POINT_TAG_SCREEN, &mut at) } {
+            NO_VALUE => Ok(None),
+            code => check(code).map(|()| Some((at.y as usize, at.x.into()))),
+        }
+    }
+
+    /// The text from one cell through another. A wrapped line is one line, spaces at the
+    /// end of a line are left out, and concealed text is spaces.
+    pub fn text(&self, from: &Tracked, to: &Tracked) -> Result<Option<String>> {
+        let mut range = Selection::default();
+        for (cell, end) in [(from, &mut range.start), (to, &mut range.end)] {
+            match unsafe { ghostty_tracked_grid_ref_snapshot(cell.0, end) } {
                 NO_VALUE => return Ok(None),
                 code => check(code)?,
             }
         }
-        let mut ends = [(0, 0); 2];
-        for (cell, end) in [&found.start, &found.end].into_iter().zip(&mut ends) {
-            let mut at = Place::default();
-            unsafe {
-                match ghostty_terminal_point_from_grid_ref(
-                    self.term,
-                    cell,
-                    POINT_TAG_SCREEN,
-                    &mut at,
-                ) {
-                    NO_VALUE => return Ok(None),
-                    code => check(code)?,
-                }
+        self.read(&range, true).map(Some)
+    }
+
+    /// The text of each of these rows, counted from the oldest one kept.
+    pub fn lines(&self, first: usize, count: usize) -> Result<Vec<String>> {
+        let screen = self.screen()?;
+        let end = self.scrolled()?.1 + usize::from(screen.rows);
+        let mut lines = Vec::with_capacity(count);
+        if first < end && count > 0 {
+            let mut range = Selection::default();
+            let last = (first + count).min(end) - 1;
+            for (y, x, cell) in [
+                (first, 0, &mut range.start),
+                (last, screen.cols - 1, &mut range.end),
+            ] {
+                let value = Coordinate {
+                    x,
+                    y: y as u32,
+                    reserved: 0,
+                };
+                let at = Point {
+                    tag: POINT_TAG_SCREEN,
+                    value,
+                };
+                check(unsafe { ghostty_terminal_grid_ref(self.term, at, cell) })?;
             }
-            *end = (at.y as usize, at.x.into());
+            let text = self.read(&range, false)?;
+            lines.extend(text.lines().map(str::to_owned));
         }
-        ends.sort_unstable();
-        Ok(Some(ends))
+        // Empty rows at the end are left out.
+        lines.resize(count, String::new());
+        Ok(lines)
+    }
+
+    /// The text in a range, with a wrapped line `joined` or as the rows that it takes.
+    fn read(&self, range: &Selection, joined: bool) -> Result<String> {
+        struct Formatter(H);
+        impl Drop for Formatter {
+            fn drop(&mut self) {
+                unsafe { ghostty_formatter_free(self.0) }
+            }
+        }
+        let mut made = Formatter(null_mut());
+        // Plain output would have the concealed text in it, without a sign of that.
+        let (styled, mut size) = (FORMATTER_FORMAT_VT, 0);
+        let extras = 0u32;
+        unsafe {
+            check(ghostty_formatter_terminal_new(
+                null(),
+                &mut made.0,
+                self.term,
+            ))?;
+            check(ghostty_formatter_set(
+                made.0,
+                FORMATTER_OPT_UNWRAP,
+                (&raw const joined).cast(),
+            ))?;
+            check(ghostty_formatter_set(
+                made.0,
+                FORMATTER_OPT_EMIT,
+                (&raw const styled).cast(),
+            ))?;
+            check(ghostty_formatter_set(
+                made.0,
+                FORMATTER_OPT_EXTRAS,
+                (&raw const extras).cast(),
+            ))?;
+            check(ghostty_formatter_set(
+                made.0,
+                FORMATTER_OPT_SELECTION,
+                (range as *const Selection).cast(),
+            ))?;
+            match ghostty_formatter_format_buf(made.0, null_mut(), 0, &mut size) {
+                OUT_OF_SPACE => (),
+                code => return check(code).map(|()| String::new()),
+            }
+            let mut text = vec![0; size];
+            check(ghostty_formatter_format_buf(
+                made.0,
+                text.as_mut_ptr(),
+                size,
+                &mut size,
+            ))?;
+            text.truncate(size);
+            Ok(unstyled(&text))
+        }
     }
 
     pub fn screen(&self) -> Result<Screen> {
@@ -551,6 +961,19 @@ impl Engine {
                 0
             },
         })
+    }
+    /// Whether the cursor is to blink, as of the last `rows`. It does until a program asks
+    /// for a steady one.
+    pub fn cursor_blinks(&self) -> Result<bool> {
+        let mut blinks = false;
+        unsafe {
+            check(ghostty_render_state_get(
+                self.state,
+                RENDER_STATE_DATA_CURSOR_BLINKING,
+                out(&mut blinks),
+            ))?
+        }
+        Ok(blinks)
     }
     /// The cursor a program asked for, as of the last `rows`.
     pub fn cursor_shape(&self) -> Result<Option<Shape>> {
@@ -742,6 +1165,133 @@ impl Engine {
         Ok((row, wraps))
     }
 }
+/// The engine's name for the key at `code`, or 0 if it is not one Kajo sends.
+fn engine_key(code: u16) -> i32 {
+    KEYS.iter()
+        .find(|(mac, xkb, ..)| {
+            code == if cfg!(target_os = "macos") {
+                *mac
+            } else {
+                *xkb
+            }
+        })
+        .map_or(0, |(_, _, key, _)| *key)
+}
+
+/// macOS and XKB key codes, the engine's number for the key and its name there. From
+/// the pinned src/input/keycodes.zig; the qualification test checks numbers and names.
+#[rustfmt::skip]
+const KEYS: &[(u16, u16, i32, &str)] = &[
+    (0x32, 0x31, 1, "BACKQUOTE"),
+    (0x2a, 0x33, 2, "BACKSLASH"),
+    (0x21, 0x22, 3, "BRACKET_LEFT"),
+    (0x1e, 0x23, 4, "BRACKET_RIGHT"),
+    (0x2b, 0x3b, 5, "COMMA"),
+    (0x1d, 0x13, 6, "DIGIT_0"),
+    (0x12, 0x0a, 7, "DIGIT_1"),
+    (0x13, 0x0b, 8, "DIGIT_2"),
+    (0x14, 0x0c, 9, "DIGIT_3"),
+    (0x15, 0x0d, 10, "DIGIT_4"),
+    (0x17, 0x0e, 11, "DIGIT_5"),
+    (0x16, 0x0f, 12, "DIGIT_6"),
+    (0x1a, 0x10, 13, "DIGIT_7"),
+    (0x1c, 0x11, 14, "DIGIT_8"),
+    (0x19, 0x12, 15, "DIGIT_9"),
+    (0x18, 0x15, 16, "EQUAL"),
+    (0x0a, 0x5e, 17, "INTL_BACKSLASH"),
+    (0x5e, 0x61, 18, "INTL_RO"),
+    (0x5d, 0x84, 19, "INTL_YEN"),
+    (0x00, 0x26, 20, "A"),
+    (0x0b, 0x38, 21, "B"),
+    (0x08, 0x36, 22, "C"),
+    (0x02, 0x28, 23, "D"),
+    (0x0e, 0x1a, 24, "E"),
+    (0x03, 0x29, 25, "F"),
+    (0x05, 0x2a, 26, "G"),
+    (0x04, 0x2b, 27, "H"),
+    (0x22, 0x1f, 28, "I"),
+    (0x26, 0x2c, 29, "J"),
+    (0x28, 0x2d, 30, "K"),
+    (0x25, 0x2e, 31, "L"),
+    (0x2e, 0x3a, 32, "M"),
+    (0x2d, 0x39, 33, "N"),
+    (0x1f, 0x20, 34, "O"),
+    (0x23, 0x21, 35, "P"),
+    (0x0c, 0x18, 36, "Q"),
+    (0x0f, 0x1b, 37, "R"),
+    (0x01, 0x27, 38, "S"),
+    (0x11, 0x1c, 39, "T"),
+    (0x20, 0x1e, 40, "U"),
+    (0x09, 0x37, 41, "V"),
+    (0x0d, 0x19, 42, "W"),
+    (0x07, 0x35, 43, "X"),
+    (0x10, 0x1d, 44, "Y"),
+    (0x06, 0x34, 45, "Z"),
+    (0x1b, 0x14, 46, "MINUS"),
+    (0x2f, 0x3c, 47, "PERIOD"),
+    (0x27, 0x30, 48, "QUOTE"),
+    (0x29, 0x2f, 49, "SEMICOLON"),
+    (0x2c, 0x3d, 50, "SLASH"),
+    (0x33, 0x16, 53, "BACKSPACE"),
+    (0x24, 0x24, 58, "ENTER"),
+    (0x31, 0x41, 63, "SPACE"),
+    (0x30, 0x17, 64, "TAB"),
+    (0x75, 0x77, 68, "DELETE"),
+    (0x77, 0x73, 69, "END"),
+    (0x73, 0x6e, 71, "HOME"),
+    (0x72, 0x76, 72, "INSERT"),
+    (0x79, 0x75, 73, "PAGE_DOWN"),
+    (0x74, 0x70, 74, "PAGE_UP"),
+    (0x7d, 0x74, 75, "ARROW_DOWN"),
+    (0x7b, 0x71, 76, "ARROW_LEFT"),
+    (0x7c, 0x72, 77, "ARROW_RIGHT"),
+    (0x7e, 0x6f, 78, "ARROW_UP"),
+    (0x52, 0x5a, 80, "NUMPAD_0"),
+    (0x53, 0x57, 81, "NUMPAD_1"),
+    (0x54, 0x58, 82, "NUMPAD_2"),
+    (0x55, 0x59, 83, "NUMPAD_3"),
+    (0x56, 0x53, 84, "NUMPAD_4"),
+    (0x57, 0x54, 85, "NUMPAD_5"),
+    (0x58, 0x55, 86, "NUMPAD_6"),
+    (0x59, 0x4f, 87, "NUMPAD_7"),
+    (0x5b, 0x50, 88, "NUMPAD_8"),
+    (0x5c, 0x51, 89, "NUMPAD_9"),
+    (0x45, 0x56, 90, "NUMPAD_ADD"),
+    (0xffff, 0x00, 92, "NUMPAD_CLEAR"),
+    (0x5f, 0x81, 94, "NUMPAD_COMMA"),
+    (0x41, 0x5b, 95, "NUMPAD_DECIMAL"),
+    (0x4b, 0x6a, 96, "NUMPAD_DIVIDE"),
+    (0x4c, 0x68, 97, "NUMPAD_ENTER"),
+    (0x51, 0x7d, 98, "NUMPAD_EQUAL"),
+    (0x43, 0x3f, 104, "NUMPAD_MULTIPLY"),
+    (0x4e, 0x52, 107, "NUMPAD_SUBTRACT"),
+    (0x35, 0x09, 120, "ESCAPE"),
+    (0x7a, 0x43, 121, "F1"),
+    (0x78, 0x44, 122, "F2"),
+    (0x63, 0x45, 123, "F3"),
+    (0x76, 0x46, 124, "F4"),
+    (0x60, 0x47, 125, "F5"),
+    (0x61, 0x48, 126, "F6"),
+    (0x62, 0x49, 127, "F7"),
+    (0x64, 0x4a, 128, "F8"),
+    (0x65, 0x4b, 129, "F9"),
+    (0x6d, 0x4c, 130, "F10"),
+    (0x67, 0x5f, 131, "F11"),
+    (0x6f, 0x60, 132, "F12"),
+    (0x69, 0xbf, 133, "F13"),
+    (0x6b, 0xc0, 134, "F14"),
+    (0x71, 0xc1, 135, "F15"),
+    (0x6a, 0xc2, 136, "F16"),
+    (0x40, 0xc3, 137, "F17"),
+    (0x4f, 0xc4, 138, "F18"),
+    (0x50, 0xc5, 139, "F19"),
+    (0x5a, 0xc6, 140, "F20"),
+    (0xffff, 0xc7, 141, "F21"),
+    (0xffff, 0xc8, 142, "F22"),
+    (0xffff, 0xc9, 143, "F23"),
+    (0xffff, 0xca, 144, "F24"),
+];
+
 // Handwritten subset of ghostty/vt.h at 2f1c682. Only the adapter calls C.
 mod abi {
     use super::*;
@@ -765,6 +1315,7 @@ mod abi {
         TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE = 18;
         TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM = 19;
         TERMINAL_OPT_DEFAULT_CURSOR_STYLE = 23;
+        TERMINAL_OPT_DEFAULT_CURSOR_BLINK = 24;
         TERMINAL_OPT_SCROLLBACK_MAX_BYTES = 28;
         TERMINAL_OPT_SCROLLBACK_MAX_LINES = 29;
         TERMINAL_OPT_CONTINUATION_MAX_BYTES = 32;
@@ -787,6 +1338,7 @@ mod abi {
         TERMINAL_DATA_MOUSE_SHAPE = 41;
         RENDER_STATE_DATA_ROW_ITERATOR = 4;
         RENDER_STATE_DATA_CURSOR_VISUAL_STYLE = 10;
+        RENDER_STATE_DATA_CURSOR_BLINKING = 12;
         CURSOR_STYLE_BAR = 0;
         CURSOR_STYLE_BLOCK = 1;
         CURSOR_STYLE_UNDERLINE = 2;
@@ -803,16 +1355,22 @@ mod abi {
         CELL_WIDE_SPACER_TAIL = 2;
         CELL_WIDE_WIDE = 1;
         STYLE_FLAG_INVISIBLE = 32;
+        POINT_TAG_ACTIVE = 0;
         POINT_TAG_SCREEN = 2;
         POINT_TAG_HISTORY = 3;
         SEARCH_STATUS_FEED_REQUIRED = 1;
         SEARCH_STATUS_COMPLETE = 2;
         SEARCH_OPT_NEEDLE = 1;
         SEARCH_DATA_TOTAL_MATCHES = 3;
-        SEARCH_DATA_SELECTED_INDEX = 4;
-        SEARCH_DATA_SELECTED_MATCH = 5;
+        SEARCH_DATA_MATCHES = 6;
         TERMINAL_SCROLL_VIEWPORT_DELTA = 2;
+        FORMATTER_FORMAT_VT = 1;
+        FORMATTER_OPT_EMIT = 1;
+        FORMATTER_OPT_UNWRAP = 2;
+        FORMATTER_OPT_EXTRAS = 5;
+        FORMATTER_OPT_SELECTION = 4;
         NO_VALUE = -4;
+        OUT_OF_SPACE = -3;
         UNSUPPORTED = -8;
     }
 
@@ -827,6 +1385,9 @@ mod abi {
         let mut c = String::from("#include <stddef.h>\n#include <ghostty/vt.h>\n");
         for (key, value) in SELECTORS {
             c += &format!("_Static_assert(GHOSTTY_{key} == {value}, \"{key}\");\n");
+        }
+        for (_, _, key, name) in KEYS {
+            c += &format!("_Static_assert(GHOSTTY_KEY_{name} == {key}, \"{name}\");\n");
         }
         macro_rules! layout {
             ($rust:ty, $name:ident $(, $field:ident)*) => {
@@ -848,8 +1409,12 @@ mod abi {
         layout!(Coordinate, GhosttyPointValue);
         layout!(GridRef, GhosttyGridRef, node, x, y);
         layout!(Selection, GhosttySelection, start, end, rectangle);
+        layout!(Matches, GhosttySelectionBuffer, ptr, cap, len);
         layout!(Place, GhosttyPointCoordinate, x, y);
         layout!(i32, GhosttySearchStatus);
+        layout!(i32, GhosttyFormatterFormat);
+        layout!(i32, GhosttyFormatterOption);
+        layout!(u32, GhosttyFormatterExtras);
         layout!(i32, GhosttyPointTag);
         {
             layout!(Scroll, GhosttyTerminalScrollViewport, tag, value);
@@ -861,6 +1426,9 @@ mod abi {
         layout!(i32, GhosttyCursorStyle);
         layout!(i32, GhosttyTerminalScreen);
         layout!(i32, GhosttyResult);
+        layout!(i32, GhosttyKey);
+        layout!(i32, GhosttyKeyAction);
+        layout!(u16, GhosttyMods);
         c += &format!(
             "_Static_assert(offsetof(GhosttyPointCoordinate, y) == {}, \"coordinate.y\");\n",
             offset_of!(Coordinate, y)
@@ -912,18 +1480,26 @@ mod abi {
         pub value: Coordinate,
     }
     #[repr(C)]
-    #[derive(Default)]
+    #[derive(Default, PartialEq)]
     pub(super) struct GridRef {
-        node: H,
+        /// The page. Only good for telling whether two cells are in the same one.
+        pub node: H,
         x: u16,
         y: u16,
     }
     #[repr(C)]
-    #[derive(Default)]
+    #[derive(Default, PartialEq)]
     pub(super) struct Selection {
         pub start: GridRef,
         pub end: GridRef,
         rectangle: bool,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct Matches {
+        pub ptr: *mut Selection,
+        pub cap: usize,
+        pub len: usize,
     }
     #[repr(C)]
     #[derive(Default)]
@@ -946,12 +1522,28 @@ mod abi {
         pub len: u64,
     }
     unsafe extern "C" {
+        pub(super) fn ghostty_key_encoder_new(a: *const c_void, e: *mut H) -> R;
+        pub(super) fn ghostty_key_encoder_free(e: H);
+        pub(super) fn ghostty_key_encoder_set_from_terminal(e: H, t: H) -> R;
+        pub(super) fn ghostty_key_encoder_encode(
+            e: H,
+            event: H,
+            buf: *mut u8,
+            n: usize,
+            written: *mut usize,
+        ) -> R;
+        pub(super) fn ghostty_key_event_new(a: *const c_void, event: *mut H) -> R;
+        pub(super) fn ghostty_key_event_free(event: H);
+        pub(super) fn ghostty_key_event_set_action(event: H, action: i32) -> R;
+        pub(super) fn ghostty_key_event_set_key(event: H, key: i32) -> R;
+        pub(super) fn ghostty_key_event_set_mods(event: H, mods: u16) -> R;
+        pub(super) fn ghostty_key_event_set_consumed_mods(event: H, mods: u16) -> R;
+        pub(super) fn ghostty_key_event_set_unshifted_codepoint(event: H, plain: u32) -> R;
+        pub(super) fn ghostty_key_event_set_utf8(event: H, text: Str) -> R;
         pub(super) fn ghostty_search_new(a: *const c_void, s: *mut H, t: H) -> R;
         pub(super) fn ghostty_search_free(s: H);
         pub(super) fn ghostty_search_tick(s: H, status: *mut i32) -> R;
         pub(super) fn ghostty_search_feed(s: H) -> R;
-        pub(super) fn ghostty_search_select_next(s: H) -> R;
-        pub(super) fn ghostty_search_select_prev(s: H) -> R;
         pub(super) fn ghostty_search_set(s: H, key: i32, value: *const c_void) -> R;
         pub(super) fn ghostty_search_get(s: H, key: i32, value: *mut c_void) -> R;
         pub(super) fn ghostty_terminal_point_from_grid_ref(
@@ -960,6 +1552,10 @@ mod abi {
             tag: i32,
             out: *mut Place,
         ) -> R;
+        pub(super) fn ghostty_terminal_grid_ref_track(t: H, p: Point, r: *mut H) -> R;
+        pub(super) fn ghostty_tracked_grid_ref_free(r: H);
+        pub(super) fn ghostty_tracked_grid_ref_point(r: H, tag: i32, out: *mut Place) -> R;
+        pub(super) fn ghostty_tracked_grid_ref_snapshot(r: H, out: *mut GridRef) -> R;
         pub(super) fn ghostty_terminal_scroll_viewport(t: H, to: Scroll) -> R;
         pub(super) fn ghostty_terminal_new(
             a: *const c_void,
@@ -992,6 +1588,15 @@ mod abi {
         pub(super) fn ghostty_row_get(row: u64, key: i32, out: H) -> i32;
         pub(super) fn ghostty_cell_get(cell: u64, key: i32, out: H) -> i32;
         pub(super) fn ghostty_terminal_grid_ref(t: H, p: Point, r: *mut GridRef) -> i32;
+        pub(super) fn ghostty_formatter_terminal_new(a: *const c_void, f: *mut H, t: H) -> R;
+        pub(super) fn ghostty_formatter_set(f: H, key: i32, value: *const c_void) -> R;
+        pub(super) fn ghostty_formatter_format_buf(
+            f: H,
+            buf: *mut u8,
+            n: usize,
+            written: *mut usize,
+        ) -> R;
+        pub(super) fn ghostty_formatter_free(f: H);
         pub(super) fn ghostty_grid_ref_graphemes(
             r: *const GridRef,
             buf: *mut u32,

@@ -9,6 +9,8 @@ final class PaneWorker: @unchecked Sendable {
     private let lock = NSLock()
     private let wake = Pipe()
     private var queue: [(bytes: Data, isText: Bool)] = []
+    /// How far the last action in the queue scrolls, if that is what it does.
+    private var scrolling: Int?
     struct Delivery {
         let frame: ScreenFrame
         var event: [String: Any]
@@ -51,7 +53,9 @@ final class PaneWorker: @unchecked Sendable {
     private var stats = ProbeStats()
     var probeStats: ProbeStats { lock.withLock { stats } }
     func beginProbe() { lock.withLock { stats = ProbeStats() } }
+    /// The program is gone. Its output may still be here.
     var finished: Bool { lock.withLock { done } }
+    var closed: Bool { lock.withLock { stopped } }
     var hasQueuedText: Bool { lock.withLock { queue.contains(where: \.isText) } }
 
     func close() {
@@ -68,16 +72,27 @@ final class PaneWorker: @unchecked Sendable {
         guard var bytes = try? JSONSerialization.data(withJSONObject: action) else { return false }
         bytes.append(0)
         return lock.withLock {
-            guard !stopped, queue.count < 128 else { return false }
+            guard !stopped else { return false }
+            let by = action["scroll"] as? Int
+            if let by, let waiting = scrolling, !queue.isEmpty {
+                // Turns of the wheel add up while the worker is busy.
+                let sum = min(max(by + waiting, Int(Int32.min)), Int(Int32.max))
+                queue[queue.count - 1].bytes = Data("{\"scroll\":\(sum)}\0".utf8)
+                scrolling = sum
+                return true
+            }
+            guard queue.count < 128 else { return false }
             if queue.isEmpty {
                 var byte: UInt8 = 1
                 guard Darwin.write(wake.fileHandleForWriting.fileDescriptor, &byte, 1) == 1 else { return false }
             }
-            let text = action["input"] != nil || action["paste"] != nil
+            let typed = (action["press"] as? [String: Any])?["input"] as? String ?? ""
+            let text = action["input"] != nil || action["paste"] != nil || !typed.isEmpty
             // The worker can dequeue this key before AppKit takes the
             // older frame. Don't spend this key's fast draw on that frame.
             if text { pending?.event["coalesce"] = true }
             queue.append((bytes, text))
+            scrolling = by
             return true
         }
     }
@@ -127,10 +142,17 @@ final class PaneWorker: @unchecked Sendable {
         Thread.detachNewThread { [self, weak view] in
             let fd = wake.fileHandleForReading.fileDescriptor
             let handle = kajo_pane_open(config)
-            defer {
-                kajo_pane_close(handle)
+            var over = false
+            // The app waits for programs when it quits, not for what they left.
+            func ended() {
+                guard !over else { return }
+                over = true
                 lock.withLock { done = true }
                 Self.exits.leave()
+            }
+            defer {
+                kajo_pane_close(handle)
+                ended()
             }
             var last: ScreenFrame?
             while true {
@@ -183,11 +205,14 @@ final class PaneWorker: @unchecked Sendable {
                     // are geometry changes: keep them, hosted frames, titles, bells, history,
                     // errors and final rows ordered behind any pending screen.
                     if direct, let frame, frame.screen.live, initial || event["changed"] != nil,
-                       event["title"] == nil, event["bell"] == nil, event["history"] == nil,
+                       event["title"] == nil, event["bell"] == nil, event["history"] == nil, event["finds"] == nil,
+                       event["marked_text"] == nil,
                        post(Delivery(frame: frame, event: event, returned: returned, decoded: decoded),
                             writing: kajo_pane_pending(handle), replaced: &replaced) {
                         return true
                     }
+                    // The engine let go of the program before it said so.
+                    if direct, frame?.screen.live == false { ended() }
                     return DispatchQueue.main.sync {
                         guard let view, !self.lock.withLock({ stopped }) else { return false }
                         guard let frame else {
@@ -197,7 +222,9 @@ final class PaneWorker: @unchecked Sendable {
                         if tracing { view.traceReply = (returned, decoded, DispatchTime.now().uptimeNanoseconds) }
                         view.accept(frame, event: event)
                         if let page = event["history"] as? [String: Any] { view.receiveHistory(page) }
-                        return frame.screen.live
+                        // What a program here left can be scrolled, searched and copied until
+                        // the pane closes.
+                        return direct || frame.screen.live
                     }
                 }
                 if !keep { break }

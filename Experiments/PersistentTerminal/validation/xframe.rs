@@ -665,7 +665,7 @@ fn main() -> R<()> {
     if tabs {
         println!("metric,tab,sample,us");
         for round in 0..6 {
-            let mut order = [("vte", "New Shell"), ("ghostty", "New Ghostty Shell")];
+            let mut order = [("vte", "New VTE Shell"), ("ghostty", "New Shell")];
             if round % 2 == 1 {
                 order.reverse();
             }

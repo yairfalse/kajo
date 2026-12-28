@@ -229,6 +229,7 @@ fn chrome(
 
 /// Open the Workshop window for this profile: `server` already owns its
 /// publication socket, `path` is its workspace file and `data` its folder.
+#[allow(deprecated)]
 pub(crate) fn open(
     app: &gtk::Application,
     server: Server,
@@ -396,6 +397,7 @@ impl Workshop {
     }
 
     /// Connect the Workshop panel's own controls.
+    #[allow(deprecated)]
     fn wire_panel(&self) {
         let panel = &self.panel;
         let escape = gtk::EventControllerKey::new();
@@ -444,6 +446,7 @@ impl Workshop {
     }
 
     /// An event from the publication thread or background work.
+    #[allow(deprecated)]
     fn handle(&self, event: Event) {
         let panel = &self.panel;
         match event {
@@ -607,6 +610,7 @@ impl Workshop {
         }
     }
 
+    #[allow(deprecated)]
     fn register_worktree(&self) {
         let Some(window) = self.window() else {
             return;
@@ -641,6 +645,7 @@ impl Workshop {
         });
     }
 
+    #[allow(deprecated)]
     fn open_selected_worktree(&self) {
         let Some(path) = self.panel.repo.active_id() else {
             self.panel
@@ -678,9 +683,9 @@ impl Workshop {
     }
 
     #[cfg(feature = "ghostty-pane")]
-    fn new_ghostty_shell(&self) {
+    fn new_vte_shell(&self) {
         if let Some(window) = self.window() {
-            if let Err(error) = self.deck.open_ghostty(&window, &self.panel.status) {
+            if let Err(error) = self.deck.open_vte(&window, &self.panel.status) {
                 self.status(&error.to_string());
             }
         }
@@ -851,6 +856,7 @@ impl Workshop {
         self.deck.focus();
     }
 
+    #[allow(deprecated)]
     fn start_agent(&self) {
         let Some(window) = self.window() else {
             return;
@@ -921,6 +927,7 @@ impl Workshop {
     }
 
     /// Inspect the Git commit selected in the focused terminal, after asking.
+    #[allow(deprecated)]
     fn inspect_commit(&self) {
         let Some(window) = self.window() else {
             return;
@@ -966,6 +973,7 @@ impl Workshop {
     }
 
     /// Inspect what was typed in the panel: a commit, a path or JSON.
+    #[allow(deprecated)]
     fn inspect_input(&self) {
         let panel = &self.panel;
         if !panel.inspect.is_sensitive() {
@@ -1032,6 +1040,7 @@ impl Workshop {
     }
 
     /// Preview the `path:line` selected in a worktree terminal, after asking.
+    #[allow(deprecated)]
     fn open_file_reference(&self) {
         let Ok((terminal, root)) = self.deck.active_worktree() else {
             self.panel
@@ -1074,6 +1083,7 @@ impl Workshop {
     }
 
     /// Show Toimija's sessions for every worktree Kajo knows about.
+    #[allow(deprecated)]
     fn agent_sessions(&self) {
         let Some(window) = self.window() else {
             return;
@@ -1257,13 +1267,13 @@ impl Workshop {
     #[cfg(feature = "ghostty-pane")]
     fn ghostty_commands(&self, palette: &Rc<palette::Palette>) -> [palette::Entry; 3] {
         let bench = [self.clone(), self.clone(), self.clone()];
-        let [ghostty, new, open] = bench;
+        let [vte, new, open] = bench;
         let palette = Rc::downgrade(palette);
         [
             palette::Entry::new(
-                "New Ghostty Shell",
-                "Experimental: open a shell drawn by Ghostty in a new tab",
-                move || ghostty.new_ghostty_shell(),
+                "New VTE Shell",
+                "Open a shell drawn by VTE, as in the released app, in a new tab",
+                move || vte.new_vte_shell(),
             ),
             palette::Entry::new(
                 "New Lasting Shell",

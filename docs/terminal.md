@@ -1,47 +1,73 @@
 # Terminal integration decision
 
-Kajo embeds SwiftTerm on macOS and VTE GTK 4 on Linux. Both terminal hosts own the PTY, terminal state, and rendering. Kajo supplies the explicit shell or agent command and starting directory; workspace loading and Git inspection are separate from terminal I/O. SwiftTerm is pinned in `Package.swift` and `Package.resolved` and builds with the macOS Command Line Tools. For now it comes from the `kajo-2` branch of the fork yairfalse/SwiftTerm: upstream's main at 00ff034 plus the curly underline fix proposed upstream as migueldeicaza/SwiftTerm#899, and nothing else; it is the head of #899 at the time. The fork's `kajo` branch holds what Kajo pinned before (upstream b3066961 plus the same fix). These branches are the only thing that keeps the pinned commits fetchable, so they are never rewritten or deleted, even if #899 changes. Once #899 is merged, Kajo goes back to upstream. Upstream's newer SwiftTerm lets a program in the terminal set the mouse pointer over it (OSC 22), as Ghostty 1.4.0 does, and Kajo takes that (the owner's choice, 2026-12-14). A shape stays until the program sets another, leaves the alternate screen, the terminal is reset, or the pane's shell exits. Kajo refuses one shape, `none`, which would hide the pointer: SwiftTerm hides it over the whole terminal view, Kajo's find bar and palette included, which sit on top of it, and Ghostty has no such shape either. `--terminal-probe` checks that a program can set the pointer and put it back, but not hide it.
+Kajo is moving to one terminal engine, libghostty-vt. A build from source uses it for every new pane, on an Apple silicon Mac and on Linux. SwiftTerm is the engine on an Intel Mac and the way back on Apple silicon; VTE GTK 4 is the way back on Linux. The released 0.2.1 still uses those two, and so do the Linux packages for now. SwiftTerm and VTE each own the PTY, terminal state, and rendering. Kajo supplies the explicit shell or agent command and starting directory; workspace loading and Git inspection are separate from terminal I/O. SwiftTerm is pinned in `Package.swift` and `Package.resolved` and builds with the macOS Command Line Tools. For now it comes from the `kajo-2` branch of the fork yairfalse/SwiftTerm: upstream's main at 00ff034 plus the curly underline fix proposed upstream as migueldeicaza/SwiftTerm#899, and nothing else; it is the head of #899 at the time. The fork's `kajo` branch holds what Kajo pinned before (upstream b3066961 plus the same fix). These branches are the only thing that keeps the pinned commits fetchable, so they are never rewritten or deleted, even if #899 changes. Once #899 is merged, Kajo goes back to upstream. Upstream's newer SwiftTerm lets a program in the terminal set the mouse pointer over it (OSC 22), as Ghostty 1.4.0 does, and Kajo takes that (the owner's choice, 2026-12-14). A shape stays until the program sets another, leaves the alternate screen, the terminal is reset, or the pane's shell exits. Kajo refuses one shape, `none`, which would hide the pointer: SwiftTerm hides it over the whole terminal view, Kajo's find bar and palette included, which sit on top of it, and Ghostty has no such shape either. `--terminal-probe` checks that a program can set the pointer and put it back, but not hide it.
 
-## Where Salomoniko stands — 27 December 2026
+## Where Salomoniko stands — 28 December 2026
 
-**Proposal: no default switch on any platform.** The owner decides, for each platform
-separately. This replaces the page of 19 December for
-[#107](https://github.com/yairfalse/kajo/issues/107) and describes the default branch at
-`6480dbc`, with the Linux font, color and cursor work since then
-([#211](https://github.com/yairfalse/kajo/pull/211),
-[#213](https://github.com/yairfalse/kajo/pull/213),
-[#217](https://github.com/yairfalse/kajo/pull/217)). It releases nothing.
+**Decision, by the owner: Ghostty's engine becomes the default.** On Apple silicon a build
+from source uses it for every pane since [#219](https://github.com/yairfalse/kajo/pull/219),
+and on Linux, on arm64 and x86_64, `make build`, `run` and `install` do the same now.
+`make package` and the Debian and Fedora recipes still use VTE there: what a package may
+contain is a decision of its own. An earlier version of this page, and a comment on
+[#107](https://github.com/yairfalse/kajo/issues/107), said the owner had decided against a
+switch. That was recorded wrongly.
 
-| Target | Proposal | What has to happen before that changes |
+This describes the default branch at `7cba555`. The timings below are older and name their
+commit. It releases nothing.
+
+| Target | Default | What is left to do |
 |---|---|---|
-| macOS arm64 | Ghostty stays an opt-in build, SwiftTerm the default | Memory after output explained; an input method and VoiceOver tried by a person; agent panes on the same engine; an install on a Mac without developer tools |
-| Linux arm64 and x86_64 | Ghostty tabs stay experimental, VTE the default | The gaps in the next table; key echo on x86_64 timed again under X11, after #207; timings on a real screen; a package that contains the pane |
+| macOS arm64 | **Ghostty**, in builds from source. The released 0.2.1 has SwiftTerm | Before a release: a day of real use by a person, the first with scrolling, Find and Option keys in a Ghostty pane. Also memory after output explained; an input method and VoiceOver tried by a person; an install on a Mac without developer tools |
+| Linux arm64 and x86_64 | **Ghostty**, in builds from source. The packages have VTE | A decision on packages that contain the engine; an archive with it works on arm64; the work since #225 and a screen reader tried by a person, on x86_64 and under Wayland; key echo on x86_64 timed again under X11, after #207; timings on a real screen |
 | Intel Mac | SwiftTerm only | An engine qualified for it. The build refuses the Apple silicon library |
 | iPhone | Experimental | A real iPhone and an independently powered host ([#103](https://github.com/yairfalse/kajo/issues/103), [#105](https://github.com/yairfalse/kajo/issues/105)). Everything so far ran in the simulator |
 
 ### What each kind of terminal does
 
-"Today" is what the installed app opens. A dash means it is missing.
+"Today" is what the released app, 0.2.1, opens. A dash means it is missing.
 
 | | Mac today | Mac Ghostty build | Linux today | Linux Ghostty tab | Linux lasting shell |
 |---|---|---|---|---|---|
 | Works offline, needs no service | Yes | Yes | Yes | Yes | Its own host process, on this computer |
 | Keeps running when Kajo closes | — | Only a hosted shell opened with `--attach` | — | — | Yes, until a restart; logging out may end it |
-| Earlier output | Yes | Yes | Yes | Yes | — |
+| Earlier output | Yes | Yes, in place; for a hosted shell in a sheet | Yes | Yes | — |
+| Select words and lines, and through output elsewhere | Yes | Yes | Yes | Yes | Yes |
+| Select more than one screen | Yes | Yes, but not in a hosted shell | Yes | Yes | — |
 | Find | Yes | Yes | Yes | Yes | — |
+| Scroll bar | Yes | Yes, but not in a hosted shell | — | Yes | — |
+| After the shell ends: scroll, search, select, copy | Yes | Yes, but a hosted shell keeps only its last screen | Yes | Yes | — |
 | Mouse in programs | Yes | Yes | Yes | Yes | — |
+| Option or Alt as Meta | Yes | Yes, except where Option types an ASCII character | Yes | Yes | Yes |
 | Font, theme, text zoom | Yes | Yes | Yes | Yes | Yes |
-| Cursor shape, from the settings and from programs | Yes | — | Yes | Yes | From the settings |
+| Cursor shape, from the settings and from programs | Yes | Yes; a hosted shell from the settings only | Yes | Yes | From the settings |
+| Cursor blinks, unless a program wants it steady | Only with the System cursor (#157) | Yes; a hosted shell always blinks | Only with the System cursor (#157) | Yes | By the desktop's setting only |
+| Line spacing and history size from the settings | Yes | Yes, but a host decides how much history it keeps | Yes | Yes | Line spacing |
 | Commands on selected text | Yes | Yes, but not in a hosted shell | Yes | Yes | Not tested |
-| Splits of the same kind | Yes | Yes | Yes | —, adds a VTE pane | —, adds a VTE pane |
-| Reopened with a saved workspace | Yes | Yes | Yes | As a VTE shell | As a VTE shell |
+| Splits of the same kind | Yes | Yes | Yes | Yes | —, adds a shell of the usual kind |
+| Reopened with a saved workspace | Yes | Yes | Yes | Yes | As a shell of the usual kind |
 | Follows directory and title | Yes | Yes | Yes | Yes | — |
-| Screen reader | SwiftTerm's | Text and ranges, by probe only | VTE's | — | — |
-| Agent panes | Yes | SwiftTerm in them | Yes | VTE in them | VTE in them |
-| In a package | Yes | Its own archive | Yes | — | — |
+| Screen reader | SwiftTerm's | Text and ranges, by probe only | VTE's | Text, words, lines, caret, selection and what changed, by a test only | Not tested |
+| Agent panes | Yes | Yes | Yes | Yes | — |
+| Shift+Return and other keys that programs can ask for | Yes | Yes, but not in a hosted shell | Not checked | Yes, but not Ctrl with a digit | — |
+| In a package | Yes | Yes | Yes | Only in an archive made with `KAJO_ENGINE=ghostty` | The same |
 
-Kajo turned Ghostty's images off, and the Ghostty panes do not support the keyboard
-protocols that programs can switch on.
+Kajo turned Ghostty's images off. A direct Ghostty pane supports the
+[Kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) for a
+program that switches it on, as Claude Code and Codex do: Shift+Return is a key of its
+own, and releases and repeats are told. Hosted shells do not support it yet. On
+Linux a key that has no bytes of its own, such as Ctrl with a digit, still goes to
+the window and its shortcuts.
+
+In a Mac Ghostty pane, Option with a letter sends Escape and the letter, and Option with
+Left or Right goes back or forward by a word. A keyboard layout that needs Option for
+an ASCII character, such as `[` on a German one, types that character. Other characters
+that Option makes, such as `ß` or a dead `~`, cannot be typed that way, as in the
+installed app. In a direct shell, Page Up and Page Down scroll at the prompt and while a
+program only prints, and go to a program that reads keys. A program that asks for
+bracketed paste but leaves the whole screen alone, such as a language's prompt, scrolls
+like a shell. Over ssh they go to the other
+computer while a command runs there. In a hosted shell they always go to the program.
+Shift with either scrolls a direct shell every time.
 
 ### Measured against today's engine
 
@@ -58,7 +84,7 @@ tabs and splits, on an M4 Pro with visible windows that someone was also using. 
 | Mac, app memory after that output | 166, 166 MiB | 181, 187 MiB | None set | **A bit more** |
 | Mac, another tab, p50 in four runs ([tabs and splits](performance/README.md#tabs-and-splits-in-both-engines)) | 11.9 to 13.4 ms | 8.3 to 8.7 ms | None set | Sooner, but see below |
 | Mac, a new split's first output, same runs | 25.3 to 26.6 ms | 36.8 to 38.7 ms | None set | **Later**, but see below |
-| Mac, a search in the history beside a busy pane, p50 in four runs ([commands](performance/README.md#commands-beside-a-pane-that-prints-without-end)) | 3.0 to 3.1 ms | 287.1 to 289.6 ms | None set | **Later**: it opens a sheet. The palette takes about 14 and 20 ms, the other pane 1 ms |
+| Mac, a search in the history beside a busy pane, p50 in four runs ([commands](performance/README.md#commands-beside-a-pane-that-prints-without-end)), at `33aa1ed` | 4.5 to 5.1 ms | 7.8 to 8.2 ms | None set | **Later** by about 3 ms. The palette takes 13 to 15 ms in both, the other pane 1 ms |
 | Linux arm64 VM, echo of a key, X11 without a GPU, two runs ([#94](persistent-v0/validation.md#a-ghostty-tab-beside-a-vte-tab-on-linux-94)) | 18.4 · 24.1, 18.4 · 26.0 ms | 4.1 · 7.1, 5.5 · 11.0 ms | 2 ms more | Passes |
 | Linux x86_64 PC, the same, GTK's own renderer, three runs, **before #207** (#203) | 19.3 · 23.4, 19.1 · 23.1, 19.0 · 22.7 ms | 21.0 · 30.3, 20.4 · 24.5, 20.4 · 24.7 ms | 2 ms more | **Does not pass**: the 95th percentile is 6.9 and 2.1 ms more in two of three runs. Not timed since |
 | Linux x86_64 PC, one typed letter, GNOME's compositor without a screen, two runs (#207) | 18.3 · 24.9, 17.3 · 25.7 ms | 3.7 · 4.3, 3.8 · 4.4 ms | 3 ms more | Passes |
@@ -111,20 +137,30 @@ content on macOS and on Linux arm64. On x86_64 it is not rebuilt, but the
 ready-made one gives the same replay (#201). [Going back](install.md#ghostty-desktop-build)
 means opening the other build: settings and workspaces are shared, live shells do not move.
 
+The Linux archive with the engine, `make KAJO_ENGINE=ghostty package`, was tried on
+28 December in a new Ubuntu 24.04 arm64 VM with GTK 4 and VTE from its packages, and no
+compiler or engine library. Extracted under `~/.local` it found its own engine, ran a shell
+and showed published JSON. Without the library, or with a file that is none, the app does not
+start and says so in a terminal. Going back to the VTE archive and to Ghostty again worked. Both
+read the same settings file, and a lasting shell ran on through both changes. The VM had a private X11 display
+and no person; saved workspaces and x86_64 were not part of it
+([steps](https://github.com/yairfalse/kajo/issues/106#issuecomment-8151637676)).
+
 ## Ghostty desktop on macOS
 
-On Apple silicon, provision the pinned static VT archive per the
+This is the default build. On Apple silicon, provision the pinned static VT archive per the
 [qualification notes](persistent-v0/validation.md#qualification-and-rollback).
 Then build the full desktop with the normal commands:
 
 ```sh
-make KAJO_ENGINE=ghostty build
-make KAJO_ENGINE=ghostty run
-make KAJO_ENGINE=ghostty test-desktop test-terminal
-make KAJO_ENGINE=ghostty package
+make build
+make run
+make test-desktop test-terminal
+make package
 ```
 
-`make desktop` is shorthand for the Ghostty build. The app is
+`make KAJO_ENGINE=swiftterm build` builds the SwiftTerm app instead, without the
+VT archive. The Ghostty app is
 `.build/ghostty/Kajo.app`; its sibling `.build/ghostty/kajo` handles
 `open`, publications and terminal commands. Quit other instances of Kajo
 before switching builds: two windows must not serve the same profile.
@@ -174,11 +210,31 @@ engine; a hosted pane consumes a validated replica. Input wakes a blocking
 worker, not a per-frame timer. The worker bounds queued input and hands
 off one frame at a time; it never schedules a scroll's worth of redraws.
 
-**Scrollback.** Press Shift–Page Up to open Terminal History, or scroll up
-in a shell with retained rows. Mouse reporting and alternate-screen apps
-keep their wheel input. ⌘F starts on the live grid; a miss searches older
-output. To look only in history, open it directly and press Return in its
-search field. Search is literal and case-sensitive, newest first. Older
+**Scrollback.** Scroll up in a direct shell, or press Shift with Page Up, Page
+Down, Home or End. The view moves by parts of a row and holds still under new
+output; a key that reaches the program goes back to the running screen. A
+program that follows the mouse gets the wheel, and another full-screen program
+gets arrow keys. Shift, or looking at earlier output, keeps the mouse for the
+pane. Double-click selects a word and triple-click a line, through soft wraps. A
+selection lasts until its own rows change. In a direct shell it stays with its
+text when the view scrolls or the window gets another width: drag past the top
+or bottom edge to select more than one screen, and Copy takes all of it.
+All of this works on after a direct shell or an agent has ended, until its pane closes.
+A scroll bar shows over the right edge when the view moves or the pointer is there. It
+hides a second later, or once the view is back at the end if macOS always shows scroll
+bars.
+
+**Cursor.** It blinks once it has been still for half a second, unless a program asks for
+a steady one, Reduce Motion is on or the view stands between two rows. Core Animation shows and hides a picture of the cell
+without the cursor over it, so a blink wakes nothing in Kajo and draws no frame. In a
+hosted shell it always blinks: the host does not say yet what a program asks for.
+
+A hosted shell's output is with its host: scrolling up or Shift–Page Up opens
+Terminal History, a sheet of text. ⌘F in a direct shell searches all the output kept,
+from the newest match, moves the view to it and says which it is, such as "3 of 120";
+letters match in either case. In a hosted shell it starts on the grid in view, and a
+miss opens the sheet with the match. Press Return there to look for the next one. The rest
+of this part is about the sheet. Search is literal and case-sensitive, newest first. Older
 and Newer browse pages. Select text to copy, then close to return to the
 running shell. A match can continue onto the next page or the same-cut
 live screen; only text on the displayed page is selected. Opening history
@@ -186,7 +242,9 @@ does not take control or resize the terminal. Older hosts without this
 capability keep live Find and pass Shift–Page Up to the program.
 
 History is text, not a second terminal or a recording. The owner retains
-up to 512 KiB of scrollback, not the current screen or evicted rows.
+at least the number of lines in Terminal Settings, and at most one engine page more
+(48,000 cells: 600 rows of 80 columns). A host keeps up to 512 KiB for its shells.
+The current screen and evicted rows are not part of it.
 Reading keeps the displayed page and selection still as output arrives.
 If the next page would come from a different sequence, use Refresh to
 start again. An expired or unavailable search is not a negative result.
@@ -208,8 +266,13 @@ hosted profile caps the grid at 160 × 60; a direct shell may use up to
 provides OSC 22 shapes (unmapped shapes use a visible I-beam); the hosted
 profile does not carry pointer shape or focus reporting. A hosted pane
 has no local child PID or child directory. This slice does not provide
-remote path mapping, rich keyboard protocols
-or a renderer cutover. Agent panes keep SwiftTerm.
+remote path mapping, rich keyboard protocols in a hosted pane
+or lasting agent panes.
+
+A program that switches on the Kitty keyboard protocol gets each key as the engine
+encodes it when it is written. Not covered: modifier keys pressed alone, and xterm's older
+`modifyOtherKeys`. Any other program gets xterm's bytes, with Return for Shift+Return, and
+F1 to F12. Ctrl with a letter that is not Latin counts as the Latin letter on that key.
 
 Run `make test-mac-pane` with the window visible, zsh, Vim, less and fzf on
 PATH. It runs the SwiftTerm reference and native probes separately, without
@@ -234,6 +297,104 @@ while a key waits to be read.
 Run `make test-desktop test-terminal`
 separately to check the shipping app.
 
+## Ghostty desktop on Linux
+
+This is the default build on arm64 and x86_64. Provision the pinned library,
+`libghostty-vt.so`, per the
+[qualification notes](persistent-v0/validation.md#qualification-and-rollback), in
+`.build/persistent-vt` or in a folder that `KAJO_VT_LIB_DIR` names. **The qualified Linux
+files are not published yet**, and the build refuses any other, also one built from the
+same source. Without them, use `make KAJO_ENGINE=vte build`. With them, the normal commands
+build the app:
+
+```sh
+make build
+make run
+make install PREFIX="$HOME/.local"
+```
+
+`make KAJO_ENGINE=vte build` builds the VTE app instead, without that library. The two do
+not mix in one place: `make install` refuses to put VTE over the engine's files. The
+app, its command line and `kajo-host` are in `.build/ghostty-linux`, with the library
+beside them. Installed, the library is in `lib/kajo` and nothing else uses it.
+`make package` builds the VTE archive unless `KAJO_ENGINE=ghostty` asks for the other,
+whose name ends in `-ghostty`. `make run-ghostty` runs the app with a profile of its own
+under `.build/ghostty-linux`, to try it beside the one you use.
+
+Every new pane is a Ghostty one: a first shell, a split, a pane of a saved workspace and
+an agent. **New VTE Shell** opens one as in the released app.
+
+A Ghostty tab follows its shell's directory, title and exit, and the app's
+shortcuts work from it, as do commands that act on selected text. Lines and
+blocks fill their cells, so borders have no gaps in any font. It uses
+the font, spacing, colors and cursor shape from Terminal Settings, and text zoom
+works as in other tabs. The cursor blinks as the desktop's settings say, unless a
+program asks for a steady one. In a lasting tab it always follows the settings: its host
+does not say what a program asks for. Grids can grow to 512 × 256 cells.
+
+A typed letter is usually drawn at once. GTK runs its frame clock right after
+each key and then not again for a whole refresh, so an answer that comes 2 ms
+later would wait up to 25 ms. A Ghostty tab therefore holds the window for up to
+3 ms after a key, until there is news from the program. That is usually the
+letter. A slower answer, or one that other news came before, is drawn as before.
+Lasting tabs do not wait.
+
+The wheel, a touchpad and Shift with Page Up, Page Down, Home or End move
+through earlier output, in its colors. **Terminal Settings** sets how many
+lines to keep, as for VTE shells, and a change reaches open tabs at once.
+Ghostty drops old lines in blocks, so the number is not exact. The standalone
+pane keeps 512 KiB.
+
+In a program that follows the mouse, such as `vim` with `mouse=a`, clicks,
+drags and the wheel go to the program. Hold Shift to select text or scroll
+instead. In a full-screen program that does not, such as `less`, the wheel
+sends arrow keys. A lasting tab does not do either yet.
+
+A scroll bar comes up over the right edge when the view moves or the pointer goes
+there, and leaves a second later. Without overlay scrolling in the desktop's settings
+it stays until the view is back at the end. At the end, a program that follows the
+mouse keeps the edge to itself.
+
+After the shell or agent in it has ended, a direct pane can still be scrolled, searched
+and copied, until it closes.
+
+**Find in Terminal** searches the screen and all earlier output, from the newest
+match, and says which one shows and how many it found. It takes the text as it
+is; only ASCII letters match in either case. A match can cross a soft wrap. The
+highlight stays on its words while you scroll. A plus after the number means
+there may be older matches that it has not looked for yet. Lasting tabs cannot
+be searched yet.
+
+The view glides: it follows fingers on a touchpad and rolls on after a flick,
+and the wheel and the page keys end on a whole row. With animations turned off
+in the desktop settings, it moves at once. New output leaves the view where it
+is, and typing returns to the running screen. Once the limit is reached, new
+output drops the oldest rows, also under a view that shows them.
+Full-screen programs keep no earlier output. A hosted pane does not scroll.
+
+### Lasting shells in the Linux app
+
+The Ghostty build also has **New Lasting Shell**. Its program keeps running
+when you close the tab or Kajo, and when Kajo crashes. **Open Lasting Shell**
+lists the ones still there and opens one with its screen as it is now. Kajo
+says when it starts if any are waiting. Closing Kajo does not ask about them,
+because it does not end them. To end one, exit its shell; the tab keeps the
+last screen and Kajo clears the rest away. `kajo terminal stop HANDLE` ends one
+from outside.
+
+`kajo-host` beside the app owns these shells, one process each, in the same
+catalogue as `kajo terminal`: every profile sees the same list. They do not
+survive a restart of the computer, and logging out may end them. One window
+controls a shell at a time.
+
+A lasting tab keeps the name of the folder it started in. It does not follow
+the shell's directory or title, does not report a bell, and cannot scroll back
+yet. Its shell starts with a clean environment, so `kajo attention` and
+`kajo review` do not work in it. A saved workspace reopens it as a shell of the usual kind.
+
+`rust/lasting.rs` starts, lists and forgets lasting shells for either desktop.
+The macOS app does not use it yet.
+
 ## Standalone GTK pane (experimental, Linux arm64)
 
 The [GTK prototype](../Experiments/PersistentTerminal/gtk-pane/src/standalone.rs)
@@ -242,7 +403,7 @@ A worker sends complete screens
 with shared unchanged rows. GTK draws Pango glyphs at host cell positions,
 never through VTE. This is a separate executable, not the desktop deck.
 Build only with the [qualified library](persistent-v0/validation.md#reproduce)
-and GTK 4 development files. From the repository root, with
+and development files of GTK 4.14 or later. From the repository root, with
 `KAJO_VT_LIB_DIR` set to the absolute library directory:
 
 ```sh
@@ -263,78 +424,7 @@ name in the host build's private output directory. With no loader override,
 that paused reads for two seconds and checked application-mode Up after
 64 KiB of text. The standalone binary outside Cargo still needs the
 private runtime above.
-Do not install this copy system-wide. Use the standard VTE app for normal work.
-
-### In the Linux app
-
-`make run-ghostty` builds the Linux app with one more command, **New Ghostty
-Shell**, and runs it with its own profile under `.build/ghostty-linux`. Set
-`KAJO_VT_LIB_DIR` first. Every other shell still uses VTE, and `make build`,
-`install` and `package` leave the pane out.
-
-A Ghostty tab follows its shell's directory, title and exit, and the app's
-shortcuts work from it, as do commands that act on selected text. Lines and
-blocks fill their cells, so borders have no gaps in any font. It uses
-the font, spacing, colors and cursor shape from Terminal Settings, and text zoom
-works as in other tabs. Its cursor does not blink. Splitting it adds a VTE
-pane, and a saved workspace reopens it as a VTE shell. Grids can grow to
-512 × 256 cells.
-
-A typed letter is usually drawn at once. GTK runs its frame clock right after
-each key and then not again for a whole refresh, so an answer that comes 2 ms
-later would wait up to 25 ms. A Ghostty tab therefore holds the window for up to
-3 ms after a key, until there is news from the program. That is usually the
-letter. A slower answer, or one that other news came before, is drawn as before.
-Lasting tabs do not wait.
-
-The wheel, a touchpad and Shift with Page Up, Page Down, Home or End move
-through earlier output, in its colors. **Terminal Settings** sets how many
-lines to keep, as for VTE shells, and a change reaches open tabs at once.
-Ghostty drops old lines in blocks, so the number is not exact. The standalone
-pane keeps 512 KiB.
-
-In a program that follows the mouse, such as `vim` with `mouse=a`, clicks,
-drags and the wheel go to the program. Hold Shift to select text or scroll
-instead. In a full-screen program that does not, such as `less`, the wheel
-sends arrow keys. A lasting tab does not do either yet.
-
-**Find in Terminal** searches the screen and all earlier output, from the newest
-match, and says which one shows and how many it found. It takes the text as it
-is; only ASCII letters match in either case. A match can cross a soft wrap. The
-highlight stays on its words while you scroll. A plus after the number means
-there may be older matches that it has not looked for yet. Lasting tabs cannot
-be searched yet.
-
-### Lasting shells in the Linux app
-
-`make run-ghostty` also adds **New Lasting Shell**. Its program keeps running
-when you close the tab or Kajo, and when Kajo crashes. **Open Lasting Shell**
-lists the ones still there and opens one with its screen as it is now. Kajo
-says when it starts if any are waiting. Closing Kajo does not ask about them,
-because it does not end them. To end one, exit its shell; the tab keeps the
-last screen and Kajo clears the rest away. `kajo terminal stop HANDLE` ends one
-from outside.
-
-`kajo-host` beside the app owns these shells, one process each, in the same
-catalogue as `kajo terminal`: every profile sees the same list. They do not
-survive a restart of the computer, and logging out may end them. One window
-controls a shell at a time.
-
-A lasting tab keeps the name of the folder it started in. It does not follow
-the shell's directory or title, does not report a bell, and cannot scroll back
-yet. Its shell starts with a clean environment, so `kajo attention` and
-`kajo review` do not work in it. A saved workspace reopens it as a VTE shell.
-
-`rust/lasting.rs` starts, lists and forgets lasting shells for either desktop.
-The macOS app does not use it yet.
-
-The view glides: it follows fingers on a touchpad and rolls on after a flick,
-and the wheel and the page keys end on a whole row. With animations turned off
-in the desktop settings, it moves at once. New output leaves the view where it
-is, and typing returns to the running screen. Once the limit is reached, new
-output drops the oldest rows, also under a view that shows them.
-Full-screen programs keep no earlier output, and the wheel does not reach
-them yet. A hosted pane does not scroll.
+Do not install this copy system-wide. The [Linux app](#ghostty-desktop-on-linux) brings its own.
 
 ### Optional Wayland frame preview
 
@@ -452,8 +542,6 @@ screen pixels: letters that fit are no longer softened by the clip there.
 
 ### Selection and clipboard
 
-This is experimental. Live GTK clipboard and pointer checks are still pending.
-
 Double-click selects a word and triple-click selects a line, through soft
 wraps.
 
@@ -463,9 +551,15 @@ copies the highlight to the regular clipboard; **Ctrl+Shift+V** pastes
 from it. Plain Ctrl+C still goes to the terminal. Copy works on a
 read-only or ended hosted pane, but paste requires a writable shell.
 
+In a local shell, hold the button above or below the pane to scroll and
+select more than one screen. The selection stays with its text when the view
+scrolls, output pushes it up or the window gets another width, and both
+clipboards get all of it.
+
 Copy keeps wide and combined characters together, joins soft wraps,
 keeps explicit line breaks and omits concealed text. Changing the selected
-rows, grid size, history depth or active screen clears the highlight.
+rows or the active screen clears the highlight. In a hosted pane, so does
+another grid size or history depth.
 The primary selection keeps the text from the last completed selection.
 
 Paste accepts up to 8,186 bytes of UTF-8 text. Newlines can execute
@@ -487,8 +581,9 @@ Page Down and F1–F12, with Shift, Alt and Ctrl. Alt with a character sends
 Escape first. Cursor keys, Home and End without modifiers follow the mode the
 program asked for. Shift with Home, End, Page Up, Page Down or Insert is not
 sent, because VTE scrolls or pastes with them. A direct pane scrolls too;
-pasting with Shift+Insert is still missing. Keyboard protocols that programs
-can switch on are not supported.
+pasting with Shift+Insert is still missing. In a direct pane a program can ask
+for whole keys with the Kitty protocol. Then Shift+Return, for example, is not
+Return, and text that takes several keys arrives as text.
 
 On arm64 Xvfb, `wc -c` received 257 bytes (256 characters and Return)
 both paced and in a burst. After 200 rapid cursor keys, Return stayed
@@ -533,7 +628,14 @@ Unicode, the paste limit, and drag, shortcut and middle-click input using
 ```sh
 GDK_BACKEND=x11 xvfb-run -a cargo test --locked --manifest-path Experiments/PersistentTerminal/gtk-pane/Cargo.toml -- --ignored gtk_draws
 cargo test --locked --manifest-path Experiments/PersistentTerminal/gtk-pane/Cargo.toml -- --ignored gtk_private_clipboards
+cargo test --locked --manifest-path Experiments/PersistentTerminal/gtk-pane/Cargo.toml -- --ignored gtk_screen_reader
 ```
+
+The last one is a screen reader's side of the accessibility bus. It starts a display and a
+bus of its own (`xvfb-run`, `dbus-run-session`, `at-spi2-core`), finds the terminal and reads
+text, words, lines, the caret and the selection. It hears each letter as it is echoed, and
+only the new lines when output moves all the others up. Nobody has listened to Orca read a
+Ghostty pane yet.
 
 On the arm64 VM, a private Xvfb display and xdotool drove a real /bin/sh:
 type a marker, resize to 900 × 512 pixels, run `stty size` (26 × 90),

@@ -23,7 +23,7 @@ KAJO_VT_LIB_DIR ?= $(CURDIR)/.build/persistent-vt
 export KAJO_VT_LIB_DIR
 endif
 persistent: cli
-	@test -n "$(KAJO_VT_LIB_DIR)" || { echo 'Set KAJO_VT_LIB_DIR to the pinned libghostty-vt directory (see docs/persistent-v0).' >&2; exit 2; }
+	@test -n "$(KAJO_VT_LIB_DIR)" || { echo 'Set KAJO_VT_LIB_DIR to the pinned libghostty-vt directory (see docs/persistent-v0). On a Mac, KAJO_ENGINE=swiftterm builds without it.' >&2; exit 2; }
 	$(CARGO) build --locked --release --manifest-path Experiments/PersistentTerminal/Cargo.toml
 	install -m 755 "$(CARGO_TARGET_DIR)/release/kajo-host" .build/kajo-host
 
@@ -252,28 +252,46 @@ GHOSTTY_RESOURCES ?= $(abspath $(GHOSTTY_SRC)/zig-out/share/ghostty)
 GHOSTTY_PROBE = Experiments/GhosttySurface/main.swift
 
 ifeq ($(OS),Linux)
-ifneq ($(KAJO_ENGINE),)
-ifneq ($(KAJO_ENGINE),vte)
-$(error Linux desktop currently requires KAJO_ENGINE=vte)
-endif
-endif
+# Ghostty's engine is the default where it is qualified, as on the Mac. The VTE app stays
+# independently buildable, without the VT library, as the way back.
+QUALIFIED_ENGINE := $(if $(filter aarch64 x86_64,$(ARCH)),ghostty,vte)
+KAJO_ENGINE ?= $(QUALIFIED_ENGINE)
+LINUX_TOOLS = kajo kajo-git kajo-workflow kajo-desktop
+ifeq ($(KAJO_ENGINE),ghostty)
+LINUX_DIR = $(abspath .build)/ghostty-linux
+LINUX_TOOLS += kajo-host
+DESKTOP_FEATURE = ghostty-pane
+VENDOR_SYNC = --sync Experiments/PersistentTerminal/Cargo.toml
+# Cargo's own copy of the app, for the tests, does not know where the library is.
+DESKTOP_TEST = LD_LIBRARY_PATH="$(LINUX_DIR)" $(CARGO) test
+build: ghostty-desktop
+else ifeq ($(KAJO_ENGINE),vte)
+LINUX_DIR = $(abspath .build)
+DESKTOP_FEATURE = linux-desktop
+DESKTOP_TEST = $(CARGO) test
 build: $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN) .build/kajo-desktop
+else
+$(error Set KAJO_ENGINE to vte or ghostty)
+endif
 
 .build/kajo-desktop: $(RUST_SOURCES) Makefile
 	$(CARGO) build --locked --release --features linux-desktop --bin kajo-desktop
 	install -m 755 "$(CARGO_TARGET_DIR)/release/kajo-desktop" $@
 
 run: build
-	.build/kajo-desktop
+	"$(LINUX_DIR)/kajo-desktop"
 
-# Experimental: the same app with Ghostty and lasting shells. It has its own
-# folder and profile, and is never installed or packaged.
-.PHONY: ghostty-desktop run-ghostty
+# The app finds the library beside itself, or in lib/kajo once it is installed.
+# run-ghostty gives it a profile of its own, to try it beside the installed app.
+.PHONY: ghostty-library ghostty-desktop run-ghostty
 GHOSTTY_DESKTOP = $(abspath .build)/ghostty-linux
-ghostty-desktop: $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN)
-	@test -n "$(KAJO_VT_LIB_DIR)" || { echo 'Set KAJO_VT_LIB_DIR to the pinned library directory (see docs/terminal.md).' >&2; exit 2; }
-	$(CARGO) rustc --locked --release --features ghostty-pane --bin kajo-desktop -- -C 'link-arg=-Wl,-rpath,$$ORIGIN'
-	$(CARGO) rustc --locked --release --manifest-path Experiments/PersistentTerminal/Cargo.toml --bin kajo-host -- -C 'link-arg=-Wl,-rpath,$$ORIGIN'
+GHOSTTY_RPATH = -C 'link-arg=-Wl,-rpath,$$ORIGIN:$$ORIGIN/../lib/kajo'
+ghostty-library:
+	@test -n "$(KAJO_VT_LIB_DIR)" || { echo 'Set KAJO_VT_LIB_DIR to the pinned library directory (see docs/terminal.md). KAJO_ENGINE=vte builds without it.' >&2; exit 2; }
+
+ghostty-desktop: ghostty-library $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN)
+	$(CARGO) rustc --locked --release --features ghostty-pane --bin kajo-desktop -- $(GHOSTTY_RPATH)
+	$(CARGO) rustc --locked --release --manifest-path Experiments/PersistentTerminal/Cargo.toml --bin kajo-host -- $(GHOSTTY_RPATH)
 	install -d "$(GHOSTTY_DESKTOP)"
 	install -m 755 "$(CARGO_TARGET_DIR)/release/kajo-desktop" "$(CARGO_TARGET_DIR)/release/kajo-host" $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN) "$(GHOSTTY_DESKTOP)/"
 	install -m 755 "$(KAJO_VT_LIB_DIR)/libghostty-vt.so" "$(GHOSTTY_DESKTOP)/libghostty-vt.so.1"
@@ -283,8 +301,18 @@ run-ghostty: ghostty-desktop
 	KAJO_DATA_DIR="$(GHOSTTY_DESKTOP)/profile" "$(GHOSTTY_DESKTOP)/kajo-desktop"
 
 install: build
+ifeq ($(KAJO_ENGINE),vte)
+	# The Ghostty build has more files; copying over it would leave them behind.
+	@if test -e "$(PREFIX)/lib/kajo/libghostty-vt.so.1"; then \
+		echo 'Move $(PREFIX)/bin/kajo-host and $(PREFIX)/lib/kajo aside before going back to VTE.' >&2; exit 2; fi
+endif
 	install -d "$(PREFIX)/bin" "$(PREFIX)/share/applications" "$(PREFIX)/share/doc/kajo"
-	install -m 755 $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN) .build/kajo-desktop "$(PREFIX)/bin/"
+	install -m 755 $(addprefix "$(LINUX_DIR)"/,$(LINUX_TOOLS)) "$(PREFIX)/bin/"
+ifeq ($(KAJO_ENGINE),ghostty)
+	install -d "$(PREFIX)/lib/kajo"
+	install -m 755 "$(LINUX_DIR)/libghostty-vt.so.1" "$(PREFIX)/lib/kajo/"
+	install -m 644 packaging/Ghostty-LICENSE "$(PREFIX)/share/doc/kajo/"
+endif
 	install -m 644 packaging/app.kajo.instrument.desktop "$(PREFIX)/share/applications/"
 	set -e; for size in 16 32 48 64 128 256 512; do \
 		dir="$(PREFIX)/share/icons/hicolor/$${size}x$${size}/apps"; \
@@ -293,43 +321,53 @@ install: build
 	done
 	install -m 644 LICENSE "$(PREFIX)/share/doc/kajo/"
 
+# What is released has VTE until a package with the engine in it is approved (#106).
+# Ask for one by name: make KAJO_ENGINE=ghostty package.
+ifeq ($(origin KAJO_ENGINE),file)
+package:
+	$(MAKE) KAJO_ENGINE=vte package
+else
 package: build
 	@set -e; stage=$$(mktemp -d "$(abspath .build)/package.XXXXXX"); \
 		trap 'rm -rf "$$stage"' EXIT; \
 		$(MAKE) install PREFIX="$$stage"; \
-		tar -czf "$$stage/kajo.tar.gz" -C "$$stage" bin share; \
-		mv "$$stage/kajo.tar.gz" ".build/kajo-$(VERSION)-linux-$(ARCH).tar.gz"
+		tar -czf "$$stage/kajo.tar.gz" -C "$$stage" bin share $(if $(filter ghostty,$(KAJO_ENGINE)),lib); \
+		mv "$$stage/kajo.tar.gz" ".build/kajo-$(VERSION)-linux-$(ARCH)$(if $(filter ghostty,$(KAJO_ENGINE)),-ghostty).tar.gz"
+endif
 
 test-core test:
 	$(CARGO) test --locked --lib --test git_plugin --test contract --test plugin_host
 
 test-desktop: build
-	$(CARGO) test --locked --release --features linux-desktop --test desktop
+	$(DESKTOP_TEST) --locked --release --features $(DESKTOP_FEATURE) --test desktop
 
 test-terminal: build
-	$(CARGO) test --locked --release --features linux-desktop --bin kajo-desktop --test terminal
+	$(DESKTOP_TEST) --locked --release --features $(DESKTOP_FEATURE) --bin kajo-desktop --test terminal
 
 GHOSTTY ?= ghostty
 .PHONY: compare-terminal probe-typing probe-views
 compare-terminal: build
-	python3 Tests/wayland-output.py .build/kajo-desktop "$(GHOSTTY)"
+	python3 Tests/wayland-output.py "$(LINUX_DIR)/kajo-desktop" "$(GHOSTTY)"
 
 probe-typing: build
-	python3 Tests/wayland-output.py --typing .build/kajo-desktop
+	python3 Tests/wayland-output.py --typing "$(LINUX_DIR)/kajo-desktop"
 else
-# Never select an engine from a stale library in .build. The reference
-# app remains independently buildable, even without the VT toolchain.
-KAJO_ENGINE ?= swiftterm
+# Ghostty's engine is the default where it is qualified, on Apple silicon.
+# The CPU decides, never a stale library in .build. The SwiftTerm app stays
+# independently buildable, even without the VT toolchain, as the way back.
+QUALIFIED_ENGINE := $(if $(filter arm64,$(ARCH)),ghostty,swiftterm)
+KAJO_ENGINE ?= $(QUALIFIED_ENGINE)
 ifeq ($(KAJO_ENGINE),ghostty)
 MAC_DIR = .build/ghostty
 MAC_TOOLS = kajo kajo-git kajo-workflow kajo-host
-MAC_SUFFIX = -ghostty
+MAC_SUFFIX =
 VENDOR_SYNC = --sync Experiments/PersistentTerminal/Cargo.toml
 build: desktop
 else ifeq ($(KAJO_ENGINE),swiftterm)
 MAC_DIR = .build
 MAC_TOOLS = kajo kajo-git kajo-workflow
-MAC_SUFFIX =
+# Only the default build carries the plain archive name.
+MAC_SUFFIX = $(if $(filter ghostty,$(QUALIFIED_ENGINE)),-swiftterm)
 build: $(APP_EXECUTABLE) $(CLI)
 else
 $(error Set KAJO_ENGINE to swiftterm or ghostty)
@@ -392,7 +430,7 @@ run: build
 	open $(MAC_DIR)/Kajo.app
 
 test: .build/kajo-tests typecheck-swift
-	$(CARGO) test --locked --lib --test git_plugin --test contract --test plugin_host
+	$(CARGO) test --locked --lib --test git_plugin --test contract --test plugin_host --test install
 	.build/kajo-tests
 
 # Type-check every app source; the harness above compiles only the bridge.
@@ -447,25 +485,23 @@ GHOSTTY ?= /Applications/Ghostty.app/Contents/MacOS/ghostty
 compare-terminal: build .build/kajo-tests
 	.build/kajo-tests --compare-terminal $(MAC_DIR)/Kajo.app/Contents/MacOS/kajo "$(GHOSTTY)"
 
-ifneq ($(KAJO_ENGINE),ghostty)
 APPLICATIONS ?= $(HOME)/Applications
-endif
 install: build
+	# kajo open takes the app beside itself first, so one there would hide this one.
+	@if test "$(APPLICATIONS)" != "$(PREFIX)/bin" && test -e "$(PREFIX)/bin/Kajo.app"; then \
+		echo 'Move $(PREFIX)/bin/Kajo.app aside, or set APPLICATIONS="$(PREFIX)/bin" to install there.' >&2; exit 2; fi
 ifeq ($(KAJO_ENGINE),ghostty)
-	@test -z "$(APPLICATIONS)" || { echo 'Use a fresh PREFIX and leave APPLICATIONS unset for a Ghostty install.' >&2; exit 2; }
-	# kajo open selects its sibling first. Check and copy to that same directory.
-	@for file in Kajo.app $(MAC_TOOLS); do \
-		if test -e "$(PREFIX)/bin/$$file" || test -L "$(PREFIX)/bin/$$file"; then echo "Refusing to overwrite $$file; choose a fresh PREFIX." >&2; exit 2; fi; \
-	done
-	install -d "$(PREFIX)/bin"
-	ditto $(MAC_DIR)/Kajo.app "$(PREFIX)/bin/Kajo.app"
+	# PREFIX used to hold this app too, beside the usual one. Now one there would replace
+	# that, or be opened in place of the one in /Applications. Never do either unasked.
+	@if test "$(origin APPLICATIONS)" = file && test "$(PREFIX)" != "$(HOME)/.local"; then \
+		echo 'Say where the app goes too: APPLICATIONS="$(PREFIX)/bin" for one beside yours, or APPLICATIONS="$(APPLICATIONS)" for the usual place.' >&2; exit 2; fi
 else
-	@if test -e "$(PREFIX)/bin/Kajo.app/Contents/MacOS/kajo-host"; then echo 'Use a separate PREFIX for the SwiftTerm build.' >&2; exit 2; fi
+	# The Ghostty app has more files; copying over it would leave them behind.
 	@if test -e "$(APPLICATIONS)/Kajo.app/Contents/MacOS/kajo-host"; then \
 		echo 'Move the existing Ghostty build aside before rolling back.' >&2; exit 2; fi
+endif
 	install -d "$(APPLICATIONS)" "$(PREFIX)/bin"
 	ditto $(MAC_DIR)/Kajo.app "$(APPLICATIONS)/Kajo.app"
-endif
 	install -m 755 $(addprefix $(MAC_DIR)/,$(MAC_TOOLS)) "$(PREFIX)/bin/"
 
 package: build
@@ -474,9 +510,11 @@ package: build
 		COPYFILE_DISABLE=1 tar --no-xattrs -czf "$$archive" -C $(MAC_DIR) Kajo.app $(MAC_TOOLS); \
 		mv "$$archive" ".build/kajo-$(VERSION)-macos-$(ARCH)$(MAC_SUFFIX).tar.gz"
 
-.build/kajo-tests: $(CORE_SOURCES) Tests/main.swift include/kajo.h include/module.modulemap $(RUST_CORE) $(GIT_PLUGIN) Makefile
+# The pane's text and places need no window.
+GRID_SOURCES = $(PANE_DIR)/GridText.swift Experiments/PersistentTerminal/client-app/Screen.swift
+.build/kajo-tests: $(CORE_SOURCES) $(GRID_SOURCES) Tests/main.swift include/kajo.h include/module.modulemap $(RUST_CORE) $(GIT_PLUGIN) Makefile
 	mkdir -p .build
-	xcrun swiftc -target $(TARGET) -warnings-as-errors -I include $(CORE_SOURCES) Tests/main.swift "$(RUST_CORE)" -o $@
+	xcrun swiftc -target $(TARGET) -warnings-as-errors -I include $(CORE_SOURCES) $(GRID_SOURCES) Tests/main.swift "$(RUST_CORE)" -o $@
 endif
 
 cli: $(CLI)

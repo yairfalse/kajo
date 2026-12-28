@@ -1483,13 +1483,21 @@ extension WatchController {
         let suite = "kajo.watch.\(UUID().uuidString)"
         guard let defaults = UserDefaults(suiteName: suite) else { exit(2) }
         let store = machineStore(defaults: defaults)
-        let page = WatchController(machine: machine, handle: a[2], name: "Cursor", store: store)
-        page.probeRoute = ["address": a[3], "user": a[4], "key_file": a[5], "host_key": a[6], "command": a[7]]
+        func terminal() -> WatchController {
+            let page = WatchController(machine: machine, handle: a[2], name: "Cursor", store: store)
+            page.probeRoute = ["address": a[3], "user": a[4], "key_file": a[5], "host_key": a[6], "command": a[7]]
+            return page
+        }
         Task { @MainActor in
             do {
                 defer { defaults.removePersistentDomain(forName: suite) }
                 try store.pin(machine)
                 try store.keepLast(machine, handle: "previous", name: "Previous")
+                if a[1] == "--stall-probe" {
+                    try await checkStalls(in: window, answers: a[5], terminal)
+                    exit(0)
+                }
+                let page = terminal()
                 window.rootViewController = page
                 page.loadViewIfNeeded()
                 // Still in the same main-thread turn: no screen could have been delivered.
@@ -1504,6 +1512,100 @@ extension WatchController {
             }
             exit(0)
         }
+    }
+
+    /// What iOS counts against the app, in MiB.
+    private static func footprint() -> Double {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let read = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        return read == KERN_SUCCESS ? Double(info.phys_footprint) / 1_048_576 : .nan
+    }
+
+    /// The host stops reading, the next connection hangs before its first screen, and the
+    /// person goes Back while control is asked for. The test holds what the app sends when it
+    /// reads `hold`, and answers each word with a file.
+    private static func checkStalls(
+        in window: UIWindow, answers: String, _ terminal: () -> WatchController
+    ) async throws {
+        var page: WatchController! = terminal()
+        func wait(_ what: String, _ seconds: Int = 12, _ ready: () -> Bool) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(seconds))
+            while !ready() {
+                guard ContinuousClock.now < deadline else {
+                    throw Failure(why: "Waiting for \(what): \(page?.composing.status ?? ""), \(page?.composing.outcome ?? "")")
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        func tell(_ word: String) async throws {
+            fputs("stall: \(word)\n", stderr)
+            try await wait("the test to \(word)") { FileManager.default.fileExists(atPath: "\(answers).\(word)") }
+        }
+        let navigation = UINavigationController(rootViewController: UIViewController())
+        navigation.setNavigationBarHidden(true, animated: false)
+        window.rootViewController = navigation
+        navigation.pushViewController(page, animated: false)
+        try await wait("first screen") { page.composing.connected }
+        page.startWriting()
+        page.ask(.key(name: "tab", said: "Tab"))
+        try await wait("control") { page.composing.controller && page.composing.free }
+        let before = footprint()
+        // How long the main thread was ever away from a timer that asks for it every 10 ms.
+        var last = ContinuousClock.now, longest = Duration.zero
+        let pulse = DispatchSource.makeTimerSource(queue: .main)
+        pulse.schedule(deadline: .now(), repeating: .milliseconds(10), leeway: .milliseconds(1))
+        pulse.setEventHandler {
+            longest = max(longest, .now - last)
+            last = .now
+        }
+        pulse.resume()
+        defer { pulse.cancel() }
+
+        try await tell("hold")
+        page.draft.text = "first"
+        page.ask(.text("first"))
+        let sent = ContinuousClock.now
+        page.draft.text = "first, then edited"
+        page.textViewDidChange(page.draft)
+        page.ask(.text("second"))
+        var outcomes: [String] = []
+        func hear() { if outcomes.last != page.composing.outcome { outcomes.append(page.composing.outcome) } }
+        try await wait("an outcome", 15) { hear(); return page.composing.sending == nil }
+        let settled = ContinuousClock.now - sent
+        try await wait("a new connection") { hear(); return page.composing.status == "Reconnecting…" }
+        try await wait("it to give up", 15) { hear(); return page.composing.again != nil }
+        try await tell("pass")
+        try await wait("a live screen", 20) { hear(); return page.composing.connected }
+        guard outcomes.count == 2, outcomes[0] == "Sending…", outcomes[1].hasPrefix("May have been sent: “first”.") else {
+            throw Failure(why: "One send, but it said \(outcomes)")
+        }
+        guard page.draft.text == "first, then edited", page.composing.free, !page.composing.controller else {
+            throw Failure(why: "After the stall: draft \(page.draft.text ?? ""), \(page.composing.status)")
+        }
+
+        try await tell("hold-again")
+        page.ask(.text("late"))
+        guard page.composing.waiting == .text("late") else { throw Failure(why: page.composing.outcome) }
+        let left = ContinuousClock.now
+        page.wayBack()
+        page.wayBack()
+        let isFreed = { [weak page] in page == nil }
+        page = nil
+        try await wait("the screen to go", 3) { isFreed() && navigation.viewControllers.count == 1 }
+        let gone = ContinuousClock.now - left
+        let after = footprint()
+        try await tell("pass-again")
+        guard longest < .milliseconds(500) else { throw Failure(why: "The main thread was away for \(longest)") }
+        func ms(_ time: Duration) -> Int { Int(time / .milliseconds(1)) }
+        fputs(
+            "stall: an answer after \(ms(settled)) ms, Back in \(ms(gone)) ms, main thread away for at most "
+                + "\(ms(longest)) ms, \(Int(before)) MiB before and \(Int(after)) after\n", stderr)
+        fputs("stall: passed\n", stderr)
     }
 
     private func checkControl(released: String) async throws {

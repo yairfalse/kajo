@@ -91,6 +91,8 @@ extension KajoApp {
         try await waitFor("The second tab did not start.") { second.hasOutput }
         try deck.openShell(directory: missing, probe: true, workspaceKey: root)
         guard let unavailable = deck.active else { throw KajoError("Could not open the unavailable-directory fixture tab.") }
+        // Until the new process has changed its directory, it is in Kajo's.
+        try await waitFor("The third shell did not start in its directory.") { unavailable.childDirectory == missing }
         deck.activate(second)
         guard let moveLeft = commands.first(where: { $0.title == "Move Tab Left" }),
               let moveRight = commands.first(where: { $0.title == "Move Tab Right" }) else {

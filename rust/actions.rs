@@ -28,6 +28,7 @@ pub(crate) fn command_registry(
     Registry::new(Platform::Linux, &ids, manifests, bindings)
 }
 
+#[allow(deprecated)]
 pub(crate) fn wire_plugins(
     window: &gtk::ApplicationWindow,
     controls: &[gtk::Button; 2],
@@ -206,7 +207,7 @@ pub(crate) fn wire_plugins(
                             !plugins_only
                                 && matches!(
                                     entry.id.as_str(),
-                                    "builtin.new-ghostty-shell"
+                                    "builtin.new-vte-shell"
                                         | "builtin.new-lasting-shell"
                                         | "builtin.open-lasting-shell"
                                 )

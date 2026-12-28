@@ -214,8 +214,7 @@ extension KajoApp {
         }
         func matched(_ query: String) -> Bool {
 #if KAJO_NATIVE
-            // Lines that have left the screen are searched in a sheet of their own.
-            return left.native?.history?.text.selectedRange().length == query.utf16.count
+            return left.native?.selection == query
 #else
             return left.terminal.getSelection() == query
 #endif
@@ -249,19 +248,10 @@ extension KajoApp {
                     search = try await time("the match for \(query)", { deck.find(forward: true) },
                                             until: { matched(query) })
                 } catch {
-#if KAJO_NATIVE
-                    let says = left.native?.history?.status.stringValue ?? "no sheet"
-#else
                     let says = deck.findStatus
-#endif
                     throw KajoError("\(error.localizedDescription) With the split \(load), it says: \(says)")
                 }
-#if KAJO_NATIVE
-                left.native?.history?.done()
-                try await waitFor("the end of the search") { left.native?.history == nil }
-#else
                 deck.dismissFind()
-#endif
                 if busy {
                     // A flood that stopped would make this a second quiet run.
                     let after = lastNumber()

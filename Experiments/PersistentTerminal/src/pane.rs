@@ -2,7 +2,7 @@
 //! open through drop. Only decoded rows cross into the native view.
 use super::*;
 use crate::execution::FrameClock;
-use crate::{Direct, wire::RowSet};
+use crate::{Direct, Mark, Shape, wire::RowSet};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::ffi::{CStr, CString, c_char};
@@ -15,6 +15,8 @@ struct Launch {
     directory: String,
     environment: std::collections::BTreeMap<String, String>,
     attach: Option<String>,
+    /// How many rows of earlier output to keep. A host decides for its own shells.
+    keep: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -23,10 +25,54 @@ enum Action {
     Input(String),
     Paste(String),
     Key(String),
+    Press(Press),
     Mouse(u8, bool, u16, u16),
     Size(u16, u16),
     Focus(bool),
+    Keep(u32),
+    /// Move the view by parts of a row, up when negative.
+    Scroll(i32),
+    /// Move it to a place above the running screen, in parts of a row.
+    Place(i64),
+    /// Rows turned on the wheel in a full-screen program, up when negative.
+    Wheel(i32),
+    /// Go to the next match of a text, up or down. An empty text ends the search. Frames
+    /// carry the number from then on, so that the viewer knows a late one. The last field says
+    /// whether the viewer still waits for an answer: ending the search then goes back.
+    Find(String, bool, u32, bool),
+    /// Change the selection. Frames carry the number from then on, so that the viewer
+    /// knows whether they show the change.
+    Mark(u32, Marking),
     History(Option<(u64, u32)>),
+}
+
+/// Cells are a view's number, and the row and column of the first and the last one.
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Marking {
+    /// Begin here. The last field is the text there, if it is selected at once.
+    From(u32, [usize; 4], Option<String>),
+    To(u32, [usize; 4]),
+    All,
+    Clear,
+    /// Tell the selected text, once.
+    Text,
+}
+
+/// A key press or release. A program that asked for the Kitty keyboard protocol
+/// gets the key itself. Any other gets the cursor key or the bytes it always got.
+#[derive(Deserialize)]
+struct Press {
+    code: u16,
+    mods: u16,
+    consumed: u16,
+    text: String,
+    plain: u32,
+    action: i32,
+    cursor: Option<String>,
+    /// Page Up or Page Down: what it scrolls by, unless the program takes these keys.
+    page: Option<i32>,
+    input: String,
 }
 
 fn history_event(page: std::result::Result<HistoryPage, HistoryError>) -> Value {
@@ -91,6 +137,18 @@ impl Drain {
     }
 }
 
+/// Bytes for the program, typed by the user: the view goes back to the running screen.
+/// True if it was elsewhere.
+fn typed(d: &mut Direct, pending: &mut Vec<u8>, bytes: Vec<u8>) -> Result<bool> {
+    let any = !bytes.is_empty();
+    *pending = bytes;
+    if any {
+        d.stop_finding();
+        d.seen();
+    }
+    Ok(any && d.scroll(i32::MAX)?)
+}
+
 impl Source {
     fn open(config: Launch) -> Result<Self> {
         if let Some(handle) = config.attach {
@@ -102,11 +160,17 @@ impl Source {
             .current_dir(config.directory)
             .env_clear()
             .envs(config.environment);
-        Direct::spawn(command).map(Box::new).map(Self::Local)
+        let mut direct = Direct::spawn(command)?;
+        if let Some(rows) = config.keep {
+            direct.keep_rows(rows as usize)?;
+        }
+        Ok(Self::Local(Box::new(direct)))
     }
 
     fn wait(&mut self, wake: RawFd, pending: bool, frames: &Frames) -> Result<Drain> {
         let (fd, timeout) = match self {
+            // Only the viewer can want something now.
+            Self::Local(d) if d.ended() => (-1, -1),
             Self::Local(d) => {
                 let e = d.desktop();
                 let now = Instant::now();
@@ -130,6 +194,9 @@ impl Source {
             }
             Self::Remote(h) => (h.wake.as_raw_fd(), 500),
         };
+        // A search goes on between two looks at the terminal and the viewer.
+        let searching = matches!(self, Self::Local(d) if d.searching());
+        let timeout = if searching { 0 } else { timeout };
         let mut fds = [fd, wake].map(|fd| libc::pollfd {
             fd,
             events: libc::POLLIN,
@@ -179,10 +246,99 @@ impl Source {
                     h.send(MOUSE, &b)?
                 }
             },
+            Action::Scroll(by) => match self {
+                Self::Local(d) => {
+                    d.seen();
+                    return d.scroll(by);
+                }
+                Self::Remote(_) => (),
+            },
+            Action::Place(up) => match self {
+                Self::Local(d) => {
+                    d.seen();
+                    return d.scroll_to(up);
+                }
+                Self::Remote(_) => (),
+            },
+            Action::Wheel(rows) => match self {
+                Self::Local(d) => *pending = d.wheel_bytes(rows)?,
+                Self::Remote(_) => (),
+            },
+            Action::Find(text, up, _, waiting) => {
+                if let Self::Local(d) = self {
+                    d.find(&text, up)?;
+                    if !waiting {
+                        d.seen();
+                    } else if text.is_empty() {
+                        d.go_back()?;
+                    }
+                }
+                // The end of a search takes its highlight away.
+                return Ok(true);
+            }
+            Action::Mark(_, marking) => {
+                let cells = |[top, left, bottom, right]: [usize; 4]| [(top, left), (bottom, right)];
+                if let Self::Local(d) = self {
+                    match marking {
+                        Marking::From(view, at, text) => d.mark(Mark::From {
+                            view,
+                            at: cells(at),
+                            text,
+                        })?,
+                        Marking::To(view, at) => d.mark(Mark::To {
+                            view,
+                            at: cells(at),
+                        })?,
+                        Marking::All => d.mark(Mark::All)?,
+                        Marking::Clear => d.mark(Mark::Clear)?,
+                        Marking::Text => (),
+                    }
+                }
+                return Ok(true);
+            }
             Action::Key(k) => match self {
-                Self::Local(d) => *pending = d.desktop().key_bytes(k.as_bytes())?,
+                Self::Local(d) => {
+                    let bytes = d.desktop().key_bytes(k.as_bytes())?;
+                    return typed(d, pending, bytes);
+                }
                 Self::Remote(h) => h.send(KEY, k.as_bytes())?,
             },
+            Action::Press(p) => {
+                // Asked for now, as it is written: a program may have changed
+                // its mind since the key went down. A host does not tell.
+                if let Self::Local(d) = self
+                    && d.desktop().term.keyboard()? != 0
+                {
+                    let bytes = d.desktop().term.key(&crate::engine::Key {
+                        code: p.code,
+                        mods: p.mods,
+                        consumed: p.consumed,
+                        text: &p.text,
+                        plain: p.plain,
+                        action: p.action,
+                    })?;
+                    if p.action == 0 {
+                        *pending = bytes;
+                        return Ok(false);
+                    }
+                    return typed(d, pending, bytes);
+                } else if let (Some(page), Self::Local(d)) = (p.page, &mut *self)
+                    && !d.takes_pages()?
+                {
+                    d.seen();
+                    return d.scroll(page);
+                } else if let Some(cursor) = p.cursor {
+                    return self.act(Action::Key(cursor), pending);
+                } else if !p.input.is_empty() {
+                    return self.act(Action::Input(p.input), pending);
+                }
+            }
+            Action::Keep(rows) => {
+                if let Self::Local(d) = self {
+                    d.keep_rows(rows as usize)?;
+                }
+                return Ok(true);
+            }
             Action::Focus(focused) => {
                 if let Self::Local(d) = self
                     && d.desktop().term.focus_reporting()?
@@ -191,11 +347,14 @@ impl Source {
                 }
             }
             Action::Input(s) => match self {
-                Self::Local(_) => *pending = s.into_bytes(),
+                Self::Local(d) => return typed(d, pending, s.into_bytes()),
                 Self::Remote(h) => h.send(INPUT, s.as_bytes())?,
             },
             Action::Paste(s) => match self {
-                Self::Local(d) => *pending = d.paste_bytes(s.as_bytes())?,
+                Self::Local(d) => {
+                    let bytes = d.paste_bytes(s.as_bytes())?;
+                    return typed(d, pending, bytes);
+                }
                 Self::Remote(h) => h.paste(s.as_bytes())?,
             },
         }
@@ -500,12 +659,19 @@ struct Pane {
     title: String,
     // Output may have advanced since the last frame sent to AppKit.
     history_sequence: u64,
+    /// The number of the last search, and of the last change to the selection.
+    asked: u32,
+    marks: u32,
+    /// The shell ended, and the viewer knows. Its text stays until the pane closes.
+    over: bool,
 }
 
 /// Action and wait work completed before a frame is rendered. `interactive` is
 /// captured before an action can change the pending input suffix.
 struct PreparedStep {
     interactive: bool,
+    /// The viewer asked for the selected text.
+    tells: bool,
     dirty: bool,
     drain: Drain,
     local_page: Option<HistoryRequest>,
@@ -521,6 +687,14 @@ enum StepStart {
 impl Pane {
     fn prepare(&mut self, wake: RawFd, action: Option<Action>) -> Result<StepStart> {
         let interactive = action.is_some() || !self.pending.is_empty() || self.serial == 0;
+        if let Some(Action::Find(_, _, number, _)) = &action {
+            self.asked = *number;
+        }
+        let mut tells = false;
+        if let Some(Action::Mark(number, marking)) = &action {
+            self.marks = *number;
+            tells = matches!(marking, Marking::Text);
+        }
         let source = self.source.as_mut().map_err(|e| bad(&e.to_string()))?;
         let mut local_page = None;
         let mut drain = Drain::Full;
@@ -581,6 +755,7 @@ impl Pane {
         };
         Ok(StepStart::Run(PreparedStep {
             interactive,
+            tells,
             dirty,
             drain,
             local_page,
@@ -590,6 +765,7 @@ impl Pane {
     fn step(&mut self, wake: RawFd, action: Option<Action>) -> Result<Option<Value>> {
         let PreparedStep {
             interactive,
+            tells,
             dirty,
             drain,
             local_page,
@@ -613,7 +789,16 @@ impl Pane {
         let mut title_changed = false;
         let mut rang = false;
         let mut reserve_late = false;
-        let (pid, shape, ended, m) = match source {
+        // Whether the view is above the running screen, by how many 256ths of a row
+        // it starts below the top of one, and the row that shows at the bottom then.
+        let (mut scrolled, mut part, mut below) = (false, 0, None);
+        // A host does not say yet, and its programs' shapes do not come through either.
+        let (mut place, mut blinks) = ((0, 0), true);
+        // The match in view that a search stands on, and where it stands if it just ended.
+        let (mut found, mut finds) = (None, None);
+        // The number of the view, what it shows of the selection, and all its text if asked.
+        let (mut view, mut marked, mut told) = (0, None, None);
+        let (pid, pointer, cursor, ended, m) = match source {
             Source::Local(d) => {
                 let running = d.desktop().status.is_none();
                 let mut wrote = false;
@@ -634,6 +819,8 @@ impl Pane {
                     }
                 }
                 changed |= drain.read(d, &mut self.frames)?;
+                finds = d.find_step()?;
+                changed |= finds.is_some();
                 let ended = d.ended();
                 if changed {
                     self.history_sequence += 1;
@@ -644,7 +831,9 @@ impl Pane {
                     let data = crate::history_reply(&d.desktop().term, self.history_sequence, q);
                     page = Some(history_event(q.read(&data)));
                 }
-                let lifecycle = ended || running != d.desktop().status.is_none();
+                let lifecycle = (ended && !self.over)
+                    || finds.is_some()
+                    || running != d.desktop().status.is_none();
                 let now = Instant::now();
                 let present = if wrote && !lifecycle {
                     self.frames.after_write(now, changed)
@@ -666,10 +855,18 @@ impl Pane {
                         status = d.status()?;
                     }
                 }
+                if ended && !self.over {
+                    d.retire()?;
+                    self.over = true;
+                    // Nobody reads the rest, and it would hold up everything behind it.
+                    self.pending.clear();
+                }
                 reaped = status.is_some();
                 exit = status.and_then(|s| s.code());
-                let pid = if status.is_none() { d.pid() } else { 0 };
-                let shape = d.desktop().term.pointer()?;
+                // A program that outlived its terminal is gone too now.
+                let gone = self.over || status.is_some();
+                let pid = if gone { 0 } else { d.pid() };
+                let pointer = d.desktop().term.pointer()?;
                 rang = d.take_bell();
                 let title = d.desktop().term.title()?;
                 if title != self.title {
@@ -684,7 +881,29 @@ impl Pane {
                         .ok_or_else(|| bad("invalid paint damage"))?;
                     push(y, &row);
                 }
-                (pid, shape, ended, cut.grid.meta)
+                (scrolled, part, found) = (cut.scrolled, cut.part, cut.found);
+                (view, marked, place) = (cut.view, cut.marked, cut.place);
+                blinks = cut.blinks;
+                let mut meta = cut.grid.meta;
+                if let Some(row) = cut.below {
+                    if row.meta[5] == 1 {
+                        (meta[3], meta[5]) = (meta[1], 1);
+                    }
+                    let row =
+                        view::PaintedRow::at(row, 0).ok_or_else(|| bad("invalid row below"))?;
+                    below = Some(compact(&row.runs));
+                }
+                // The numbers of CursorShape in client-app/Screen.swift.
+                let cursor = match cut.shape {
+                    None => 0,
+                    Some(Shape::Block) => 1,
+                    Some(Shape::Bar) => 2,
+                    Some(Shape::Underline) => 3,
+                };
+                if tells {
+                    told = Some(d.marked_text()?.unwrap_or_default());
+                }
+                (pid, pointer, cursor, ended, meta)
             }
             Source::Remote(h) => {
                 let ready = h.receive()?;
@@ -710,6 +929,7 @@ impl Pane {
                 (
                     0,
                     8,
+                    0,
                     matches!(h.core.replica.status(), view::Status::Ended { .. }),
                     m,
                 )
@@ -719,18 +939,48 @@ impl Pane {
         let full = self.size != m[..2];
         self.size = [m[0], m[1]];
         let mut event = json!({
-            "frame": self.serial, "pid": pid, "exit":exit, "reaped":reaped, "notice":notice, "pointer": shape, "mouse": m[9],
+            "frame": self.serial, "pid": pid, "exit":exit, "reaped":reaped, "notice":notice, "pointer": pointer, "mouse": m[9],
+            "keyboard": m[7],
             "scrollback": m[8], "alternate": m[4] != 0,
             "history_sequence": self.history_sequence,
             "history_available": match source {
                 Source::Local(_) => true,
                 Source::Remote(h) => h.core.history.available,
             },
-            "columns": m[0], "rows": m[1], "cursor": [m[2],m[3]], "cursor_visible": m[5]==1,
+            "columns": m[0], "rows": m[1], "cursor": [m[2],m[3]], "cursor_visible": m[5]==1, "cursor_shape": cursor,
+            "cursor_blinks": blinks,
+            "scrolled": scrolled, "part": part, "place": [place.0, place.1],
             "status": if ended {"ended"} else {"live"}, "text": text, "runs": lines,
         });
         if !full {
             event["changed"] = indices.into()
+        }
+        if let Some(row) = below {
+            event["below"] = row;
+        }
+        if let Some([(top, left), (bottom, right)]) = found {
+            event["match"] = json!([top, left, bottom, right]);
+        }
+        if let Some(finds) = finds {
+            event["finds"] = json!([finds.at, finds.total, finds.more as u8]);
+        }
+        if self.asked > 0 {
+            event["search"] = json!(self.asked);
+        }
+        event["view"] = json!(view);
+        if self.marks > 0 {
+            event["mark"] = json!(self.marks);
+        }
+        if let Some(marked) = marked {
+            let at = marked
+                .at
+                .map(|[(top, left), (bottom, right)]| [top, left, bottom, right]);
+            event["marked"] = json!(at.as_ref().map_or(&[][..], |at| &at[..]));
+            event["beyond"] = json!(marked.cut);
+        }
+        if let Some(text) = told {
+            // With the number of the request, as it can come with a later view.
+            event["marked_text"] = json!((self.marks, text));
         }
         if let Some(page) = page {
             event["history"] = page;
@@ -792,6 +1042,9 @@ unsafe extern "C" fn kajo_pane_open(raw: *const c_char) -> *mut Pane {
         size: [0, 0],
         title: String::new(),
         history_sequence: 0,
+        asked: 0,
+        marks: 0,
+        over: false,
     }))
 }
 
@@ -854,7 +1107,32 @@ mod tests {
             size: [0, 0],
             title: String::new(),
             history_sequence: 0,
+            asked: 0,
+            marks: 0,
+            over: false,
         }
+    }
+
+    #[test]
+    fn a_shell_keeps_as_many_rows_as_the_settings_say() -> Result<()> {
+        let launch = json!({
+            "program": "/bin/cat", "args": [], "directory": "/", "environment": {}, "keep": 0
+        });
+        let mut source = Source::open(serde_json::from_value(launch).unwrap())?;
+        let after = |source: &mut Source| -> Result<usize> {
+            let Source::Local(d) = source else {
+                unreachable!()
+            };
+            d.desktop().term.feed(&b"line\r\n".repeat(9000));
+            Ok(d.desktop().term.screen()?.history)
+        };
+        assert_eq!(after(&mut source)?, 0, "from the start");
+        for rows in [5000, 500] {
+            assert!(source.act(Action::Keep(rows), &mut Vec::new())?);
+            let kept = after(&mut source)?;
+            assert!(kept >= rows as usize, "{kept} rows");
+        }
+        Ok(())
     }
 
     // A datagram pair preserves block boundaries without a timing race.
@@ -865,6 +1143,61 @@ mod tests {
         producer.set_nonblocking(true)?;
         d.desktop().master = std::os::fd::OwnedFd::from(master).into();
         Ok((d, producer))
+    }
+
+    #[test]
+    fn only_a_view_that_the_user_left_alone_goes_back_from_a_dropped_search() -> Result<()> {
+        // What the user does before the answer shows, and how the view then stays.
+        for (action, scrolled) in [
+            (None, true),
+            (Some(Action::Scroll(-512)), true),
+            (Some(Action::Place(512)), true),
+            (Some(Action::Input("x".into())), false),
+        ] {
+            let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+            d.resize(20, 5)?;
+            d.keep_rows(1000)?;
+            d.desktop().term.feed(b"hit\r\n");
+            d.desktop().term.feed(&b"row\r\n".repeat(60));
+            d.scroll(-2560)?;
+            let start = d.desktop().term.scrolled()?;
+            let mut source = Source::Local(Box::new(d));
+            let mut pending = Vec::new();
+            source.act(Action::Find("hit".into(), true, 1, false), &mut pending)?;
+            let Source::Local(d) = &mut source else {
+                unreachable!()
+            };
+            while d.find_step()?.is_none() {}
+            assert_ne!(
+                d.desktop().term.scrolled()?,
+                start,
+                "the answer moved the view"
+            );
+            let left_alone = action.is_none();
+            if let Some(action) = action {
+                source.act(action, &mut pending)?;
+            }
+            let Source::Local(d) = &mut source else {
+                unreachable!()
+            };
+            let before = d.desktop().term.scrolled()?;
+            source.act(Action::Find(String::new(), true, 2, true), &mut pending)?;
+            let Source::Local(d) = &mut source else {
+                unreachable!()
+            };
+            assert_eq!(d.present()?.scrolled, scrolled);
+            let stays = if left_alone { start } else { before };
+            assert_eq!(d.desktop().term.scrolled()?, stays);
+            // Dropped before it looked at all: no answer comes later either.
+            source.act(Action::Find("hit".into(), true, 3, false), &mut pending)?;
+            source.act(Action::Find(String::new(), true, 4, true), &mut pending)?;
+            let Source::Local(d) = &mut source else {
+                unreachable!()
+            };
+            assert!(!d.searching() && d.find_step()?.is_none());
+            assert_eq!(d.desktop().term.scrolled()?, stays);
+        }
+        Ok(())
     }
 
     #[test]
@@ -1105,6 +1438,188 @@ mod tests {
                 return Ok(());
             }
         }
+    }
+
+    #[test]
+    fn a_shell_that_ended_can_be_read_searched_and_copied() -> Result<()> {
+        let mut p = pane(shell("seq -f 'line %.0f' 1 200; printf last; exit 23")?);
+        let (reader, mut writer) = UnixStream::pair()?;
+        reader.set_nonblocking(true)?;
+        let fd = reader.as_raw_fd();
+        let until = Instant::now() + Duration::from_secs(8);
+        let end = loop {
+            assert!(Instant::now() < until, "it never ended");
+            match p.step(fd, None)? {
+                Some(frame) if frame["status"] == "ended" => break frame,
+                _ => (),
+            }
+        };
+        assert_eq!(end["pid"], 0);
+        // Nothing is left of the program, and nothing wakes the pane but its viewer.
+        let Ok(Source::Local(d)) = &mut p.source else {
+            unreachable!()
+        };
+        assert!(d.desktop().child.try_wait()?.is_some());
+        let device = |of: std::fs::Metadata| std::os::unix::fs::MetadataExt::rdev(&of);
+        assert_eq!(
+            device(d.desktop().master.metadata()?),
+            device(std::fs::metadata("/dev/null")?),
+            "the terminal is still open"
+        );
+        let asleep = Instant::now();
+        let viewer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(700));
+            writer.write_all(&[1]).map(|()| writer)
+        });
+        assert!(p.step(fd, None)?.is_none(), "a frame without news");
+        assert!(asleep.elapsed() >= Duration::from_millis(690), "it woke");
+        let _writer = viewer.join().unwrap()?;
+        assert_eq!((&reader).read(&mut [0])?, 1);
+
+        let up = p.step(fd, Some(Action::Scroll(-50 * 256)))?.unwrap();
+        assert_eq!(up["status"], "ended");
+        assert_eq!(up["place"][0], 50);
+        let rows = up["text"].as_array().unwrap();
+        assert!(rows.iter().any(|row| row == "line 140"), "{rows:?}");
+        p.step(fd, Some(Action::Mark(1, Marking::All)))?;
+        let told = p.step(fd, Some(Action::Mark(2, Marking::Text)))?.unwrap();
+        let text = told["marked_text"][1].as_str().unwrap();
+        assert!(text.starts_with("line 1\nline 2\n") && text.ends_with("line 200\nlast"));
+        // A narrower window wraps it anew.
+        let size = p.step(fd, Some(Action::Size(10, 30)))?.unwrap();
+        assert_eq!((&size["columns"], &size["rows"]), (&json!(10), &json!(30)));
+        let mut found = p.step(fd, Some(Action::Find("line 17".into(), true, 1, false)))?;
+        while found.as_ref().is_none_or(|frame| frame["finds"].is_null()) {
+            assert!(Instant::now() < until, "the search never ended");
+            found = p.step(fd, None)?;
+        }
+        // Lines 17 and 170 to 179.
+        assert_eq!(found.unwrap()["finds"], json!([1, 11, 0]));
+        // A key that was on its way when the shell ended.
+        p.step(fd, Some(Action::Paste("late".into())))?;
+        assert!(p.pending.is_empty());
+        Ok(())
+    }
+
+    /// A pane whose terminal is a socket, to choose what it reads and when it ends.
+    /// The real terminal comes along: without it the program would be hung up.
+    fn wired(script: &str) -> Result<(Pane, UnixStream, std::fs::File)> {
+        let mut direct = shell(script)?;
+        let (master, far) = UnixStream::pair()?;
+        master.set_nonblocking(true)?;
+        let master = std::os::fd::OwnedFd::from(master).into();
+        let real = std::mem::replace(&mut direct.desktop().master, master);
+        let mut p = pane(direct);
+        p.serial = 1;
+        Ok((p, far, real))
+    }
+
+    #[test]
+    fn input_that_was_only_partly_written_does_not_outlive_the_shell() -> Result<()> {
+        let (mut p, far, _real) = wired("exec sleep 60")?;
+        let (reader, _writer) = UnixStream::pair()?;
+        // The program does not read, and then it ends in the turn that tries to write.
+        let Ok(Source::Local(d)) = &mut p.source else {
+            unreachable!()
+        };
+        while d.try_input(b"x")? == 1 {}
+        p.pending = b"x".to_vec();
+        far.shutdown(std::net::Shutdown::Write)?;
+        let end = p
+            .step(reader.as_raw_fd(), Some(Action::Scroll(0)))?
+            .unwrap();
+        assert_eq!(end["status"], "ended");
+        // While input waits, the pane listens to nothing else.
+        assert!(p.pending.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_size_told_the_moment_the_shell_ends_still_counts() -> Result<()> {
+        for unread in [false, true] {
+            // A socket has no size, as a terminal without programs may not.
+            let (mut p, _far, _real) = wired("sleep .3")?;
+            let Ok(Source::Local(d)) = &mut p.source else {
+                unreachable!()
+            };
+            if unread {
+                let last = (0..100).map(|_| d.try_input(&[b'x'; 5000]).unwrap());
+                let last = last.into_iter().find(|written| *written < 5000);
+                assert!(last.is_some(), "it takes everything");
+            }
+            // It ended, and nobody has asked yet.
+            let mut info = unsafe { std::mem::zeroed() };
+            let ended = libc::WEXITED | libc::WNOWAIT;
+            let pid = d.desktop().child.id();
+            assert_eq!(
+                unsafe { libc::waitid(libc::P_PID, pid, &mut info, ended) },
+                0
+            );
+            assert!(d.desktop().status.is_none());
+            for (columns, rows) in [(50, 30), (40, 20)] {
+                d.resize(columns, rows)?;
+                assert_eq!(d.present()?.grid.meta[..2], [columns, rows]);
+            }
+        }
+        // One that did not end needs a terminal.
+        let (mut p, _far, _real) = wired("exec sleep 60")?;
+        let Ok(Source::Local(d)) = &mut p.source else {
+            unreachable!()
+        };
+        assert!(d.resize(50, 30).is_err());
+        Ok(())
+    }
+
+    /// Kajo ended it, so there is no exit of its own to tell of.
+    #[test]
+    fn a_program_that_closes_its_terminal_and_stays_is_gone_with_the_last_frame() -> Result<()> {
+        let (mut p, far, _real) = wired("exec sleep 60")?;
+        let Ok(Source::Local(d)) = &mut p.source else {
+            unreachable!()
+        };
+        assert!(d.retire().is_err(), "it let go of a running program");
+        let child = d.pid() as i32;
+        far.shutdown(std::net::Shutdown::Write)?;
+        let (reader, _writer) = UnixStream::pair()?;
+        let until = Instant::now() + Duration::from_secs(5);
+        let end = loop {
+            assert!(Instant::now() < until, "it never ended");
+            match p.step(reader.as_raw_fd(), None)? {
+                Some(frame) if frame["status"] == "ended" => break frame,
+                _ => (),
+            }
+        };
+        assert_eq!((&end["pid"], &end["reaped"]), (&json!(0), &json!(false)));
+        assert_eq!(unsafe { libc::kill(child, 0) }, -1, "it still runs");
+        Ok(())
+    }
+
+    #[test]
+    fn a_size_told_after_the_shell_but_before_its_end_still_counts() -> Result<()> {
+        let (mut p, far, _real) = wired("exit 0")?;
+        let (reader, _writer) = UnixStream::pair()?;
+        let Ok(Source::Local(d)) = &mut p.source else {
+            unreachable!()
+        };
+        let until = Instant::now() + Duration::from_secs(3);
+        while d.status()?.is_none() {
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(1));
+        }
+        // Another program still holds the terminal.
+        for size in [(50, 30), (40, 20)] {
+            p.step(reader.as_raw_fd(), Some(Action::Size(size.0, size.1)))?;
+        }
+        far.shutdown(std::net::Shutdown::Write)?;
+        let end = loop {
+            assert!(Instant::now() < until, "it never ended");
+            match p.step(reader.as_raw_fd(), None)? {
+                Some(frame) if frame["status"] == "ended" => break frame,
+                _ => (),
+            }
+        };
+        assert_eq!((&end["columns"], &end["rows"]), (&json!(40), &json!(20)));
+        Ok(())
     }
 
     #[test]
