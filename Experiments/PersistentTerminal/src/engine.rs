@@ -84,6 +84,8 @@ pub struct Engine {
     /// The match that was gone to. The engine can choose one too, but only the next one in
     /// an order that is not always that of the rows.
     chosen: Option<Chosen>,
+    /// What is searched for.
+    needle: String,
     pixels: (u32, u32),
     /// The rows to keep above the screen, if a number was given.
     keep: Option<usize>,
@@ -172,14 +174,13 @@ impl Drop for Engine {
     }
 }
 
-/// The first and last cell of a match.
+/// The first and last cell of a match, and its text.
 struct Chosen {
     from: Tracked,
     to: Tracked,
+    text: String,
     /// It is on the alternate screen.
     alternate: bool,
-    /// It was there when it left the running screen. Text above that does not change.
-    kept: bool,
 }
 
 unsafe extern "C" fn response(_: H, user: H, p: *const u8, n: usize) {
@@ -235,6 +236,7 @@ impl Engine {
             cells: null_mut(),
             search: null_mut(),
             chosen: None,
+            needle: String::new(),
             pixels: c.cell_pixels,
             keep: None,
             #[cfg(test)]
@@ -601,6 +603,7 @@ impl Engine {
                 ))?;
             }
         }
+        text.clone_into(&mut self.needle);
         let needle = Str {
             ptr: text.as_ptr(),
             len: text.len(),
@@ -634,23 +637,31 @@ impl Engine {
         unsafe { check(ghostty_search_feed(self.search)) }
     }
 
-    /// Go to the next match, up or down, and around at the ends. The first one
-    /// is the newest. Moves the view if the match is not in it. False if there
-    /// is none.
-    pub fn search_select(&mut self, up: bool) -> Result<bool> {
+    /// Go to other matches, up (true) or down, and around at the ends. The first one is the
+    /// newest. Down from there is the oldest one, or nowhere if the search has not seen it
+    /// yet. Moves the view if the match is not in it. Returns which match it is now, from 1
+    /// for the newest or 0 for none, of how many, and whether it went to one.
+    pub fn search_go(&mut self, ways: &[bool], seen: bool) -> Result<(usize, usize, bool)> {
         self.search_feed()?;
         let all = self.matches()?;
-        let Some(last) = all.len().checked_sub(1) else {
-            self.chosen = None;
-            return Ok(false);
+        let was = self.place_in(&all)?;
+        let (mut at, mut went) = (was, false);
+        for up in ways {
+            at = match at {
+                None if all.is_empty() => return Ok((0, 0, false)),
+                None => Some(0),
+                Some(at) if *up => Some((at + 1) % all.len()),
+                Some(0) if !seen => continue,
+                Some(at) => Some(at.checked_sub(1).unwrap_or(all.len() - 1)),
+            };
+            went = true;
+        }
+        let Some(at) = at else {
+            return Ok((0, all.len(), false));
         };
-        let now = self.chosen()?;
-        let now = now.and_then(|now| all.iter().position(|found| *found == now));
-        let at = match now {
-            None => 0,
-            Some(at) if up => (at + 1) % all.len(),
-            Some(at) => at.checked_sub(1).unwrap_or(last),
-        };
+        if !went {
+            return Ok((at + 1, all.len(), false));
+        }
         let mut ends = Vec::with_capacity(2);
         for cell in [&all[at].start, &all[at].end] {
             let mut place = Place::default();
@@ -660,19 +671,19 @@ impl Engine {
             ends.push((place.y as usize, place.x.into()));
         }
         ends.sort_unstable();
+        let (from, to) = (self.track(ends[0])?, self.track(ends[1])?);
         self.chosen = Some(Chosen {
-            from: self.track(ends[0])?,
-            to: self.track(ends[1])?,
+            text: self.text(&from, &to)?.unwrap_or_default(),
+            from,
+            to,
             alternate: self.screen()?.alternate,
-            kept: false,
         });
-        self.keep_chosen()?;
         let (up, most) = self.scrolled()?;
         let top = most - up;
         if ends[0].0 < top || ends[1].0 >= top + usize::from(self.screen()?.rows) {
             self.scroll((ends[0].0 as i64 - top as i64) as i32)?;
         }
-        Ok(true)
+        Ok((at + 1, all.len(), true))
     }
 
     /// Begin again at the newest match.
@@ -680,7 +691,8 @@ impl Engine {
         self.chosen = None;
     }
 
-    /// Every match so far, the newest first.
+    /// Every match so far, the newest first. Only good until the terminal changes, so feed
+    /// the search before.
     fn matches(&self) -> Result<Vec<Selection>> {
         if self.search.is_null() {
             return Ok(Vec::new());
@@ -697,19 +709,8 @@ impl Engine {
         (list.ptr, list.cap) = (all.as_mut_ptr(), all.len());
         check(get(&mut list))?;
         all.truncate(list.len);
-        // The engine lists what is on the running screen's pages from the oldest page to the
-        // newest, and only what is above them in order.
-        let pages = self.pages()?;
-        let page = |found: &Selection| pages.iter().rposition(|page| *page == found.start.node);
-        let end = all.iter().position(|found| page(found).is_none());
-        let end = end.unwrap_or(all.len());
-        all[..end].sort_by_key(|found| std::cmp::Reverse(page(found)));
-        Ok(all)
-    }
-
-    /// The engine's pages that the running screen lies on, from the top. Text on the others
-    /// does not change.
-    fn pages(&self) -> Result<Vec<H>> {
+        // The running screen can lie on more than one of the engine's pages. It lists what is
+        // on those from the oldest page to the newest, and only what is above them in order.
         let mut pages = Vec::new();
         for y in 0..self.screen()?.rows.into() {
             let at = Point {
@@ -726,79 +727,80 @@ impl Engine {
                 pages.push(cell.node);
             }
         }
-        Ok(pages)
+        let page = |found: &Selection| pages.iter().rposition(|page| *page == found.start.node);
+        let end = all.iter().position(|found| page(found).is_none());
+        let end = end.unwrap_or(all.len());
+        all[..end].sort_by_key(|found| std::cmp::Reverse(page(found)));
+        // One that wraps from the page above into the running screen stays in the list when
+        // its end is written over. Few are on two pages, so look at each of those.
+        let needle = self.needle.trim_end_matches(' ');
+        let mut gone = Vec::new();
+        for (i, found) in all.iter().enumerate() {
+            if found.start.node != found.end.node
+                && !self.read(found, true)?.eq_ignore_ascii_case(needle)
+            {
+                gone.push(i);
+            }
+        }
+        for i in gone.into_iter().rev() {
+            all.remove(i);
+        }
+        Ok(all)
     }
 
-    /// Where the match that was gone to is now, if it is on the screen that is shown.
-    fn chosen(&self) -> Result<Option<Selection>> {
+    /// Which of these is the match that was gone to.
+    fn place_in(&self, all: &[Selection]) -> Result<Option<usize>> {
         let Some(chosen) = &self.chosen else {
             return Ok(None);
         };
-        if chosen.alternate != self.screen()?.alternate {
+        if self.searched()?.is_none() {
             return Ok(None);
         }
         let mut now = Selection::default();
         for (cell, end) in [(&chosen.from, &mut now.start), (&chosen.to, &mut now.end)] {
-            match unsafe { ghostty_tracked_grid_ref_snapshot(cell.0, end) } {
-                NO_VALUE => return Ok(None),
-                code => check(code)?,
-            }
+            check(unsafe { ghostty_tracked_grid_ref_snapshot(cell.0, end) })?;
         }
-        Ok(Some(now))
+        Ok(all.iter().position(|found| *found == now))
     }
 
-    /// Which match was gone to, counted from the newest, and how many there are so far.
-    /// 0 if there is none or other text is there now, and None if the search, which begins
-    /// again with a new width, has yet to come to it.
-    pub fn search_count(&self) -> Result<(Option<usize>, usize)> {
-        let all = self.matches()?;
-        let at = match self.chosen()? {
-            None => Some(0),
-            Some(now) => match all.iter().position(|found| *found == now) {
-                None if self.kept() => None,
-                at => Some(at.map_or(0, |at| at + 1)),
-            },
-        };
-        Ok((at, all.len()))
+    /// How many matches there are so far.
+    pub fn search_total(&self) -> Result<usize> {
+        let mut total = 0usize;
+        if !self.search.is_null() {
+            check(unsafe {
+                ghostty_search_get(self.search, SEARCH_DATA_TOTAL_MATCHES, out(&mut total))
+            })?;
+        }
+        Ok(total)
+    }
+
+    /// Which match was gone to, from 1 for the newest, or 0 for none. None if the search,
+    /// which begins again with a new width, has yet to come to it.
+    /// Feed the search before.
+    pub fn search_at(&self) -> Result<Option<usize>> {
+        if self.searched()?.is_none() {
+            return Ok(Some(0));
+        }
+        Ok(self.place_in(&self.matches()?)?.map(|at| at + 1))
     }
 
     /// The first and last cell of the match that was gone to, as row and column. Rows
-    /// count from the oldest one kept. Looks at the terminal as it is now.
-    pub fn searched(&mut self) -> Result<Option<[(usize, usize); 2]>> {
-        if self.chosen.is_none() {
-            return Ok(None);
-        }
-        self.search_feed()?;
-        let Some(now) = self.chosen()? else {
+    /// count from the oldest one kept. None if other text is there now, perhaps only until
+    /// a program has drawn it anew, or if it is on the screen that is not shown.
+    pub fn searched(&self) -> Result<Option<[(usize, usize); 2]>> {
+        let Some(chosen) = &self.chosen else {
             return Ok(None);
         };
-        if !self.kept() {
-            if !self.matches()?.contains(&now) {
-                // Other text is there now, perhaps only until a program has drawn it anew.
-                return Ok(None);
-            }
-            self.keep_chosen()?;
-        }
-        let Some(Chosen { from, to, .. }) = &self.chosen else {
+        let (from, to) = (&chosen.from, &chosen.to);
+        let there = chosen.alternate == self.screen()?.alternate
+            && (self.text(from, to)?).is_some_and(|text| text.eq_ignore_ascii_case(&chosen.text));
+        if !there {
             return Ok(None);
-        };
+        }
         Ok(self
             .tracked(from)?
             .zip(self.tracked(to)?)
             .map(<[_; 2]>::from))
-    }
-
-    fn kept(&self) -> bool {
-        self.chosen.as_ref().is_some_and(|chosen| chosen.kept)
-    }
-
-    /// The match is there now. If it is above the running screen, it stays.
-    pub fn keep_chosen(&mut self) -> Result<()> {
-        if let Some(now) = self.chosen()? {
-            let kept = !self.pages()?.contains(&now.start.node);
-            self.chosen.as_mut().unwrap().kept = kept;
-        }
-        Ok(())
     }
 
     /// Follow a cell, by its row from the oldest one kept and its column.
@@ -835,6 +837,41 @@ impl Engine {
                 code => check(code)?,
             }
         }
+        self.read(&range, true).map(Some)
+    }
+
+    /// The text of each of these rows, counted from the oldest one kept.
+    pub fn lines(&self, first: usize, count: usize) -> Result<Vec<String>> {
+        let screen = self.screen()?;
+        let end = self.scrolled()?.1 + usize::from(screen.rows);
+        let mut lines = Vec::with_capacity(count);
+        if first < end && count > 0 {
+            let mut range = Selection::default();
+            let last = (first + count).min(end) - 1;
+            for (y, x, cell) in [
+                (first, 0, &mut range.start),
+                (last, screen.cols - 1, &mut range.end),
+            ] {
+                let value = Coordinate {
+                    x,
+                    y: y as u32,
+                    reserved: 0,
+                };
+                let at = Point {
+                    tag: POINT_TAG_SCREEN,
+                    value,
+                };
+                check(unsafe { ghostty_terminal_grid_ref(self.term, at, cell) })?;
+            }
+            lines.extend(self.read(&range, false)?.lines().map(str::to_owned));
+        }
+        // Empty rows at the end are left out.
+        lines.resize(count, String::new());
+        Ok(lines)
+    }
+
+    /// The text in a range, with a wrapped line `joined` or as the rows that it takes.
+    fn read(&self, range: &Selection, joined: bool) -> Result<String> {
         struct Formatter(H);
         impl Drop for Formatter {
             fn drop(&mut self) {
@@ -843,7 +880,7 @@ impl Engine {
         }
         let mut made = Formatter(null_mut());
         // Plain output would have the concealed text in it, without a sign of that.
-        let (joined, styled, mut size) = (true, FORMATTER_FORMAT_VT, 0);
+        let (styled, mut size) = (FORMATTER_FORMAT_VT, 0);
         let extras = 0u32;
         unsafe {
             check(ghostty_formatter_terminal_new(
@@ -869,11 +906,11 @@ impl Engine {
             check(ghostty_formatter_set(
                 made.0,
                 FORMATTER_OPT_SELECTION,
-                (&raw const range).cast(),
+                (range as *const Selection).cast(),
             ))?;
             match ghostty_formatter_format_buf(made.0, null_mut(), 0, &mut size) {
                 OUT_OF_SPACE => (),
-                code => return check(code).map(|()| Some(String::new())),
+                code => return check(code).map(|()| String::new()),
             }
             let mut text = vec![0; size];
             check(ghostty_formatter_format_buf(
@@ -883,7 +920,7 @@ impl Engine {
                 &mut size,
             ))?;
             text.truncate(size);
-            Ok(Some(unstyled(&text)))
+            Ok(unstyled(&text))
         }
     }
 
@@ -1301,6 +1338,7 @@ mod abi {
         SEARCH_STATUS_FEED_REQUIRED = 1;
         SEARCH_STATUS_COMPLETE = 2;
         SEARCH_OPT_NEEDLE = 1;
+        SEARCH_DATA_TOTAL_MATCHES = 3;
         SEARCH_DATA_MATCHES = 6;
         TERMINAL_SCROLL_VIEWPORT_DELTA = 2;
         FORMATTER_FORMAT_VT = 1;
