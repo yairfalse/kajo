@@ -221,8 +221,10 @@ fn ends(old: &[char], new: &[char]) -> (usize, usize) {
     (front, back + rest.take_while(|(a, b)| a == b).count())
 }
 
-/// The characters of rows that did not stay whole, then those that must be told. The first
-/// decides: lines that differ in a digit and move up are not nine new digits.
+/// How many rows did not stay whole, then the characters that must be told. The
+/// first decides: numbered lines that move up are not as many new digits. It is a guess where
+/// a page can be read both ways: 1, 2, 3 that became 2, 3, 4 may have moved or counted on.
+/// What is told makes the next page either way.
 type Cost = (usize, usize);
 
 fn sum(a: Cost, b: Cost) -> Cost {
@@ -231,7 +233,7 @@ fn sum(a: Cost, b: Cost) -> Cost {
 
 /// What a row costs that goes or comes, with its line break.
 fn whole(row: &[char]) -> Cost {
-    (row.len(), row.len() + 1)
+    (1, row.len() + 1)
 }
 
 /// What it costs if one row became the other. It only grew or shrank, or at least half of it
@@ -239,9 +241,8 @@ fn whole(row: &[char]) -> Cost {
 fn between(old: &[char], new: &[char]) -> Option<Cost> {
     let (front, back) = ends(old, new);
     let (same, long) = (front + back, old.len().max(new.len()));
-    let both = old.len() + new.len();
-    let told = both - 2 * same;
-    let cost = if told == 0 { (0, 0) } else { (both, told) };
+    let told = old.len() + new.len() - 2 * same;
+    let cost = if told == 0 { (0, 0) } else { (2, told) };
     (same + told == long || 2 * same >= long).then_some(cost)
 }
 
@@ -408,6 +409,19 @@ mod tests {
             assert_eq!(ends(&row(at)[..=at], &row(99)), (at, 0));
         }
         assert_eq!(ends(&row(99), &row(99)[..33]), (33, 0));
+    }
+
+    #[test]
+    fn a_long_row_that_looks_moved_does_not_outweigh_a_short_one_that_stayed() {
+        let old = page(&["Downloading 10%", "Next", "Downloading 20%"], (0, 0));
+        let new = page(&["Downloading 20%", "Next", "Downloading 30%"], (0, 0));
+        assert_eq!(told(&old, &new), ["-1", "+2", "-2", "+3"]);
+        // A blank row is a row.
+        let old = page(&["item 1", "", "", "item 2"], (0, 0));
+        let new = page(&["item 2", "", "", "item 3"], (0, 0));
+        assert_eq!(told(&old, &new), ["-1", "+2", "-2", "+3"]);
+        let new = page(&["item 2", "item 3"], (0, 0));
+        assert_eq!(told(&old, &new), ["-item 1\n\n\n", "+\nitem 3"]);
     }
 
     #[test]
