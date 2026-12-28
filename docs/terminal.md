@@ -296,7 +296,7 @@ A worker sends complete screens
 with shared unchanged rows. GTK draws Pango glyphs at host cell positions,
 never through VTE. This is a separate executable, not the desktop deck.
 Build only with the [qualified library](persistent-v0/validation.md#reproduce)
-and GTK 4 development files. From the repository root, with
+and development files of GTK 4.14 or later. From the repository root, with
 `KAJO_VT_LIB_DIR` set to the absolute library directory:
 
 ```sh

@@ -2120,7 +2120,7 @@ impl Viewport {
         let mut columns = vec![false; usize::from(self.frame.meta[0])];
         self.frame.rows[y].visit_units(|run, x, width, glyph| {
             // Concealed text stays out, as it does when copied.
-            let word = run.flags & 32 == 0 && glyph.chars().next().is_some_and(in_word);
+            let word = in_word(run, glyph);
             let end = (x + width).min(columns.len());
             if x < end {
                 columns[x..end].fill(word);

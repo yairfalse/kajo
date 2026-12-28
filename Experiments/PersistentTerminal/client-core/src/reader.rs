@@ -1,16 +1,18 @@
 //! What a screen reader has of the screen: its text with one line per row, the caret and the
 //! selection. A change is the characters that left and the ones that came, so that only new
 //! text is spoken, also when it moved all other rows up. Offsets count characters.
-use crate::view::PaintedRow;
+use crate::view::{PaintedRow, Run};
 use std::{borrow::Borrow, ops::Range};
 
 /// A row and a column of the grid.
 pub type Cell = (usize, usize);
 
-/// Besides letters and digits, what belongs to a word: enough for file names, options and
-/// links. VTE keeps the same marks.
-pub fn in_word(c: char) -> bool {
-    c.is_alphanumeric() || "-#%&+,./=?@\\_~\u{b7}".contains(c)
+/// Whether a letter with its marks belongs to a word. Besides letters and digits these are
+/// enough for file names, options and links; VTE keeps the same ones. Concealed text is
+/// blank.
+pub fn in_word(run: &Run, glyph: &str) -> bool {
+    let keeps = |c: char| c.is_alphanumeric() || "-#%&+,./=?@\\_~\u{b7}".contains(c);
+    run.flags & 32 == 0 && glyph.chars().next().is_some_and(keeps)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,8 +26,9 @@ pub enum Unit {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Page {
     text: Vec<char>,
-    /// Where each row begins.
+    /// Where each row begins, and each word in it.
     rows: Vec<usize>,
+    words: Vec<usize>,
     pub caret: usize,
     pub selection: Option<Range<usize>>,
 }
@@ -43,11 +46,13 @@ pub struct Change {
 fn before(row: &PaintedRow, column: usize, cut: bool) -> usize {
     let (mut count, mut next) = (0, 0);
     row.visit_units(|_, x, width, glyph| {
-        if x + width <= column || (cut && x < column) {
-            count += x.saturating_sub(next) + glyph.chars().count();
-            next = x + width;
-        } else if x < column {
+        if x < column {
+            count += x.saturating_sub(next);
             next = column;
+            if cut || x + width <= column {
+                count += glyph.chars().count();
+                next = x + width;
+            }
         }
     });
     count + column.saturating_sub(next)
@@ -69,6 +74,15 @@ impl Page {
             page.rows.push(start);
             page.text
                 .extend(row.copy_columns(0..usize::MAX, true).chars());
+            let (mut at, mut next, mut inside) = (start, 0, false);
+            row.visit_units(|run, x, width, glyph| {
+                let word = in_word(run, glyph);
+                at += x.saturating_sub(next);
+                if word && (!inside || x > next) {
+                    page.words.push(at);
+                }
+                (at, next, inside) = (at + glyph.chars().count(), x + width, word);
+            });
             if let Some((_, x)) = cursor.filter(|at| at.0 == y) {
                 // Blanks up to the cursor were typed, or are what the next letter comes after.
                 let at = start + before(row, x, false);
@@ -120,14 +134,12 @@ impl Page {
         let row = self.rows.partition_point(|&row| row <= offset);
         let line = row.checked_sub(1).map_or(0, |row| self.rows[row]);
         let after = self.rows.get(row).copied().unwrap_or(end);
-        let starts =
-            |&at: &usize| in_word(self.text[at]) && (at == line || !in_word(self.text[at - 1]));
+        let word = self.words.partition_point(|&word| word <= offset);
+        let before = word.checked_sub(1).map_or(0, |word| self.words[word]);
+        let behind = self.words.get(word).copied().unwrap_or(end);
         match unit {
             Unit::Character => offset..offset + 1,
-            Unit::Word => {
-                (line..=offset).rev().find(starts).unwrap_or(line)
-                    ..(offset + 1..after).find(starts).unwrap_or(after)
-            }
+            Unit::Word => before.max(line)..behind.min(after),
             Unit::Line => line..after,
         }
     }
@@ -360,21 +372,41 @@ mod tests {
         assert_eq!(at(25, Unit::Line), "er end");
         assert_eq!(at(25, Unit::Word), "");
         assert_eq!(at(9_999, Unit::Character), "");
+        // The long line is two rows, and a word begins again in the second.
+        assert_eq!(at(17, Unit::Word), "long");
         let nothing = Page::default();
         assert_eq!(nothing.around(0, Unit::Line), 0..0);
         assert_eq!(nothing.around(3, Unit::Word), 0..0);
     }
 
     #[test]
-    fn wide_letters_count_once_and_selections_take_whole_ones() {
-        let run = |x, text: &str, span| Run {
+    fn letters_with_marks_stay_in_their_words() {
+        let mut row = row("");
+        row.runs = vec![
+            run(1, "e\u{301}", Some(1)),
+            run(2, "cole", None),
+            run(8, "a", None),
+            run(9, "e\u{301}", Some(1)),
+        ];
+        let page = Page::new(&[row], None, None);
+        let at = |offset| page.text(page.around(offset, Unit::Word));
+        assert_eq!((at(0), at(1), at(2)), (" ".into(), at(5), at(6)));
+        assert_eq!((&*at(6), &*at(9)), ("e\u{301}cole  ", "ae\u{301}"));
+    }
+
+    fn run(x: u16, text: &str, span: Option<u16>) -> Run {
+        Run {
             x,
             text: text.into(),
             span,
             flags: 0,
             fg: None,
             bg: None,
-        };
+        }
+    }
+
+    #[test]
+    fn wide_letters_count_once_and_selections_take_whole_ones() {
         // Two columns, a letter with a mark, a gap of two, and one more letter.
         let wide = PaintedRow {
             text: String::new(),
@@ -393,6 +425,22 @@ mod tests {
         assert_eq!(select((0, 0), (0, 0)).unwrap(), "\u{754c}");
         assert_eq!(select((0, 1), (0, 2)).unwrap(), "\u{754c}e\u{301}");
         assert_eq!(select((0, 2), (0, 9)).unwrap(), "e\u{301}  x");
+        // From the second half of a wide letter after a gap, and up to its first.
+        let far = PaintedRow {
+            text: String::new(),
+            widths: "0000120".into(),
+            runs: vec![
+                run(0, "a", None),
+                run(4, "\u{754c}", Some(2)),
+                run(6, "b", None),
+            ],
+        };
+        let select_far = |from, to| {
+            let page = Page::new(std::slice::from_ref(&far), None, Some((from, to)));
+            page.text(page.selection.clone().unwrap())
+        };
+        assert_eq!(select_far((0, 5), (0, 6)), "\u{754c}b");
+        assert_eq!(select_far((0, 1), (0, 4)), "   \u{754c}");
         // What is selected past the text is nothing to read.
         assert_eq!(select((0, 7), (0, 9)), None);
     }
