@@ -81,9 +81,9 @@ pub struct Engine {
     cells: H,
     /// Null until something is searched for.
     search: H,
-    /// The first and last cell of the match that was gone to. The engine can choose one
-    /// too, but only the next one in an order that is not always that of the rows.
-    chosen: Option<[Tracked; 2]>,
+    /// The match that was gone to. The engine can choose one too, but only the next one in
+    /// an order that is not always that of the rows.
+    chosen: Option<Chosen>,
     pixels: (u32, u32),
     /// The rows to keep above the screen, if a number was given.
     keep: Option<usize>,
@@ -170,6 +170,16 @@ impl Drop for Engine {
             ghostty_terminal_free(self.term);
         }
     }
+}
+
+/// The first and last cell of a match.
+struct Chosen {
+    from: Tracked,
+    to: Tracked,
+    /// It is on the alternate screen.
+    alternate: bool,
+    /// It was there when it left the running screen. Text above that does not change.
+    kept: bool,
 }
 
 unsafe extern "C" fn response(_: H, user: H, p: *const u8, n: usize) {
@@ -650,7 +660,13 @@ impl Engine {
             ends.push((place.y as usize, place.x.into()));
         }
         ends.sort_unstable();
-        self.chosen = Some([self.track(ends[0])?, self.track(ends[1])?]);
+        self.chosen = Some(Chosen {
+            from: self.track(ends[0])?,
+            to: self.track(ends[1])?,
+            alternate: self.screen()?.alternate,
+            kept: false,
+        });
+        self.keep_chosen()?;
         let (up, most) = self.scrolled()?;
         let top = most - up;
         if ends[0].0 < top || ends[1].0 >= top + usize::from(self.screen()?.rows) {
@@ -713,13 +729,16 @@ impl Engine {
         Ok(pages)
     }
 
-    /// Where the match that was gone to is now.
+    /// Where the match that was gone to is now, if it is on the screen that is shown.
     fn chosen(&self) -> Result<Option<Selection>> {
-        let Some([from, to]) = &self.chosen else {
+        let Some(chosen) = &self.chosen else {
             return Ok(None);
         };
+        if chosen.alternate != self.screen()?.alternate {
+            return Ok(None);
+        }
         let mut now = Selection::default();
-        for (cell, end) in [(from, &mut now.start), (to, &mut now.end)] {
+        for (cell, end) in [(&chosen.from, &mut now.start), (&chosen.to, &mut now.end)] {
             match unsafe { ghostty_tracked_grid_ref_snapshot(cell.0, end) } {
                 NO_VALUE => return Ok(None),
                 code => check(code)?,
@@ -736,8 +755,8 @@ impl Engine {
         let at = match self.chosen()? {
             None => Some(0),
             Some(now) => match all.iter().position(|found| *found == now) {
-                None if self.pages()?.contains(&now.start.node) => Some(0),
-                at => at.map(|at| at + 1),
+                None if self.kept() => None,
+                at => Some(at.map_or(0, |at| at + 1)),
             },
         };
         Ok((at, all.len()))
@@ -753,14 +772,33 @@ impl Engine {
         let Some(now) = self.chosen()? else {
             return Ok(None);
         };
-        if self.pages()?.contains(&now.start.node) && !self.matches()?.contains(&now) {
-            return Ok(None);
+        if !self.kept() {
+            if !self.matches()?.contains(&now) {
+                // Other text is there now, perhaps only until a program has drawn it anew.
+                return Ok(None);
+            }
+            self.keep_chosen()?;
         }
-        let [from, to] = self.chosen.as_ref().unwrap();
+        let Some(Chosen { from, to, .. }) = &self.chosen else {
+            return Ok(None);
+        };
         Ok(self
             .tracked(from)?
             .zip(self.tracked(to)?)
             .map(<[_; 2]>::from))
+    }
+
+    fn kept(&self) -> bool {
+        self.chosen.as_ref().is_some_and(|chosen| chosen.kept)
+    }
+
+    /// The match is there now. If it is above the running screen, it stays.
+    pub fn keep_chosen(&mut self) -> Result<()> {
+        if let Some(now) = self.chosen()? {
+            let kept = !self.pages()?.contains(&now.start.node);
+            self.chosen.as_mut().unwrap().kept = kept;
+        }
+        Ok(())
     }
 
     /// Follow a cell, by its row from the oldest one kept and its column.

@@ -479,9 +479,29 @@ extension KajoApp {
         board.clearContents()
         pane.copySelection(to: board)
         try await wait("Copy after Select All") { board.string(forType: .string)?.contains(lines(1001...1300) + "\nLONG42") == true }
+        // A click right after Copy, before the engine can have answered.
+        board.clearContents()
+        pane.selectAll(nil)
+        pane.copySelection(to: board)
         try mouse(.leftMouseDown, 0, 0)
         try mouse(.leftMouseUp, 0, 0)
         guard pane.selection == nil else { throw KajoError("A click left \(pane.selection?.count ?? 0) characters selected") }
+        try await wait("Copy before a click") { board.string(forType: .string)?.contains(lines(1001...1300) + "\nLONG42") == true }
+        // The rows that are selected are below the pane once it is smaller.
+        let size = window.frame
+        let rows = pane.cut?.screen.rows ?? 0
+        try mouse(.leftMouseDown, 0, CGFloat(rows - 3))
+        try mouse(.leftMouseDragged, 3, CGFloat(rows - 2))
+        try mouse(.leftMouseUp, 3, CGFloat(rows - 2))
+        guard let before = pane.selection else { throw KajoError("Nothing is selected at the bottom") }
+        window.setFrame(NSRect(x: size.minX, y: size.minY, width: size.width * 0.7, height: size.height * 0.5), display: true)
+        try await wait("a smaller pane") { (pane.cut?.screen.rows ?? rows) < rows }
+        _ = (pane.selection, pane.selectedRange(), pane.accessibilitySelectedText())
+        window.setFrame(size, display: true)
+        try await wait("the old size") { pane.cut?.screen.rows == rows }
+        try await wait("the selection after two new sizes") { pane.selection == before }
+        try mouse(.leftMouseDown, 0, 0)
+        try mouse(.leftMouseUp, 0, 0)
         pane.text("\r")
         print("PASS a drag past the edge scrolls and selects, and Copy takes everything selected above and below the view")
     }
