@@ -399,4 +399,30 @@ mod tests {
         assert_eq!(text, format!("\nline 0\nline 1\nline 2\n{shown}"));
         Ok(())
     }
+
+    #[test]
+    fn a_drag_can_scroll_by_parts_of_a_row() -> Result<()> {
+        let mut d = lines(0..90)?;
+        let (mut view, _) = see(&mut d)?;
+        let at = [(2, 6); 2];
+        d.mark(Mark::From {
+            view,
+            at,
+            shows: false,
+        })?;
+        for i in 0..200 {
+            d.mark(Mark::To {
+                view,
+                at: [(0, 0); 2],
+            })?;
+            let shown = see(&mut d)?.1;
+            assert!(shown.is_some(), "gone after {i} steps");
+            d.scroll(-115)?;
+            let shown = see(&mut d)?;
+            assert!(shown.1.is_some(), "gone after scroll {i}");
+            view = shown.0;
+        }
+        assert!(d.marked_text()?.unwrap().ends_with("line 86\nline 87"));
+        Ok(())
+    }
 }
