@@ -402,13 +402,10 @@ extension KajoApp {
                 pane.mouseMoved(with: elsewhere)
                 return pane.bar.isHidden || under()
             }
-        } else if let home = pane.superview {
+        } else {
             // It is there in another window too, before anything moves.
-            let (place, window) = (pane.frame, pane.window)
-            pane.removeFromSuperview()
-            home.addSubview(pane)
-            pane.frame = place
-            window?.makeFirstResponder(pane)
+            pane.viewWillMove(toWindow: pane.window)
+            pane.viewDidMoveToWindow()
             guard !pane.bar.isHidden else { throw KajoError("The scroll bar stayed behind, and it should always show") }
         }
         try dragBar(pane, by: 2 * pane.frame.height)
@@ -747,9 +744,12 @@ extension KajoApp {
             guard cover.frame.contains(pane.cursor), cover.hitTest(.zero) == nil,
                   let image = cover.bitmapImageRepForCachingDisplay(in: cover.bounds) else { throw KajoError("Nothing covers the cursor") }
             cover.cacheDisplay(in: cover.bounds, to: image)
-            for x in 0..<image.pixelsWide {
-                guard let color = image.colorAt(x: x, y: image.pixelsHigh / 2)?.usingColorSpace(.sRGB), color.redComponent < 0.6
-                else { throw KajoError("The cursor is in the picture that hides it") }
+            // Every row of it: the cursor can be a line at the bottom.
+            for y in 0..<image.pixelsHigh {
+                for x in 0..<image.pixelsWide {
+                    guard let color = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), color.redComponent < 0.6
+                    else { throw KajoError("The cursor is in the picture that hides it") }
+                }
             }
             // What is on the glass changes, though nothing is drawn.
             var seen: Set<Float> = []
