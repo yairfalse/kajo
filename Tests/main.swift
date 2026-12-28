@@ -1,3 +1,4 @@
+import Carbon
 import CoreText
 import Darwin
 import Foundation
@@ -403,8 +404,31 @@ func verifyThemeColours() throws {
     print("PASS a pane draws a program's sixteen colours in the theme's, and others as they are")
 }
 
+/// Option is Meta, except where a layout has no other way to an ASCII character.
+func verifyOptionKeys() throws {
+    func needs(_ name: String, _ key: Int, shift: Bool = false) throws -> Bool {
+        let wanted = [kTISPropertyInputSourceID as String: "com.apple.keylayout." + name] as CFDictionary
+        guard let source = (TISCreateInputSourceList(wanted, true)?.takeRetainedValue() as? [TISInputSource])?.first,
+              let layout = KeyboardLayout(source) else { throw KajoError("This Mac has no \(name) keyboard layout") }
+        return layout.needsOption(UInt16(key), shift: shift)
+    }
+    for layout in ["German", "French", "Italian"] {
+        let composes = try needs(layout, kVK_ANSI_N)
+        try require(composes, "Nobody can type ~ on a \(layout) keyboard")
+    }
+    // An accent, or a character that has a key of its own.
+    for (layout, key, shift) in [("US", kVK_ANSI_N, false), ("US", kVK_ANSI_E, false), ("US", kVK_ANSI_Grave, false),
+                                 ("Dutch", kVK_ANSI_N, false), ("German", kVK_ANSI_U, false), ("German", kVK_ANSI_6, true),
+                                 ("German", kVK_ANSI_B, false)] {
+        let composes = try needs(layout, key, shift: shift)
+        try require(!composes, "Option with key \(key) is no longer Meta on a \(layout) keyboard")
+    }
+    print("PASS Option composes ~ on layouts that have no other way to it, and stays Meta elsewhere")
+}
+
 func verify(in dir: URL, coreOnly: Bool) throws {
     try verifyGrid()
+    try verifyOptionKeys()
     try verifyThemeColours()
     let previous = ProcessInfo.processInfo.environment["KAJO_DATA_DIR"]
     func resolveDirectory(_ path: String) throws -> URL {

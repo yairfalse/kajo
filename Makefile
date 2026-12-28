@@ -532,7 +532,7 @@ package: build
 		mv "$$archive" ".build/kajo-$(VERSION)-macos-$(ARCH)$(ARCHIVE_SUFFIX).tar.gz"
 
 # The pane's text and places need no window.
-GRID_SOURCES = $(PANE_DIR)/GridText.swift Experiments/PersistentTerminal/client-app/Screen.swift
+GRID_SOURCES = $(PANE_DIR)/GridText.swift $(PANE_DIR)/KeyboardLayout.swift Experiments/PersistentTerminal/client-app/Screen.swift
 .build/kajo-tests: $(CORE_SOURCES) $(GRID_SOURCES) Tests/main.swift include/kajo.h include/module.modulemap $(RUST_CORE) $(GIT_PLUGIN) Makefile
 	mkdir -p .build
 	xcrun swiftc -target $(TARGET) -warnings-as-errors -I include $(CORE_SOURCES) $(GRID_SOURCES) Tests/main.swift "$(RUST_CORE)" -o $@

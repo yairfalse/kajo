@@ -292,6 +292,9 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
         }
         environment["TERM"] = "xterm-256color"
         environment["COLORTERM"] = "truecolor"
+        // Else a program sees the terminal that Kajo was started from.
+        environment["TERM_PROGRAM"] = "Kajo"
+        environment["TERM_PROGRAM_VERSION"] = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         environment["KAJO_ATTENTION_TOKEN"] = token
         environment["KAJO_PANE_TOKEN"] = paneToken
 #if KAJO_NATIVE

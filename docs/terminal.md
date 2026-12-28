@@ -39,6 +39,7 @@ A dash means it is missing.
 | Mouse in programs | Yes | Yes | Yes | Yes | — |
 | Option or Alt as Meta | Yes | Yes, except where Option types an ASCII character | Yes | Yes | Yes |
 | Font, theme, text zoom | Yes | Yes | Yes | Yes | Yes |
+| Tells programs that ask the theme's text, ground and cursor | Not tested | Yes, but not in a hosted shell | Not tested | Yes | — |
 | Cursor shape, from the settings and from programs | Yes | Yes; a hosted shell from the settings only | Yes | Yes | From the settings |
 | Cursor blinks, unless a program wants it steady | Only with the System cursor (#157) | Yes; a hosted shell always blinks | Yes | Yes | By the desktop's setting only |
 | Line spacing and history size from the settings | Yes | Yes, but a host decides how much history it keeps | Yes | Yes | Line spacing |
@@ -60,9 +61,9 @@ the window and its shortcuts.
 
 In a Mac Ghostty pane, Option with a letter sends Escape and the letter, and Option with
 Left or Right goes back or forward by a word. A keyboard layout that needs Option for
-an ASCII character, such as `[` on a German one, types that character. Other characters
-that Option makes, such as `ß` or a dead `~`, cannot be typed that way, as in the
-installed app. In a direct shell, Page Up and Page Down scroll at the prompt and while a
+an ASCII character, such as `[` or the dead `~` on a German one, types that character.
+Other characters that Option makes, such as `ß` or the accents on a US layout, cannot be
+typed that way. In a direct shell, Page Up and Page Down scroll at the prompt and while a
 program only prints, and go to a program that reads keys. A program that asks for
 bracketed paste but leaves the whole screen alone, such as a language's prompt, scrolls
 like a shell. Over ssh they go to the other

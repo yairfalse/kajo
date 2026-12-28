@@ -950,6 +950,9 @@ impl Deck {
             .env("PWD", &run.cwd)
             .env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
+            // Else a program sees the terminal that Kajo was started from.
+            .env("TERM_PROGRAM", "Kajo")
+            .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"))
             .env_remove("VTE_VERSION")
             .envs(run.tokens);
         let deck = self.downgrade();

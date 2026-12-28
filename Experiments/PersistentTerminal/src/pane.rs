@@ -18,6 +18,8 @@ struct Launch {
     attach: Option<String>,
     /// How many rows of earlier output to keep. A host decides for its own shells.
     keep: Option<u32>,
+    /// The view's text, ground and cursor.
+    theme: Option<[u32; 3]>,
 }
 
 #[derive(Deserialize)]
@@ -31,6 +33,7 @@ enum Action {
     Size(u16, u16),
     Focus(bool),
     Keep(u32),
+    Theme([u32; 3]),
     /// Move the view by parts of a row, up when negative.
     Scroll(i32),
     /// Move it to a place above the running screen, in parts of a row.
@@ -140,6 +143,11 @@ impl Drain {
 
 /// Bytes for the program, typed by the user: the view goes back to the running screen.
 /// True if it was elsewhere.
+fn rgb(color: u32) -> [u8; 3] {
+    let [_, r, g, b] = color.to_be_bytes();
+    [r, g, b]
+}
+
 fn typed(d: &mut Direct, pending: &mut VecDeque<u8>, bytes: Vec<u8>) -> Result<bool> {
     let any = !bytes.is_empty();
     *pending = bytes.into();
@@ -164,6 +172,9 @@ impl Source {
         let mut direct = Direct::spawn(command)?;
         if let Some(rows) = config.keep {
             direct.keep_rows(rows as usize)?;
+        }
+        if let Some(theme) = config.theme {
+            direct.show_in(theme.map(rgb))?;
         }
         Ok(Self::Local(Box::new(direct)))
     }
@@ -339,6 +350,11 @@ impl Source {
                     d.keep_rows(rows as usize)?;
                 }
                 return Ok(true);
+            }
+            Action::Theme(theme) => {
+                if let Self::Local(d) = self {
+                    d.show_in(theme.map(rgb))?;
+                }
             }
             Action::Focus(focused) => {
                 if let Self::Local(d) = self

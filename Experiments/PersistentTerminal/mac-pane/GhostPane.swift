@@ -367,6 +367,8 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     private var spacing: CGFloat = 1
     /// Rows of earlier output, passed on when the shell starts and when it changes.
     private var keep: UInt32?
+    /// The colours that programs are told if they ask.
+    private var told: [UInt32]?
     private var started = false
     /// Turns of the wheel that are not a whole step yet.
     private var turned: CGFloat = 0
@@ -482,6 +484,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         var config: [String:Any] = ["program":program, "args":args, "directory":directory, "environment":environment]
         if let attach { config["attach"] = attach }
         config["keep"] = keep
+        config["theme"] = told
         started = true
         worker.start(config, view: self)
     }
@@ -636,6 +639,8 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         if keep != preferences.scrollbackLines, !telling || ask("keep", preferences.scrollbackLines) {
             keep = preferences.scrollbackLines
         }
+        let shown = [colors.foreground, colors.background, colors.cursor]
+        if told != shown, !telling || ask("theme", shown) { told = shown }
         palette = colors
         caret = switch preferences.cursor {
         case .system, .block: .block
@@ -989,12 +994,14 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     }
 
     /// What Option with a character key sends after Escape. Nil if it is how this keyboard
-    /// layout types an ASCII character, such as [ on a German one.
+    /// layout types an ASCII character, such as [ on a German one, or ~ with a space after it.
     private func meta(_ event: NSEvent) -> String? {
         func ascii(_ text: String?) -> String? {
             text.flatMap { $0.utf8.count == 1 && (32..<127).contains($0.utf8.first!) ? $0 : nil }
         }
         guard ascii(event.characters) == nil else { return nil }
+        if event.characters?.isEmpty == true, let layout = KeyboardLayout.current,
+           layout.needsOption(event.keyCode, shift: event.modifierFlags.contains(.shift)) { return nil }
         // A Hebrew or Russian key: the Latin letter it has with Command.
         return ascii(event.charactersIgnoringModifiers)
             ?? ascii(event.characters(byApplyingModifiers: event.modifierFlags.intersection(.shift).union(.command)))
