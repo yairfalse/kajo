@@ -21,9 +21,9 @@ pub(crate) struct Links {
     /// The pointer is on the pane.
     inside: Cell<bool>,
     /// The button went down on this address.
-    opening: RefCell<Option<String>>,
-    /// When it last did.
-    pressed: Cell<Option<u32>>,
+    pub(crate) opening: RefCell<Option<String>>,
+    /// The address it last went down on, and when.
+    pressed: RefCell<Option<(String, u32)>>,
 }
 
 impl Links {
@@ -51,7 +51,7 @@ impl Links {
             count: Cell::default(),
             inside: Cell::default(),
             opening: RefCell::default(),
-            pressed: Cell::default(),
+            pressed: RefCell::default(),
         });
         // The state of a key's event is the one before it, so the key itself says.
         let keys = gtk::EventControllerKey::new();
@@ -213,8 +213,11 @@ impl Links {
                 self.area.grab_focus();
                 // A double click opens it once.
                 let double = self.area.settings().gtk_double_click_time().unsigned_abs();
-                let again = (self.pressed.replace(Some(event.time())))
-                    .is_some_and(|last| event.time().wrapping_sub(last) < double);
+                let now = event.time();
+                let last = self.pressed.replace(Some((link.target.clone(), now)));
+                let again = last.is_some_and(|(target, at)| {
+                    target == link.target && now.wrapping_sub(at) < double
+                });
                 self.opening
                     .replace(Some(if again { String::new() } else { link.target }));
                 true

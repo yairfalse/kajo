@@ -3958,7 +3958,7 @@ fn check_scroll_bar() {
 #[cfg(test)]
 fn check_links() {
     let mut cmd = Command::new("/bin/sh");
-    let script = r"stty -echo; printf 'see https://a.example/1. \033]8;;https://b.example/2\033\\https://a.example\033]8;;\033\\\nREADY'; read a; clear; printf GONE; read a";
+    let script = r"stty -echo; printf 'see https://a.example/1. \033]8;;https://b.example/2\033\\https://a.example\033]8;;\033\\\nREADY'; read a; printf '\033[H\033[2KGONE'; read a";
     cmd.args(["-c", script]);
     let events = Rc::new(RefCell::new(Vec::new()));
     let heard = events.clone();
@@ -4007,6 +4007,7 @@ fn check_links() {
         view.frame.rows.iter().any(|row| row.text.contains(text))
     };
     let link = || pane.visible.borrow().link.clone();
+    let pressed = || links.opening.borrow().is_some();
     let told = || (links.hint.is_visible()).then(|| links.hint.text().trim().to_owned());
     pointer("search --onlyvisible --name ^KajoLinks$ windowfocus");
     pump("no output", &|| shows("READY") && pane.area.is_mapped());
@@ -4053,9 +4054,11 @@ fn check_links() {
     pointer("mousedown 1");
     to(1);
     pointer("mouseup 1");
+    pump("a link beside it", &|| link().is_none() && !pressed());
     to(30);
     pump("no link after it", &|| told().as_deref() == Some(second));
     pointer("mousedown 1");
+    pump("no press", &pressed);
     pane.tx.offer(Input::Text(b"\n".to_vec()));
     pump("the text stays", &|| shows("GONE"));
     pump("a link to text that is gone", &|| {
