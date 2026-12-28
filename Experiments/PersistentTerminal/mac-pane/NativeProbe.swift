@@ -310,8 +310,9 @@ extension KajoApp {
         pane.text("\r")
         try await wait("the prompt after it") { pane.cut?.screen.scrolled == false }
         // Another shell in front of this one reads single keys, but scrolls like it.
-        // The quotes keep the prompt out of the command, which shows before that shell runs.
-        pane.text("clear; PS1='IN''NER> ' /bin/zsh -f\r")
+        // The quotes keep the prompt out of the command, which shows before that shell runs. No
+        // clear: that takes the earlier output too, and nothing is left to scroll.
+        pane.text("PS1='IN''NER> ' /bin/zsh -f\r")
         try await wait("the inner shell") { pane.content.contains("INNER>") }
         try press(116, [])
         try await wait("Page Up in the inner shell") { pane.cut?.screen.scrolled == true }
