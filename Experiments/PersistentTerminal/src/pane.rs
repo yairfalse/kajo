@@ -863,7 +863,9 @@ impl Pane {
                 }
                 reaped = status.is_some();
                 exit = status.and_then(|s| s.code());
-                let pid = if status.is_none() { d.pid() } else { 0 };
+                // A program that outlived its terminal is gone too now.
+                let gone = self.over || status.is_some();
+                let pid = if gone { 0 } else { d.pid() };
                 let pointer = d.desktop().term.pointer()?;
                 rang = d.take_bell();
                 let title = d.desktop().term.title()?;
@@ -1481,7 +1483,7 @@ mod tests {
         assert!(rows.iter().any(|row| row == "line 140"), "{rows:?}");
         p.step(fd, Some(Action::Mark(1, Marking::All)))?;
         let told = p.step(fd, Some(Action::Mark(2, Marking::Text)))?.unwrap();
-        let text = told["marked_text"].as_str().unwrap();
+        let text = told["marked_text"][1].as_str().unwrap();
         assert!(text.starts_with("line 1\nline 2\n") && text.ends_with("line 200\nlast"));
         // A narrower window wraps it anew.
         let size = p.step(fd, Some(Action::Size(10, 30)))?.unwrap();
@@ -1529,6 +1531,66 @@ mod tests {
         assert_eq!(end["status"], "ended");
         // While input waits, the pane listens to nothing else.
         assert!(p.pending.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_size_told_the_moment_the_shell_ends_still_counts() -> Result<()> {
+        for unread in [false, true] {
+            // A socket has no size, as a terminal without programs may not.
+            let (mut p, _far, _real) = wired("sleep .3")?;
+            let Ok(Source::Local(d)) = &mut p.source else {
+                unreachable!()
+            };
+            if unread {
+                let last = (0..100).map(|_| d.try_input(&[b'x'; 5000]).unwrap());
+                let last = last.into_iter().find(|written| *written < 5000);
+                assert!(last.is_some(), "it takes everything");
+            }
+            // It ended, and nobody has asked yet.
+            let mut info = unsafe { std::mem::zeroed() };
+            let ended = libc::WEXITED | libc::WNOWAIT;
+            let pid = d.desktop().child.id();
+            assert_eq!(
+                unsafe { libc::waitid(libc::P_PID, pid, &mut info, ended) },
+                0
+            );
+            assert!(d.desktop().status.is_none());
+            for (columns, rows) in [(50, 30), (40, 20)] {
+                d.resize(columns, rows)?;
+                assert_eq!(d.present()?.grid.meta[..2], [columns, rows]);
+            }
+        }
+        // One that did not end needs a terminal.
+        let (mut p, _far, _real) = wired("exec sleep 60")?;
+        let Ok(Source::Local(d)) = &mut p.source else {
+            unreachable!()
+        };
+        assert!(d.resize(50, 30).is_err());
+        Ok(())
+    }
+
+    /// Kajo ended it, so there is no exit of its own to tell of.
+    #[test]
+    fn a_program_that_closes_its_terminal_and_stays_is_gone_with_the_last_frame() -> Result<()> {
+        let (mut p, far, _real) = wired("exec sleep 60")?;
+        let Ok(Source::Local(d)) = &mut p.source else {
+            unreachable!()
+        };
+        assert!(d.retire().is_err(), "it let go of a running program");
+        let child = d.pid() as i32;
+        far.shutdown(std::net::Shutdown::Write)?;
+        let (reader, _writer) = UnixStream::pair()?;
+        let until = Instant::now() + Duration::from_secs(5);
+        let end = loop {
+            assert!(Instant::now() < until, "it never ended");
+            match p.step(reader.as_raw_fd(), None)? {
+                Some(frame) if frame["status"] == "ended" => break frame,
+                _ => (),
+            }
+        };
+        assert_eq!((&end["pid"], &end["reaped"]), (&json!(0), &json!(false)));
+        assert_eq!(unsafe { libc::kill(child, 0) }, -1, "it still runs");
         Ok(())
     }
 

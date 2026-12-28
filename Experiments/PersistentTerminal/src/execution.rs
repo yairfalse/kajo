@@ -747,16 +747,45 @@ impl Direct {
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
         // The engine begins its search again.
         self.sought.1 = false;
-        self.idle()?;
         let (marks, e) = (&mut self.surface.marks, self.inner.as_mut().unwrap());
         marks.end_if_changed(&e.term)?;
-        e.resize(cols, rows, LOCAL_LIMIT)?;
+        let gone = |e: &Execution| e.eof || e.status.is_some() && !e.retired;
+        if !gone(e) {
+            let told = if self.remaining != 0 {
+                Err(bad("complete the current input first"))
+            } else if e.retired {
+                Err(bad("terminal unavailable"))
+            } else {
+                e.resize(cols, rows, LOCAL_LIMIT)
+            };
+            if told.is_ok() {
+                return marks.resized(&e.term);
+            }
+            // The shell can end at any moment, also just now.
+            e.reap()?;
+            if !gone(e) {
+                return told;
+            }
+        }
+        let limits = (10..=LOCAL_LIMIT[0], 2..=LOCAL_LIMIT[1]);
+        if !limits.0.contains(&cols) || !limits.1.contains(&rows) {
+            return Err(bad("size outside limits"));
+        }
+        // Another program may still use its terminal. If none does, there is nobody to
+        // tell. What they leave wraps anew either way.
+        if !e.eof {
+            let _ = io::size(&e.master, cols, rows);
+        }
+        e.term.resize(cols, rows)?;
         marks.resized(&e.term)
     }
 
     /// After the end: let go of the terminal and of its program, and keep what it left to
     /// scroll, search and copy.
     pub fn retire(&mut self) -> Result<()> {
+        if !self.ended() {
+            return Err(bad("the terminal has not ended"));
+        }
         let e = self.inner.as_mut().unwrap();
         e.master = File::open("/dev/null")?;
         end(&mut e.child);
@@ -2134,6 +2163,12 @@ fn a_program_chooses_its_cursor_and_gives_the_choice_back() -> Result<()> {
         ("\x1b[6 q", Some(Bar), false),
         // A full reset.
         ("\x1bc", None, true),
+        // The blink alone.
+        ("\x1b[?12l", None, false),
+        ("\x1b[?12h", None, true),
+        ("\x1b[?12l\x1b[4 q\x1b[?12h", Some(Underline), true),
+        ("\x1b[?12l", Some(Underline), false),
+        ("\x1b[0 q", None, true),
     ] {
         d.inner.as_mut().unwrap().term.feed(sent.as_bytes());
         let before = d.surface.shape;
