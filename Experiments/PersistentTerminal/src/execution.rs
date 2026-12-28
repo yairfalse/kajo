@@ -689,13 +689,9 @@ impl Direct {
     }
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
         let e = self.idle()?;
-        let found = e.term.searched()?.is_some();
         e.resize(cols, rows, LOCAL_LIMIT)?;
         // The engine begins its search again, once it is shown the new size.
         e.term.search_feed()?;
-        if found {
-            e.term.keep_chosen()?;
-        }
         self.sought.1 = false;
         Ok(())
     }
@@ -859,14 +855,22 @@ impl Direct {
         }
         let term = &mut self.inner.as_mut().unwrap().term;
         let start = Instant::now();
+        let mut at = term.search_at()?;
         loop {
-            let (at, total) = term.search_count()?;
-            if at.is_some_and(|at| total - at > AHEAD.max(self.finding.len())) {
+            // The total can be less than before.
+            let ahead = at.map(|at| term.search_total().map(|total| total.saturating_sub(at)));
+            if ahead
+                .transpose()?
+                .is_some_and(|ahead| ahead > AHEAD.max(self.finding.len()))
+            {
                 break;
             }
             if term.search_step()? {
                 self.sought.1 = true;
                 break;
+            }
+            if at.is_none() {
+                at = term.search_at()?;
             }
             if start.elapsed() > Duration::from_millis(2) {
                 return Ok(None);
@@ -875,15 +879,9 @@ impl Direct {
         let before = term.scrolled()?;
         #[cfg(target_os = "macos")]
         self.unseen.get_or_insert((before, self.surface.part));
-        let mut moved = false;
-        for up in std::mem::take(&mut self.finding) {
-            // Down from the newest match goes around to the oldest. Until the
-            // search is complete, nobody knows which that is: stay.
-            if up || self.sought.1 || term.search_count()?.0 != Some(1) {
-                // This also looks at what arrived since, so do it with no match too.
-                moved |= term.search_select(up)?;
-            }
-        }
+        // This also looks at what arrived since.
+        let ways = std::mem::take(&mut self.finding);
+        let (at, moved) = term.search_go(&ways, self.sought.1)?;
         if moved {
             // Rows line up with the top edge, so none of the match is cut off.
             self.surface.part = 0;
@@ -895,8 +893,7 @@ impl Direct {
                 term.scroll(y as i32 - i32::from(term.screen()?.rows / 2))?;
             }
         }
-        let (at, total) = term.search_count()?;
-        let (at, more) = (at.unwrap_or(0), !self.sought.1);
+        let (total, more) = (term.search_total()?, !self.sought.1);
         Ok(Some(Matches { at, total, more }))
     }
 
@@ -1672,6 +1669,46 @@ fn a_match_whose_text_is_gone_is_not_shown_and_the_next_one_is_the_newest() -> R
     feed(&mut d, b"\x1b[2;1Hrow");
     assert_eq!(found_text(&mut d, "hit", true)?, (1, 2, "hit".into()));
     assert_eq!(d.present()?.found, Some([(2, 0), (2, 2)]));
+    Ok(())
+}
+
+/// Its first row can be on a page that has left the running screen.
+#[test]
+fn a_wrapped_match_is_gone_when_either_of_its_rows_changes() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.resize(512, 6)?;
+    d.keep_rows(20_000)?;
+    let feed = |d: &mut Direct, bytes: &[u8]| d.inner.as_mut().unwrap().term.feed(bytes);
+    let mut seen = 0;
+    // So wide a page has few rows, so the two are on different ones at some of these.
+    for before in 1..81 {
+        for row in [2, 3] {
+            start_over(&mut d)?;
+            let text = "row\r\n".repeat(before) + &"x".repeat(510) + "hits\r\nrow\r\nrow\r\nrow";
+            feed(&mut d, text.as_bytes());
+            // The engine does not find every one that is on two pages.
+            if found_text(&mut d, "hits", true)?.0 == 0 {
+                continue;
+            }
+            seen += 1;
+            assert_eq!(d.present()?.found, Some([(1, 510), (2, 1)]), "{before}");
+            let other = if row == 2 {
+                "\x1b[2;500Hsome other text"
+            } else {
+                "\x1b[3;1Hsome"
+            };
+            feed(&mut d, other.as_bytes());
+            assert_eq!(d.present()?.found, None, "{before}, {row}");
+            feed(
+                &mut d,
+                &[&b"\x1b[6;1H"[..], &b"\r\nrow".repeat(300)].concat(),
+            );
+            d.present()?;
+            d.scroll(-ROW * 300)?;
+            assert_eq!(d.present()?.found, None, "{before}, {row}");
+        }
+    }
+    assert!(seen > 150, "{seen}");
     Ok(())
 }
 
