@@ -194,6 +194,8 @@ pub struct PaneFrame {
     /// How far the first row is above the top edge, in parts of a `ROW`. If not
     /// zero, one more row follows the grid.
     pub part: u16,
+    /// How many rows the view is above the running screen, and the most it can be.
+    pub place: (usize, usize),
     /// The match a search stands on, if it is in view.
     pub found: Option<crate::Found>,
     /// The cursor a program asked for. Hosts do not pass it on yet.
@@ -243,6 +245,7 @@ impl Hosted {
             ended: matches!(self.core.replica.status(), view::Status::Ended { .. }),
             scrolled: false,
             part: 0,
+            place: (0, 0),
             found: None,
             finds: 0,
             view: 0,

@@ -42,10 +42,12 @@ pub fn dress(pane: &kajo_gtk_pane::Pane, preferences: &Preferences, scale: f64) 
 
 /// The widget that takes typing: the pane, or one it holds.
 pub fn focus_target(screen: &gtk::Widget) -> gtk::Widget {
-    let inner = std::iter::successors(screen.first_child(), |child| child.next_sibling())
-        .find(|child| child.is_focusable());
-    match inner {
-        Some(inner) if !screen.is_focusable() => inner,
-        _ => screen.clone(),
+    fn inner(screen: &gtk::Widget) -> Option<gtk::Widget> {
+        if screen.is_focusable() {
+            return Some(screen.clone());
+        }
+        std::iter::successors(screen.first_child(), |child| child.next_sibling())
+            .find_map(|child| inner(&child))
     }
+    inner(screen).unwrap_or_else(|| screen.clone())
 }
