@@ -472,7 +472,8 @@ impl Direct {
         self.inner.as_ref().unwrap().child.id()
     }
     /// A program may want Page Up and Page Down: one with the full screen or the cursor
-    /// keys for itself, or one in front of the shell that reads single keys.
+    /// keys for itself, or one in front of the shell that reads single keys. Another shell
+    /// does that too, here or over ssh, but asks for bracketed paste at its prompt.
     #[cfg(target_os = "macos")]
     pub(crate) fn takes_pages(&self) -> Result<bool> {
         let e = self.inner.as_ref().unwrap();
@@ -487,7 +488,7 @@ impl Direct {
             (known, mode, libc::tcgetpgrp(fd))
         };
         let reads_keys = known && mode.c_lflag & libc::ICANON == 0;
-        Ok(reads_keys && front > 0 && front as u32 != self.pid())
+        Ok(reads_keys && front > 0 && front as u32 != self.pid() && !e.term.paste()?)
     }
     /// The title the running program last set, empty until it sets one.
     pub fn title(&self) -> Result<std::borrow::Cow<'_, str>> {
@@ -1412,6 +1413,21 @@ fn a_shell_never_keeps_fewer_rows_than_were_asked_for() -> Result<()> {
     let term = &mut d.inner.as_mut().unwrap().term;
     term.feed(&b"line\r\n".repeat(100));
     assert_eq!(term.screen()?.history, 0);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_program_with_the_screen_or_the_cursor_keys_takes_the_page_keys() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    assert!(!d.takes_pages()?);
+    for mode in [1049, 1] {
+        for (change, takes) in [('h', true), ('l', false)] {
+            let bytes = format!("\x1b[?{mode}{change}");
+            d.desktop().term.feed(bytes.as_bytes());
+            assert_eq!(d.takes_pages()?, takes, "{mode}{change}");
+        }
+    }
     Ok(())
 }
 

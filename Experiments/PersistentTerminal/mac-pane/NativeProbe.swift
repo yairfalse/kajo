@@ -309,6 +309,13 @@ extension KajoApp {
         try await wait("Page Up while it runs") { pane.cut?.screen.scrolled == true }
         pane.text("\r")
         try await wait("the prompt after it") { pane.cut?.screen.scrolled == false }
+        // Another shell in front of this one reads single keys, but scrolls like it.
+        pane.text("clear; PS1='INNER> ' /bin/zsh -f\r")
+        try await wait("the inner shell") { pane.content.contains("INNER>") }
+        try press(116, [])
+        try await wait("Page Up in the inner shell") { pane.cut?.screen.scrolled == true }
+        pane.text("exit\r")
+        try await wait("the outer shell") { pane.cut?.screen.scrolled == false && pane.content.contains("K>") }
         print("PASS earlier output scrolls in place by parts of a row, stays under new output, and a key returns to the prompt; less gets the wheel and the page keys")
     }
 

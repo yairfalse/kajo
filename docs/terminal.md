@@ -63,8 +63,9 @@ Left or Right goes back or forward by a word. A keyboard layout that needs Optio
 an ASCII character, such as `[` on a German one, types that character. Other characters
 that Option makes, such as `ß` or a dead `~`, cannot be typed that way, as in the
 installed app. In a direct shell, Page Up and Page Down scroll at the prompt and while a
-program only prints, and go to a program that reads keys. In a hosted shell they always
-go to the program.
+program only prints, and go to a program that reads keys. Over ssh they go to the other
+computer while a command runs there. In a hosted shell they always go to the program.
+Shift with either scrolls a direct shell every time.
 
 ### Measured against today's engine
 
