@@ -549,7 +549,8 @@ run shows neither an iPhone, a GPU nor the time until the screen lights up.
 Both kinds of tab in one Linux app, `make ghostty-desktop` at `68546a0`, opened the same
 way: a window with one VTE shell, then **New Shell** or **New Ghostty Shell** chosen in
 the command palette. The clock starts at Return, or at a key, and stops when a pixel of
-the window has the new colour. Medians and 95th percentiles in milliseconds, from
+the window has the new colour. (**New Shell** has since become the Ghostty one in that
+build, and **New VTE Shell** the other.) Medians and 95th percentiles in milliseconds, from
 [run 1](results/linux-tabs-1.raw) and [run 2](results/linux-tabs-2.raw), where the
 engines took turns:
 

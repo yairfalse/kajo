@@ -206,7 +206,7 @@ pub(crate) fn wire_plugins(
                             !plugins_only
                                 && matches!(
                                     entry.id.as_str(),
-                                    "builtin.new-ghostty-shell"
+                                    "builtin.new-vte-shell"
                                         | "builtin.new-lasting-shell"
                                         | "builtin.open-lasting-shell"
                                 )

@@ -678,9 +678,9 @@ impl Workshop {
     }
 
     #[cfg(feature = "ghostty-pane")]
-    fn new_ghostty_shell(&self) {
+    fn new_vte_shell(&self) {
         if let Some(window) = self.window() {
-            if let Err(error) = self.deck.open_ghostty(&window, &self.panel.status) {
+            if let Err(error) = self.deck.open_vte(&window, &self.panel.status) {
                 self.status(&error.to_string());
             }
         }
@@ -1257,13 +1257,13 @@ impl Workshop {
     #[cfg(feature = "ghostty-pane")]
     fn ghostty_commands(&self, palette: &Rc<palette::Palette>) -> [palette::Entry; 3] {
         let bench = [self.clone(), self.clone(), self.clone()];
-        let [ghostty, new, open] = bench;
+        let [vte, new, open] = bench;
         let palette = Rc::downgrade(palette);
         [
             palette::Entry::new(
-                "New Ghostty Shell",
-                "Experimental: open a shell drawn by Ghostty in a new tab",
-                move || ghostty.new_ghostty_shell(),
+                "New VTE Shell",
+                "Open a shell drawn by VTE, as in the released app, in a new tab",
+                move || vte.new_vte_shell(),
             ),
             palette::Entry::new(
                 "New Lasting Shell",

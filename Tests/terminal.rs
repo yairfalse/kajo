@@ -1639,7 +1639,7 @@ fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing
 
 #[cfg(feature = "ghostty-pane")]
 #[test]
-fn a_ghostty_shell_takes_keys_beside_vte_tabs_and_reports_its_directory_title_and_exit() {
+fn a_ghostty_shell_takes_keys_beside_a_vte_tab_and_reports_its_directory_title_and_exit() {
     let _display = DISPLAY.lock().unwrap_or_else(|error| error.into_inner());
     // The Ghostty pane sends no function keys yet, so ask with Ctrl+G.
     let root = PathBuf::from("/tmp").join(format!("kajo-ghostty-test-{}", std::process::id()));
@@ -1672,13 +1672,12 @@ fn a_ghostty_shell_takes_keys_beside_vte_tabs_and_reports_its_directory_title_an
         ));
         observed(&fixture.0, marker)
     };
-    assert_ne!(engine("first"), "ghostty truecolor 32");
+    assert_eq!(engine("first"), "ghostty truecolor 32");
 
-    // A new Ghostty shell inherits the active shell's directory.
+    // A new shell is a Ghostty one too, in the active shell's directory.
     send(&format!("cd '{}'", place.display()));
     await_answer(&fixture.0, "ctrl+g");
-    keys(&["key", "ctrl+shift+k"]);
-    send("New Ghostty Shell");
+    keys(&["key", "ctrl+shift+t"]);
     assert_eq!(opened(2), place.to_str().unwrap());
     assert_eq!(engine("second"), "ghostty truecolor 32");
     // Ctrl+C from a key without a Latin letter.
@@ -1702,10 +1701,11 @@ fn a_ghostty_shell_takes_keys_beside_vte_tabs_and_reports_its_directory_title_an
     send("typed");
     assert_eq!(observed(&fixture.0, "answer"), "typed");
 
-    // The app's own keys work from it, and a VTE shell inherits from it.
+    // The app's own keys work from it, and the way back to VTE inherits from it.
     send("cd /");
     await_answer(&fixture.0, "ctrl+g");
-    keys(&["key", "ctrl+shift+t"]);
+    keys(&["key", "ctrl+shift+k"]);
+    send("New VTE Shell");
     assert_eq!(opened(3), "/");
     assert_ne!(engine("third"), "ghostty truecolor 32");
     let grid = |marker: &str| {
@@ -2135,7 +2135,7 @@ fn a_commit_is_inspected_in_its_own_worktree_and_slow_or_failing_plugins_leave_a
             ready.lines().count()
         };
         let before = shells();
-        palette("New Ghostty Shell");
+        palette("New Shell");
         wait_for("a Ghostty shell", || (shells() > before).then_some(()));
         await_answer(&fixture.0, "ctrl+g");
         send(&format!("clear; repeat 12 print {commit}"));

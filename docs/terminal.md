@@ -44,11 +44,11 @@ switch. That was recorded wrongly. This replaces the page of 19 December for
 | Cursor shape, from the settings and from programs | Yes | Yes; a hosted shell from the settings only | Yes | Yes | From the settings |
 | Line spacing and history size from the settings | Yes | Yes, but a host decides how much history it keeps | Yes | Yes | Line spacing |
 | Commands on selected text | Yes | Yes, but not in a hosted shell | Yes | Yes | Not tested |
-| Splits of the same kind | Yes | Yes | Yes | —, adds a VTE pane | —, adds a VTE pane |
-| Reopened with a saved workspace | Yes | Yes | Yes | As a VTE shell | As a VTE shell |
+| Splits of the same kind | Yes | Yes | Yes | Yes | —, adds a shell of the usual kind |
+| Reopened with a saved workspace | Yes | Yes | Yes | Yes | As a shell of the usual kind |
 | Follows directory and title | Yes | Yes | Yes | Yes | — |
 | Screen reader | SwiftTerm's | Text and ranges, by probe only | VTE's | — | — |
-| Agent panes | Yes | Yes | Yes | VTE in them | VTE in them |
+| Agent panes | Yes | Yes | Yes | Yes | — |
 | Shift+Return and other keys that programs can ask for | Yes | Yes, but not in a hosted shell | Not checked | — | — |
 | In a package | Yes | Yes | Yes | — | — |
 
@@ -321,17 +321,17 @@ Do not install this copy system-wide. Use the standard VTE app for normal work.
 
 ### In the Linux app
 
-`make run-ghostty` builds the Linux app with one more command, **New Ghostty
-Shell**, and runs it with its own profile under `.build/ghostty-linux`. Set
-`KAJO_VT_LIB_DIR` first. Every other shell still uses VTE, and `make build`,
-`install` and `package` leave the pane out.
+`make run-ghostty` builds the Linux app with Ghostty and runs it with its own
+profile under `.build/ghostty-linux`. Set `KAJO_VT_LIB_DIR` first. Every new pane
+is a Ghostty one there: a first shell, a split, a pane of a saved workspace and an
+agent. **New VTE Shell** opens one as in the released app. `make build`, `install`
+and `package` still use VTE alone.
 
 A Ghostty tab follows its shell's directory, title and exit, and the app's
 shortcuts work from it, as do commands that act on selected text. Lines and
 blocks fill their cells, so borders have no gaps in any font. It uses
 the font, spacing, colors and cursor shape from Terminal Settings, and text zoom
-works as in other tabs. Its cursor does not blink. Splitting it adds a VTE
-pane, and a saved workspace reopens it as a VTE shell. Grids can grow to
+works as in other tabs. Its cursor does not blink. Grids can grow to
 512 × 256 cells.
 
 A typed letter is usually drawn at once. GTK runs its frame clock right after
@@ -377,7 +377,7 @@ controls a shell at a time.
 A lasting tab keeps the name of the folder it started in. It does not follow
 the shell's directory or title, does not report a bell, and cannot scroll back
 yet. Its shell starts with a clean environment, so `kajo attention` and
-`kajo review` do not work in it. A saved workspace reopens it as a VTE shell.
+`kajo review` do not work in it. A saved workspace reopens it as a shell of the usual kind.
 
 `rust/lasting.rs` starts, lists and forgets lasting shells for either desktop.
 The macOS app does not use it yet.
