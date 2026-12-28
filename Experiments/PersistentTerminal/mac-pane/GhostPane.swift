@@ -428,7 +428,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     /// there, whatever is selected by then.
     private var copying: (board: NSPasteboard, number: Int)?
     /// The number of the view on screen. The engine knows by it what a place in it means.
-    private var view = 0
+    private(set) var view = 0
     /// The button is down, and the engine knows where.
     private var pressed = false
     /// Where the pointer is if it moved since, and what scrolls while it is held above or
@@ -572,8 +572,8 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         if let looking {
             if looking.view != view { showLink(nil) }
             else if let told = event["link"] as? [Any], told.first as? Int == looks { showLink(PaneLink(told)) }
-            // By less than a row, the view can also move without another number.
-            if changed || looking.view != view || looking.at != place(pointed) {
+            // A view that moves by less than a row keeps its number, and its rows are drawn anew.
+            if changed || looking.view != view {
                 self.looking = nil
                 look(.command, at: pointed)
             }

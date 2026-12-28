@@ -1,7 +1,12 @@
 //! Web addresses in the output. All of it can be written to deceive, so an address counts
 //! only if it can be shown in full as what it opens, and only a click opens it.
 use crate::engine::{Engine, Glyph};
-use std::{collections::VecDeque, io::Result, net::Ipv6Addr, ops::RangeInclusive};
+use std::{
+    collections::VecDeque,
+    io::Result,
+    net::{Ipv4Addr, Ipv6Addr},
+    ops::RangeInclusive,
+};
 
 /// An address, and the characters that lead to it: rows from the oldest one kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,7 +115,7 @@ fn in_text(text: &[(char, usize)], hit: usize) -> Option<(String, RangeInclusive
         let length = part.iter().take_while(|(c, _)| plain(*c)).count();
         let kept = trimmed(&part[..length]);
         if (part[0].1..=part[kept - 1].1).contains(&hit) {
-            if part.get(length).is_some_and(|(c, _)| *c == CUT) {
+            if part.get(length).is_some_and(|(c, _)| *c == CUT) || goes_on(part, length) {
                 return None;
             }
             let target = part[..kept].iter().map(|(c, _)| c).collect();
@@ -119,6 +124,21 @@ fn in_text(text: &[(char, usize)], hit: usize) -> Option<(String, RangeInclusive
         i += length;
     }
     None
+}
+
+/// Whether the site goes on after what ended the address. A browser takes `\u{3002}` for a point
+/// and leaves some characters out, so the name before them is not the whole name.
+fn goes_on(part: &[(char, usize)], length: usize) -> bool {
+    let site = part[..length].iter().filter(|(c, _)| "/?#".contains(*c));
+    // Lines and blocks are drawn around text.
+    let joins = |c: char| {
+        !c.is_ascii() && !plain(c) && !c.is_whitespace() && !('\u{2500}'..='\u{259f}').contains(&c)
+    };
+    let mut after = part[length..].iter().map(|(c, _)| *c).peekable();
+    // Two of these are in `https://`.
+    site.count() == 2
+        && after.peek().is_some_and(|c| joins(*c))
+        && after.find(|c| !joins(*c)).is_some_and(plain)
 }
 
 /// How much of it is the address, without what ends the sentence or the brackets around it.
@@ -159,24 +179,36 @@ fn site(target: &str) -> Option<usize> {
 }
 
 /// Whether it is a name or a number as sites have them, with a port or without. A browser
-/// takes more, such as a port with a thousand zeros before it, and that hides the name.
+/// takes more, and it can hide the name or read another number: a port with a thousand zeros
+/// before it, or `0177.0.0.1`. So a number counts only as it would be written back.
 fn names_a_site(site: &str) -> bool {
     let (named, port) = if let Some(rest) = site.strip_prefix('[') {
         let Some((number, port)) = rest.split_once(']') else {
             return false;
         };
-        (number.parse::<Ipv6Addr>().is_ok(), port)
+        let own = number.parse::<Ipv6Addr>();
+        let same = own.is_ok_and(|own| own.to_string().eq_ignore_ascii_case(number));
+        (same, port)
     } else {
         let (name, port) = site.split_at(site.find(':').unwrap_or(site.len()));
         let letters = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
-        let mut parts = name.strip_suffix('.').unwrap_or(name).split('.');
-        let parts = parts.all(|part| (1..=63).contains(&part.len()) && part.chars().all(letters));
-        (name.len() <= 253 && parts, port)
+        let whole = name.strip_suffix('.').unwrap_or(name);
+        let mut parts = whole.split('.');
+        let last = whole.rsplit('.').next().unwrap_or_default();
+        let hex = last.strip_prefix("0x").or(last.strip_prefix("0X"));
+        let number = last.chars().all(|c| c.is_ascii_digit())
+            || hex.is_some_and(|hex| hex.chars().all(|c| c.is_ascii_hexdigit()));
+        let named = name.len() <= 253
+            && parts.all(|part| (1..=63).contains(&part.len()) && part.chars().all(letters));
+        (
+            named && (!number || whole.parse::<Ipv4Addr>().is_ok()),
+            port,
+        )
     };
     let port = port.is_empty()
         || (port.strip_prefix(':')).is_some_and(|port| {
-            let digits = port.len() <= 5 && port.chars().all(|c| c.is_ascii_digit());
-            digits && port.parse::<u16>().is_ok()
+            let own = port.parse::<u16>();
+            own.is_ok_and(|own| own.to_string() == port)
         });
     named && port
 }
@@ -305,6 +337,45 @@ mod tests {
     }
 
     #[test]
+    fn a_link_in_a_row_that_is_partly_in_view_is_whole() -> Result<()> {
+        let lines: String = (10..40).map(|i| format!("https://a.b/{i}\r\n")).collect();
+        let (mut d, _) = shows(&lines)?;
+        d.scroll(-3 * crate::ROW - crate::ROW / 2)?;
+        let shown = d.present()?;
+        let (view, more) = (shown.view, shown.below.is_some());
+        assert!(more, "a sixth row, half of it");
+        let last = d.link(view, (5, 3))?.unwrap();
+        assert_eq!(last.at, [(5, 0), (5, 13)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_site_goes_on_after_what_a_browser_takes_for_a_point_or_leaves_out() {
+        for between in [
+            "\u{3002}",
+            "\u{ff0e}",
+            "\u{ff61}",
+            "\u{ad}",
+            "\u{ad}\u{2060}",
+        ] {
+            let text = format!("https://a.b{between}c.d/");
+            assert_eq!(link(&text, (0, 3)), None, "{between:?}");
+            let text = format!("https://a.b{between}\u{ff41}\u{ff44}");
+            assert_eq!(link(&text, (0, 3)), None, "{between:?}, not in ASCII");
+        }
+        // Where the site is over, they end the address, as they end a sentence.
+        for text in [
+            "https://a.b\u{3002}",
+            "https://a.b\u{3002} c",
+            "https://a.b\u{2502}c",
+        ] {
+            assert_eq!(link(text, (0, 3)).unwrap().0, "https://a.b", "{text}");
+        }
+        let path = link("https://a.b/c\u{3002}d", (0, 3)).unwrap();
+        assert_eq!(path.0, "https://a.b/c");
+    }
+
+    #[test]
     fn an_address_that_does_not_say_where_it_leads_is_none() {
         for text in [
             "https://",
@@ -351,6 +422,15 @@ mod tests {
             "[]".into(),
             "[a.example]".into(),
             "[ab]".into(),
+            // A number that a browser reads as another one.
+            "0177.0.0.1".into(),
+            "127.1".into(),
+            "2130706433".into(),
+            "0x7f000001".into(),
+            "a.0x1".into(),
+            "1.2.3.4.5".into(),
+            "a.example:080".into(),
+            "[0:0:0:0:0:0:0:1]".into(),
             format!("[{}1]", "0:".repeat(30)),
         ] {
             assert_eq!(site(&format!("https://{name}/")), None, "{name}");
@@ -360,6 +440,7 @@ mod tests {
             "a.example.".into(),
             "localhost:3000".into(),
             "my_host-1".into(),
+            "10.0.0.a".into(),
             "192.168.0.1:8".into(),
             "[::ffff:10.0.0.1]:80".into(),
             format!("{}.example", "a".repeat(63)),

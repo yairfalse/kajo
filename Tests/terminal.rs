@@ -3,7 +3,7 @@
 use kajo::Workspace;
 use std::{
     fs::{self, DirBuilder},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::Mutex,
@@ -1642,6 +1642,7 @@ fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing
 /// A browser for this home that only writes down what it is asked to open.
 #[cfg(feature = "ghostty-pane")]
 fn browser(home: &Path, visited: &Path) {
+    use std::os::unix::fs::PermissionsExt;
     let program = home.join("browser");
     let visited = visited.display();
     let script =

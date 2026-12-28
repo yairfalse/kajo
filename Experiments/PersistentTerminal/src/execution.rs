@@ -945,7 +945,9 @@ impl Direct {
             return Ok(None);
         };
         let screen = term.screen()?;
-        let last = (usize::from(screen.rows) - 1, usize::from(screen.cols) - 1);
+        // With part of a row above the view there is part of another one below.
+        let rows = usize::from(screen.rows) + usize::from(self.surface.below.is_some());
+        let last = (rows - 1, usize::from(screen.cols) - 1);
         let [from, to] = link.at;
         link.at = [
             (from.0.checked_sub(top)).map_or((0, 0), |y| (y, from.1)),

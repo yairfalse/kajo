@@ -1895,18 +1895,27 @@ extension KajoApp {
         try await wait("a list of links") { pane.content.contains("listed42") }
         pane.mouseMoved(with: try mouse(.mouseMoved, 6, .command))
         var seen: [String] = []
+        /// Each begins anew, without what is left of a turn before it.
+        func wheel(_ rows: CGFloat) throws {
+            let points = Int32((rows * pane.painter.cell.height).rounded())
+            guard let made = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: points, wheel2: 0, wheel3: 0)
+            else { throw KajoError("No wheel event") }
+            made.setIntegerValueField(.scrollWheelEventScrollPhase, value: 1)
+            guard let event = NSEvent(cgEvent: made), event.phase == .began else { throw KajoError("No wheel event that begins") }
+            pane.scrollWheel(with: event)
+        }
         for rows in [20.2, 0.5] {
-            let points = Int32((rows * pane.painter.cell.height).rounded()), before = pane.shift
-            guard let made = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: points, wheel2: 0, wheel3: 0),
-                  let wheel = NSEvent(cgEvent: made) else { throw KajoError("No wheel event") }
-            pane.scrollWheel(with: wheel)
+            let before = pane.shift, prior = pane.view
+            try wheel(rows)
             try await wait("the link of another row") {
                 let lines = pane.cut?.screen.lines ?? [], under = Int((at(6).y + pane.shift) / pane.painter.cell.height)
                 guard pane.shift != before, lines.indices.contains(under), let target = pane.link?.target else { return false }
                 return lines[under].map(\.text).joined().trimmingCharacters(in: .whitespaces) == target && pane.hint.told == " \(target) "
             }
+            if !seen.isEmpty, pane.view != prior { throw KajoError("This was more than a part of a row") }
             seen.append(pane.link?.target ?? "")
         }
+        try wheel(0)
         guard seen[0] != seen[1] else { throw KajoError("Half a row further there is still \(seen)") }
         pane.mouseMoved(with: try mouse(.mouseMoved, 1, []))
         pane.text("clear\r")
