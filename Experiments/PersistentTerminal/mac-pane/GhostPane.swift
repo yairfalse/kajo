@@ -444,7 +444,7 @@ final class GhostPane: NSView, NSTextInputClient {
             }
             NSAccessibility.post(element: self, notification: .valueChanged)
         }
-        if let answer = event["finds"] as? [Int], answer.count == 3 {
+        if searching, let answer = event["finds"] as? [Int], answer.count == 3 {
             // One answer is for every press of Return that the engine knew of.
             if search == searches { waiting = false }
             followsFind = true
