@@ -127,27 +127,31 @@ second round someone was using the Mac again; the two rounds agree.
 .build/launch "$a" "$b" 10 --ghostty --fresh > .build/first.raw   # a minute and a half of windows
 ```
 
-### Commands beside a pane that prints without end
+### Commands beside a busy pane and a slow plugin
 
-28 December 2026, default branch at `33aa1ed`, both apps built from one
-checkout. The palette, the other pane and a search
+28 December 2026, default branch at `7cba555` plus the probe's third part, both apps built
+from one checkout. The palette, the other pane and a search
 in the history are asked for from outside the main thread, so waiting for a busy one
-counts. The split beside is quiet or runs `seq` without end, in turns, and must have
-printed more after each sample. The lowest and highest of four runs of 40 samples each,
+counts. They take turns with a quiet split, a split that runs `seq` without end and must have
+printed more after each sample, and a plugin whose view is open and that has not
+answered yet. The lowest and highest of four runs of 40 samples each,
 the builds taking turns ([raw lines](mac-busy.raw)), in milliseconds:
 
-| | SwiftTerm, quiet | SwiftTerm, busy | Ghostty, quiet | Ghostty, busy |
-|---|---:|---:|---:|---:|
-| The palette, p50 | 14.5 to 15.4 | 13.0 to 14.1 | 12.9 to 13.1 | 13.4 to 15.1 |
-| The palette, p95 | 15.9 to 16.3 | 14.8 to 15.4 | 14.9 to 16.2 | 15.3 to 16.8 |
-| The other pane, p50 | 1.3 to 1.4 | 1.2 to 1.2 | 1.2 to 1.3 | 1.4 to 1.5 |
-| The other pane, p95 | 3.0 to 3.4 | 1.9 to 3.3 | 2.6 to 2.9 | 3.3 to 6.5 |
-| A search in the history, p50 | 3.1 to 5.4 | 4.5 to 5.1 | 7.0 to 7.0 | 7.8 to 8.2 |
-| A search in the history, p95 | 6.0 to 6.4 | 6.2 to 7.8 | 7.4 to 7.7 | 8.5 to 10.2 |
+| | SwiftTerm, quiet | Busy split | Slow plugin | Ghostty, quiet | Busy split | Slow plugin |
+|---|---:|---:|---:|---:|---:|---:|
+| The palette, p50 | 11.6 to 13.2 | 13.3 to 14.3 | 13.4 to 13.9 | 12.1 to 12.6 | 13.3 to 13.7 | 12.3 to 12.5 |
+| The palette, p95 | 15.0 to 15.4 | 14.9 to 15.1 | 15.3 to 15.7 | 13.8 to 15.4 | 15.4 to 15.8 | 14.8 to 16.0 |
+| The other pane, p50 | 1.1 to 1.2 | 1.2 to 1.3 | 1.3 to 1.7 | 1.1 to 1.2 | 1.3 to 1.4 | 1.1 to 1.2 |
+| The other pane, p95 | 1.9 to 3.1 | 2.6 to 3.1 | 3.3 to 3.5 | 2.4 to 2.7 | 3.0 to 3.2 | 2.5 to 2.7 |
+| A search in the history, p50 | 3.9 to 5.1 | 3.1 to 4.7 | 3.0 to 4.1 | 6.6 to 6.7 | 6.0 to 7.2 | 4.2 to 4.5 |
+| A search in the history, p95 | 6.1 to 7.3 | 6.1 to 7.7 | 6.2 to 6.6 | 7.3 to 7.8 | 7.5 to 9.1 | 7.2 to 8.0 |
 
-**A busy pane costs Ghostty up to 2 ms at the median**: that much for the palette, 1.2 ms for
-a search and 0.2 ms for the other pane. At p95 the other pane took up to 3.7 ms longer.
-SwiftTerm's palette and other pane were no slower at the median, its search up to 1.7 ms. The
+**A busy pane costs Ghostty up to 1.4 ms at the median**, against the quiet split of the same
+run: that much for the palette, 0.6 ms for a search and 0.2 ms for the other pane. At p95 it
+is up to 1.6 ms. **A plugin that does not answer costs Ghostty no more than 0.3 ms at the
+median.** The search was 2.3 to 2.4 ms faster beside it. The plugin's view makes the
+panes narrower; whether that is the reason was not looked into. SwiftTerm's palette took
+0.7 to 1.8 ms longer beside the plugin and the other pane up to 0.5 ms. The
 clocks stop when the palette's field or the other pane has the keyboard and when the match is
 selected, not at a drawn frame. Both engines keep 500 lines here and select the match in the
 terminal.
@@ -158,11 +162,14 @@ the palette. It opened a sheet then to search lines that have left the screen; s
 was not traced, so other changes since then may have a part in it, nor why SwiftTerm's search
 took 3 ms then and 3 to 5 ms now. One of 23
 Ghostty runs of an earlier version of this probe ended without a result, and its message was
-not kept; that version could start the next step before the flood had ended. A slow plugin
-was not part of this. No limits had been set.
+not kept; that version could start the next step before the flood had ended. No limits had
+been set.
+
+Two changed builds each make the probe fail: one whose plugin answers at once, and one that runs
+plugins on the main thread.
 
 ```sh
-"$a" --busy-probe   # up to a minute; the window floats and leaves the keyboard alone
+KAJO_DATA_DIR=$(mktemp -d) "$a" --busy-probe   # up to a minute; the window floats and leaves the keyboard alone
 ```
 
 ### Direct and lasting shells, on the Mac and in a Linux VM
