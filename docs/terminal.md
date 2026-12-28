@@ -32,6 +32,7 @@ separately. This replaces the page of 19 December for
 | Select more than one screen | Yes | — | Yes | — | — |
 | Find | Yes | Yes | Yes | Yes | — |
 | Mouse in programs | Yes | Yes | Yes | Yes | — |
+| Option or Alt as Meta | Yes | Yes, except where Option types an ASCII character | Yes | Yes | Yes |
 | Font, theme, text zoom | Yes | Yes | Yes | Yes | Yes |
 | Cursor shape, from the settings and from programs | Yes | Yes, steady; a hosted shell from the settings only | Yes | Yes | From the settings |
 | Line spacing and history size from the settings | Yes | Yes, but a host decides how much history it keeps | Yes | Yes | Line spacing |
@@ -48,6 +49,13 @@ Kajo turned Ghostty's images off. On the Mac a direct Ghostty pane supports the
 program that switches it on, as Claude Code and Codex do: Shift+Return is a key of its
 own, and releases and repeats are told. The Linux tabs do not support it yet, and
 neither do hosted shells.
+
+In a Mac Ghostty pane, Option with a letter sends Escape and the letter, and Option with
+Left or Right goes back or forward by a word. A keyboard layout that needs Option for
+an ASCII character, such as `[` on a German one, types that character. Other characters
+that Option makes, such as `ß` or a dead `~`, cannot be typed that way, as in the
+installed app. Page Up and Page Down scroll at a shell's prompt, and go to a full-screen
+program.
 
 ### Measured against today's engine
 
