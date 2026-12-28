@@ -81,6 +81,9 @@ pub struct Engine {
     cells: H,
     /// Null until something is searched for.
     search: H,
+    /// The first and last cell of the match that was gone to. The engine can choose one
+    /// too, but only the next one in an order that is not always that of the rows.
+    chosen: Option<[Tracked; 2]>,
     pixels: (u32, u32),
     /// The rows to keep above the screen, if a number was given.
     keep: Option<usize>,
@@ -221,6 +224,7 @@ impl Engine {
             iter: null_mut(),
             cells: null_mut(),
             search: null_mut(),
+            chosen: None,
             pixels: c.cell_pixels,
             keep: None,
             #[cfg(test)]
@@ -612,8 +616,8 @@ impl Engine {
         Ok(status == SEARCH_STATUS_COMPLETE)
     }
 
-    /// Show the terminal as it is now to the search, before `searched`.
-    pub fn search_feed(&mut self) -> Result<()> {
+    /// Show the terminal as it is now to the search.
+    fn search_feed(&mut self) -> Result<()> {
         unsafe { check(ghostty_search_feed(self.search)) }
     }
 
@@ -621,69 +625,120 @@ impl Engine {
     /// is the newest. Moves the view if the match is not in it. False if there
     /// is none.
     pub fn search_select(&mut self, up: bool) -> Result<bool> {
-        let go = if up || self.searched()?.is_none() {
-            ghostty_search_select_next
-        } else {
-            ghostty_search_select_prev
+        self.search_feed()?;
+        let all = self.matches()?;
+        let Some(last) = all.len().checked_sub(1) else {
+            self.chosen = None;
+            return Ok(false);
         };
-        match unsafe { go(self.search) } {
-            NO_VALUE => Ok(false),
-            code => check(code).map(|()| true),
+        let at = match self.chosen_of(&all)? {
+            None => 0,
+            Some(at) if up => (at + 1) % all.len(),
+            Some(at) => at.checked_sub(1).unwrap_or(last),
+        };
+        let mut ends = Vec::with_capacity(2);
+        for cell in [&all[at].start, &all[at].end] {
+            let mut place = Place::default();
+            check(unsafe {
+                ghostty_terminal_point_from_grid_ref(self.term, cell, POINT_TAG_SCREEN, &mut place)
+            })?;
+            ends.push((place.y as usize, place.x.into()));
         }
+        ends.sort_unstable();
+        self.chosen = Some([self.track(ends[0])?, self.track(ends[1])?]);
+        let (up, most) = self.scrolled()?;
+        let top = most - up;
+        if ends[0].0 < top || ends[1].0 >= top + usize::from(self.screen()?.rows) {
+            self.scroll((ends[0].0 as i64 - top as i64) as i32)?;
+        }
+        Ok(true)
     }
 
-    /// Which match is selected, counted from the newest, and how many there are.
-    pub fn search_count(&self) -> Result<(usize, usize)> {
-        let (mut at, mut total) = (0usize, 0usize);
+    /// Begin again at the newest match.
+    pub fn search_anew(&mut self) {
+        self.chosen = None;
+    }
+
+    /// Every match so far, the newest first.
+    fn matches(&self) -> Result<Vec<Selection>> {
         if self.search.is_null() {
-            return Ok((at, total));
+            return Ok(Vec::new());
         }
-        unsafe {
-            check(ghostty_search_get(
-                self.search,
-                SEARCH_DATA_TOTAL_MATCHES,
-                out(&mut total),
-            ))?;
-            match ghostty_search_get(self.search, SEARCH_DATA_SELECTED_INDEX, out(&mut at)) {
-                NO_VALUE => return Ok((0, total)),
-                code => check(code)?,
+        let mut list = Matches::default();
+        let get = |list: &mut Matches| unsafe {
+            ghostty_search_get(self.search, SEARCH_DATA_MATCHES, out(list))
+        };
+        match get(&mut list) {
+            OUT_OF_SPACE => (),
+            code => return check(code).map(|()| Vec::new()),
+        }
+        let mut all: Vec<_> = (0..list.len).map(|_| Selection::default()).collect();
+        (list.ptr, list.cap) = (all.as_mut_ptr(), all.len());
+        check(get(&mut list))?;
+        all.truncate(list.len);
+        // The running screen can lie on more than one of the engine's pages. It lists what is
+        // on those from the oldest page to the newest, and only what is above them in order.
+        let mut pages = Vec::new();
+        for y in 0..self.screen()?.rows.into() {
+            let at = Point {
+                tag: POINT_TAG_ACTIVE,
+                value: Coordinate {
+                    x: 0,
+                    y,
+                    reserved: 0,
+                },
+            };
+            let mut cell = GridRef::default();
+            check(unsafe { ghostty_terminal_grid_ref(self.term, at, &mut cell) })?;
+            if pages.last() != Some(&cell.node) {
+                pages.push(cell.node);
             }
         }
-        Ok((at + 1, total))
+        let page = |found: &Selection| pages.iter().rposition(|page| *page == found.start.node);
+        let end = all.iter().position(|found| page(found).is_none());
+        let end = end.unwrap_or(all.len());
+        all[..end].sort_by_key(|found| std::cmp::Reverse(page(found)));
+        Ok(all)
     }
 
-    /// The first and last cell of the selected match, as row and column. Rows
-    /// count from the oldest one kept. Call `search_feed` first if the terminal
-    /// changed.
-    pub fn searched(&self) -> Result<Option<[(usize, usize); 2]>> {
-        if self.search.is_null() {
+    /// Which of these is the one that was gone to. None if other text is there now.
+    fn chosen_of(&self, all: &[Selection]) -> Result<Option<usize>> {
+        let Some(chosen) = &self.chosen else {
             return Ok(None);
-        }
-        let mut found = Selection::default();
-        unsafe {
-            match ghostty_search_get(self.search, SEARCH_DATA_SELECTED_MATCH, out(&mut found)) {
+        };
+        let mut now = [GridRef::default(), GridRef::default()];
+        for (cell, now) in chosen.iter().zip(&mut now) {
+            match unsafe { ghostty_tracked_grid_ref_snapshot(cell.0, now) } {
                 NO_VALUE => return Ok(None),
                 code => check(code)?,
             }
         }
-        let mut ends = [(0, 0); 2];
-        for (cell, end) in [&found.start, &found.end].into_iter().zip(&mut ends) {
-            let mut at = Place::default();
-            unsafe {
-                match ghostty_terminal_point_from_grid_ref(
-                    self.term,
-                    cell,
-                    POINT_TAG_SCREEN,
-                    &mut at,
-                ) {
-                    NO_VALUE => return Ok(None),
-                    code => check(code)?,
-                }
-            }
-            *end = (at.y as usize, at.x.into());
+        Ok(all
+            .iter()
+            .position(|found| found.start == now[0] && found.end == now[1]))
+    }
+
+    /// Which match was gone to, counted from the newest, and how many there are.
+    pub fn search_count(&self) -> Result<(usize, usize)> {
+        let all = self.matches()?;
+        Ok((self.chosen_of(&all)?.map_or(0, |at| at + 1), all.len()))
+    }
+
+    /// The first and last cell of the match that was gone to, as row and column. Rows
+    /// count from the oldest one kept. Looks at the terminal as it is now.
+    pub fn searched(&mut self) -> Result<Option<[(usize, usize); 2]>> {
+        if self.chosen.is_none() {
+            return Ok(None);
         }
-        ends.sort_unstable();
-        Ok(Some(ends))
+        self.search_feed()?;
+        if self.chosen_of(&self.matches()?)?.is_none() {
+            return Ok(None);
+        }
+        let [from, to] = self.chosen.as_ref().unwrap();
+        Ok(self
+            .tracked(from)?
+            .zip(self.tracked(to)?)
+            .map(<[_; 2]>::from))
     }
 
     /// Follow a cell, by its row from the oldest one kept and its column.
@@ -1180,14 +1235,13 @@ mod abi {
         CELL_WIDE_SPACER_TAIL = 2;
         CELL_WIDE_WIDE = 1;
         STYLE_FLAG_INVISIBLE = 32;
+        POINT_TAG_ACTIVE = 0;
         POINT_TAG_SCREEN = 2;
         POINT_TAG_HISTORY = 3;
         SEARCH_STATUS_FEED_REQUIRED = 1;
         SEARCH_STATUS_COMPLETE = 2;
         SEARCH_OPT_NEEDLE = 1;
-        SEARCH_DATA_TOTAL_MATCHES = 3;
-        SEARCH_DATA_SELECTED_INDEX = 4;
-        SEARCH_DATA_SELECTED_MATCH = 5;
+        SEARCH_DATA_MATCHES = 6;
         TERMINAL_SCROLL_VIEWPORT_DELTA = 2;
         FORMATTER_FORMAT_VT = 1;
         FORMATTER_OPT_EMIT = 1;
@@ -1234,6 +1288,7 @@ mod abi {
         layout!(Coordinate, GhosttyPointValue);
         layout!(GridRef, GhosttyGridRef, node, x, y);
         layout!(Selection, GhosttySelection, start, end, rectangle);
+        layout!(Matches, GhosttySelectionBuffer, ptr, cap, len);
         layout!(Place, GhosttyPointCoordinate, x, y);
         layout!(i32, GhosttySearchStatus);
         layout!(i32, GhosttyFormatterFormat);
@@ -1304,9 +1359,10 @@ mod abi {
         pub value: Coordinate,
     }
     #[repr(C)]
-    #[derive(Default)]
+    #[derive(Default, PartialEq)]
     pub(super) struct GridRef {
-        node: H,
+        /// The page. Only good for telling whether two cells are in the same one.
+        pub node: H,
         x: u16,
         y: u16,
     }
@@ -1316,6 +1372,13 @@ mod abi {
         pub start: GridRef,
         pub end: GridRef,
         rectangle: bool,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct Matches {
+        pub ptr: *mut Selection,
+        pub cap: usize,
+        pub len: usize,
     }
     #[repr(C)]
     #[derive(Default)]
@@ -1360,8 +1423,6 @@ mod abi {
         pub(super) fn ghostty_search_free(s: H);
         pub(super) fn ghostty_search_tick(s: H, status: *mut i32) -> R;
         pub(super) fn ghostty_search_feed(s: H) -> R;
-        pub(super) fn ghostty_search_select_next(s: H) -> R;
-        pub(super) fn ghostty_search_select_prev(s: H) -> R;
         pub(super) fn ghostty_search_set(s: H, key: i32, value: *const c_void) -> R;
         pub(super) fn ghostty_search_get(s: H, key: i32, value: *mut c_void) -> R;
         pub(super) fn ghostty_terminal_point_from_grid_ref(
@@ -1370,6 +1431,10 @@ mod abi {
             tag: i32,
             out: *mut Place,
         ) -> R;
+        pub(super) fn ghostty_terminal_grid_ref_track(t: H, p: Point, r: *mut H) -> R;
+        pub(super) fn ghostty_tracked_grid_ref_free(r: H);
+        pub(super) fn ghostty_tracked_grid_ref_point(r: H, tag: i32, out: *mut Place) -> R;
+        pub(super) fn ghostty_tracked_grid_ref_snapshot(r: H, out: *mut GridRef) -> R;
         pub(super) fn ghostty_terminal_scroll_viewport(t: H, to: Scroll) -> R;
         pub(super) fn ghostty_terminal_new(
             a: *const c_void,
@@ -1402,10 +1467,6 @@ mod abi {
         pub(super) fn ghostty_row_get(row: u64, key: i32, out: H) -> i32;
         pub(super) fn ghostty_cell_get(cell: u64, key: i32, out: H) -> i32;
         pub(super) fn ghostty_terminal_grid_ref(t: H, p: Point, r: *mut GridRef) -> i32;
-        pub(super) fn ghostty_terminal_grid_ref_track(t: H, p: Point, r: *mut H) -> R;
-        pub(super) fn ghostty_tracked_grid_ref_free(r: H);
-        pub(super) fn ghostty_tracked_grid_ref_point(r: H, tag: i32, out: *mut Place) -> R;
-        pub(super) fn ghostty_tracked_grid_ref_snapshot(r: H, out: *mut GridRef) -> R;
         pub(super) fn ghostty_formatter_terminal_new(a: *const c_void, f: *mut H, t: H) -> R;
         pub(super) fn ghostty_formatter_set(f: H, key: i32, value: *const c_void) -> R;
         pub(super) fn ghostty_formatter_format_buf(

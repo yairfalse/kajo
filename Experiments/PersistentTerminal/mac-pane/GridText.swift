@@ -128,10 +128,12 @@ struct GridText {
                      length: range.length, rects: rects(range))
     }
 
-    /// Nowhere if this grid has fewer rows than the one it was made in.
+    /// Nowhere if this grid is too small for it. The match can be from an earlier one.
     func range(of match: Match) -> NSRange {
-        guard cells.indices.contains(match.rows.lowerBound) else { return NSRange(location: NSNotFound, length: 0) }
-        return NSRange(location: cells[match.rows.lowerBound][0].location + match.offset, length: match.length)
+        let none = NSRange(location: NSNotFound, length: 0)
+        guard cells.indices.contains(match.rows.lowerBound), let end = cells.last?.last?.upperBound else { return none }
+        let start = cells[match.rows.lowerBound][0].location + match.offset
+        return start + match.length <= end ? NSRange(location: start, length: match.length) : none
     }
 
     /// Whether a match is this text in these cells. A new width can wrap the same text anew.
