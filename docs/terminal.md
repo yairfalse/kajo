@@ -359,6 +359,9 @@ there, and leaves a second later. Without overlay scrolling in the desktop's set
 it stays until the view is back at the end. At the end, a program that follows the
 mouse keeps the edge to itself.
 
+After the shell or agent in it has ended, a direct pane can still be scrolled, searched
+and copied, until it closes.
+
 **Find in Terminal** searches the screen and all earlier output, from the newest
 match, and says which one shows and how many it found. It takes the text as it
 is; only ASCII letters match in either case. A match can cross a soft wrap. The
