@@ -3757,6 +3757,19 @@ fn check_scroll_bar() {
         place().0 == 0 && bar.widget.is_visible()
     });
     pump("the bar stays at the end", &|| !bar.widget.is_visible());
+    // Where the desktop wants bars that stay, it stays until the view is back.
+    settings.set_gtk_overlay_scrolling(false);
+    pane.tx.offer(Input::Scroll(-5 * ROW));
+    pump("no bar that stays", &|| {
+        place().0 == 5 && bar.widget.is_visible()
+    });
+    let gone = turn(Duration::from_millis(1500), &|| !bar.widget.is_visible());
+    assert!(!gone, "the bar left a view of earlier output");
+    pane.tx.offer(Input::Place(0));
+    pump("the bar stays for a view at the end", &|| {
+        place().0 == 0 && !bar.widget.is_visible()
+    });
+    settings.set_gtk_overlay_scrolling(true);
     pane.tx.offer(Input::Text(b"\n".to_vec()));
     pump("no mouse", &|| shows("MOUSE"));
     to(width - 3, height / 2);
@@ -3950,6 +3963,7 @@ fn check_blinking() {
     turns(150);
     assert_eq!(turns(300), 0, "it blinks against the desktop's setting");
     settings.set_gtk_cursor_blink(true);
+    assert!(turns(400) > 0, "it waits for a key to blink again");
     enter();
     let start = std::time::Instant::now();
     while !pane.tx.input.lock().unwrap().over {
