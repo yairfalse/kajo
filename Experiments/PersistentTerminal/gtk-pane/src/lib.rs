@@ -233,9 +233,10 @@ enum Input {
     Keep(u32),
     /// A change to the selection, with its number.
     Mark(u32, Mark),
-    /// Tell the selected text for the clipboard, or for the primary one.
+    /// Tell the selected text for the clipboard, or for the primary one, and which copy it is.
     Copy {
         primary: bool,
+        copy: u32,
     },
 }
 
@@ -267,7 +268,54 @@ enum Access {
 struct Copied {
     primary: bool,
     marks: u32,
+    copy: u32,
     text: String,
+}
+
+/// Which copy the clipboard and the primary selection have. Every pane and every other app
+/// shares the two, and an answer of the engine can come after the next copy.
+#[derive(Default)]
+struct Copies {
+    /// The number of the last copy that somebody asked for.
+    asked: Cell<u32>,
+    has: [Cell<u32>; 2],
+    watched: Cell<bool>,
+}
+
+thread_local!(static COPIES: Rc<Copies> = Rc::default());
+
+impl Copies {
+    fn of(widget: &gtk::Widget) -> Rc<Self> {
+        let copies = COPIES.with(Rc::clone);
+        if !copies.watched.replace(true) {
+            let boards = [widget.clipboard(), widget.primary_clipboard()];
+            for (i, board) in boards.into_iter().enumerate() {
+                let copies = copies.clone();
+                board.connect_changed(move |_| copies.has[i].set(copies.ask()));
+            }
+        }
+        copies
+    }
+
+    fn ask(&self) -> u32 {
+        self.asked.set(self.asked.get() + 1);
+        self.asked.get()
+    }
+
+    /// Put a copy where it belongs, unless something newer is there.
+    fn put(&self, widget: &gtk::Widget, primary: bool, copy: u32, text: &str) {
+        let has = &self.has[usize::from(primary)];
+        if copy < has.get() {
+            return;
+        }
+        if primary {
+            widget.primary_clipboard().set_text(text);
+        } else {
+            widget.clipboard().set_text(text);
+        }
+        // It counted as a change by itself, newer than copies that are still to come.
+        has.set(copy);
+    }
 }
 
 /// What the worker has to say apart from frames. A pane in a background tab
@@ -825,12 +873,13 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
             interactive = true;
         }
         // Without a selection the clipboard keeps what it has.
-        if let Some(Input::Copy { primary }) = next
+        if let Some(Input::Copy { primary, copy }) = next
             && let Some(text) = direct.marked_text()?
         {
             let copied = Copied {
                 primary,
                 marks: frame.marks,
+                copy,
                 text,
             };
             report |= (rx.lock().unwrap()).tell(|r| r.copied.push(copied));
@@ -1373,8 +1422,6 @@ struct Viewport {
     beyond: bool,
     /// All its text, once the engine told it.
     told: Option<String>,
-    /// Which selection the clipboard and the primary selection have.
-    put: [u32; 2],
     /// The button is down, and the engine knows where.
     held: bool,
     /// Where the pointer is, if it moved since.
@@ -1457,16 +1504,11 @@ impl Viewport {
         self.marking |= self.mark(tx, Mark::To { view, at: [hit; 2] });
     }
 
-    /// The text can come after the next selection was made. False if that one is on the
-    /// clipboard already.
-    fn hear(&mut self, copied: &Copied) -> bool {
+    /// The text can come after the next selection was made.
+    fn hear(&mut self, copied: Copied) {
         if self.marking && copied.marks == self.marks {
-            self.told = Some(copied.text.clone());
+            self.told = Some(copied.text);
         }
-        let put = &mut self.put[usize::from(copied.primary)];
-        let newer = copied.marks >= *put;
-        *put = copied.marks.max(*put);
-        newer
     }
 
     /// The text of the whole selection, if it is known here.
@@ -1480,12 +1522,13 @@ impl Viewport {
     /// Put the selected text on a clipboard, now or when the engine told it.
     fn copy(&mut self, tx: &Viewer, widget: &gtk::Widget, primary: bool) {
         if let Some(text) = self.whole() {
-            set_text(widget, primary, &text);
-            self.put[usize::from(primary)] = self.marks;
+            let copies = Copies::of(widget);
+            copies.put(widget, primary, copies.ask(), &text);
             // It can be out of view when someone asks next.
             self.told = Some(text);
         } else if self.marking {
-            tx.offer(Input::Copy { primary });
+            let copy = Copies::of(widget).ask();
+            tx.offer(Input::Copy { primary, copy });
         }
     }
 
@@ -2757,8 +2800,51 @@ fn gtk_private_clipboards() {
     assert_eq!(read(regular.clone()).unwrap().len(), MAX_PASTE);
     regular.set_text(&"x".repeat(MAX_PASTE + 1));
     assert!(read(regular).is_none());
+    check_late_copies(area.upcast_ref(), &read);
     check_clipboard_controls(area, read);
     check_long_selection(read);
+}
+
+/// Answers of the engine come in the order they were asked for in each pane, but other
+/// panes and apps put something on the clipboard in between.
+#[cfg(test)]
+fn check_late_copies(widget: &gtk::Widget, read: &impl Fn(gdk::Clipboard) -> Option<Vec<u8>>) {
+    let copies = Copies::of(widget);
+    let has = |primary: bool, text: &str| {
+        let board = if primary {
+            widget.primary_clipboard()
+        } else {
+            widget.clipboard()
+        };
+        assert_eq!(read(board).unwrap(), text.as_bytes());
+    };
+    for primary in [false, true] {
+        // Two asked for by one pane, and both late.
+        let (first, second) = (copies.ask(), copies.ask());
+        copies.put(widget, primary, first, "first");
+        has(primary, "first");
+        copies.put(widget, primary, second, "second");
+        has(primary, "second");
+        // Another pane had its text at once.
+        let late = copies.ask();
+        copies.put(widget, primary, copies.ask(), "at once");
+        copies.put(widget, primary, late, "late");
+        has(primary, "at once");
+        // It is not on the other one, so that still gets its own.
+        copies.put(widget, !primary, late, "other");
+        has(!primary, "other");
+        // Somebody else put something there.
+        let late = copies.ask();
+        if primary {
+            widget.primary_clipboard().set_text("theirs");
+        } else {
+            widget.clipboard().set_text("theirs");
+        }
+        copies.put(widget, primary, late, "late");
+        has(primary, "theirs");
+        copies.put(widget, primary, copies.ask(), "after it");
+        has(primary, "after it");
+    }
 }
 
 /// Hold the button above a pane until earlier output has scrolled into view, let go
@@ -2857,7 +2943,11 @@ fn check_long_selection(read: impl Fn(gdk::Clipboard) -> Option<Vec<u8>>) {
     assert_eq!(text(read(pane.area.clipboard())), all);
     // The engine has nothing selected any more, so the clipboard keeps its text.
     pane.tx.offer(Input::Mark(1000, Mark::Clear));
-    pane.tx.offer(Input::Copy { primary: false });
+    let copy = u32::MAX;
+    pane.tx.offer(Input::Copy {
+        primary: false,
+        copy,
+    });
     pane.tx.offer(Input::Mark(1001, Mark::Clear));
     pump("no clear", &|| pane.visible.borrow().frame.marks == 1001);
     assert_eq!(text(read(pane.area.clipboard())), all);
@@ -3416,14 +3506,6 @@ fn clipboard_controls(
     area.add_controller(drag.clone());
     drag.group_with(&click);
     (keys, im)
-}
-
-fn set_text(widget: &gtk::Widget, primary: bool, text: &str) {
-    if primary {
-        widget.primary_clipboard().set_text(text);
-    } else {
-        widget.clipboard().set_text(text);
-    }
 }
 
 /// Scroll while the pointer is held above or below the pane, faster further away. The
@@ -4319,7 +4401,10 @@ fn a_scrolled_view_keeps_its_place_and_colours_until_something_is_typed() {
     held.accept(after(&|f| top(f) == "row 61"));
     assert!(held.marking && held.anchor.is_none());
     assert_eq!((held.beyond, held.whole()), (true, None));
-    viewer.offer(Input::Copy { primary: true });
+    viewer.offer(Input::Copy {
+        primary: true,
+        copy: 7,
+    });
     let told = || std::mem::take(&mut viewer.input.lock().unwrap().report.copied);
     let until = std::time::Instant::now() + Duration::from_secs(3);
     let copied = loop {
@@ -4335,23 +4420,15 @@ fn a_scrolled_view_keeps_its_place_and_colours_until_something_is_typed() {
     // It is of this selection, and not of one that is made before it comes.
     held.marks += 1;
     let marks = held.marks;
-    assert!(held.hear(&copied));
+    assert_eq!(copied.copy, 7);
+    held.hear(copied);
     assert_eq!(held.whole(), None);
-    // The next one is on the primary selection first, and stays there. The clipboard has
-    // neither yet.
-    held.put[1] = marks;
-    assert!(!held.hear(&copied));
-    let late = Copied {
-        primary: false,
-        ..copied
-    };
-    assert!(held.hear(&late));
-    let copied = Copied {
+    held.hear(Copied {
         primary: true,
         marks,
+        copy: 8,
         text: text.clone(),
-    };
-    assert!(held.hear(&copied));
+    });
     assert_eq!(held.whole(), Some(text));
 
     // Another place shows other rows, so a selection of only the screen goes.
@@ -4808,9 +4885,9 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
     let hears = Rc::<Listeners>::default();
     let (view, widget) = (visible.clone(), area.clone());
     hears.copied.replace(Some(Box::new(move |copied| {
-        if view.borrow_mut().hear(&copied) {
-            set_text(widget.upcast_ref(), copied.primary, &copied.text);
-        }
+        let widget = widget.upcast_ref();
+        Copies::of(widget).put(widget, copied.primary, copied.copy, &copied.text);
+        view.borrow_mut().hear(copied);
     })));
     let sender = tx.clone();
     let watch = watch_frames(
