@@ -316,10 +316,14 @@ ghostty-library:
 
 ghostty-desktop: ghostty-library $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN)
 	$(CARGO) rustc --locked --release --features ghostty-pane --bin kajo-desktop -- $(GHOSTTY_RPATH)
-	$(CARGO) rustc --locked --release --manifest-path Experiments/PersistentTerminal/Cargo.toml --bin kajo-host -- $(GHOSTTY_RPATH)
+	KAJO_VT_BESIDE_APP=1 $(CARGO) rustc --locked --release --manifest-path Experiments/PersistentTerminal/Cargo.toml --bin kajo-host -- $(GHOSTTY_RPATH)
 	install -d "$(GHOSTTY_DESKTOP)"
 	install -m 755 "$(CARGO_TARGET_DIR)/release/kajo-desktop" "$(CARGO_TARGET_DIR)/release/kajo-host" $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN) "$(GHOSTTY_DESKTOP)/"
 	install -m 755 "$(KAJO_VT_LIB_DIR)/libghostty-vt.so" "$(GHOSTTY_DESKTOP)/libghostty-vt.so.1"
+	@for program in kajo-desktop kajo-host; do \
+		folders=$$(readelf -d "$(GHOSTTY_DESKTOP)/$$program" | sed -n 's/.*R[UN]*PATH.*\[\(.*\)\]/\1/p'); \
+		test "$$folders" = '$$ORIGIN:$$ORIGIN/../lib/kajo' || { \
+		echo "$$program looks for the engine in '$$folders', not only beside itself" >&2; exit 1; }; done
 
 run-ghostty: ghostty-desktop
 	install -d -m 700 "$(GHOSTTY_DESKTOP)/profile"

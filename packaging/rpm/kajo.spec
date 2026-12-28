@@ -9,8 +9,9 @@ Name:           kajo
 Version:        0.3.0
 Release:        1%{?dist}
 Summary:        Terminal workbench: your shell, and native instruments beside it
-# Kajo is MIT; the vendored crates add the rest (cargo metadata --all-features).
-License:        MIT AND (MIT OR Apache-2.0) AND (Unlicense OR MIT) AND Apache-2.0 WITH LLVM-exception AND (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT) AND Unicode-3.0
+# Kajo is MIT; the vendored crates (cargo metadata --all-features) and the projects in
+# the engine (packaging/Ghostty-LICENSE) add the rest.
+License:        MIT AND (MIT OR Apache-2.0) AND (Unlicense OR MIT) AND Apache-2.0 WITH LLVM-exception AND (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT) AND Unicode-3.0 AND BSD-3-Clause AND MIT-open-group
 URL:            https://github.com/yairfalse/kajo
 Source0:        %{url}/releases/download/v%{version}/kajo-%{version}.tar.gz
 Source1:        %{url}/releases/download/v%{version}/libghostty-vt-linux-aarch64.tar.gz

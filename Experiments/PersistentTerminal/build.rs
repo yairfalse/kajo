@@ -10,6 +10,7 @@ fn stage(source: &std::path::Path, target: &std::path::Path) -> std::io::Result<
 
 fn main() {
     println!("cargo:rerun-if-env-changed=KAJO_VT_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=KAJO_VT_BESIDE_APP");
     if let Some(dir) = env::var_os("KAJO_VT_LIB_DIR") {
         let dir = PathBuf::from(dir);
         assert!(dir.is_absolute(), "KAJO_VT_LIB_DIR must be absolute");
@@ -78,7 +79,12 @@ fn main() {
                 .expect("stage verified VT runtime for Cargo tests");
             println!("cargo:rustc-link-search=native={}", out.display());
             println!("cargo:rustc-link-lib=dylib:+verbatim={unique}");
-            println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
+            // A program that is given to others must not look in a folder of the machine
+            // that built it: anyone could put a library there. The app's build says where
+            // its library is instead (GHOSTTY_RPATH in the Makefile).
+            if env::var_os("KAJO_VT_BESIDE_APP").is_none() {
+                println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
+            }
         }
     }
 }

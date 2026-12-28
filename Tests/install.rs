@@ -28,6 +28,8 @@ fn a_linux_build_has_the_engine_where_it_is_qualified() {
         assert!(done, "{said}");
         let (engine, vte) = ("--features ghostty-pane", "--features linux-desktop");
         assert!(said.contains(engine) != said.contains(vte), "{said}");
+        // Its host must not look for the engine in a folder of the building machine.
+        assert!(said.contains(engine) == said.contains("KAJO_VT_BESIDE_APP=1 "));
         said.contains(engine)
     };
     assert!(build(&["ARCH=aarch64"]) && build(&["ARCH=x86_64"]));
