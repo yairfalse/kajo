@@ -316,6 +316,8 @@ struct Inbox {
     find: VecDeque<(String, bool)>,
     /// Changes to the selection and requests for its text, in order.
     marks: VecDeque<Input>,
+    /// The worker ended. The pane selects and copies what it shows by itself.
+    gone: bool,
     /// Something was typed, so the view goes back to the running screen. Not when the
     /// keys are sent: a search or the wheel may have moved the view since.
     home: bool,
@@ -427,6 +429,9 @@ impl Inbox {
             return true;
         }
         if matches!(input, Input::Mark(..) | Input::Copy { .. }) {
+            if self.gone {
+                return false;
+            }
             // Of a drag, only the newest place matters.
             if let (Input::Mark(_, Mark::To { .. }), Some(Input::Mark(_, Mark::To { .. }))) =
                 (&input, self.marks.back())
@@ -2825,6 +2830,31 @@ fn check_long_selection(read: impl Fn(gdk::Clipboard) -> Option<Vec<u8>>) {
     pane.tx.offer(Input::Mark(1001, Mark::Clear));
     pump("no clear", &|| pane.visible.borrow().frame.marks == 1001);
     assert_eq!(text(read(pane.area.clipboard())), all);
+    // The shell ends. What it left can be selected as often as before, even with a key
+    // that came too late for the worker to read.
+    pointer("key Return");
+    pump("the shell is still there", &|| {
+        pane.watch.as_ref().unwrap().finished.get()
+    });
+    (pane.tx.input.lock().unwrap().pending).push_back(Input::Key(b'A'));
+    for row in [1, 2, 3] {
+        let line = number(row).to_string();
+        let y = 60 + h * (2 * row as i32 + 1) / 2;
+        let old = pane.area.primary_clipboard().content();
+        for step in [
+            format!("mousemove --window %1 2 {y} mousedown 1"),
+            format!("mousemove --window %1 {x} {y} mouseup 1"),
+        ] {
+            pointer(&format!(
+                "search --onlyvisible --name ^KajoLongSelection$ {step}"
+            ));
+        }
+        pump("nothing copied from a finished shell", &|| {
+            pane.area.primary_clipboard().content() != old
+        });
+        assert_eq!(text(read(pane.area.primary_clipboard())), line);
+        assert_eq!(pane.selected_text().as_deref(), Some(line.as_str()));
+    }
     window.destroy();
 }
 
@@ -3061,6 +3091,7 @@ fn watch_frames(
             }
             report();
             ended.set(true);
+            receiver.input.lock().unwrap().gone = true;
             // Only a sequence-checked END leaves a hosted screen open.
             if receiver.input.lock().unwrap().access == Access::Ended {
                 return glib::ControlFlow::Break;
