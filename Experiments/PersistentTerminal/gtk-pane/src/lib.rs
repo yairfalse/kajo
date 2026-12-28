@@ -3624,16 +3624,24 @@ fn check_long_selection(read: impl Fn(gdk::Clipboard) -> Option<Vec<u8>>) {
     let top = number(1);
     pointer("key shift+Page_Up");
     pump("no page up after the end", &|| number(1) < top);
+    // It moves a little further. A click must not come in between.
+    pump("the page never rests", &|| {
+        let glide = pane.tx.glide.get();
+        (glide.rest, glide.speed) == (0., 0.)
+    });
     pane.tx.offer(Input::Scroll(-530 * ROW));
     pump("no scrolling after the end", &|| {
         (1001..1100).contains(&number(1))
     });
     select(1);
-    pane.tx.offer(Input::Find("1007".into(), true));
+    let told = Rc::new(Cell::new(false));
+    let hears = told.clone();
+    let asked = pane.find("1007", true, move |_| hears.set(true));
+    assert!(asked, "it refuses to search after the end");
     pump("no search after the end", &|| {
-        pane.selected_text().as_deref() == Some("1007")
+        told.get() && pane.selected_text().as_deref() == Some("1007")
     });
-    pane.tx.offer(Input::Find(String::new(), true));
+    pane.stop_find();
     let columns = pane.visible.borrow().frame.meta[0];
     window.set_default_size(300, 300);
     pump("no new width after the end", &|| {
