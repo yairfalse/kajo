@@ -109,10 +109,12 @@ create an archive for your OS and CPU with `make package`. Both include
 the standalone `kajo` CLI. You do not need Ghostty installed.
 
 To try the CLI before installing, use `./.build/kajo` from the checkout or
-its absolute path from another directory.
+its absolute path from another directory. On Apple silicon that is
+`./.build/ghostty/kajo`, which opens the app beside it.
 
 - **macOS 14 or later:** Extract the archive. Move `Kajo.app` into
-  `~/Applications` and put `kajo` on your `PATH`, for example in
+  `~/Applications` and the other programs in the archive, `kajo` and
+  those beside it, to a directory on your `PATH`, for example
   `~/.local/bin`. Drag `Kajo.app` to the Dock to keep it there, or type
   `kajo` in a shell. The bundle is ad hoc signed, not notarized.
 - **Linux:** Install GTK 4 and VTE GTK 4 (0.76 or later). On Ubuntu 24.04 the
@@ -283,8 +285,9 @@ and inspector requests. The CLI uses an [authenticated Unix socket](docs/protoco
 to publish to the running app. Plugins run as separate processes.
 
 On Apple silicon the [Ghostty desktop build](docs/terminal.md#ghostty-desktop-on-macos)
-uses the same Kajo workbench, CLI and native instruments with a
-libghostty-vt shell. It is a separate build, not a change to the installed app.
+is the default when you build from source. It has the same workbench, CLI and
+native instruments, with every pane on libghostty-vt. The next release follows it;
+0.2.1 still has SwiftTerm.
 
 Kajo has no account, network listener, daemon, or terminal recording.
 It owns the local PTYs it opens. Closing the app does not detach those
@@ -292,12 +295,15 @@ shells, and restoring a workspace does not restart commands.
 
 For an opt-in alternative, see [Persistent Terminal v0](docs/persistent-v0/README.md):
 a separate experimental host keeps a named shell alive while Kajo is closed.
-It is not part of a normal build or installation. Read the [research index](research/README.md) or the [mobile companion design](docs/mobile-companion.md) for the evidence and proposed phone experience.
+A build from source on Apple silicon includes that host, `kajo-host`, but nothing
+starts it until you ask; the released app does not have it. Read the [research index](research/README.md) or the [mobile companion design](docs/mobile-companion.md) for the evidence and proposed phone experience.
 
 ## Contributing
 
 Use the Rust toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml).
-macOS needs Apple Command Line Tools with Swift 6.2 or later. Linux needs
+macOS needs Apple Command Line Tools with Swift 6.2 or later. On Apple silicon
+it also needs the pinned [libghostty-vt archive](docs/terminal.md#ghostty-desktop-on-macos);
+`make KAJO_ENGINE=swiftterm build` works without it. Linux needs
 `pkg-config` and the GTK 4 and VTE GTK 4 development packages:
 `libgtk-4-dev` and `libvte-2.91-gtk4-dev` on Ubuntu 24.04;
 `gtk4-devel` and `vte291-gtk4-devel` on Fedora.
