@@ -12,11 +12,15 @@ switch. That was recorded wrongly. This replaces the page of 19 December for
 `6480dbc`, with the Linux font, color and cursor work since then
 ([#211](https://github.com/yairfalse/kajo/pull/211),
 [#213](https://github.com/yairfalse/kajo/pull/213),
-[#217](https://github.com/yairfalse/kajo/pull/217)). It releases nothing.
+[#217](https://github.com/yairfalse/kajo/pull/217)) and the Mac's keys, cursor, scrolling and Find
+([#220](https://github.com/yairfalse/kajo/pull/220),
+[#221](https://github.com/yairfalse/kajo/pull/221),
+[#222](https://github.com/yairfalse/kajo/pull/222),
+[#223](https://github.com/yairfalse/kajo/pull/223)). It releases nothing.
 
 | Target | Default | What is left to do |
 |---|---|---|
-| macOS arm64 | **Ghostty**, in builds from source. The released 0.2.1 has SwiftTerm | Before a release: Shift+Return and the other keys that programs ask for, and the cursor shape. Also memory after output explained; an input method and VoiceOver tried by a person; an install on a Mac without developer tools |
+| macOS arm64 | **Ghostty**, in builds from source. The released 0.2.1 has SwiftTerm | Before a release: a day of real use by a person, the first with scrolling, Find and Option keys in a Ghostty pane. Also a selection longer than one screen; a scroll bar; memory after output explained; an input method and VoiceOver tried by a person; an install on a Mac without developer tools |
 | Linux arm64 and x86_64 | VTE, until Ghostty takes over | The gaps in the next table; key echo on x86_64 timed again under X11, after #207; timings on a real screen; a package that contains the pane |
 | Intel Mac | SwiftTerm only | An engine qualified for it. The build refuses the Apple silicon library |
 | iPhone | Experimental | A real iPhone and an independently powered host ([#103](https://github.com/yairfalse/kajo/issues/103), [#105](https://github.com/yairfalse/kajo/issues/105)). Everything so far ran in the simulator |
@@ -33,6 +37,7 @@ switch. That was recorded wrongly. This replaces the page of 19 December for
 | Select words and lines, and through output elsewhere | Yes | Yes | Yes | Yes | Yes |
 | Select more than one screen | Yes | — | Yes | — | — |
 | Find | Yes | Yes | Yes | Yes | — |
+| Scroll bar | Yes | — | — | — | — |
 | Mouse in programs | Yes | Yes | Yes | Yes | — |
 | Option or Alt as Meta | Yes | Yes, except where Option types an ASCII character | Yes | Yes | Yes |
 | Font, theme, text zoom | Yes | Yes | Yes | Yes | Yes |
