@@ -1738,7 +1738,10 @@ fn a_match_is_looked_at_once_more_when_it_leaves_the_screen() -> Result<()> {
                 if shown {
                     d.present()?;
                 }
-                d.resize(to.0, to.1)?;
+                // Without a new size, one frame can bring both the other text and the output.
+                if to != from {
+                    d.resize(to.0, to.1)?;
+                }
                 feed(&mut d, &b"\r\nrow".repeat(more));
                 for _ in 0..2 {
                     d.present()?;
