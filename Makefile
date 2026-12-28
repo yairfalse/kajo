@@ -151,7 +151,12 @@ phone-app: phone-logic-test
 		Experiments/PersistentTerminal/phone-app/main.swift \
 		Experiments/PersistentTerminal/phone-app/Look.swift \
 		Experiments/PersistentTerminal/phone-app/MachineStore.swift \
-		Experiments/PersistentTerminal/phone-app/Machines.swift \
+		Experiments/PersistentTerminal/phone-app/SSH.swift \
+		Experiments/PersistentTerminal/phone-app/Home.swift \
+		Experiments/PersistentTerminal/phone-app/AddMachine.swift \
+		Experiments/PersistentTerminal/phone-app/Terminals.swift \
+		Experiments/PersistentTerminal/phone-app/Attachment.swift \
+		Experiments/PersistentTerminal/phone-app/Watch.swift \
 		Experiments/PersistentTerminal/phone-app/Composing.swift \
 		Experiments/PersistentTerminal/phone-app/Dictation.swift \
 		Experiments/PersistentTerminal/client-app/SessionEvent.swift \
