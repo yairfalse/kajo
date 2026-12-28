@@ -71,8 +71,11 @@ fn require_success(output: Output, kind: &str) {
 
 #[test]
 fn direct_marked_launch_refuses_before_gtk_registration_or_display_setup() {
+    // Where `make` put the terminal engine: Cargo's own copy of the app does not know.
+    let engine = std::env::var_os("LD_LIBRARY_PATH").map(|path| ("LD_LIBRARY_PATH", path));
     let output = Command::new(env!("CARGO_BIN_EXE_kajo-desktop"))
         .env_clear()
+        .envs(engine)
         .env("GDK_BACKEND", "x11")
         .env("CLAUDECODE", "private-test-value")
         .output()
