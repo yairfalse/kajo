@@ -700,10 +700,14 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         bar.isHidden = true
         settling = false
         cover.stop()
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         NotificationCenter.default.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: window)
         NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
         super.viewWillMove(toWindow: newWindow)
     }
+
+    /// Reduce Motion can have been turned on or off.
+    @objc private func motionChanged() { showCursor() }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -713,6 +717,8 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
             NotificationCenter.default.addObserver(self, selector: #selector(windowFocusChanged), name: name, object: window)
         }
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(motionChanged),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
         DispatchQueue.main.async { [weak self] in
             guard let self, let window = self.window, !self.isHiddenOrHasHiddenAncestor else { return }
             if self.shouldFocus?() == true { window.makeFirstResponder(self) }

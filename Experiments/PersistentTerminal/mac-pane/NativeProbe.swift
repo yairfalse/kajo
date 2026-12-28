@@ -737,6 +737,11 @@ extension KajoApp {
                 try await Task.sleep(for: .milliseconds(50))
             }
             guard seen == [0, 1] else { throw KajoError("The cursor is covered by \(seen.sorted()) in turn, not by 0 and 1") }
+            // Reduce Motion can be turned on at any time.
+            let center = NSWorkspace.shared.notificationCenter
+            center.post(name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: NSWorkspace.shared)
+            guard !cover.blinking else { throw KajoError("The cursor blinks on without asking about Reduce Motion") }
+            try await wait("a blinking cursor after that") { cover.blinking }
             guard cover.blinking, pane.traceCount == draws else { throw KajoError("A blink drew the pane \(pane.traceCount - draws) times") }
             window.makeFirstResponder(nil)
             try await Task.sleep(for: .milliseconds(800))
