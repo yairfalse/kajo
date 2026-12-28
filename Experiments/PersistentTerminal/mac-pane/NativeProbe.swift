@@ -369,6 +369,15 @@ extension KajoApp {
         try await wait("output for the scroll bar") { pane.content.contains("BAR42") }
         try await wait("no scroll bar for output that the view follows") { pane.bar.isHidden }
         guard pane.hitTest(edge) === pane else { throw KajoError("A hidden scroll bar takes the pointer") }
+        // AppKit can leave a hidden view behind when the pane changes size. Wherever it was, it is at the edge then.
+        let size = pane.frame.size
+        pane.bar.frame = NSRect(x: 2000, y: 0, width: ScrollBar.width, height: 9)
+        for size in [NSSize(width: size.width - 40, height: size.height - 40), size] {
+            pane.setFrameSize(size)
+            guard pane.bar.frame == NSRect(x: size.width - ScrollBar.width, y: 0, width: ScrollBar.width, height: size.height) else {
+                throw KajoError("The scroll bar is at \(pane.bar.frame) in a pane of \(size)")
+            }
+        }
         try turn(5)
         try await wait("the scroll bar") { !pane.bar.isHidden && pane.cut?.screen.scrolled == true }
         guard pane.hitTest(edge) === pane.bar, pane.bar.doubleValue > 0.9, pane.bar.doubleValue < 1, pane.bar.knobProportion < 0.2 else {

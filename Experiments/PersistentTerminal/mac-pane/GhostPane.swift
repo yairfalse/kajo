@@ -479,8 +479,8 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         guard attach == nil else { return }
         addSubview(hint)
         bar.scrollerStyle = .overlay
-        bar.frame = NSRect(x: bounds.width - ScrollBar.width, y: 0, width: ScrollBar.width, height: bounds.height)
-        bar.autoresizingMask = [.minXMargin, .height]
+        placeBar()
+        bar.autoresizingMask = []
         bar.isEnabled = true
         bar.isHidden = true
         bar.target = self
@@ -781,7 +781,14 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
+        placeBar()
         resizeOwner()
+    }
+
+    /// At the right edge. AppKit does not always move a hidden view along when the pane
+    /// changes size, and then the pointer would look for the bar in vain.
+    private func placeBar() {
+        bar.frame = NSRect(x: bounds.width - ScrollBar.width, y: 0, width: ScrollBar.width, height: bounds.height)
     }
 
     func hostNotice(_ message: String) {
