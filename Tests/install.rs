@@ -40,13 +40,19 @@ fn a_build_beside_the_installed_one_leaves_it_alone() {
         home.join("Applications/Kajo.app"),
         home.join("Applications/Beside/bin"),
     );
-    fs::create_dir_all(&usual).unwrap();
     let prefix = format!("PREFIX={}", beside.parent().unwrap().display());
 
-    // This was the documented way when PREFIX held the app too.
-    let (done, error) = install(&home, &[&prefix]);
-    assert!(!done && error.contains("APPLICATIONS="), "{error}");
-    assert!(!usual.join("new").exists() && !beside.exists());
+    // This was the documented way when PREFIX held the app too. A new app in the usual
+    // place would be opened before one in /Applications.
+    for there in [false, true] {
+        if there {
+            fs::create_dir_all(&usual).unwrap();
+        }
+        let (done, error) = install(&home, &[&prefix]);
+        assert!(!done && error.contains("APPLICATIONS="), "{error}");
+        assert!(usual.exists() == there && !beside.exists());
+        assert!(!usual.join("new").exists());
+    }
 
     let (done, error) = install(
         &home,

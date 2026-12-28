@@ -103,7 +103,8 @@ digest to accept a local build is not qualification.
 
 `make source` on an Apple silicon Mac vendors the crates of both the desktop
 and the host. On Linux, and with `KAJO_ENGINE=swiftterm`, it vendors only the
-desktop's. Building from source still requires SwiftTerm and the
+desktop's: from such an archive, use `make KAJO_ENGINE=swiftterm` on an Apple
+silicon Mac. Building from source still requires SwiftTerm and the
 qualified VT archive; neither is fetched by Cargo.
 
 To try it without installing, quit Kajo, then run `./kajo open` in the

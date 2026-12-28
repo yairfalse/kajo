@@ -390,7 +390,7 @@ run: build
 	open $(MAC_DIR)/Kajo.app
 
 test: .build/kajo-tests typecheck-swift
-	$(CARGO) test --locked --lib --test git_plugin --test contract --test plugin_host
+	$(CARGO) test --locked --lib --test git_plugin --test contract --test plugin_host --test install
 	.build/kajo-tests
 
 # Type-check every app source; the harness above compiles only the bridge.
@@ -451,9 +451,10 @@ install: build
 	@if test "$(APPLICATIONS)" != "$(PREFIX)/bin" && test -e "$(PREFIX)/bin/Kajo.app"; then \
 		echo 'Move $(PREFIX)/bin/Kajo.app aside, or set APPLICATIONS="$(PREFIX)/bin" to install there.' >&2; exit 2; fi
 ifeq ($(KAJO_ENGINE),ghostty)
-	# PREFIX used to hold this app too, beside the usual one. Never replace that unasked.
-	@if test "$(origin APPLICATIONS)" = file && test "$(PREFIX)" != "$(HOME)/.local" && test -e "$(APPLICATIONS)/Kajo.app"; then \
-		echo 'This would replace $(APPLICATIONS)/Kajo.app. Set APPLICATIONS="$(PREFIX)/bin" to install beside it, or APPLICATIONS="$(APPLICATIONS)" to replace it.' >&2; exit 2; fi
+	# PREFIX used to hold this app too, beside the usual one. Now one there would replace
+	# that, or be opened in place of the one in /Applications. Never do either unasked.
+	@if test "$(origin APPLICATIONS)" = file && test "$(PREFIX)" != "$(HOME)/.local"; then \
+		echo 'Say where the app goes too: APPLICATIONS="$(PREFIX)/bin" for one beside yours, or APPLICATIONS="$(APPLICATIONS)" for the usual place.' >&2; exit 2; fi
 else
 	# The Ghostty app has more files; copying over it would leave them behind.
 	@if test -e "$(APPLICATIONS)/Kajo.app/Contents/MacOS/kajo-host"; then \
