@@ -39,10 +39,46 @@ struct GridText {
         text = value
     }
 
-    func cell(_ point: NSPoint, _ size: NSSize) -> NSRange {
+    struct Place { let row, column: Int }
+
+    /// The text of a cell. Outside the grid, of the nearest one.
+    func cell(_ at: Place) -> NSRange {
         guard !cells.isEmpty else { return NSRange(location: 0, length: 0) }
-        let row = cells[max(0, min(cells.count - 1, Int(point.y / size.height)))]
-        return row[max(0, min(row.count - 1, Int(point.x / size.width)))]
+        let row = cells[max(0, min(cells.count - 1, at.row))]
+        return row[max(0, min(row.count - 1, at.column))]
+    }
+
+    /// The word around a cell, through soft wraps. A cell outside any word is alone.
+    func word(_ hit: NSRange) -> NSRange {
+        let text = text as NSString
+        // The same characters as WORD in gtk-pane: a path or an address is one word.
+        func inside(_ range: NSRange) -> Bool {
+            guard let first = text.substring(with: range).unicodeScalars.first else { return false }
+            let number: [Unicode.GeneralCategory] = [.decimalNumber, .letterNumber, .otherNumber]
+            return first.properties.isAlphabetic || number.contains(first.properties.generalCategory)
+                || "-#%&+,./=?@\\_~\u{b7}".unicodeScalars.contains(first)
+        }
+        guard hit.length > 0, inside(hit) else { return hit }
+        var found = hit
+        while found.location > 0 {
+            let before = text.rangeOfComposedCharacterSequence(at: found.location - 1)
+            guard inside(before) else { break }
+            found.formUnion(before)
+        }
+        while found.upperBound < text.length {
+            let after = text.rangeOfComposedCharacterSequence(at: found.upperBound)
+            guard inside(after) else { break }
+            found.formUnion(after)
+        }
+        return found
+    }
+
+    /// The whole line around a cell, through soft wraps, without its end.
+    func line(_ hit: NSRange) -> NSRange {
+        let text = text as NSString
+        var (start, end) = (0, 0)
+        text.getLineStart(&start, end: nil, contentsEnd: &end, for: NSRange(location: hit.location, length: 0))
+        return NSRange(location: start, length: end - start)
     }
 
     // Keep Find in terminal coordinates. A change to an earlier line

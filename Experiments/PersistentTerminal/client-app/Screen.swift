@@ -143,6 +143,12 @@ struct Screen: Equatable {
     /// The shape a program asked for.
     var cursorShape: CursorShape?
     var live = false
+    /// The view is above the running screen.
+    var scrolled = false
+    /// How much of the first row is above the top edge, from 0 to 1. `below` is the row
+    /// that shows at the bottom then.
+    var part: CGFloat = 0
+    var below: [Run]?
 
     init() {}
 
@@ -161,6 +167,7 @@ struct Screen: Equatable {
         cursorVisible = event["cursor_visible"] as? Bool ?? false
         cursorShape = CursorShape(rawValue: event["cursor_shape"] as? Int ?? 0)
         live = event["status"] as? String == "live"
+        scrolled = event["scrolled"] as? Bool ?? false
     }
 }
 
@@ -182,12 +189,17 @@ struct ScreenFrame {
             let rows = integer(event["rows"]), (1...gridLimit(hosted: false).rows).contains(rows),
             let cursor = event["cursor"] as? [NSNumber], cursor.count == 2,
             let x = integer(cursor[0]), (0..<columns).contains(x),
-            let y = integer(cursor[1]), (0..<rows).contains(y),
+            let y = integer(cursor[1]), (0..<rows + (event["below"] == nil ? 0 : 1)).contains(y),
             let fields = event["runs"] as? [NSArray], let strings = event["text"] as? [String],
             fields.count == strings.count
         else { return nil }
 
         var next = Screen(metadata: event)
+        if let below = event["below"] {
+            guard let fields = below as? NSArray, let row = Run.checkedRow(fields, columns: columns),
+                let part = integer(event["part"]), (1..<256).contains(part) else { return nil }
+            (next.below, next.part) = (row, CGFloat(part) / 256)
+        }
         var text: [String]
         let indices: [Int]
         if let changes = event["changed"] {

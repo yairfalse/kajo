@@ -30,6 +30,10 @@ enum Action {
     Size(u16, u16),
     Focus(bool),
     Keep(u32),
+    /// Move the view by parts of a row, up when negative.
+    Scroll(i32),
+    /// Rows turned on the wheel in a full-screen program, up when negative.
+    Wheel(i32),
     History(Option<(u64, u32)>),
 }
 
@@ -107,6 +111,14 @@ impl Drain {
             Self::Full => direct.drain_desktop(),
         }
     }
+}
+
+/// Bytes for the program, typed by the user: the view goes back to the running screen.
+/// True if it was elsewhere.
+fn typed(d: &mut Direct, pending: &mut Vec<u8>, bytes: Vec<u8>) -> Result<bool> {
+    let any = !bytes.is_empty();
+    *pending = bytes;
+    Ok(any && d.scroll(i32::MAX)?)
 }
 
 impl Source {
@@ -201,8 +213,19 @@ impl Source {
                     h.send(MOUSE, &b)?
                 }
             },
+            Action::Scroll(by) => match self {
+                Self::Local(d) => return d.scroll(by),
+                Self::Remote(_) => (),
+            },
+            Action::Wheel(rows) => match self {
+                Self::Local(d) => *pending = d.wheel_bytes(rows)?,
+                Self::Remote(_) => (),
+            },
             Action::Key(k) => match self {
-                Self::Local(d) => *pending = d.desktop().key_bytes(k.as_bytes())?,
+                Self::Local(d) => {
+                    let bytes = d.desktop().key_bytes(k.as_bytes())?;
+                    return typed(d, pending, bytes);
+                }
                 Self::Remote(h) => h.send(KEY, k.as_bytes())?,
             },
             Action::Press(p) => {
@@ -211,7 +234,7 @@ impl Source {
                 if let Self::Local(d) = self
                     && d.desktop().term.keyboard()? != 0
                 {
-                    *pending = d.desktop().term.key(&crate::engine::Key {
+                    let bytes = d.desktop().term.key(&crate::engine::Key {
                         code: p.code,
                         mods: p.mods,
                         consumed: p.consumed,
@@ -219,6 +242,11 @@ impl Source {
                         plain: p.plain,
                         action: p.action,
                     })?;
+                    if p.action == 0 {
+                        *pending = bytes;
+                        return Ok(false);
+                    }
+                    return typed(d, pending, bytes);
                 } else if let Some(cursor) = p.cursor {
                     return self.act(Action::Key(cursor), pending);
                 } else if !p.input.is_empty() {
@@ -239,11 +267,14 @@ impl Source {
                 }
             }
             Action::Input(s) => match self {
-                Self::Local(_) => *pending = s.into_bytes(),
+                Self::Local(d) => return typed(d, pending, s.into_bytes()),
                 Self::Remote(h) => h.send(INPUT, s.as_bytes())?,
             },
             Action::Paste(s) => match self {
-                Self::Local(d) => *pending = d.paste_bytes(s.as_bytes())?,
+                Self::Local(d) => {
+                    let bytes = d.paste_bytes(s.as_bytes())?;
+                    return typed(d, pending, bytes);
+                }
                 Self::Remote(h) => h.paste(s.as_bytes())?,
             },
         }
@@ -661,6 +692,9 @@ impl Pane {
         let mut title_changed = false;
         let mut rang = false;
         let mut reserve_late = false;
+        // Whether the view is above the running screen, by how many 256ths of a row
+        // it starts below the top of one, and the row that shows at the bottom then.
+        let (mut scrolled, mut part, mut below) = (false, 0, None);
         let (pid, pointer, cursor, ended, m) = match source {
             Source::Local(d) => {
                 let running = d.desktop().status.is_none();
@@ -732,6 +766,16 @@ impl Pane {
                         .ok_or_else(|| bad("invalid paint damage"))?;
                     push(y, &row);
                 }
+                (scrolled, part) = (cut.scrolled, cut.part);
+                let mut meta = cut.grid.meta;
+                if let Some(row) = cut.below {
+                    if row.meta[5] == 1 {
+                        (meta[3], meta[5]) = (meta[1], 1);
+                    }
+                    let row =
+                        view::PaintedRow::at(row, 0).ok_or_else(|| bad("invalid row below"))?;
+                    below = Some(compact(&row.runs));
+                }
                 // The numbers of CursorShape in client-app/Screen.swift.
                 let cursor = match cut.shape {
                     None => 0,
@@ -739,7 +783,7 @@ impl Pane {
                     Some(Shape::Bar) => 2,
                     Some(Shape::Underline) => 3,
                 };
-                (pid, pointer, cursor, ended, cut.grid.meta)
+                (pid, pointer, cursor, ended, meta)
             }
             Source::Remote(h) => {
                 let ready = h.receive()?;
@@ -784,10 +828,14 @@ impl Pane {
                 Source::Remote(h) => h.core.history.available,
             },
             "columns": m[0], "rows": m[1], "cursor": [m[2],m[3]], "cursor_visible": m[5]==1, "cursor_shape": cursor,
+            "scrolled": scrolled, "part": part,
             "status": if ended {"ended"} else {"live"}, "text": text, "runs": lines,
         });
         if !full {
             event["changed"] = indices.into()
+        }
+        if let Some(row) = below {
+            event["below"] = row;
         }
         if let Some(page) = page {
             event["history"] = page;
