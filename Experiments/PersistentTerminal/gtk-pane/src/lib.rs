@@ -65,9 +65,9 @@ pub enum Event {
     Ended,
     /// The user asked to leave an attached shell.
     Detach,
-    /// The program is gone and its last output is drawn. Sent once, for a local shell after
-    /// `Exited`; close the pane for the result. A local pane still scrolls, searches,
-    /// selects and wraps what is left.
+    /// The program is gone. Its last output is drawn, unless the window draws nothing.
+    /// Sent once, for a local shell after `Exited`; close the pane for the result. A local
+    /// pane still scrolls, searches, selects and wraps what is left.
     Finished,
 }
 
