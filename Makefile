@@ -390,7 +390,7 @@ run: build
 	open $(MAC_DIR)/Kajo.app
 
 test: .build/kajo-tests typecheck-swift
-	$(CARGO) test --locked --lib --test git_plugin --test contract --test plugin_host
+	$(CARGO) test --locked --lib --test git_plugin --test contract --test plugin_host --test install
 	.build/kajo-tests
 
 # Type-check every app source; the harness above compiles only the bridge.
