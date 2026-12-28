@@ -123,9 +123,9 @@ extension KajoApp {
 #endif
     }
 
-    /// Add plugins that run these shell scripts, never to a folder someone uses. Call what it
-    /// returns to take them away again.
-    func addProbePlugins(_ scripts: [(id: String, script: String)]) throws -> () -> Void {
+    /// Add plugins that run these shell scripts, never to a folder someone uses. A script finds
+    /// `path` in `$0`. Call what this returns to take the plugins away again.
+    func addProbePlugins(_ scripts: [(id: String, script: String)], path: String = "sh") throws -> () -> Void {
         let folder = try LocalTransport.directory().appendingPathComponent("plugins", isDirectory: true)
         guard ProcessInfo.processInfo.environment["KAJO_DATA_DIR"] != nil,
               !FileManager.default.fileExists(atPath: folder.path) else {
@@ -141,7 +141,7 @@ extension KajoApp {
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             for (id, script) in scripts {
-                let command: [String: Any] = ["id": "run", "label": id, "context": "none", "arguments": ["-c", script],
+                let command: [String: Any] = ["id": "run", "label": id, "context": "none", "arguments": ["-c", script, path],
                                               "timeout_seconds": 60]
                 let manifest: [String: Any] = ["version": 1, "id": id, "label": id, "executable": "/bin/sh",
                                                "commands": [command]]

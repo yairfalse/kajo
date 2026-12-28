@@ -223,9 +223,11 @@ extension KajoApp {
         }
         let pidFile = FileManager.default.temporaryDirectory
             .appendingPathComponent("kajo-probe-wait-\(ProcessInfo.processInfo.processIdentifier)")
-        let remove = try addProbePlugins([("probe-wait", "echo $$ > '\(pidFile.path)'; exec sleep 50")])
+        let remove = try addProbePlugins([("probe-wait", "echo $$ > \"$0\"; exec sleep 50")], path: pidFile.path)
         defer {
             remove()
+            // Its file is there only if a failure left it running.
+            if let plugin = waitingPlugin() { kill(plugin, SIGTERM) }
             try? FileManager.default.removeItem(at: pidFile)
         }
         func waitingPlugin() -> pid_t? {
