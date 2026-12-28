@@ -489,6 +489,8 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     func finish(_ why: String?, exitCode: Int32? = nil, reaped: Bool = false) {
         worker.close()
         end(why, exitCode: exitCode, reaped: reaped)
+        // Nothing is left that could move the view.
+        hideBar()
     }
 
     /// The program is gone. Of a program here, the engine and all its output stay.
@@ -501,8 +503,6 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         window?.invalidateCursorRects(for: self)
         session?.failure = why
         session?.ended(exitCode, observed: attach == nil && reaped)
-        // Nothing is left that could move the view.
-        hideBar()
         needsDisplay = true
     }
 
@@ -1141,7 +1141,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     /// A full-screen program has no earlier output. Where a program has the mouse, the
     /// edge of its screen is the program's too.
     private var hasBar: Bool {
-        attach == nil && session?.finished == false && place.most > 0 && !alternate && (mouseMode == 0 || place.up > 0)
+        attach == nil && !worker.closed && place.most > 0 && !alternate && (mouseMode == 0 || place.up > 0)
     }
     private func showBar() {
         guard hasBar else { return hideBar() }

@@ -1498,8 +1498,6 @@ extension KajoApp {
         guard origin.failure == nil, !pane.cut!.screen.live, origin.shellPID == 0 else {
             throw KajoError("Direct terminal lost its final state")
         }
-        pane.mouseMoved(with: try moveToEdge(pane))
-        guard pane.bar.isHidden else { throw KajoError("A scroll bar shows, and nothing can move the view") }
         print("PASS final screen retained after direct exit")
         try await checkFinished(pane)
     }
@@ -1513,6 +1511,13 @@ extension KajoApp {
                 isARepeat: false, keyCode: code) else { throw KajoError("No key") }
             pane.keyDown(with: event)
         }
+        pane.mouseMoved(with: try moveToEdge(pane))
+        guard !pane.bar.isHidden else { throw KajoError("No scroll bar after the end") }
+        let last = pane.content
+        try dragBar(pane, by: -2 * pane.frame.height)
+        try await wait("the oldest output after the end") { pane.content != last && pane.bar.doubleValue == 0 }
+        try dragBar(pane, by: 2 * pane.frame.height)
+        try await wait("the end again") { pane.cut?.screen.scrolled == false && pane.content == last }
         try press(116)
         try await wait("Page Up after the end") { pane.cut?.screen.scrolled == true && !pane.content.contains("exit-42") }
         guard pane.shape == 8, pane.mouseMode == 0 else { throw KajoError("The program that is gone has the pointer") }
@@ -1537,6 +1542,10 @@ extension KajoApp {
         try press(121)
         guard !pane.worker.closed, pane.cut?.screen.live == false else { throw KajoError("The finished pane changed") }
         print("PASS a finished shell scrolls, searches, copies and wraps anew")
+        // Without its worker, nothing can move the view.
+        pane.finish(nil)
+        pane.mouseMoved(with: try moveToEdge(pane))
+        guard pane.bar.isHidden else { throw KajoError("A scroll bar shows, and nothing can move the view") }
     }
 
     private func checkLiveFind(_ pane: GhostPane) async throws {
