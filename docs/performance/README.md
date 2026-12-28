@@ -129,7 +129,7 @@ second round someone was using the Mac again; the two rounds agree.
 
 ### Commands beside a pane that prints without end
 
-27 December 2026, default branch at `47a55b2` plus `--busy-probe`, both apps built from one
+28 December 2026, default branch at `33aa1ed`, both apps built from one
 checkout. The palette, the other pane and a search
 in the history are asked for from outside the main thread, so waiting for a busy one
 counts. The split beside is quiet or runs `seq` without end, in turns, and must have
@@ -138,22 +138,27 @@ the builds taking turns ([raw lines](mac-busy.raw)), in milliseconds:
 
 | | SwiftTerm, quiet | SwiftTerm, busy | Ghostty, quiet | Ghostty, busy |
 |---|---:|---:|---:|---:|
-| The palette, p50 | 13.6 to 13.9 | 13.7 to 14.0 | 29.0 to 29.6 | 18.7 to 20.3 |
-| The palette, p95 | 15.6 to 16.4 | 15.7 to 15.9 | 32.4 to 33.2 | 21.4 to 22.6 |
-| The other pane, p50 | 1.0 to 1.1 | 0.9 to 0.9 | 1.7 to 1.8 | 1.0 to 1.0 |
-| The other pane, p95 | 1.1 to 1.2 | 0.9 to 1.0 | 2.0 to 2.2 | 1.1 to 1.2 |
-| A search in the history, p50 | 3.3 to 3.4 | 3.0 to 3.1 | 314.7 to 316.2 | 287.1 to 289.6 |
-| A search in the history, p95 | 3.6 to 3.7 | 3.1 to 3.2 | 321.1 to 322.1 | 289.2 to 290.6 |
+| The palette, p50 | 14.5 to 15.4 | 13.0 to 14.1 | 12.9 to 13.1 | 13.4 to 15.1 |
+| The palette, p95 | 15.9 to 16.3 | 14.8 to 15.4 | 14.9 to 16.2 | 15.3 to 16.8 |
+| The other pane, p50 | 1.3 to 1.4 | 1.2 to 1.2 | 1.2 to 1.3 | 1.4 to 1.5 |
+| The other pane, p95 | 3.0 to 3.4 | 1.9 to 3.3 | 2.6 to 2.9 | 3.3 to 6.5 |
+| A search in the history, p50 | 3.1 to 5.4 | 4.5 to 5.1 | 7.0 to 7.0 | 7.8 to 8.2 |
+| A search in the history, p95 | 6.0 to 6.4 | 6.2 to 7.8 | 7.4 to 7.7 | 8.5 to 10.2 |
 
-**A busy pane slows none of the three down**, in either engine. The clocks stop when the
-palette's field or the other pane has the keyboard and when the match is selected, not at a
-drawn frame. Both engines keep 500 lines here. SwiftTerm selects the match in the terminal;
-Ghostty opens a sheet for lines that have left the screen, which takes about 0.3 s. Where
-that time goes was not traced, nor why Ghostty's palette is slower beside a quiet pane. One
-of 23 Ghostty runs of an earlier version of this probe ended without a result, and its
-message was not kept. That version could start the next step before the flood had ended;
-these eight runs waited for the shell. A slow plugin was not part of this. No limits had
-been set.
+**A busy pane costs Ghostty up to 2 ms at the median**: that much for the palette, 1.2 ms for
+a search and 0.2 ms for the other pane. At p95 the other pane took up to 3.7 ms longer.
+SwiftTerm's palette and other pane were no slower at the median, its search up to 1.7 ms. The
+clocks stop when the palette's field or the other pane has the keyboard and when the match is
+selected, not at a drawn frame. Both engines keep 500 lines here and select the match in the
+terminal.
+
+On 27 December, at `47a55b2`, Ghostty took 287 to 316 ms for that search, because it opened a
+sheet for lines that have left the screen, and 19 to 30 ms for the palette. Searching in
+place came with [#222](https://github.com/yairfalse/kajo/pull/222). Why the palette got
+faster was not traced, nor why SwiftTerm's search took 3 ms then and 3 to 5 ms now. One of 23
+Ghostty runs of an earlier version of this probe ended without a result, and its message was
+not kept; that version could start the next step before the flood had ended. A slow plugin
+was not part of this. No limits had been set.
 
 ```sh
 "$a" --busy-probe   # up to a minute; the window floats and leaves the keyboard alone
