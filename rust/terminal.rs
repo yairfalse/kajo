@@ -206,8 +206,7 @@ impl Deck {
                                 })
                             })
                     {
-                        let terminal = deck.page_pane(&page).unwrap_or(terminal);
-                        screen::focus_target(&terminal).grab_focus();
+                        deck.offer_keyboard(&deck.page_pane(&page).unwrap_or(terminal));
                     }
                 });
             }
@@ -1381,16 +1380,16 @@ impl Deck {
     }
 
     pub fn focus(&self) {
-        if self
-            .widget
-            .root()
-            .and_downcast::<gtk::Window>()
-            .is_some_and(|window| palette_has_focus(&window))
-        {
-            return;
-        }
         if let Some(terminal) = self.active() {
-            screen::focus_target(&terminal).grab_focus();
+            self.offer_keyboard(&terminal);
+        }
+    }
+
+    /// The pane gets the keyboard, unless the palette has it.
+    fn offer_keyboard(&self, terminal: &gtk::Widget) {
+        let window = self.widget.root().and_downcast::<gtk::Window>();
+        if !window.is_some_and(|window| palette_has_focus(&window)) {
+            screen::focus_target(terminal).grab_focus();
         }
     }
 
@@ -1970,6 +1969,14 @@ mod tests {
             deck.start(&window, at_root(), &status, shell, None)
                 .unwrap();
             assert!(in_palette(), "background work took the keyboard");
+            // Showing its tab focuses the shell too, but only once the tab is drawn.
+            let context = glib::MainContext::default();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !deck.active().is_some_and(|pane| pane.is_mapped()) || context.pending() {
+                assert!(Instant::now() < deadline, "the tab does not show");
+                context.iteration(false);
+            }
+            assert!(in_palette(), "a tab that came into view took the keyboard");
 
             // The first shell's tab is hidden now, so closing the palette
             // falls back to the active shell instead of staying in it.
