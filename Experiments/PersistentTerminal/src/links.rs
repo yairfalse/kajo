@@ -154,9 +154,34 @@ fn site(target: &str) -> Option<usize> {
     let opens = (["http", "https"].iter()).any(|web| scheme.eq_ignore_ascii_case(web))
         && target.len() <= LONGEST
         && target.chars().all(plain)
-        && site.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '[')
-        && (site.chars()).all(|c| c.is_ascii_alphanumeric() || "-._:[]".contains(c));
+        && names_a_site(site);
     opens.then(|| target.len() - rest.len() + site.len())
+}
+
+/// Whether it is a name or a number as sites have them, with a port or without. A browser
+/// takes more, such as a port with a thousand zeros before it, and that hides the name.
+fn names_a_site(site: &str) -> bool {
+    let (named, port) = if let Some(rest) = site.strip_prefix('[') {
+        let Some((number, port)) = rest.split_once(']') else {
+            return false;
+        };
+        let digits = |c: char| c.is_ascii_hexdigit() || c == ':' || c == '.';
+        (
+            (2..=45).contains(&number.len()) && number.chars().all(digits),
+            port,
+        )
+    } else {
+        let (name, port) = site.split_at(site.find(':').unwrap_or(site.len()));
+        let letters = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+        let mut parts = name.strip_suffix('.').unwrap_or(name).split('.');
+        let parts = parts.all(|part| (1..=63).contains(&part.len()) && part.chars().all(letters));
+        (name.len() <= 253 && parts, port)
+    };
+    let port = port.is_empty()
+        || (port.strip_prefix(':')).is_some_and(|port| {
+            (1..=5).contains(&port.len()) && port.chars().all(|c| c.is_ascii_digit())
+        });
+    named && port
 }
 
 #[cfg(test)]
@@ -309,6 +334,39 @@ mod tests {
             "https:a.b",
         ] {
             assert_eq!(site(uri), None, "{uri:?}");
+        }
+        // Nothing can push the name of the site out of sight.
+        let names = |n: usize| format!("{}b.example", "a.".repeat((n - 9) / 2));
+        for name in [
+            format!("a.example:{}443", "0".repeat(300)),
+            "a.example:000443".into(),
+            "a.example:".into(),
+            "a.example:80:80".into(),
+            "a.example:x".into(),
+            "a.example..".into(),
+            "a..example".into(),
+            format!("{}.example", "a".repeat(64)),
+            names(255),
+            "[::1".into(),
+            "[::1]x".into(),
+            "[]".into(),
+            "[a.example]".into(),
+            format!("[{}1]", "0:".repeat(30)),
+        ] {
+            assert_eq!(site(&format!("https://{name}/")), None, "{name}");
+        }
+        for name in [
+            "a.example:65535".into(),
+            "a.example.".into(),
+            "localhost:3000".into(),
+            "my_host-1".into(),
+            "192.168.0.1:8".into(),
+            "[::ffff:10.0.0.1]:80".into(),
+            format!("{}.example", "a".repeat(63)),
+            names(253),
+        ] {
+            let end = 8 + name.len();
+            assert_eq!(site(&format!("https://{name}/")), Some(end), "{name}");
         }
         let long = |n: usize| format!("https://a.b/{}", "x".repeat(n - 12));
         assert_eq!(site(&long(2048)), Some(11));
