@@ -263,14 +263,15 @@ pub struct Presentation<'a> {
 
 /// A change to the selection. Cells are a row and a column in the view with that number.
 /// Of a view that was not among the last few, they select nothing.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Mark {
-    /// Begin at a cell, or at the first and last one of a word or a line. If not `shows`,
-    /// nothing is selected until it extends.
+    /// Begin at a cell, where nothing is selected until it extends. Or at the first and last
+    /// one of a word or a line, with its text in that view. If other text is there by now,
+    /// nothing is selected.
     From {
         view: u32,
         at: Found,
-        shows: bool,
+        text: Option<String>,
     },
     /// Select from there through these cells.
     To {
@@ -726,7 +727,11 @@ impl Direct {
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
         // The engine begins its search again.
         self.sought.1 = false;
-        self.idle()?.resize(cols, rows, LOCAL_LIMIT)
+        self.idle()?;
+        let (marks, e) = (&mut self.surface.marks, self.inner.as_mut().unwrap());
+        marks.end_if_changed(&e.term)?;
+        e.resize(cols, rows, LOCAL_LIMIT)?;
+        marks.resized(&e.term)
     }
     /// One nonblocking input attempt. Advance only by the returned count.
     /// On a short write (including zero), pump output and retry just the
@@ -832,7 +837,7 @@ impl Direct {
     pub fn mark(&mut self, mark: Mark) -> Result<()> {
         let (marks, term) = (&mut self.surface.marks, &self.inner.as_ref().unwrap().term);
         match mark {
-            Mark::From { view, at, shows } => marks.begin(term, view, at, shows),
+            Mark::From { view, at, text } => marks.begin(term, view, at, text.as_deref()),
             Mark::To { view, at } => marks.extend(term, view, at),
             Mark::All => marks.all(term),
             Mark::Clear => {
