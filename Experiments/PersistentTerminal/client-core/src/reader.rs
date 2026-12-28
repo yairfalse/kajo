@@ -221,13 +221,28 @@ fn ends(old: &[char], new: &[char]) -> (usize, usize) {
     (front, back + rest.take_while(|(a, b)| a == b).count())
 }
 
-/// What must be told if one row became the other. It only grew or shrank, or at least half
-/// of it stayed: else what differs would make no sense alone.
-fn between(old: &[char], new: &[char]) -> Option<usize> {
+/// The characters of rows that did not stay whole, then those that must be told. The first
+/// decides: lines that differ in a digit and move up are not nine new digits.
+type Cost = (usize, usize);
+
+fn sum(a: Cost, b: Cost) -> Cost {
+    (a.0 + b.0, a.1 + b.1)
+}
+
+/// What a row costs that goes or comes, with its line break.
+fn whole(row: &[char]) -> Cost {
+    (row.len(), row.len() + 1)
+}
+
+/// What it costs if one row became the other. It only grew or shrank, or at least half of it
+/// stayed: else what differs would make no sense alone.
+fn between(old: &[char], new: &[char]) -> Option<Cost> {
     let (front, back) = ends(old, new);
     let (same, long) = (front + back, old.len().max(new.len()));
-    let told = old.len() + new.len() - 2 * same;
-    (same + told == long || 2 * same >= long).then_some(told)
+    let both = old.len() + new.len();
+    let told = both - 2 * same;
+    let cost = if told == 0 { (0, 0) } else { (both, told) };
+    (same + told == long || 2 * same >= long).then_some(cost)
 }
 
 /// Which rows became each other, so that the least is told of all others and of what differs
@@ -242,17 +257,17 @@ fn pairs(old: &[&[char]], new: &[&[char]]) -> Vec<(usize, usize)> {
 
     // The least from each pair of rows on. A row that goes or comes has a line break too.
     let wide = came.len() + 1;
-    let mut least = vec![0; (gone.len() + 1) * wide];
+    let mut least = vec![(0, 0); (gone.len() + 1) * wide];
     for a in (0..=gone.len()).rev() {
         for b in (0..=came.len()).rev() {
             let (row, other) = (gone.get(a), came.get(b));
             let becomes = row.zip(other).and_then(|(old, new)| between(old, new));
             let ways = [
-                row.map(|row| row.len() + 1 + least[(a + 1) * wide + b]),
-                other.map(|row| row.len() + 1 + least[a * wide + b + 1]),
-                becomes.map(|told| told + least[(a + 1) * wide + b + 1]),
+                row.map(|row| sum(whole(row), least[(a + 1) * wide + b])),
+                other.map(|row| sum(whole(row), least[a * wide + b + 1])),
+                becomes.map(|cost| sum(cost, least[(a + 1) * wide + b + 1])),
             ];
-            least[a * wide + b] = ways.into_iter().flatten().min().unwrap_or(0);
+            least[a * wide + b] = ways.into_iter().flatten().min().unwrap_or((0, 0));
         }
     }
     let mut pairs: Vec<_> = (0..top).map(|y| (y, y)).collect();
@@ -260,9 +275,9 @@ fn pairs(old: &[&[char]], new: &[&[char]]) -> Vec<(usize, usize)> {
     while a < gone.len() && b < came.len() {
         let here = least[a * wide + b];
         // Of equals, whole rows that go or come are the fewest pieces.
-        if gone[a].len() + 1 + least[(a + 1) * wide + b] == here {
+        if sum(whole(gone[a]), least[(a + 1) * wide + b]) == here {
             a += 1;
-        } else if came[b].len() + 1 + least[a * wide + b + 1] == here {
+        } else if sum(whole(came[b]), least[a * wide + b + 1]) == here {
             b += 1;
         } else {
             pairs.push((top + a, top + b));
@@ -393,6 +408,26 @@ mod tests {
             assert_eq!(ends(&row(at)[..=at], &row(99)), (at, 0));
         }
         assert_eq!(ends(&row(99), &row(99)[..33]), (33, 0));
+    }
+
+    #[test]
+    fn numbered_lines_that_move_up_are_not_new_digits() {
+        for count in [2, 9, 30] {
+            let line = |at: usize| format!("processing item {at:02}");
+            let lines = |from: usize| -> Vec<String> { (from..from + count).map(line).collect() };
+            let (old, new) = (lines(1), lines(2));
+            let show = |lines: &[String]| {
+                page(
+                    &lines.iter().map(String::as_str).collect::<Vec<_>>(),
+                    (0, 0),
+                )
+            };
+            let last = format!("+\n{}", line(count + 1));
+            assert_eq!(
+                told(&show(&old), &show(&new)),
+                [format!("-{}\n", line(1)), last]
+            );
+        }
     }
 
     #[test]
