@@ -623,10 +623,8 @@ impl Input {
     fn key_or_button(&self) -> Option<(bool, u16)> {
         match self {
             Self::Press(press) => Some((true, press.code)),
-            // Without the modifiers. 32 is a movement.
-            Self::Mouse(mouse) if mouse.button & 32 == 0 => {
-                Some((false, (mouse.button & !28).into()))
-            }
+            // Without the modifiers.
+            Self::Mouse(mouse) => Some((false, (mouse.button & !28).into())),
             _ => None,
         }
     }
@@ -784,10 +782,10 @@ impl Viewer {
         })
     }
 
-    /// A key went up. Tells a program that was told it went down and wants to know.
-    fn release(&self, code: u32, state: gdk::ModifierType, wanted: bool) {
+    /// A key went up. The engine knows whether the program wants to hear of it.
+    fn release(&self, code: u32, state: gdk::ModifierType) {
         let held = self.held.borrow_mut().remove(&code);
-        if let Some((acts_as, plain)) = held.filter(|_| wanted) {
+        if let Some((acts_as, plain)) = held {
             self.offer(Input::Press(Press {
                 code: code as u16,
                 acts_as,
@@ -802,10 +800,9 @@ impl Viewer {
 
     /// Nobody will say here when the keys that are down go up, so they go up now.
     fn let_go(&self) {
-        let wanted = self.keyboard() & 2 != 0;
         let codes: Vec<_> = self.held.borrow().keys().copied().collect();
         for code in codes {
-            self.release(code, gdk::ModifierType::empty(), wanted);
+            self.release(code, gdk::ModifierType::empty());
         }
     }
 
@@ -5251,7 +5248,6 @@ fn a_key_is_held_from_an_accepted_press_until_it_goes_up_or_the_keyboard_leaves(
     {
         let mut inbox = viewer.input.lock().unwrap();
         inbox.access = Access::Writable;
-        inbox.keyboard = 2;
         inbox.paused = true;
     }
     // Its press was refused, so there is nothing to let go of.
@@ -5261,17 +5257,17 @@ fn a_key_is_held_from_an_accepted_press_until_it_goes_up_or_the_keyboard_leaves(
     viewer.input.lock().unwrap().paused = false;
     assert!(viewer.type_in(press(1), true) && viewer.type_in(press(2), true));
     assert!(viewer.type_in(press(3), true));
-    viewer.release(1, gdk::ModifierType::empty(), true);
+    viewer.release(1, gdk::ModifierType::empty());
     assert_eq!(ups(), [(1, 1)]);
     viewer.let_go();
     assert_eq!(ups(), [(2, 2), (3, 3)]);
     viewer.let_go();
     assert_eq!(ups(), []);
-    // A program that does not ask is not told.
+    // The queue hears of it also while no program asks: one that does may come.
     assert!(viewer.type_in(press(4), true));
     viewer.input.lock().unwrap().keyboard = 0;
     viewer.let_go();
-    assert_eq!(ups(), []);
+    assert_eq!(ups(), [(4, 4)]);
     assert!(viewer.held.borrow().is_empty());
 }
 
@@ -5548,9 +5544,7 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
     });
     let sender = tx.clone();
     keys.connect_key_released(move |_, _, code, state| {
-        // Flag 2: the program wants to know when a key goes up.
-        let wanted = sender.keyboard() & 2 != 0;
-        sender.release(code, state, wanted);
+        sender.release(code, state);
     });
     let sender = tx.clone();
     let focus = gtk::EventControllerFocus::new();
