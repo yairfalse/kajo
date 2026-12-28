@@ -84,6 +84,8 @@ pub struct Engine {
     /// The match that was gone to. The engine can choose one too, but only the next one in
     /// an order that is not always that of the rows.
     chosen: Option<Chosen>,
+    /// What is searched for.
+    needle: String,
     pixels: (u32, u32),
     /// The rows to keep above the screen, if a number was given.
     keep: Option<usize>,
@@ -234,6 +236,7 @@ impl Engine {
             cells: null_mut(),
             search: null_mut(),
             chosen: None,
+            needle: String::new(),
             pixels: c.cell_pixels,
             keep: None,
             #[cfg(test)]
@@ -600,6 +603,7 @@ impl Engine {
                 ))?;
             }
         }
+        text.clone_into(&mut self.needle);
         let needle = Str {
             ptr: text.as_ptr(),
             len: text.len(),
@@ -636,15 +640,15 @@ impl Engine {
     /// Go to other matches, up (true) or down, and around at the ends. The first one is the
     /// newest. Down from there is the oldest one, or nowhere if the search has not seen it
     /// yet. Moves the view if the match is not in it. Returns which match it is now, from 1
-    /// for the newest or 0 for none, and whether it went to one.
-    pub fn search_go(&mut self, ways: &[bool], seen: bool) -> Result<(usize, bool)> {
+    /// for the newest or 0 for none, of how many, and whether it went to one.
+    pub fn search_go(&mut self, ways: &[bool], seen: bool) -> Result<(usize, usize, bool)> {
         self.search_feed()?;
         let all = self.matches()?;
         let was = self.place_in(&all)?;
         let (mut at, mut went) = (was, false);
         for up in ways {
             at = match at {
-                None if all.is_empty() => return Ok((0, false)),
+                None if all.is_empty() => return Ok((0, 0, false)),
                 None => Some(0),
                 Some(at) if *up => Some((at + 1) % all.len()),
                 Some(0) if !seen => continue,
@@ -652,9 +656,11 @@ impl Engine {
             };
             went = true;
         }
-        let Some(at) = at else { return Ok((0, false)) };
+        let Some(at) = at else {
+            return Ok((0, all.len(), false));
+        };
         if !went {
-            return Ok((at + 1, false));
+            return Ok((at + 1, all.len(), false));
         }
         let mut ends = Vec::with_capacity(2);
         for cell in [&all[at].start, &all[at].end] {
@@ -677,7 +683,7 @@ impl Engine {
         if ends[0].0 < top || ends[1].0 >= top + usize::from(self.screen()?.rows) {
             self.scroll((ends[0].0 as i64 - top as i64) as i32)?;
         }
-        Ok((at + 1, true))
+        Ok((at + 1, all.len(), true))
     }
 
     /// Begin again at the newest match.
@@ -685,7 +691,8 @@ impl Engine {
         self.chosen = None;
     }
 
-    /// Every match so far, the newest first.
+    /// Every match so far, the newest first. Only good until the terminal changes, so feed
+    /// the search before.
     fn matches(&self) -> Result<Vec<Selection>> {
         if self.search.is_null() {
             return Ok(Vec::new());
@@ -724,6 +731,19 @@ impl Engine {
         let end = all.iter().position(|found| page(found).is_none());
         let end = end.unwrap_or(all.len());
         all[..end].sort_by_key(|found| std::cmp::Reverse(page(found)));
+        // One that wraps from the page above into the running screen stays in the list when
+        // its end is written over. Few are on two pages, so look at each of those.
+        let needle = self.needle.trim_end_matches(' ');
+        let mut gone = Vec::new();
+        for (i, found) in all.iter().enumerate() {
+            if found.start.node != found.end.node && !self.read(found)?.eq_ignore_ascii_case(needle)
+            {
+                gone.push(i);
+            }
+        }
+        for i in gone.into_iter().rev() {
+            all.remove(i);
+        }
         Ok(all)
     }
 
@@ -755,6 +775,7 @@ impl Engine {
 
     /// Which match was gone to, from 1 for the newest, or 0 for none. None if the search,
     /// which begins again with a new width, has yet to come to it.
+    /// Feed the search before.
     pub fn search_at(&self) -> Result<Option<usize>> {
         if self.searched()?.is_none() {
             return Ok(Some(0));
@@ -815,6 +836,10 @@ impl Engine {
                 code => check(code)?,
             }
         }
+        self.read(&range).map(Some)
+    }
+
+    fn read(&self, range: &Selection) -> Result<String> {
         struct Formatter(H);
         impl Drop for Formatter {
             fn drop(&mut self) {
@@ -849,11 +874,11 @@ impl Engine {
             check(ghostty_formatter_set(
                 made.0,
                 FORMATTER_OPT_SELECTION,
-                (&raw const range).cast(),
+                (range as *const Selection).cast(),
             ))?;
             match ghostty_formatter_format_buf(made.0, null_mut(), 0, &mut size) {
                 OUT_OF_SPACE => (),
-                code => return check(code).map(|()| Some(String::new())),
+                code => return check(code).map(|()| String::new()),
             }
             let mut text = vec![0; size];
             check(ghostty_formatter_format_buf(
@@ -863,7 +888,7 @@ impl Engine {
                 &mut size,
             ))?;
             text.truncate(size);
-            Ok(Some(unstyled(&text)))
+            Ok(unstyled(&text))
         }
     }
 
