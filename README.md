@@ -109,10 +109,12 @@ create an archive for your OS and CPU with `make package`. Both include
 the standalone `kajo` CLI. You do not need Ghostty installed.
 
 To try the CLI before installing, use `./.build/kajo` from the checkout or
-its absolute path from another directory.
+its absolute path from another directory. On Apple silicon that is
+`./.build/ghostty/kajo`, which opens the app beside it.
 
 - **macOS 14 or later:** Extract the archive. Move `Kajo.app` into
-  `~/Applications` and put `kajo` on your `PATH`, for example in
+  `~/Applications` and the other programs in the archive, `kajo` and
+  those beside it, to a directory on your `PATH`, for example
   `~/.local/bin`. Drag `Kajo.app` to the Dock to keep it there, or type
   `kajo` in a shell. The bundle is ad hoc signed, not notarized.
 - **Linux:** Install GTK 4 and VTE GTK 4 (0.76 or later). On Ubuntu 24.04 the
