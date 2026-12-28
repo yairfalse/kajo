@@ -275,7 +275,7 @@ final class GhostPane: NSView, NSTextInputClient {
     private(set) var historyAvailable = false
     private var revision: UInt64?
     func livePrefix(at sequence: UInt64) -> String? {
-        guard revision == sequence, !alternate else { return nil }
+        guard revision == sequence, !alternate, cut?.screen.scrolled != true else { return nil }
         return String(grid.text.unicodeScalars.prefix(512))
     }
     private var alternate = false
@@ -322,19 +322,43 @@ final class GhostPane: NSView, NSTextInputClient {
     /// Rows of earlier output, passed on when the shell starts and when it changes.
     private var keep: UInt32?
     private var started = false
+    /// Turns of the wheel that are not a whole step yet.
+    private var turned: CGFloat = 0
+    /// A key ends the momentum of a flick, which would scroll away again.
+    private var ignoresMomentum = false
+    /// How far the rows are drawn above their places, in whole pixels to keep the letters sharp.
+    private var shift: CGFloat {
+        ((cut?.screen.part ?? 0) * painter.cell.height * painter.scale).rounded() / painter.scale
+    }
     /// Points that the text was made larger here than in the settings.
     private var zoomed: CGFloat = 0
     private var font = InstrumentStyle.defaultFont()
     private var palette = CorePalette.fallback
-    private var painter: Painter!
+    private(set) var painter: Painter!
     private var painted: Screen?
     private var selectionRange = NSRange(location: NSNotFound, length: 0)
+    /// The selection by its cells. Its query is empty if Find did not make it.
     private var findMatch: GridText.Match?
+    /// The selection is the match that the engine's search stands on.
+    private var followsFind = false
+    /// There is a search, and it has no answer yet to the last press of Return.
+    private var searching = false
+    private var waiting = false
+    /// The number of the last end of a search that had no answer yet, and whether a frame
+    /// from before it was left out.
+    private var ended = 0
+    private var skipped = false
+    /// Every search and every end of one has a number, from 1.
+    private(set) var searches = 0
+    /// Hears where a search stands, such as "3 of 120".
+    var onFound: ((String) -> Void)?
     private var selected: NSRange {
         if let match = findMatch { return grid.range(of: match) }
         return selectionRange
     }
-    private var anchor: NSRange?
+    private var anchor: GridText.Place?
+    /// What the drag selects by: cells, words or lines.
+    private var clicks = 1
     private var reportLeft = false
     private var reportRight = false
     private(set) var echoDraws = EchoDraws()
@@ -345,7 +369,7 @@ final class GhostPane: NSView, NSTextInputClient {
     private var mapped: GridText?
     private var grid: GridText {
         if let mapped { return mapped }
-        let value = GridText(cut?.screen ?? Screen())
+        let value = GridText(cut?.screen.visible ?? Screen())
         mapped = value
         return value
     }
@@ -384,21 +408,56 @@ final class GhostPane: NSView, NSTextInputClient {
     }
 
     func accept(_ next: ScreenFrame, event: [String: Any]) {
+        if attach == nil, let title = event["title"] as? String { session?.onTitle?(title) }
+        if event["bell"] as? Bool == true { session?.onBell?() }
+        // From before the end of a search that had no answer yet. The answer may have moved
+        // the view, and the engine is about to move it back: draw neither.
+        let search = event["search"] as? Int ?? 0
+        if search < ended, next.screen.live {
+            skipped = true
+            return
+        }
+        var event = event
+        if skipped {
+            // Other rows may have changed in the frames that were not drawn.
+            event.removeValue(forKey: "changed")
+            skipped = false
+        }
         let rows = event["changed"] as? [NSNumber]
         let changed = rows?.isEmpty != true
-        let prior = cut?.screen
+        let prior = cut?.screen.visible
+        let shown = next.screen.visible
         cut = next
         let depth = event["scrollback"] as? Int ?? 0
-        let moved = scrollback != depth || alternate != (event["alternate"] as? Bool ?? false)
+        // New output does not move a view of earlier output.
+        let held = prior?.scrolled == true && next.screen.scrolled
+        let moved = scrollback != depth && !held || alternate != (event["alternate"] as? Bool ?? false)
         if changed || moved {
             mapped = nil
-            anchor = nil
+            // A drag goes on over output elsewhere, such as an agent's spinner.
+            if let at = anchor?.row, let old = prior?.lines, moved || !old.indices.contains(at)
+                || !shown.lines.indices.contains(at) || old[at] != shown.lines[at] { anchor = nil }
             // Rebase the text range lazily on copy, accessibility or Find
             // Next. Painting can reuse the same cells even during a flood.
-            if moved || findMatch?.survives(from: prior, to: next.screen) != true {
+            if moved || findMatch?.survives(from: prior, to: shown) != true {
                 clearSelection()
             }
             NSAccessibility.post(element: self, notification: .valueChanged)
+        }
+        if searching, let answer = event["finds"] as? [Int], answer.count == 3 {
+            // One answer is for every press of Return that the engine knew of.
+            if search == searches { waiting = false }
+            followsFind = true
+            onFound?(answer[1] == 0 ? "No matches" : "\(answer[0]) of \(answer[1])" + (answer[2] == 0 ? "" : "+"))
+        }
+        // The match is the selection, until the user makes another.
+        if followsFind {
+            if let at = event["match"] as? [Int], at.count == 4 {
+                let range = grid.cell(.init(row: at[0], column: at[1])).union(grid.cell(.init(row: at[2], column: at[3])))
+                if range != selected { select(range) }
+            } else {
+                clearSelection()
+            }
         }
         pid = (event["pid"] as? NSNumber)?.int32Value ?? 0
         mouseMode = event["mouse"] as? Int ?? 0
@@ -417,11 +476,9 @@ final class GhostPane: NSView, NSTextInputClient {
         if !probingLaunch || next.text.contains(where: { !$0.allSatisfy(\.isWhitespace) }) {
             session?.receivedOutput()
         }
-        if attach == nil, let title = event["title"] as? String { session?.onTitle?(title) }
-        if event["bell"] as? Bool == true { session?.onBell?() }
         // ScreenFrame validated the delta indices in increasing order.
         // Include both cursor rows, even on a cursor-only hosted frame.
-        if let rows, let prior, !hasMarkedText() {
+        if let rows, let prior, !hasMarkedText(), prior.below == next.screen.below, prior.part == next.screen.part {
             let first = min(prior.cursorY, next.screen.cursorY, rows.first?.intValue ?? prior.cursorY)
             let last = max(prior.cursorY, next.screen.cursorY, rows.last?.intValue ?? prior.cursorY)
             let h = painter.cell.height
@@ -537,8 +594,17 @@ final class GhostPane: NSView, NSTextInputClient {
         var screen = cut.screen
         if session?.finished == true { screen.live = false }
         let filled = traceReply == nil ? 0 : DispatchTime.now().uptimeNanoseconds
-        guard painter.paint(screen, role: typing ? .controller : .observer, in: ctx, over: painted, redrawing: dirtyRect,
-                            streaming: attach == nil) else {
+        ctx.saveGState()
+        if screen.below != nil {
+            // Between two rows: one more shows, a part of it above and a part below.
+            ctx.clip(to: CGRect(origin: .zero, size: painter.size(of: screen)))
+            ctx.translateBy(x: 0, y: -shift)
+            screen = screen.visible
+        }
+        let complete = painter.paint(screen, role: typing ? .controller : .observer, in: ctx, over: painted,
+                                     redrawing: dirtyRect.offsetBy(dx: 0, dy: shift), streaming: attach == nil)
+        ctx.restoreGState()
+        guard complete else {
             paintFailed = true
             finish("Unable to draw the terminal.")
             return
@@ -547,7 +613,7 @@ final class GhostPane: NSView, NSTextInputClient {
         let prepared = traceReply == nil ? 0 : DispatchTime.now().uptimeNanoseconds
         if selectionRange.length > 0 {
             NSColor(rgb: palette.selection).withAlphaComponent(0.55).setFill()
-            let scale = CGAffineTransform(scaleX: painter.cell.width, y: painter.cell.height)
+            let scale = CGAffineTransform(a: painter.cell.width, b: 0, c: 0, d: painter.cell.height, tx: 0, ty: -shift)
             for rect in findMatch?.rects ?? grid.rects(selected) { rect.applying(scale).fill() }
         }
         if !marked.isEmpty {
@@ -679,10 +745,13 @@ final class GhostPane: NSView, NSTextInputClient {
         let flags = event.modifierFlags
         if hasMarkedText() { interpretKeyEvents([event]); return }
         if flags.contains(.command) { super.keyDown(with: event); return }
-        if historyAvailable && event.keyCode == 116 && flags.intersection([.shift,.option,.control]) == .shift {
-            showHistory()
-            return
+        if flags.intersection([.shift,.option,.control]) == .shift, let rows = cut?.screen.rows {
+            // Page Up, Page Down, Home and End, as in VTE.
+            let parts = [116: -rows * 256, 121: rows * 256, 115: Int(Int32.min), 119: Int(Int32.max)]
+            if attach == nil, let by = parts[Int(event.keyCode)] { scroll(by); return }
+            if attach != nil, historyAvailable, event.keyCode == 116 { showHistory(); return }
         }
+        ignoresMomentum = true
         pressing = event
         defer { pressing = nil }
         let modifier = 1 + (flags.contains(.shift) ? 1 : 0) + (flags.contains(.option) ? 2 : 0)
@@ -764,7 +833,7 @@ final class GhostPane: NSView, NSTextInputClient {
     var cursor: NSRect {
         let cell = painter.cell
         return NSRect(x: CGFloat(cut?.screen.cursorX ?? 0) * cell.width,
-                      y: CGFloat(cut?.screen.cursorY ?? 0) * cell.height, width: cell.width, height: cell.height)
+                      y: CGFloat(cut?.screen.cursorY ?? 0) * cell.height - shift, width: cell.width, height: cell.height)
     }
     func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
         actualRange?.pointee = range
@@ -772,7 +841,7 @@ final class GhostPane: NSView, NSTextInputClient {
     }
     func characterIndex(for point: NSPoint) -> Int {
         guard let window else { return NSNotFound }
-        return grid.cell(convert(window.convertPoint(fromScreen: point), from: nil), painter.cell).location
+        return grid.cell(place(convert(window.convertPoint(fromScreen: point), from: nil))).location
     }
 
     override func resetCursorRects() {
@@ -798,7 +867,8 @@ final class GhostPane: NSView, NSTextInputClient {
         tracking = area
     }
     private func pointer(_ event: NSEvent, button: Int, up: Bool = false) -> Bool {
-        guard mouseMode > 0, let screen = cut?.screen else { return false }
+        // Over earlier output the mouse is the pane's.
+        guard mouseMode > 0, let screen = cut?.screen, !screen.scrolled else { return false }
         let point = convert(event.locationInWindow, from: nil)
         let x = min(screen.columns, max(1, Int(point.x / painter.cell.width) + 1))
         let y = min(screen.rows, max(1, Int(point.y / painter.cell.height) + 1))
@@ -810,25 +880,77 @@ final class GhostPane: NSView, NSTextInputClient {
         if mouseMode == 3 && !event.modifierFlags.contains(.shift) { _ = pointer(event, button: 35) }
     }
     override func scrollWheel(with event: NSEvent) {
-        if event.scrollingDeltaY > 0, historyAvailable, scrollback > 0, !alternate, mouseMode == 0,
-           event.momentumPhase.isEmpty {
-            showHistory()
+        if event.phase == .began { turned = 0; ignoresMomentum = false }
+        if ignoresMomentum && !event.momentumPhase.isEmpty { return }
+        // With Shift, macOS turns a mouse's wheel sideways.
+        let shifted = event.modifierFlags.contains(.shift)
+        let delta = event.scrollingDeltaY == 0 && shifted ? event.scrollingDeltaX : event.scrollingDeltaY
+        guard delta != 0, let screen = cut?.screen else { return }
+        if attach != nil {
+            // The host keeps the earlier output of its shells, and its view cannot move.
+            if delta > 0, historyAvailable, scrollback > 0, !alternate, mouseMode == 0, event.momentumPhase.isEmpty {
+                showHistory()
+            } else if !shifted {
+                _ = pointer(event, button: delta > 0 ? 64 : 65)
+            }
             return
         }
-        if event.scrollingDeltaY != 0 && (event.modifierFlags.contains(.shift)
-            || !pointer(event, button: event.scrollingDeltaY > 0 ? 64 : 65)) {
-            super.scrollWheel(with: event)
+        // Rows, up when positive: as far as the fingers moved, or three for a turn of the wheel.
+        turned += event.hasPreciseScrollingDeltas ? delta / painter.cell.height : delta > 0 ? max(3, 3 * delta) : min(-3, 3 * delta)
+        if !shifted && !screen.scrolled && (mouseMode > 0 || alternate) {
+            // For the program, in whole rows.
+            let rows = Int(turned)
+            turned -= CGFloat(rows)
+            guard rows != 0 else { return }
+            if mouseMode == 0 { send("wheel", -rows); return }
+            for _ in 0..<min(abs(rows), 20) { _ = pointer(event, button: rows > 0 ? 64 : 65) }
+        } else {
+            let parts = Int(turned * 256)
+            turned -= CGFloat(parts) / 256
+            if parts != 0 { scroll(-parts) }
         }
     }
+    /// Move the view by parts of a row, up when negative.
+    private func scroll(_ parts: Int) { send("scroll", min(max(parts, Int(Int32.min)), Int(Int32.max))) }
     override func mouseDown(with event: NSEvent) {
         clicked?()
         window?.makeFirstResponder(self)
         // Shift chooses selection at mouse-down, never mid-gesture.
         reportLeft = !event.modifierFlags.contains(.shift) && pointer(event, button: 0)
         guard !reportLeft else { anchor = nil; return }
-        let hit = grid.cell(convert(event.locationInWindow, from: nil), painter.cell)
-        anchor = hit
-        select(event.clickCount > 1 ? hit : NSRange(location: hit.location, length: 0))
+        let place = place(convert(event.locationInWindow, from: nil))
+        followsFind = false
+        anchor = place
+        clicks = event.clickCount
+        select(clicks > 1 ? unit(at: place) : NSRange(location: grid.cell(place).location, length: 0))
+    }
+    private func place(_ point: NSPoint) -> GridText.Place {
+        .init(row: min(max(0, Int((point.y + shift) / painter.cell.height)), (cut?.screen.visible.rows ?? 1) - 1),
+              column: max(0, Int(point.x / painter.cell.width)))
+    }
+    /// Go to the next match of a text in all the output kept here, up or down. False if
+    /// there is no engine here to ask: with a host, or after the end.
+    func search(_ text: String, up: Bool) -> Bool {
+        guard attach == nil, session?.finished == false else { return false }
+        searches += 1
+        let action = [text, up, searches, waiting] as [Any]
+        searching = !text.isEmpty
+        waiting = searching
+        return send("find", action)
+    }
+    /// End the search and drop its highlight. The view stays where an answer moved it, but
+    /// goes back if that answer was never shown here.
+    func endSearch() {
+        if followsFind { clearSelection() }
+        followsFind = false
+        let unseen = waiting
+        if searching, search("", up: true), unseen { ended = searches }
+        searching = false
+    }
+    /// A cell, or its word after a double click, or its line after a third.
+    private func unit(at place: GridText.Place) -> NSRange {
+        let hit = grid.cell(place)
+        return clicks == 1 ? hit : clicks == 2 ? grid.word(hit) : grid.line(hit)
     }
     override func mouseDragged(with event: NSEvent) {
         if reportLeft {
@@ -836,7 +958,7 @@ final class GhostPane: NSView, NSTextInputClient {
             return
         }
         guard let anchor else { return }
-        select(anchor.union(grid.cell(convert(event.locationInWindow, from: nil), painter.cell)))
+        select(unit(at: anchor).union(unit(at: place(convert(event.locationInWindow, from: nil)))))
     }
     override func mouseUp(with event: NSEvent) {
         anchor = nil
@@ -852,7 +974,7 @@ final class GhostPane: NSView, NSTextInputClient {
     }
 
     private func select(_ range: NSRange, query: String? = nil) {
-        findMatch = query.flatMap { grid.match($0, range) }
+        findMatch = grid.match(query ?? "", range)
         selectionRange = range
         needsDisplay = true
         NSAccessibility.post(element: self, notification: .selectedTextChanged)
@@ -874,7 +996,7 @@ final class GhostPane: NSView, NSTextInputClient {
     func pasteText(from board: NSPasteboard) {
         if let text = board.string(forType: .string) { type(text, paste: true) }
     }
-    override func selectAll(_ sender: Any?) { select(NSRange(location: 0, length: grid.text.utf16.count)) }
+    override func selectAll(_ sender: Any?) { followsFind = false; select(NSRange(location: 0, length: grid.text.utf16.count)) }
     func find(_ query: String, forward: Bool, wrap: Bool = true) -> Bool {
         let text = grid.text as NSString
         let all = NSRange(location: 0, length: text.length)
@@ -917,7 +1039,7 @@ final class GhostPane: NSView, NSTextInputClient {
         guard let window, accessible(range), range.length > 0 else { return .zero }
         let cells = grid.rects(range).reduce(NSRect.null) { $0.union($1) }
         guard !cells.isNull else { return .zero }
-        let scale = CGAffineTransform(scaleX: painter.cell.width, y: painter.cell.height)
+        let scale = CGAffineTransform(a: painter.cell.width, b: 0, c: 0, d: painter.cell.height, tx: 0, ty: -shift)
         return window.convertToScreen(convert(cells.applying(scale), to: nil))
     }
 }

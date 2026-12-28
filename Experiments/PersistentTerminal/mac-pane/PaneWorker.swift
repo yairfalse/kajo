@@ -9,6 +9,8 @@ final class PaneWorker: @unchecked Sendable {
     private let lock = NSLock()
     private let wake = Pipe()
     private var queue: [(bytes: Data, isText: Bool)] = []
+    /// How far the last action in the queue scrolls, if that is what it does.
+    private var scrolling: Int?
     struct Delivery {
         let frame: ScreenFrame
         var event: [String: Any]
@@ -68,7 +70,16 @@ final class PaneWorker: @unchecked Sendable {
         guard var bytes = try? JSONSerialization.data(withJSONObject: action) else { return false }
         bytes.append(0)
         return lock.withLock {
-            guard !stopped, queue.count < 128 else { return false }
+            guard !stopped else { return false }
+            let by = action["scroll"] as? Int
+            if let by, let waiting = scrolling, !queue.isEmpty {
+                // Turns of the wheel add up while the worker is busy.
+                let sum = min(max(by + waiting, Int(Int32.min)), Int(Int32.max))
+                queue[queue.count - 1].bytes = Data("{\"scroll\":\(sum)}\0".utf8)
+                scrolling = sum
+                return true
+            }
+            guard queue.count < 128 else { return false }
             if queue.isEmpty {
                 var byte: UInt8 = 1
                 guard Darwin.write(wake.fileHandleForWriting.fileDescriptor, &byte, 1) == 1 else { return false }
@@ -79,6 +90,7 @@ final class PaneWorker: @unchecked Sendable {
             // older frame. Don't spend this key's fast draw on that frame.
             if text { pending?.event["coalesce"] = true }
             queue.append((bytes, text))
+            scrolling = by
             return true
         }
     }
@@ -184,7 +196,7 @@ final class PaneWorker: @unchecked Sendable {
                     // are geometry changes: keep them, hosted frames, titles, bells, history,
                     // errors and final rows ordered behind any pending screen.
                     if direct, let frame, frame.screen.live, initial || event["changed"] != nil,
-                       event["title"] == nil, event["bell"] == nil, event["history"] == nil,
+                       event["title"] == nil, event["bell"] == nil, event["history"] == nil, event["finds"] == nil,
                        post(Delivery(frame: frame, event: event, returned: returned, decoded: decoded),
                             writing: kajo_pane_pending(handle), replaced: &replaced) {
                         return true
