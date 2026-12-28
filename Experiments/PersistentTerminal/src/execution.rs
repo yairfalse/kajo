@@ -688,10 +688,16 @@ impl Direct {
         self.live()
     }
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
-        self.idle()?.resize(cols, rows, LOCAL_LIMIT)?;
+        let e = self.idle()?;
+        let found = e.term.searched()?.is_some();
+        e.resize(cols, rows, LOCAL_LIMIT)?;
         // The engine begins its search again, once it is shown the new size.
+        e.term.search_feed()?;
+        if found {
+            e.term.keep_chosen()?;
+        }
         self.sought.1 = false;
-        self.inner.as_mut().unwrap().term.search_feed()
+        Ok(())
     }
     /// One nonblocking input attempt. Advance only by the returned count.
     /// On a short write (including zero), pump output and retry just the
@@ -1600,15 +1606,25 @@ fn searching_again_finds_what_arrived_after_there_was_no_match() -> Result<()> {
     Ok(())
 }
 
+/// An empty terminal and no search. Many new terminals at once can fail to open.
+#[cfg(test)]
+fn start_over(d: &mut Direct) -> Result<()> {
+    d.inner.as_mut().unwrap().term.feed(b"\x1bc");
+    d.find("", true)?;
+    assert_eq!(d.inner.as_ref().unwrap().term.scrolled()?, (0, 0));
+    Ok(())
+}
+
 /// The engine keeps rows in pages, and the end of one can be anywhere on the screen.
 #[test]
 fn matches_are_in_order_wherever_the_engine_cuts_its_pages() -> Result<()> {
     // Wide rows make for short pages, so the last screen lies on more than two.
     for (size, most) in [((80, 24), 700), ((512, 256), 40)] {
+        let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+        d.resize(size.0, size.1)?;
+        d.keep_rows(20_000)?;
         for before in (0..most).step_by(7) {
-            let mut d = Direct::spawn(Command::new("/bin/cat"))?;
-            d.resize(size.0, size.1)?;
-            d.keep_rows(20_000)?;
+            start_over(&mut d)?;
             let mut text = "hit 9\r\n".to_owned() + &"row\r\n".repeat(before);
             for n in (0..9).rev() {
                 text += &format!("hit {n}\r\n");
@@ -1650,8 +1666,90 @@ fn a_match_whose_text_is_gone_is_not_shown_and_the_next_one_is_the_newest() -> R
     // Another program draws over it.
     feed(&mut d, b"\x1b[2;1Hrow");
     assert_eq!(d.present()?.found, None);
+    // Or it only draws itself anew.
+    feed(&mut d, b"\x1b[2;1Hhit");
+    assert_eq!(d.present()?.found, Some([(1, 0), (1, 2)]));
+    feed(&mut d, b"\x1b[2;1Hrow");
     assert_eq!(found_text(&mut d, "hit", true)?, (1, 2, "hit".into()));
     assert_eq!(d.present()?.found, Some([(2, 0), (2, 2)]));
+    Ok(())
+}
+
+/// A match on one screen is nowhere on the other.
+#[test]
+fn a_match_stays_on_its_own_screen() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.resize(20, 5)?;
+    let feed = |d: &mut Direct, bytes: &[u8]| d.inner.as_mut().unwrap().term.feed(bytes);
+    feed(&mut d, b"row\r\nhit");
+    found_text(&mut d, "hit", true)?;
+    let there = d.present()?.found;
+    feed(&mut d, b"\x1b[?1049h\x1b[2;1Hsome other text, hit");
+    assert_eq!(d.present()?.found, None);
+    feed(&mut d, b"\x1b[?1049l");
+    assert_eq!(d.present()?.found, there);
+    // And the other way around.
+    feed(&mut d, b"\x1b[?1049h\x1b[2;1Hsome other text, hit");
+    assert_eq!(found_text(&mut d, "hit", true)?, (1, 1, "hit".into()));
+    feed(&mut d, b"\x1b[?1049l");
+    assert_eq!(d.present()?.found, None);
+    // One that is above the running screen, as far down as a row of the other one.
+    start_over(&mut d)?;
+    feed(
+        &mut d,
+        &[&b"row\r\nhit"[..], &b"\r\nrow".repeat(2000)].concat(),
+    );
+    found_text(&mut d, "hit", true)?;
+    assert!(d.present()?.found.is_some());
+    feed(&mut d, b"\x1b[?1049h\x1b[2;1Hsome other text, hit");
+    assert_eq!(d.present()?.found, None);
+    Ok(())
+}
+
+/// Text up in the history does not change, so nothing looks there again.
+#[test]
+fn a_match_is_looked_at_once_more_when_it_leaves_the_screen() -> Result<()> {
+    // The last one leaves through the new size alone: so wide a page has few rows.
+    let sizes = [
+        ((20, 5), (20, 5)),
+        ((20, 5), (12, 5)),
+        ((20, 5), (30, 5)),
+        ((512, 256), (500, 2)),
+    ];
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.keep_rows(20_000)?;
+    for (gone, shown) in [(false, false), (false, true), (true, false), (true, true)] {
+        for (from, to) in sizes {
+            for more in [0, 5000] {
+                start_over(&mut d)?;
+                d.resize(from.0, from.1)?;
+                let feed = |d: &mut Direct, bytes: &[u8]| {
+                    d.inner.as_mut().unwrap().term.feed(bytes);
+                };
+                let below = "\r\nrow".repeat(usize::from(from.1) - 2);
+                feed(
+                    &mut d,
+                    format!("a row\r\na long row, hit{below}").as_bytes(),
+                );
+                found_text(&mut d, "hit", true)?;
+                if gone {
+                    feed(&mut d, b"\x1b[2;1Hsome other text\x1b[999;1H");
+                }
+                if shown {
+                    d.present()?;
+                }
+                d.resize(to.0, to.1)?;
+                feed(&mut d, &b"\r\nrow".repeat(more));
+                for _ in 0..2 {
+                    d.present()?;
+                }
+                d.scroll(-i32::MAX)?;
+                let at = d.present()?.found;
+                let case = format!("{shown}, {from:?} to {to:?}, {more}: {at:?}");
+                assert_eq!(at.is_none(), gone, "{case}");
+            }
+        }
+    }
     Ok(())
 }
 
