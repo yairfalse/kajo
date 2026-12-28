@@ -4,9 +4,9 @@ use super::*;
 use std::{
     fs,
     io::Read,
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     os::unix::fs::DirBuilderExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::Instant,
 };
@@ -52,6 +52,48 @@ fn secret() -> [u8; 32] {
     })
 }
 
+/// sshd on a free port, once it says that it listens there. That something answers is not
+/// enough: another test can have the port for a moment. None if it was taken.
+fn listening(dir: &Path) -> Option<(u16, Child)> {
+    let free = TcpListener::bind("[::1]:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let log = dir.join("sshd.log");
+    let mut child = Command::new("/usr/sbin/sshd")
+        .args(["-D", "-e", "-f", "/dev/null", "-p", &port.to_string()])
+        .args(["-o", "PermitUserRC=no", "-o", "ListenAddress=::1"])
+        .args(["-o", "PidFile=none", "-o", "UsePAM=no"])
+        .args(["-o", "StrictModes=no", "-o", "PasswordAuthentication=no"])
+        .args(["-o", "KbdInteractiveAuthentication=no", "-o"])
+        .arg(format!("HostKey={}", dir.join("host").display()))
+        .arg("-o")
+        .arg(format!(
+            "AuthorizedKeysFile={}",
+            dir.join("authorized_keys").display()
+        ))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let up = Instant::now();
+    loop {
+        let ended = child.try_wait().unwrap().is_some();
+        let said = fs::read_to_string(&log).unwrap_or_default();
+        if !ended && said.contains(&format!("Server listening on ::1 port {port}.")) {
+            return Some((port, child));
+        }
+        if ended && said.contains("Address already in use") {
+            return None;
+        }
+        if ended || up.elapsed() > Duration::from_secs(5) {
+            let _ = child.kill();
+            panic!("sshd did not start: {said}");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// sshd as this user on `[::1]`, with its own host key, accepting only `authorized`.
 fn sshd(name: &str, authorized: &str) -> Sshd {
     assert!(
@@ -68,52 +110,9 @@ fn sshd(name: &str, authorized: &str) -> Sshd {
         .unwrap();
     assert!(made.success());
     fs::write(dir.join("authorized_keys"), format!("{authorized}\n")).unwrap();
-    let port = TcpListener::bind("[::1]:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let log = fs::File::create(dir.join("sshd.log")).unwrap();
-    let mut child = Command::new("/usr/sbin/sshd")
-        .args(["-D", "-e", "-f", "/dev/null", "-p", &port.to_string()])
-        .args([
-            "-o",
-            "PermitUserRC=no",
-            "-o",
-            "ListenAddress=::1",
-            "-o",
-            "PidFile=none",
-        ])
-        .args(["-o", "UsePAM=no", "-o", "StrictModes=no"])
-        .args([
-            "-o",
-            "PasswordAuthentication=no",
-            "-o",
-            "KbdInteractiveAuthentication=no",
-        ])
-        .arg("-o")
-        .arg(format!("HostKey={}", dir.join("host").display()))
-        .arg("-o")
-        .arg(format!(
-            "AuthorizedKeysFile={}",
-            dir.join("authorized_keys").display()
-        ))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(log)
-        .spawn()
-        .unwrap();
-    let up = Instant::now();
-    while TcpStream::connect(("::1", port)).is_err() {
-        if child.try_wait().unwrap().is_some() || up.elapsed() > Duration::from_secs(5) {
-            let _ = child.kill();
-            panic!(
-                "sshd did not start: {}",
-                fs::read_to_string(dir.join("sshd.log")).unwrap_or_default()
-            );
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
+    let (port, child) = (0..5)
+        .find_map(|_| listening(&dir))
+        .expect("no port for sshd");
     let user = String::from_utf8(Command::new("id").arg("-un").output().unwrap().stdout).unwrap();
     Sshd {
         dir,
