@@ -327,6 +327,35 @@ extension KajoApp {
         print("PASS earlier output scrolls in place by parts of a row, stays under new output, and a key returns to the prompt; less gets the wheel and the page keys")
     }
 
+    /// As the pointer does it: AppKit takes the moves from the queue until the button is up.
+    private func dragBar(_ pane: GhostPane, by points: CGFloat) throws {
+        let bar = pane.bar
+        let knob = bar.rect(for: .knob)
+        func mouse(_ type: NSEvent.EventType, _ y: CGFloat) throws -> NSEvent {
+            let at = bar.convert(NSPoint(x: knob.midX, y: y), to: nil)
+            guard let event = NSEvent.mouseEvent(with: type, location: at, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: pane.window?.windowNumber ?? 0, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)
+            else { throw KajoError("No mouse event") }
+            return event
+        }
+        NSApp.postEvent(try mouse(.leftMouseDragged, knob.midY + points / 2), atStart: false)
+        NSApp.postEvent(try mouse(.leftMouseDragged, knob.midY + points), atStart: false)
+        NSApp.postEvent(try mouse(.leftMouseUp, knob.midY + points), atStart: false)
+        bar.mouseDown(with: try mouse(.leftMouseDown, knob.midY))
+        guard !bar.held else { throw KajoError("The knob is still held after the button is up") }
+    }
+
+    private func moveToEdge(_ pane: GhostPane) throws -> NSEvent {
+        try move(pane, to: NSPoint(x: pane.bounds.maxX - 2, y: pane.bounds.midY))
+    }
+
+    private func move(_ pane: GhostPane, to point: NSPoint) throws -> NSEvent {
+        guard let move = NSEvent.mouseEvent(with: .mouseMoved, location: pane.convert(point, to: nil),
+            modifierFlags: [], timestamp: 0, windowNumber: pane.window?.windowNumber ?? 0, context: nil, eventNumber: 1, clickCount: 0, pressure: 0)
+        else { throw KajoError("No mouse event") }
+        return move
+    }
+
     /// A scroll bar shows for a moment when the view moves, says where that is, and moves it.
     private func checkScrollBar(_ pane: GhostPane) async throws {
         func turn(_ rows: CGFloat) throws {
@@ -335,12 +364,8 @@ extension KajoApp {
                   let event = NSEvent(cgEvent: made) else { throw KajoError("No wheel event") }
             pane.scrollWheel(with: event)
         }
-        func drag(to value: Double) {
-            pane.bar.doubleValue = value
-            pane.bar.sendAction(pane.bar.action, to: pane.bar.target)
-        }
         let edge = NSPoint(x: pane.frame.maxX - 2, y: pane.frame.midY)
-        pane.text("seq 2001 2300; printf 'BAR%d' $((40+2)); read -r reply\r")
+        pane.text("seq 2001 2300; printf 'BAR%d' $((40+2)); read -r reply; printf '\\033[?1000hTAKES%d' $((40+2)); read -r reply; printf '\\033[?1000l'\r")
         try await wait("output for the scroll bar") { pane.content.contains("BAR42") }
         try await wait("no scroll bar for output that the view follows") { pane.bar.isHidden }
         guard pane.hitTest(edge) === pane else { throw KajoError("A hidden scroll bar takes the pointer") }
@@ -350,15 +375,53 @@ extension KajoApp {
             throw KajoError("The scroll bar is at \(pane.bar.doubleValue), \(pane.bar.knobProportion) high, over \(String(describing: pane.hitTest(edge)))")
         }
         let last = pane.content
-        drag(to: 0)
+        try dragBar(pane, by: -2 * pane.frame.height)
         try await wait("the oldest output") { pane.content != last && pane.bar.doubleValue == 0 }
         try turn(3)
         try await Task.sleep(for: .milliseconds(100))
         guard pane.bar.doubleValue == 0 else { throw KajoError("Something is above the oldest output") }
-        try await wait("no scroll bar when nothing moves") { pane.bar.isHidden }
+        // The real pointer can rest there, and then the bar stays.
+        func under() -> Bool {
+            guard let window = pane.window else { return false }
+            return window.isKeyWindow && pane.bar.frame.contains(pane.convert(window.mouseLocationOutsideOfEventStream, from: nil))
+        }
+        if NSScroller.preferredScrollerStyle == .overlay {
+            try await wait("no scroll bar when nothing moves") { pane.bar.isHidden || under() }
+        } else {
+            // "Show scroll bars: Always"
+            try await Task.sleep(for: .milliseconds(1500))
+            guard !pane.bar.isHidden else { throw KajoError("The scroll bar left, and it should always show") }
+        }
         guard pane.cut?.screen.scrolled == true else { throw KajoError("The view left with the scroll bar") }
-        drag(to: 1)
+        try turn(-1)
+        try await wait("the scroll bar again") { !pane.bar.isHidden }
+        if NSScroller.preferredScrollerStyle == .overlay {
+            // Moves elsewhere in the pane do not keep it over the text.
+            let elsewhere = try move(pane, to: NSPoint(x: pane.bounds.midX, y: pane.bounds.midY))
+            try await wait("no scroll bar while the pointer moves elsewhere") {
+                pane.mouseMoved(with: elsewhere)
+                return pane.bar.isHidden || under()
+            }
+        } else {
+            // It is there in another window too, before anything moves.
+            pane.viewWillMove(toWindow: pane.window)
+            pane.viewDidMoveToWindow()
+            guard !pane.bar.isHidden else { throw KajoError("The scroll bar stayed behind, and it should always show") }
+        }
+        try dragBar(pane, by: 2 * pane.frame.height)
         try await wait("the running screen") { pane.cut?.screen.scrolled == false && pane.content.contains("BAR42") }
+        // The pointer at the edge asks for the bar, until a program takes the mouse.
+        try await wait("no scroll bar on the running screen") { pane.bar.isHidden || under() }
+        let move = try moveToEdge(pane)
+        pane.mouseMoved(with: move)
+        guard pane.hitTest(edge) === pane.bar else { throw KajoError("The pointer at the edge shows no scroll bar") }
+        pane.text("\r")
+        try await wait("a program that takes the mouse") {
+            if !pane.content.contains("TAKES42") { pane.mouseMoved(with: move) }
+            return pane.content.contains("TAKES42")
+        }
+        pane.mouseMoved(with: move)
+        guard pane.mouseMode == 1, pane.hitTest(edge) === pane else { throw KajoError("The scroll bar is over a program's screen") }
         pane.text("\r")
         print("PASS a scroll bar shows where the view is when it moves, moves it, and leaves the edge to the text after that")
     }
@@ -553,15 +616,20 @@ extension KajoApp {
         // The engine selects a clicked line only if it has the text that the pane shows.
         let columns = pane.cut?.screen.columns ?? 0
         pane.text("\r")
-        pane.text("clear; printf '\\tone  two\\nkey \\033[8msecret\\033[0m end\\n\\033[44mbar\\033[K\\033[0m\\n界 é end\\n%0*d\\nODD%d' \(columns + 5) 7 $((40+2)); read -r reply\r")
+        pane.text("clear; printf '\\tone  two\\nkey \\033[8msecret\\033[0m end\\n\\033[44mbar\\033[K\\033[0m\\n界 é end\\n%0*d\\nODD%d' \(columns + 5) 7 $((40+2)); read -r reply; seq 3001 3200; printf 'HELD%d' $((40+2)); read -r reply\r")
         try await wait("lines with more than text in them") { pane.content.contains("ODD42") }
         for (row, text) in ["        one  two", "key        end", "bar", "界 é end", String(repeating: "0", count: columns + 4) + "7"].enumerated() {
             try mouse(.leftMouseDown, 1, CGFloat(row), clicks: 3)
             try mouse(.leftMouseUp, 1, CGFloat(row), clicks: 3)
             try await copied(text, "Copy of clicked line \(row)")
         }
-        try mouse(.leftMouseDown, 0, 0)
-        try mouse(.leftMouseUp, 0, 0)
+        // A press alone selects nothing, also while output moves the text under it.
+        try mouse(.leftMouseDown, 0, 3)
+        pane.text("\r")
+        try await wait("output under a held button") { pane.content.contains("HELD42") }
+        try await Task.sleep(for: .milliseconds(100))
+        guard !pane.validateUserInterfaceItem(item) else { throw KajoError("Output selected text under a held button") }
+        try mouse(.leftMouseUp, 0, 3)
         pane.text("\r")
         print("PASS a drag past the edge scrolls and selects, and Copy takes everything selected above and below the view")
     }
@@ -676,12 +744,26 @@ extension KajoApp {
             guard cover.frame.contains(pane.cursor), cover.hitTest(.zero) == nil,
                   let image = cover.bitmapImageRepForCachingDisplay(in: cover.bounds) else { throw KajoError("Nothing covers the cursor") }
             cover.cacheDisplay(in: cover.bounds, to: image)
-            for x in 0..<image.pixelsWide {
-                guard let color = image.colorAt(x: x, y: image.pixelsHigh / 2)?.usingColorSpace(.sRGB), color.redComponent < 0.6
-                else { throw KajoError("The cursor is in the picture that hides it") }
+            // Every row of it: the cursor can be a line at the bottom.
+            for y in 0..<image.pixelsHigh {
+                for x in 0..<image.pixelsWide {
+                    guard let color = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), color.redComponent < 0.6
+                    else { throw KajoError("The cursor is in the picture that hides it") }
+                }
             }
-            try await Task.sleep(for: .milliseconds(1200))
+            // What is on the glass changes, though nothing is drawn.
+            var seen: Set<Float> = []
+            for _ in 0..<26 {
+                if let now = cover.layer?.presentation()?.opacity { seen.insert(now) }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            guard seen == [0, 1] else { throw KajoError("The cursor is covered by \(seen.sorted()) in turn, not by 0 and 1") }
             guard cover.blinking, pane.traceCount == draws else { throw KajoError("A blink drew the pane \(pane.traceCount - draws) times") }
+            // Reduce Motion can be turned on at any time. AppKit paints everything anew then.
+            let center = NSWorkspace.shared.notificationCenter
+            center.post(name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: NSWorkspace.shared)
+            guard !cover.blinking else { throw KajoError("The cursor blinks on without asking about Reduce Motion") }
+            try await wait("a blinking cursor after that") { cover.blinking }
             window.makeFirstResponder(nil)
             try await Task.sleep(for: .milliseconds(800))
             guard !cover.blinking else { throw KajoError("The cursor blinks while keys go elsewhere") }
@@ -1415,6 +1497,8 @@ extension KajoApp {
         guard origin.failure == nil, !pane.cut!.screen.live, origin.shellPID == 0 else {
             throw KajoError("Direct terminal lost its final state")
         }
+        pane.mouseMoved(with: try moveToEdge(pane))
+        guard pane.bar.isHidden else { throw KajoError("A scroll bar shows, and nothing can move the view") }
         print("PASS final screen retained after direct exit")
     }
 

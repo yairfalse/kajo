@@ -216,8 +216,9 @@ hides a second later, or once the view is back at the end if macOS always shows 
 bars.
 
 **Cursor.** It blinks once it has been still for half a second, unless a program asks for
-a steady one or Reduce Motion is on. Core Animation shows and hides a picture of the cell
-without the cursor over it, so a blink wakes nothing in Kajo and draws no frame.
+a steady one, Reduce Motion is on or the view stands between two rows. Core Animation shows and hides a picture of the cell
+without the cursor over it, so a blink wakes nothing in Kajo and draws no frame. In a
+hosted shell it always blinks: the host does not say yet what a program asks for.
 
 A hosted shell's output is with its host: scrolling up or Shift–Page Up opens
 Terminal History, a sheet of text. ⌘F in a direct shell searches all the output kept,
