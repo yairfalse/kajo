@@ -375,13 +375,13 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     /// A key ends the momentum of a flick, which would scroll away again.
     private var ignoresMomentum = false
     /// How far the rows are drawn above their places, in whole pixels to keep the letters sharp.
-    private var shift: CGFloat {
+    var shift: CGFloat {
         ((cut?.screen.part ?? 0) * painter.cell.height * painter.scale).rounded() / painter.scale
     }
     /// Points that the text was made larger here than in the settings.
     private var zoomed: CGFloat = 0
     private var font = InstrumentStyle.defaultFont()
-    private var palette = CorePalette.fallback
+    private(set) var palette = CorePalette.fallback
     private(set) var painter: Painter!
     private var painted: Screen?
     private var selectionRange = NSRange(location: NSNotFound, length: 0)
@@ -572,7 +572,8 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         if let looking {
             if looking.view != view { showLink(nil) }
             else if let told = event["link"] as? [Any], told.first as? Int == looks { showLink(PaneLink(told)) }
-            if changed || looking.view != view {
+            // By less than a row, the view can also move without another number.
+            if changed || looking.view != view || looking.at != place(pointed) {
                 self.looking = nil
                 look(.command, at: pointed)
             }
@@ -1146,7 +1147,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     private func showLink(_ next: PaneLink?) {
         guard next != link else { return }
         link = next
-        if let next { hint.show(next.target, palette, in: bounds, awayFrom: pointed) } else { hint.isHidden = true }
+        if let next { hint.show(next, palette, in: bounds, awayFrom: pointed) } else { hint.isHidden = true }
         needsDisplay = true
         window?.invalidateCursorRects(for: self)
     }

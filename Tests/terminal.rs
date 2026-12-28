@@ -1835,9 +1835,10 @@ fn a_ghostty_shell_takes_keys_beside_a_vte_tab_and_reports_its_directory_title_a
     send("typed");
     assert_eq!(observed(&fixture.0, "answer"), "typed");
 
-    // An address opens in the browser with Ctrl and a click, whole. It fills many rows.
+    // An address opens in the browser with Ctrl and a click, whole. It fills many rows. The
+    // desktop knows what opens `https`, in small letters.
     let address = format!("https://a.example/{}", "0".repeat(1500));
-    send("clear; printf 'https://a.example/%01500d\\n' 0");
+    send("clear; printf 'HTTPS://a.example/%01500d\\n' 0");
     await_answer(&fixture.0, "ctrl+g");
     keys(&["mousemove", "--window", &window, "300", "180", "click", "1"]);
     keys(&["keydown", "ctrl"]);

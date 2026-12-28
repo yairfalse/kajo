@@ -7,8 +7,14 @@ use std::{collections::VecDeque, io::Result, ops::RangeInclusive};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Link {
     pub target: String,
+    /// How much of the target, from its start, says whose site it is. Of a long address the
+    /// end of this part must stay in sight: `https://bank.example.elsewhere.example/`.
+    pub site: usize,
     pub at: [(usize, usize); 2],
 }
+
+/// Ends an address of which nobody knows the rest.
+const CUT: char = '\u{2026}';
 
 /// The longest address there is, as browsers have it.
 const LONGEST: usize = 2048;
@@ -47,11 +53,8 @@ pub(crate) fn at(term: &Engine, (row, column): (usize, usize)) -> Result<Option<
     else {
         return Ok(None);
     };
-    let (target, range) = if let Some(uri) = &line[hit].1.link {
+    let (mut target, range) = if let Some(uri) = &line[hit].1.link {
         // Text that a program gave an address is never read as another one.
-        if !opens(uri) {
-            return Ok(None);
-        }
         let same = |(_, glyph): &&(usize, Glyph)| glyph.link.as_ref() == Some(uri);
         let before = line[..hit].iter().rev().take_while(same).count();
         let after = line[hit..].iter().take_while(same).count();
@@ -59,16 +62,25 @@ pub(crate) fn at(term: &Engine, (row, column): (usize, usize)) -> Result<Option<
     } else {
         let mut text = Vec::with_capacity(line.len());
         for (i, (_, glyph)) in line.iter().enumerate() {
-            text.extend(glyph.text.chars().map(|c| (c, i)));
+            // Text with a link of its own leads elsewhere: an address ends there, cut short.
+            let own = glyph.link.as_ref().map(|_| CUT);
+            text.extend((glyph.text.chars()).map(|c| (own.unwrap_or(c), i)));
         }
         let Some(found) = in_text(&text, hit) else {
             return Ok(None);
         };
         found
     };
+    let Some(site) = site(&target) else {
+        return Ok(None);
+    };
+    // A desktop may look for what opens `https` by exactly this name.
+    let scheme = target.find(':').unwrap_or_default();
+    target[..scheme].make_ascii_lowercase();
     let (from, to) = (&line[*range.start()], &line[*range.end()]);
     Ok(Some(Link {
         target,
+        site,
         at: [
             (from.0, from.1.column),
             (to.0, to.1.column + to.1.width - 1),
@@ -98,10 +110,11 @@ fn in_text(text: &[(char, usize)], hit: usize) -> Option<(String, RangeInclusive
         let length = part.iter().take_while(|(c, _)| plain(*c)).count();
         let kept = trimmed(&part[..length]);
         if (part[0].1..=part[kept - 1].1).contains(&hit) {
-            // Of an address cut short, nobody knows the rest.
-            let cut = part.get(length).is_some_and(|(c, _)| *c == '\u{2026}');
-            let target: String = part[..kept].iter().map(|(c, _)| c).collect();
-            return (!cut && opens(&target)).then(|| (target, part[0].1..=part[kept - 1].1));
+            if part.get(length).is_some_and(|(c, _)| *c == CUT) {
+                return None;
+            }
+            let target = part[..kept].iter().map(|(c, _)| c).collect();
+            return Some((target, part[0].1..=part[kept - 1].1));
         }
         i += length;
     }
@@ -132,25 +145,23 @@ fn plain(c: char) -> bool {
     c.is_alphanumeric() || c.is_ascii_graphic() && !"<>\"`{}|\\^".contains(c)
 }
 
-/// Whether a click may open it: a web address whose site can be read off it. So the site is
-/// in ASCII, and there is no name before it, as in `https://bank.example@elsewhere.example`.
-fn opens(target: &str) -> bool {
-    let Some((scheme, rest)) = target.split_once("://") else {
-        return false;
-    };
-    let site = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    ["http", "https"]
-        .iter()
-        .any(|web| scheme.eq_ignore_ascii_case(web))
+/// Where the site ends in an address that a click may open. None may if its site cannot be
+/// read off it. So the site is in ASCII, and there is no name before it, as in
+/// `https://bank.example@elsewhere.example`.
+fn site(target: &str) -> Option<usize> {
+    let (scheme, rest) = target.split_once("://")?;
+    let site = rest.split(['/', '?', '#']).next()?;
+    let opens = (["http", "https"].iter()).any(|web| scheme.eq_ignore_ascii_case(web))
         && target.len() <= LONGEST
         && target.chars().all(plain)
         && site.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '[')
-        && (site.chars()).all(|c| c.is_ascii_alphanumeric() || "-._:[]".contains(c))
+        && (site.chars()).all(|c| c.is_ascii_alphanumeric() || "-._:[]".contains(c));
+    opens.then(|| target.len() - rest.len() + site.len())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::opens;
+    use super::site;
     use crate::Direct;
     use std::{io::Result, process::Command};
 
@@ -176,7 +187,6 @@ mod tests {
 
     #[test]
     fn an_address_in_the_text_ends_where_the_sentence_goes_on() {
-        let site = |text: &str| target(text);
         let plain = Some("https://a.example".to_owned());
         for text in [
             "https://a.example",
@@ -190,15 +200,16 @@ mod tests {
             "https://a.example>x",
             "https://a.example\u{2502}x",
         ] {
-            assert_eq!(site(text), plain, "{text}");
+            assert_eq!(target(text), plain, "{text}");
         }
         assert_eq!(
-            site("http://a.b/x_(y)").as_deref(),
+            target("http://a.b/x_(y)").as_deref(),
             Some("http://a.b/x_(y)")
         );
+        // Not every desktop knows what opens `HTTPS`.
         assert_eq!(
-            site("HTTPS://a.b:80/#c").as_deref(),
-            Some("HTTPS://a.b:80/#c")
+            target("HTTPS://a.B:80/#C").as_deref(),
+            Some("https://a.B:80/#C")
         );
         let own = link("(see https://a.b/c)", (0, 9)).unwrap();
         assert_eq!(own, ("https://a.b/c".into(), [(0, 5), (0, 17)]));
@@ -246,6 +257,18 @@ mod tests {
         // Two links side by side are two.
         let two = link_to("https://a.b/1", "one") + &link_to("https://a.b/2", "two");
         assert_eq!(link(&two, (0, 2)).unwrap().1, [(0, 0), (0, 2)]);
+        // Text that runs into a link of its own is no address: a part of it leads elsewhere.
+        for uri in ["https://b.example", "file:///etc/passwd"] {
+            let mixed = format!("https://a.ex{}", link_to(uri, "ample/x"));
+            assert_eq!(link(&mixed, (0, 3)), None, "{uri}");
+            let own = link(&mixed, (0, 14)).map(|link| link.0);
+            assert_eq!(
+                own.as_deref(),
+                Some(uri).filter(|uri| uri.starts_with("https"))
+            );
+        }
+        let beside = format!("https://a.b {}", link_to("https://a.b/2", "two"));
+        assert_eq!(link(&beside, (0, 3)).unwrap().0, "https://a.b");
         // What is concealed leads nowhere.
         let hidden = format!("\x1b[8m{}", link_to("https://a.b", "here"));
         assert_eq!(link(&hidden, (0, 1)), None);
@@ -285,11 +308,18 @@ mod tests {
             "https://%61.b",
             "https:a.b",
         ] {
-            assert!(!opens(uri), "{uri:?}");
+            assert_eq!(site(uri), None, "{uri:?}");
         }
         let long = |n: usize| format!("https://a.b/{}", "x".repeat(n - 12));
-        assert!(opens(&long(2048)));
-        assert!(!opens(&long(2049)));
-        assert!(opens("https://[::1]:8080/a?b=c#d"));
+        assert_eq!(site(&long(2048)), Some(11));
+        assert_eq!(site(&long(2049)), None);
+        for (start, rest) in [
+            ("https://[::1]:8080", "/a?b=c#d"),
+            ("http://a.example", ""),
+            ("https://bank.example.b.example", "?https://bank.example/"),
+            ("https://b.example", "#bank.example"),
+        ] {
+            assert_eq!(site(&format!("{start}{rest}")), Some(start.len()));
+        }
     }
 }

@@ -3957,8 +3957,9 @@ fn check_scroll_bar() {
 /// With Ctrl held, an address is underlined and told, and a click opens what was told.
 #[cfg(test)]
 fn check_links() {
+    use glib::translate::ToGlibPtr;
     let mut cmd = Command::new("/bin/sh");
-    let script = r"stty -echo; printf 'see https://a.example/1. \033]8;;https://b.example/2\033\\https://a.example\033]8;;\033\\\nREADY'; read a; printf '\033[H\033[2KGONE'; read a";
+    let script = r"stty -echo; printf 'see https://a.example/1. \033]8;;https://b.example/2\033\\https://a.example\033]8;;\033\\\nREADY'; read a; printf '\033[H\033[2KGONE'; read a; for i in $(seq 101 160); do echo https://a.example/$i; done; printf END; read a";
     cmd.args(["-c", script]);
     let events = Rc::new(RefCell::new(Vec::new()));
     let heard = events.clone();
@@ -4008,7 +4009,11 @@ fn check_links() {
     };
     let link = || pane.visible.borrow().link.clone();
     let pressed = || links.opening.borrow().is_some();
-    let told = || (links.hint.is_visible()).then(|| links.hint.text().trim().to_owned());
+    let told = || {
+        let [site, path] = links.told.each_ref().map(|part| part.text());
+        let text = format!("{site}{path}").replace('\u{200e}', "");
+        (links.hint.is_visible()).then(|| text.trim().to_owned())
+    };
     pointer("search --onlyvisible --name ^KajoLinks$ windowfocus");
     pump("no output", &|| shows("READY") && pane.area.is_mapped());
     pump("no size", &|| {
@@ -4067,6 +4072,52 @@ fn check_links() {
     pointer("mouseup 1");
     turn(Duration::from_millis(100), &|| false);
     assert_eq!(events.borrow().len(), 3);
+
+    // The view moves under a pointer that is held still, also by less than a row.
+    pane.tx.offer(Input::Text(b"\n".to_vec()));
+    pump("no list", &|| shows("END"));
+    to(6);
+    let under = |part: u16| {
+        let view = pane.visible.borrow();
+        let row = view.covered(pane.tx.over.get(), (f64::from(w), f64::from(h)));
+        let text = row.map(|(row, _)| view.frame.rows[row].text.trim().to_owned());
+        text.filter(|_| u32::from(view.frame.part) == u32::from(part))
+    };
+    let mut seen = Vec::new();
+    for (rows, part) in [(-9 * ROW + ROW / 5, ROW / 5), (ROW / 2, ROW / 5 + ROW / 2)] {
+        pane.tx.offer(Input::Scroll(rows));
+        pump("the hint of another row", &|| {
+            let text = under(part.try_into().unwrap());
+            text.is_some() && text == told()
+        });
+        seen.push(told());
+    }
+    assert_ne!(seen[0], seen[1]);
+
+    // Of a site too long for the pane, the end is seen: that is whose it is.
+    let long = format!("https://bank.example.{}", "a".repeat(200));
+    let hint = |end: &str, path: &str| {
+        let target = format!("{long}{end}{path}");
+        let (site, at) = (long.len() + end.len(), [(0, 0), (0, 0)]);
+        links.show(Some(kajo_host::Link { target, site, at }));
+        turn(Duration::from_millis(60), &|| false);
+        assert!(links.hint.width() <= pane.area.width());
+        let layout = links.told[0].layout();
+        let (width, height) = (links.told[0].width(), links.told[0].height());
+        let mut image =
+            gtk::cairo::ImageSurface::create(gtk::cairo::Format::Rgb24, width, height).unwrap();
+        let cr = gtk::cairo::Context::new(&image).unwrap();
+        unsafe { pango_cairo_show_layout(cr.to_raw_none(), layout.to_glib_none().0) };
+        drop(cr);
+        let pixels = image.data().unwrap();
+        pixels.to_vec()
+    };
+    for path in ["", "/", &"/p".repeat(200)] {
+        assert!(
+            hint(".b.example", path) != hint(".c.example", path),
+            "whose site it is"
+        );
+    }
     pointer("keyup ctrl");
     window.destroy();
 }

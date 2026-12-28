@@ -1017,7 +1017,7 @@ impl Pane {
             event["link"] = match link {
                 Some(link) => {
                     let [(top, left), (bottom, right)] = link.at;
-                    json!([number, link.target, top, left, bottom, right])
+                    json!([number, link.target, link.site, top, left, bottom, right])
                 }
                 None => json!([number]),
             };

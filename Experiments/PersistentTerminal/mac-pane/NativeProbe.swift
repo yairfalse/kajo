@@ -1845,8 +1845,8 @@ extension KajoApp {
             pane.mouseMoved(with: try mouse(.mouseMoved, column, .command))
             try await wait("the link at \(column)") { pane.link?.target == target }
             guard let link = pane.link, link.from.column == cells.lowerBound, link.to.column == cells.upperBound,
-                  !pane.hint.isHidden, pane.hint.stringValue.contains(target) else {
-                throw KajoError("Wrong link: \(String(describing: pane.link)) \(pane.hint.stringValue)")
+                  !pane.hint.isHidden, pane.hint.told == " \(target) " else {
+                throw KajoError("Wrong link: \(String(describing: pane.link)) \(pane.hint.told)")
             }
             let image = try picture()
             pane.mouseMoved(with: try mouse(.mouseMoved, column, []))
@@ -1858,6 +1858,21 @@ extension KajoApp {
             try click(column, .command)
         }
         guard opened == ["https://a.example/1", "https://b.example/2"] else { throw KajoError("Opened \(opened)") }
+        // Of a site too long for the pane, the end is seen: that is whose it is.
+        func hint(_ target: String, _ site: Int) throws -> Data? {
+            guard let link = PaneLink([0, target, site, 0, 0, 0, 0]) else { throw KajoError("No link") }
+            let hint = LinkHint()
+            hint.show(link, pane.palette, in: NSRect(x: 0, y: 0, width: 300, height: 200), awayFrom: .zero)
+            guard hint.frame.width <= 300, let image = hint.bitmapImageRepForCachingDisplay(in: hint.bounds) else { throw KajoError("No hint") }
+            hint.cacheDisplay(in: hint.bounds, to: image)
+            return image.tiffRepresentation
+        }
+        let long = "https://bank.example." + String(repeating: "a", count: 200)
+        for path in ["", "/", "/" + String(repeating: "p", count: 200)] {
+            guard try hint(long + ".b.example" + path, long.count + 10) != hint(long + ".c.example" + path, long.count + 10) else {
+                throw KajoError("The hint does not show whose site it is")
+            }
+        }
         // Let go elsewhere, or after the text changed, and nothing opens.
         pane.mouseDown(with: try mouse(.leftMouseDown, 30, .command))
         pane.mouseUp(with: try mouse(.leftMouseUp, 1, .command))
@@ -1866,7 +1881,26 @@ extension KajoApp {
         try await wait("the link to go") { pane.link == nil }
         pane.mouseUp(with: try mouse(.leftMouseUp, 30, .command))
         guard opened.count == 2 else { throw KajoError("Opened \(opened)") }
+        // The view moves under a pointer that is held still, also by less than a row.
+        pane.text("clear; for i in $(seq 1101 1260); do echo https://a.example/$i; done; printf 'listed%d\\n' 42\r")
+        try await wait("a list of links") { pane.content.contains("listed42") }
+        pane.mouseMoved(with: try mouse(.mouseMoved, 6, .command))
+        var seen: [String] = []
+        for rows in [20.2, 0.5] {
+            let points = Int32((rows * pane.painter.cell.height).rounded()), before = pane.shift
+            guard let made = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: points, wheel2: 0, wheel3: 0),
+                  let wheel = NSEvent(cgEvent: made) else { throw KajoError("No wheel event") }
+            pane.scrollWheel(with: wheel)
+            try await wait("the link of another row") {
+                let lines = pane.cut?.screen.lines ?? [], under = Int((at(6).y + pane.shift) / pane.painter.cell.height)
+                guard pane.shift != before, lines.indices.contains(under), let target = pane.link?.target else { return false }
+                return lines[under].map(\.text).joined().trimmingCharacters(in: .whitespaces) == target && pane.hint.told == " \(target) "
+            }
+            seen.append(pane.link?.target ?? "")
+        }
+        guard seen[0] != seen[1] else { throw KajoError("Half a row further there is still \(seen)") }
         pane.mouseMoved(with: try mouse(.mouseMoved, 1, []))
+        pane.text("clear\r")
         print("PASS with Command an address is underlined and told, and a click opens what was told")
     }
 

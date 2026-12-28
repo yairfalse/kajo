@@ -9,7 +9,9 @@ use std::{
 };
 
 pub(crate) struct Links {
-    pub(crate) hint: gtk::Label,
+    pub(crate) hint: gtk::Box,
+    /// The part of the address that says whose site it is, and what comes after it.
+    pub(crate) told: [gtk::Label; 2],
     area: gtk::DrawingArea,
     view: Rc<RefCell<Viewport>>,
     tx: Rc<Viewer>,
@@ -34,14 +36,21 @@ impl Links {
         size: &Size,
         tell: Rc<dyn Fn(Event)>,
     ) -> Rc<Self> {
-        let hint = gtk::Label::new(None);
+        let hint = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         hint.set_valign(gtk::Align::End);
-        // Its beginning says whose site it is.
-        hint.set_ellipsize(pango::EllipsizeMode::End);
+        // The end of a site's name says whose it is, so of a long one only the beginning is
+        // left out, and of the rest only the end.
+        let told = [pango::EllipsizeMode::Start, pango::EllipsizeMode::End].map(|cut| {
+            let part = gtk::Label::new(None);
+            part.set_ellipsize(cut);
+            hint.append(&part);
+            part
+        });
         hint.set_can_target(false);
         hint.set_visible(false);
         let links = Rc::new(Self {
             hint,
+            told,
             area: area.clone(),
             view: view.clone(),
             tx: tx.clone(),
@@ -121,11 +130,13 @@ impl Links {
     /// Another frame is there, and other text may be under a pointer that is held still.
     /// This can be the middle of a draw, too late to show or hide a widget.
     pub(crate) fn follow(self: &Rc<Self>) {
-        let Some((view, hit)) = self.asked.get() else {
+        let Some((view, before)) = self.asked.get() else {
             return;
         };
+        // By less than a row, the view can also move without another number.
         let now = self.view.borrow().frame.view;
-        if now != view {
+        let hit = (self.view.borrow()).covered(self.tx.over.get(), self.size.get());
+        if now != view || hit != Some(before) {
             self.view.borrow_mut().link = None;
             let links = self.clone();
             glib::idle_add_local_once(move || {
@@ -134,7 +145,10 @@ impl Links {
                 }
             });
         }
-        self.ask(now, hit);
+        match hit {
+            Some(hit) => self.ask(now, hit),
+            None => self.asked.set(None),
+        }
     }
 
     /// The engine's answer. One to an earlier question, or for a view that is gone, says
@@ -148,7 +162,7 @@ impl Links {
         }
     }
 
-    fn show(&self, link: Option<Link>) {
+    pub(crate) fn show(&self, link: Option<Link>) {
         if self.view.borrow().link == link {
             return;
         }
@@ -164,7 +178,10 @@ impl Links {
         let Some(link) = link else {
             return;
         };
-        self.hint.set_text(&format!(" {} ", link.target));
+        // The mark keeps letters that run from right to left from turning the rest around.
+        let (site, path) = link.target.split_at(link.site);
+        self.told[0].set_text(&format!(" {site}"));
+        self.told[1].set_text(&format!("\u{200e}{path} "));
         let colors = pango::AttrList::new();
         let [text, ground] = {
             let look = &self.view.borrow().look;
@@ -174,7 +191,9 @@ impl Links {
         colors.insert(pango::AttrColor::new_background(
             ground[0], ground[1], ground[2],
         ));
-        self.hint.set_attributes(Some(&colors));
+        for part in &self.told {
+            part.set_attributes(Some(&colors));
+        }
         // On the side that the pointer is not on. One as wide as the pane goes to the top.
         let (x, y) = self.tx.over.get();
         let (width, height) = (f64::from(self.area.width()), f64::from(self.area.height()));
@@ -243,7 +262,7 @@ fn covers(link: &Link, hit: Hit) -> bool {
 
 impl Viewport {
     /// The cell under a place, if one is there.
-    fn covered(&self, (x, y): (f64, f64), (w, h): (f64, f64)) -> Option<Hit> {
+    pub(crate) fn covered(&self, (x, y): (f64, f64), (w, h): (f64, f64)) -> Option<Hit> {
         let [columns, rows, ..] = self.frame.meta;
         let inside = |at: f64, end: f64| (0. ..end).contains(&at);
         (inside(x, w * f64::from(columns)) && inside(y, h * f64::from(rows)))
