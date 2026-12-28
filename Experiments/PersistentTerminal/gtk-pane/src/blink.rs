@@ -16,21 +16,32 @@ pub(crate) struct Blink {
     /// There is a timer. Never more than one, however much output there is.
     pub(crate) waiting: Cell<bool>,
     ended: Cell<bool>,
+    /// The desktop's setting outlives the pane.
+    setting: RefCell<Option<(gtk::Settings, glib::SignalHandlerId)>>,
     #[cfg(test)]
     pub(crate) runs: Cell<usize>,
 }
 
 impl Blink {
     pub(crate) fn new(area: &gtk::DrawingArea, view: &Rc<RefCell<Viewport>>) -> Rc<Self> {
-        Rc::new(Self {
+        let blink = Rc::new(Self {
             area: area.downgrade(),
             view: view.clone(),
             still: Cell::new(Instant::now()),
             waiting: Cell::default(),
             ended: Cell::default(),
+            setting: RefCell::default(),
             #[cfg(test)]
             runs: Cell::default(),
-        })
+        });
+        let (settings, weak) = (area.settings(), Rc::downgrade(&blink));
+        let id = settings.connect_gtk_cursor_blink_notify(move |_| {
+            if let Some(blink) = weak.upgrade() {
+                blink.wake();
+            }
+        });
+        blink.setting.replace(Some((settings, id)));
+        blink
     }
 
     /// Something happened to the cursor or around it. It is whole again.
@@ -103,5 +114,13 @@ impl Blink {
                 blink.turn();
             }
         });
+    }
+}
+
+impl Drop for Blink {
+    fn drop(&mut self) {
+        if let Some((settings, id)) = self.setting.take() {
+            settings.disconnect(id);
+        }
     }
 }

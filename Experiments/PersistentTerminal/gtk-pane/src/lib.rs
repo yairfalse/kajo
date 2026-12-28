@@ -3709,6 +3709,7 @@ fn check_blinking() {
     turns(150);
     assert_eq!(turns(300), 0, "it blinks against the desktop's setting");
     settings.set_gtk_cursor_blink(true);
+    assert!(turns(400) > 0, "it waits for a key to blink again");
     enter();
     let start = std::time::Instant::now();
     while !pane.watch.as_ref().unwrap().finished.get() {
