@@ -317,7 +317,11 @@ extension KajoApp {
         try press(116, [])
         try await wait("Page Up in the inner shell") { pane.cut?.screen.scrolled == true }
         pane.text("exit\r")
-        try await wait("the outer shell") { pane.cut?.screen.scrolled == false && pane.content.contains("K>") }
+        // Its prompt is above too. This one is the last thing on the screen.
+        try await wait("the outer shell") {
+            pane.cut?.screen.scrolled == false
+                && pane.content.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("K>")
+        }
         print("PASS earlier output scrolls in place by parts of a row, stays under new output, and a key returns to the prompt; less gets the wheel and the page keys")
     }
 
