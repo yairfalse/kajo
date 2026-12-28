@@ -14,6 +14,9 @@ raster original. Preserve its eye, circle, prompt, cursor, beam, paper, and
 transparent exterior. Do not trace it, redraw it, recolour it, crop it, or
 stretch it. The supplied square derivatives are the production icons. If a
 small icon needs optical work, propose a separate variant for review.
+The one exception is the edge of the paper tile on Apple's systems, which want a
+shape of their own: `make icons` enlarges the whole artwork by one scale until the
+paper fills that shape, and only the tile's bevelled edge falls outside.
 
 The identity should survive without the logo. Use asymmetrical composition
 on a strict left-aligned grid, solid planes, purposeful spacing, and one
@@ -115,7 +118,9 @@ window with them. **Neutral Dark** keeps the same roles without the warmth.
 
 - `assets/branding/kajo-master.png`: immutable source artwork. The supplied
   `kajo-{16,32,48,64,128,256,512,1024}.png` are approved raster sizes;
-  `kajo.icns` is the macOS bundle asset. Linux installs the supported
+  `kajo.icns` is the macOS bundle asset and `kajo-square-1024.png` the iPhone
+  app's; `packaging/icons.swift` makes both from the master. The Mac icon
+  has Apple's outline because macOS puts any other on a grey plate. Linux installs the supported
   hicolor sizes under the application ID. There is no Windows target.
 - `assets/branding/github/`: the 2:1 card that opens the README and is
   the repository's social preview. It carries its own background and uses

@@ -180,6 +180,8 @@ phone-app: $(if $(filter simulator,$(PHONE_FOR)),phone-logic-test)
 		Experiments/PersistentTerminal/phone-app/fonts/GeistMono-Variable.ttf \
 		Experiments/PersistentTerminal/phone-app/fonts/OFL.txt $(PHONE_APP).new/
 	cp assets/branding/kajo-512.png $(PHONE_APP).new/
+	sips -z 120 120 assets/branding/kajo-square-1024.png --out $(PHONE_APP).new/AppIcon60x60@2x.png >/dev/null
+	sips -z 180 180 assets/branding/kajo-square-1024.png --out $(PHONE_APP).new/AppIcon60x60@3x.png >/dev/null
 	@out=$$(nm -u $(PHONE_APP).new/KajoPhone); rc=$$?; \
 	  test $$rc = 0 -a -n "$$out" || { echo "phone app: could not read its imports" >&2; exit 1; }; \
 	  hits=$$(printf '%s\n' "$$out" | grep -E '$(CLIENT_APP_REFUSED)'); grc=$$?; \
@@ -543,6 +545,13 @@ cli: $(CLI)
 
 # The committed tree at HEAD with every crate vendored, for builds without a
 # network (Copr, Launchpad): .build/kajo-$(VERSION).tar.gz.
+# The Mac and iPhone icons, from the approved artwork. Their results are committed.
+.PHONY: icons
+icons:
+	@mkdir -p .build
+	xcrun swiftc -swift-version 5 -warnings-as-errors packaging/icons.swift -o .build/icons
+	.build/icons "$(CURDIR)/$(BRANDING)"
+
 source:
 	mkdir -p .build
 	CARGO="$(CARGO)" packaging/source.sh "$(VERSION)" "$(abspath .build)/kajo-$(VERSION)$(MAC_SUFFIX).tar.gz" $(VENDOR_SYNC)
