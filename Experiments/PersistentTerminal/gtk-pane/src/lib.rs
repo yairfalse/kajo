@@ -1,6 +1,7 @@
 //! Linux terminal pane drawn from Kajo screen state. No VTE parser or generated VT stream.
 //! A pane is one widget. Its caller owns the window, the main loop and what a finish means.
 use gtk::{gdk, glib, pango, prelude::*};
+use kajo_client_core::protocol::LOCAL_PASTE;
 use kajo_client_core::reader::in_word;
 use kajo_client_core::view::PaintedRow;
 use kajo_client_core::wire::{HOSTED_LIMIT, LOCAL_LIMIT};
@@ -281,7 +282,7 @@ struct Mouse {
 // Batch adjacent text only. Keys must be encoded using the terminal mode
 // at their position in the stream. Never hold this lock across PTY I/O.
 const CHUNK: usize = 8192;
-const MAX_PASTE: usize = CHUNK - b"paste:".len();
+const HOSTED_PASTE: usize = CHUNK - b"paste:".len();
 const SLOTS: usize = 32;
 /// Whole keys that share a slot, as the letters of a text do.
 const KEYS: usize = 32;
@@ -392,6 +393,8 @@ impl Report {
 #[derive(Default)]
 struct Inbox {
     access: Access,
+    /// The shell belongs to a host, which takes a paste in one request.
+    hosted: bool,
     pending: VecDeque<Input>,
     paused: bool,
     resize: Option<(u16, u16)>,
@@ -426,6 +429,14 @@ impl Inbox {
             || self.scroll.is_some()
             || self.place.is_some()
             || self.ready_to_send()
+    }
+
+    fn longest_paste(&self) -> usize {
+        if self.hosted {
+            HOSTED_PASTE
+        } else {
+            LOCAL_PASTE
+        }
     }
 
     fn ready_to_send(&self) -> bool {
@@ -469,8 +480,8 @@ impl Inbox {
             return true;
         }
         if let Some(text) = bytes
-            && text.len() <= MAX_PASTE
-            && kajo_client_core::protocol::submittable(&text).is_ok()
+            && text.len() <= self.longest_paste()
+            && std::str::from_utf8(&text).is_ok()
         {
             self.pending[at] = Input::Paste(text);
             return true;
@@ -1297,13 +1308,9 @@ fn async_paste_losing_control_remains_accounted_for_at_detach() {
 
 #[test]
 fn failed_clipboard_reads_cannot_submit_a_partial_line_or_discard_resize() {
-    for bad in [
-        None,
-        Some(vec![0xff]),
-        Some(b"\x1b[201~".to_vec()),
-        Some(vec![b'x'; MAX_PASTE + 1]),
-    ] {
+    for bad in [None, Some(vec![0xff]), Some(vec![b'x'; HOSTED_PASTE + 1])] {
         let (viewer, mut worker) = Viewer::pair().unwrap();
+        viewer.input.lock().unwrap().hosted = true;
         worker.set_nonblocking(true).unwrap();
         assert!(viewer.offer(Input::Paste(Vec::new())));
         assert!(viewer.offer(Input::Text(vec![13])));
@@ -1317,6 +1324,27 @@ fn failed_clipboard_reads_cannot_submit_a_partial_line_or_discard_resize() {
         ));
         assert!(queue.pop(&mut worker).unwrap().is_none());
     }
+}
+
+#[test]
+fn a_shell_here_takes_a_long_paste_and_one_with_control_characters() {
+    for text in [
+        vec![b'x'; HOSTED_PASTE + 1],
+        vec![b'x'; LOCAL_PASTE],
+        b"a\x1b[201~b".to_vec(),
+    ] {
+        let (viewer, mut worker) = Viewer::pair().unwrap();
+        worker.set_nonblocking(true).unwrap();
+        assert!(viewer.offer(Input::Paste(Vec::new())));
+        assert!(viewer.offer(Input::Text(vec![13])));
+        assert!(viewer.update(|q| q.finish_paste(Some(text.clone()))));
+        let mut queue = viewer.input.lock().unwrap();
+        assert!(matches!(queue.pop(&mut worker).unwrap(), Some(Input::Paste(v)) if v == text));
+        assert!(matches!(queue.pop(&mut worker).unwrap(), Some(Input::Text(v)) if v == [13]));
+    }
+    let (viewer, _worker) = Viewer::pair().unwrap();
+    assert!(viewer.offer(Input::Paste(Vec::new())));
+    assert!(!viewer.update(|q| q.finish_paste(Some(vec![b'x'; LOCAL_PASTE + 1]))));
 }
 
 #[test]
@@ -3355,7 +3383,7 @@ fn gtk_private_clipboards() {
     let primary = area.primary_clipboard();
     let regular = area.clipboard();
     let read = |clipboard| {
-        let read = clipboard_text(clipboard);
+        let read = clipboard_text(clipboard, HOSTED_PASTE);
         glib::MainContext::default().block_on(async {
             glib::future_with_timeout(Duration::from_secs(3), read)
                 .await
@@ -3366,9 +3394,9 @@ fn gtk_private_clipboards() {
     primary.set_text("界e\u{301}\n👩‍💻");
     assert_eq!(read(primary).unwrap(), "界e\u{301}\n👩‍💻".as_bytes());
     assert_eq!(read(regular.clone()).unwrap(), b"unchanged");
-    regular.set_text(&"x".repeat(MAX_PASTE));
-    assert_eq!(read(regular.clone()).unwrap().len(), MAX_PASTE);
-    regular.set_text(&"x".repeat(MAX_PASTE + 1));
+    regular.set_text(&"x".repeat(HOSTED_PASTE));
+    assert_eq!(read(regular.clone()).unwrap().len(), HOSTED_PASTE);
+    regular.set_text(&"x".repeat(HOSTED_PASTE + 1));
     assert!(read(regular.clone()).is_none());
     check_other_owners(&regular, &read);
     check_late_copies(area.upcast_ref(), &read);
@@ -3402,7 +3430,7 @@ fn check_other_owners(
     theirs.set_content(Some(&text("theirs"))).unwrap();
     hear(false);
     assert_eq!(read(clipboard.clone()).unwrap(), b"theirs");
-    let long = "x".repeat(MAX_PASTE + 1);
+    let long = "x".repeat(HOSTED_PASTE + 1);
     theirs.set_content(Some(&text(&long))).unwrap();
     hear(false);
     assert_eq!(read(clipboard.clone()), None, "too long");
@@ -4358,7 +4386,10 @@ fn only_geometry_can_wait_for_control_and_no_input_survives_end() {
 // Read one byte past the limit to distinguish an exact fit from a prefix.
 /// The text to paste. None if there is some that cannot be pasted: then the paste failed,
 /// and what is typed after it has to wait.
-fn clipboard_text(clipboard: gdk::Clipboard) -> impl Future<Output = Option<Vec<u8>>> {
+fn clipboard_text(
+    clipboard: gdk::Clipboard,
+    longest: usize,
+) -> impl Future<Output = Option<Vec<u8>>> {
     // Nothing to paste is not a failed paste. Only the answer tells: until the owner of an X11
     // clipboard gives one, a full one looks empty too. GTK also reads nothing, without an
     // error, from a picture or from an owner that has just left. So look now, and not when
@@ -4372,9 +4403,9 @@ fn clipboard_text(clipboard: gdk::Clipboard) -> impl Future<Output = Option<Vec<
             return nothing();
         };
         let mut bytes = Vec::new();
-        while bytes.len() <= MAX_PASTE {
+        while bytes.len() <= longest {
             let chunk = stream
-                .read_bytes_future(MAX_PASTE + 1 - bytes.len(), priority)
+                .read_bytes_future((longest + 1 - bytes.len()).min(1 << 20), priority)
                 .await
                 .ok()?;
             if chunk.is_empty() {
@@ -4406,7 +4437,7 @@ fn paste(clipboard: gdk::Clipboard, sender: &Rc<Viewer>, banner: &gtk::Button) {
     }
     let sender = sender.clone();
     let banner = banner.clone();
-    let read = clipboard_text(clipboard);
+    let read = clipboard_text(clipboard, sender.input.lock().unwrap().longest_paste());
     glib::spawn_future_local(async move {
         let text = glib::future_with_timeout(Duration::from_secs(3), read).await;
         let text = text.ok().flatten();
@@ -6131,7 +6162,8 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
     let tx = Rc::new(viewer);
     let rx = tx.input.clone();
     if hosted {
-        rx.lock().unwrap().access = Access::Connecting;
+        let mut inbox = rx.lock().unwrap();
+        (inbox.access, inbox.hosted) = (Access::Connecting, true);
     }
     let owner = std::thread::spawn(move || run(source, rx, output, socket));
     let sender = tx.clone();

@@ -1381,6 +1381,7 @@ extension KajoApp {
         try await wait("erase before paste") { !pane.content.contains(draft) }
         pane.pasteText(from: board)
         try await wait("paste echo") { pane.content.contains(draft) }
+        try await checkLongPaste(pane, board)
         pane.text("\u{15}printf '\\033]22;pointer\\007'\r")
         try await wait("OSC 22") { pane.shape == 3 }
         pane.text("printf '\\033]22;text\\007'\r")
@@ -1780,6 +1781,22 @@ extension KajoApp {
             throw KajoError("Disjoint patches not combined")
         }
         return (base.frame.screen, last)
+    }
+
+    /// More than fits in one request to a host, with an escape sequence in it.
+    private func checkLongPaste(_ pane: GhostPane, _ board: NSPasteboard) async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("kajo-paste-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let lines = String(repeating: "a line of a long log\n", count: 20_000)
+        let wanted = "\u{1b}[200~" + lines + " [201~end\u{1b}[201~"
+        pane.text("\u{15}stty raw -echo; printf '\\033[?2004hPASTE%d' $((40+2)); head -c \(wanted.utf8.count) > '\(file.path)'; "
+            + "printf '\\033[?2004l'; stty sane; printf 'PASTED%d\\n' $((40+2))\r")
+        try await wait("a program that reads a paste") { pane.content.contains("PASTE42") }
+        board.setString(lines + "\u{1b}[201~end", forType: .string)
+        pane.pasteText(from: board)
+        try await wait("a long paste") { pane.content.contains("PASTED42") }
+        guard try String(contentsOf: file, encoding: .utf8) == wanted else { throw KajoError("A long paste changed on its way") }
+        print("PASS a paste of \(lines.utf8.count) bytes arrives whole, and an escape sequence in it is text")
     }
 
     private func checkQueuedEcho(_ session: TerminalSession, _ frame: ScreenFrame, _ board: NSPasteboard) throws {

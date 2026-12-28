@@ -51,8 +51,16 @@ struct Theme {
     var ground = RGB(0x19, 0x18, 0x16)
     var text = RGB(0xF2, 0xE8, 0xD5)
     var cursor = RGB(0xE8, 0x3B, 0x18)
+    /// The sixteen colours that a program names by number.
+    var ansi = Theme.ink
     /// The cursor's shape while no program asks for one.
     var shape = CursorShape.block
+
+    /// The sixteen that every engine sends, whatever the theme (KAJO_ANSI in src/lib.rs).
+    static let ink: [RGB] = [
+        0x2A2825, 0xEE5232, 0x9DB868, 0xF4C300, 0x6F95E0, 0xC68AB8, 0x6FB5B0, 0xD8CFBE,
+        0x7A756B, 0xFF6E4A, 0xB5CF7F, 0xFFD83D, 0x93B1F0, 0xDDA6CF, 0x8FD0CA, 0xFFF8EA,
+    ].compactMap { RGB(packed: $0) }
 }
 
 // JSON booleans bridge to NSNumber too; intValue would also truncate fractions.
@@ -271,10 +279,13 @@ final class Painter {
     private var batchGlyphs: [CGGlyph] = []
     private var batchPositions: [CGPoint] = []
     private var cache: [Int: (runs: [Run], columns: Int, image: CGImage)] = [:]
+    /// The theme's colour for each of the sixteen, empty when they are the same.
+    private let themed: [RGB: RGB]
 
     /// `spacing` makes the rows that many times as high as the font's.
     init(font: CTFont, scale: CGFloat, theme: Theme = Theme(), spacing: CGFloat = 1) {
         self.theme = theme
+        themed = theme.ansi == Theme.ink ? [:] : Dictionary(zip(Theme.ink, theme.ansi)) { first, _ in first }
         self.scale = scale
         func styled(_ traits: CTFontSymbolicTraits) -> CTFont {
             CTFontCreateCopyWithSymbolicTraits(font, 0, nil, traits, traits) ?? font
@@ -521,8 +532,11 @@ final class Painter {
 
     /// Colours of a run after inverse and faint.
     private func colours(_ run: Run) -> (fg: RGB, bg: RGB?) {
-        var fg = run.fg ?? theme.text
-        var bg = run.bg
+        // Runs carry colours, not their numbers. A program that asks for exactly one of
+        // the sixteen in true colour gets the theme's too.
+        func shown(_ color: RGB) -> RGB { themed[color] ?? color }
+        var fg = run.fg.map(shown) ?? theme.text
+        var bg = run.bg.map(shown)
         if run.flags & 1 << 4 != 0 {
             (fg, bg) = (bg ?? theme.ground, fg)
         }

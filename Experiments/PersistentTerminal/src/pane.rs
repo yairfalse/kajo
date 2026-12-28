@@ -5,6 +5,7 @@ use crate::execution::FrameClock;
 use crate::{Direct, Mark, Shape, wire::RowSet};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char};
 use std::os::fd::{AsRawFd, RawFd};
 
@@ -139,9 +140,9 @@ impl Drain {
 
 /// Bytes for the program, typed by the user: the view goes back to the running screen.
 /// True if it was elsewhere.
-fn typed(d: &mut Direct, pending: &mut Vec<u8>, bytes: Vec<u8>) -> Result<bool> {
+fn typed(d: &mut Direct, pending: &mut VecDeque<u8>, bytes: Vec<u8>) -> Result<bool> {
     let any = !bytes.is_empty();
-    *pending = bytes;
+    *pending = bytes.into();
     if any {
         d.stop_finding();
         d.seen();
@@ -225,7 +226,7 @@ impl Source {
         Ok(Drain::Full)
     }
 
-    fn act(&mut self, action: Action, pending: &mut Vec<u8>) -> Result<bool> {
+    fn act(&mut self, action: Action, pending: &mut VecDeque<u8>) -> Result<bool> {
         match action {
             Action::History(_) => unreachable!("history is not terminal input"),
             Action::Size(c, r) => {
@@ -238,7 +239,7 @@ impl Source {
                 return Ok(true);
             }
             Action::Mouse(button, release, x, y) => match self {
-                Self::Local(d) => *pending = d.pointer_bytes(button, release, x, y)?,
+                Self::Local(d) => *pending = d.pointer_bytes(button, release, x, y)?.into(),
                 Self::Remote(h) => {
                     let mut b = vec![button, release.into()];
                     b.extend(x.to_le_bytes());
@@ -261,7 +262,7 @@ impl Source {
                 Self::Remote(_) => (),
             },
             Action::Wheel(rows) => match self {
-                Self::Local(d) => *pending = d.wheel_bytes(rows)?,
+                Self::Local(d) => *pending = d.wheel_bytes(rows)?.into(),
                 Self::Remote(_) => (),
             },
             Action::Find(text, up, _, waiting) => {
@@ -318,7 +319,7 @@ impl Source {
                         action: p.action,
                     })?;
                     if p.action == 0 {
-                        *pending = bytes;
+                        *pending = bytes.into();
                         return Ok(false);
                     }
                     return typed(d, pending, bytes);
@@ -343,7 +344,7 @@ impl Source {
                 if let Self::Local(d) = self
                     && d.desktop().term.focus_reporting()?
                 {
-                    pending.extend_from_slice(if focused { b"\x1b[I" } else { b"\x1b[O" });
+                    pending.extend(if focused { b"\x1b[I" } else { b"\x1b[O" });
                 }
             }
             Action::Input(s) => match self {
@@ -650,7 +651,9 @@ impl Frames {
 struct Pane {
     // At most one user action. Keep the unaccepted suffix, not a deadline
     // that would forcibly terminate a healthy but temporarily busy shell.
-    pending: Vec<u8>,
+    /// What the program has not read yet. Taking from the front does not move the rest of a
+    /// long paste.
+    pending: VecDeque<u8>,
     source: Result<Source>,
     answer: CString,
     serial: u64,
@@ -804,7 +807,7 @@ impl Pane {
                 let mut wrote = false;
                 let mut changed = dirty || self.serial == 0;
                 if !self.pending.is_empty() {
-                    match d.try_input(&self.pending) {
+                    match d.try_input(self.pending.make_contiguous()) {
                         Ok(written) => {
                             self.pending.drain(..written);
                             wrote = self.pending.is_empty();
@@ -1035,7 +1038,7 @@ unsafe extern "C" fn kajo_pane_open(raw: *const c_char) -> *mut Pane {
         .and_then(Source::open);
     Box::into_raw(Box::new(Pane {
         source,
-        pending: Vec::new(),
+        pending: VecDeque::new(),
         answer: CString::default(),
         serial: 0,
         frames: Frames::default(),
@@ -1100,7 +1103,7 @@ mod tests {
     fn pane(d: Direct) -> Pane {
         Pane {
             source: Ok(Source::Local(Box::new(d))),
-            pending: Vec::new(),
+            pending: VecDeque::new(),
             answer: CString::default(),
             serial: 0,
             frames: Frames::default(),
@@ -1128,7 +1131,7 @@ mod tests {
         };
         assert_eq!(after(&mut source)?, 0, "from the start");
         for rows in [5000, 500] {
-            assert!(source.act(Action::Keep(rows), &mut Vec::new())?);
+            assert!(source.act(Action::Keep(rows), &mut VecDeque::new())?);
             let kept = after(&mut source)?;
             assert!(kept >= rows as usize, "{kept} rows");
         }
@@ -1162,7 +1165,7 @@ mod tests {
             d.scroll(-2560)?;
             let start = d.desktop().term.scrolled()?;
             let mut source = Source::Local(Box::new(d));
-            let mut pending = Vec::new();
+            let mut pending = VecDeque::new();
             source.act(Action::Find("hit".into(), true, 1, false), &mut pending)?;
             let Source::Local(d) = &mut source else {
                 unreachable!()
@@ -1523,7 +1526,7 @@ mod tests {
             unreachable!()
         };
         while d.try_input(b"x")? == 1 {}
-        p.pending = b"x".to_vec();
+        p.pending = b"x".to_vec().into();
         far.shutdown(std::net::Shutdown::Write)?;
         let end = p
             .step(reader.as_raw_fd(), Some(Action::Scroll(0)))?
@@ -2206,6 +2209,64 @@ mod tests {
         }
         assert_eq!(line, format!("READY{}", checksum.trim()));
         Ok(())
+    }
+
+    /// A program that reads as many bytes as `wanted` has gets exactly those from this paste.
+    fn pastes(text: &str, bracketed: bool, wanted: &str) -> Result<()> {
+        let file = std::env::temp_dir().join(format!(
+            "kajo-paste-{}-{}-{bracketed}",
+            std::process::id(),
+            text.len()
+        ));
+        let mode = if bracketed { "\\033[?2004h" } else { "" };
+        let mut p = pane(shell(&format!(
+            "stty raw -echo; printf '{mode}READY'; head -c {} > '{}'; printf DONE",
+            wanted.len(),
+            file.display()
+        ))?);
+        let limit = Instant::now() + Duration::from_secs(20);
+        let until = |p: &mut Pane, action, sign: &str| -> Result<()> {
+            let mut frame = p.step(-1, action)?;
+            while !frame.is_some_and(|v| v["text"][0].as_str().is_some_and(|t| t.ends_with(sign))) {
+                assert!(Instant::now() < limit, "no {sign}");
+                frame = p.step(-1, None)?;
+            }
+            Ok(())
+        };
+        until(&mut p, None, "READY")?;
+        until(&mut p, Some(Action::Paste(text.into())), "DONE")?;
+        let got = String::from_utf8(std::fs::read(&file)?).unwrap();
+        std::fs::remove_file(&file)?;
+        if got.len() < 1000 {
+            assert_eq!(got, wanted);
+        }
+        assert!(got == wanted, "{} bytes, not {}", got.len(), wanted.len());
+        Ok(())
+    }
+
+    #[test]
+    fn a_paste_of_megabytes_arrives_whole() -> Result<()> {
+        let line = "a line of a long log, with \u{754c} in it\n";
+        let text = line.repeat((16 << 20) / line.len());
+        pastes(&text, true, &["\x1b[200~", &text, "\x1b[201~"].concat())
+    }
+
+    #[test]
+    fn a_control_character_in_a_paste_is_a_space_and_no_key() -> Result<()> {
+        pastes(
+            "a\x03b\x1b[201~c\u{9b}201~d\x7f\te\n",
+            true,
+            "\x1b[200~a b [201~c 201~d \te\n\x1b[201~",
+        )
+    }
+
+    #[test]
+    fn a_program_without_bracketed_paste_gets_return_for_every_line() -> Result<()> {
+        // Ctrl-J is another key than Return to an editor such as nano.
+        pastes("one\ntwo\n", false, "one\rtwo\r")?;
+        // Copied from Windows, a line break is one line break too.
+        pastes("one\r\ntwo\r\n", false, "one\rtwo\r")?;
+        pastes("one\r\ntwo", true, "\x1b[200~one\ntwo\x1b[201~")
     }
 
     #[test]

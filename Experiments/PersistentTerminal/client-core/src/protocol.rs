@@ -318,6 +318,19 @@ pub fn submittable(text: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The most bytes a desktop pastes into a shell of its own. A host takes what fits in one
+/// request.
+pub const LOCAL_PASTE: usize = 16 << 20;
+
+/// `text` as a desktop pastes it. What would act as a key (Ctrl-C, an escape sequence, the
+/// end of a bracketed paste) is a space, as in Ghostty, so that the rest still arrives. A
+/// line break from Windows is one newline, or it would be Return twice.
+pub fn pasteable(text: &[u8]) -> Result<String, &'static str> {
+    let text = std::str::from_utf8(text).map_err(|_| "a paste must be UTF-8 text")?;
+    let key = |c: char| c.is_control() && !matches!(c, '\n' | '\r' | '\t');
+    Ok(text.replace("\r\n", "\n").replace(key, " "))
+}
+
 /// What happened to one submission. Only `Written` and `Partly` wrote anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -409,6 +422,17 @@ mod text_only {
             missing_live: false,
         };
         assert_eq!(page.matches("界界").unwrap(), [15, 16]);
+    }
+
+    #[test]
+    fn whatever_was_copied_can_be_submitted_once_it_is_pasteable() {
+        let every: String = (0..=0x9f).filter_map(char::from_u32).collect();
+        let text = pasteable(every.as_bytes()).unwrap();
+        assert_eq!(submittable(text.as_bytes()), Ok(()));
+        assert_eq!(text.chars().count(), 0xa0);
+        assert_eq!(pasteable(b"a\tb\r\n\rc\n").unwrap(), "a\tb\n\rc\n");
+        assert_eq!(pasteable(b"x\x1b[201~y").unwrap(), "x [201~y");
+        assert!(pasteable(b"\xff\xfe").is_err());
     }
 
     #[test]

@@ -819,8 +819,14 @@ impl Direct {
     /// Encode the entire paste for one try_input sequence. A mode change
     /// during the paste must not remove its closing delimiter.
     pub fn paste_bytes(&mut self, text: &[u8]) -> Result<Vec<u8>> {
+        let e = self.idle()?;
         // A pasted delimiter must never be able to end the bracket early.
-        self.idle()?.paste_bytes(text)
+        let mut text = super::protocol::pasteable(text).map_err(bad)?;
+        if !e.term.paste()? {
+            // Then every line ends with the key that a person would press.
+            text = text.replace('\n', "\r");
+        }
+        e.paste_bytes(text.as_bytes())
     }
     /// Encode a cursor key once for the same nonblocking suffix handling
     /// as text. Never re-encode partially written keys after a mode change.

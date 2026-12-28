@@ -260,7 +260,8 @@ keeps explicit line breaks. Use an execution created with this build. Older
 owners lack wrap information, so attachments across that boundary are refused.
 Keep the matching older client for existing executions. Shift at mouse-down selects locally
 until release, even if Shift changes. Paste is terminal input (newlines may
-run commands), text only, at most 8,186 UTF-8 bytes. The current
+run commands), text only, at most 16 MiB in a direct shell and 8,186 UTF-8
+bytes in a hosted one, with a space for each control character. The current
 hosted profile caps the grid at 160 × 60; a direct shell may use up to
 512 × 256. The direct engine reports focus and
 provides OSC 22 shapes (unmapped shapes use a visible I-beam); the hosted
@@ -563,9 +564,13 @@ rows or the active screen clears the highlight. In a hosted pane, so does
 another grid size or history depth.
 The primary selection keeps the text from the last completed selection.
 
-Paste accepts up to 8,186 bytes of UTF-8 text. Newlines can execute
-commands. The terminal owner applies bracketed paste when the application
-requests it. A failed, oversized or non-text paste pauses input and
+Paste accepts up to 16 MiB of UTF-8 text in a local shell, and 8,186 bytes in
+a hosted one. A control character in it (other than newline, return and tab)
+becomes a space, so it cannot act as a key or end the paste early, and a line
+break from Windows becomes one newline. Newlines can
+execute commands. The terminal owner applies bracketed paste when the
+application requests it. Without that, a local shell gets Return for each
+newline, as if the lines were typed. A failed, oversized or non-text paste pauses input and
 discards later queued keystrokes, including Return. Check the line before
 resuming with Ctrl+Shift+R. Pasting from an empty clipboard does nothing.
 
