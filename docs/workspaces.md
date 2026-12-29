@@ -48,7 +48,10 @@ workspaces and leaves the file untouched.
 
 `kajo work` lists what is open on this machine: each terminal with a program in front, in
 any terminal app, with its folder and how long it has run. Terminals at a prompt are only
-counted. The list is read from the system when you ask, so it includes tabs that were open
+counted. A shell that is busy with a script or a loop of its own is listed like any other
+program. The terminal's own settings tell the two apart; where they do not, as for `sh` and
+`dash` on Linux, a shell that another shell started is listed and the terminal's first one
+is counted as at its prompt. The list is read from the system when you ask, so it includes tabs that were open
 before, and Kajo does not have to run.
 
 ```sh
@@ -60,7 +63,8 @@ kajo work --json                   # the same for a program
 Where Toimija sessions run, the list says what each one is for, in the words of its
 `--intent` or of `toimija intent`. Without Toimija you see the program and its folder. What
 runs in terminals that a piece of work opened, as an agent does for its commands, is named
-with that work.
+with that work. What Toimija remarks or warns of is counted in the list, and `--json` has the
+words.
 
 Another machine needs `kajo` and `kajo-host` of the same version, and an SSH login that asks
 nothing. One that cannot be reached, or whose Kajo is older, is listed as **Not known** and

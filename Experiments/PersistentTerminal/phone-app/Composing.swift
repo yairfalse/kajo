@@ -769,7 +769,11 @@ enum Listing {
             return ([], "The machine's answer was not a list of terminals.", false, false, nil)
         }
         let told = list["work"] is [Any]
-        var (windows, within) = work(list["work"] as? [Any] ?? [])
+        let open = list["work"] as? [Any] ?? []
+        // A machine names at most a hundred. Each is compared with the others, so an answer
+        // with thousands must not hold the page up.
+        let taken = open.prefix(200)
+        var (windows, within) = work(Array(taken))
         let rows: [Listed] = listed.compactMap { entry in
             guard let entry = entry as? [String: Any], let handle = entry["handle"] as? String else { return nil }
             func text(_ key: String, most: Int) -> String { plain(entry[key] as? String ?? "", most: most) }
@@ -785,7 +789,7 @@ enum Listing {
             windows[at].handle = nil
         }
         var notes: [String] = []
-        let unread = (list["work"] as? [Any] ?? []).filter { !($0 is [String: Any]) }.count
+        let unread = open.count - taken.filter { $0 is [String: Any] }.count
         if unread > 0 {
             notes.append("\(unread) more \(unread == 1 ? "is" : "are") open there: the machine did not say what in a way this app reads.")
         }

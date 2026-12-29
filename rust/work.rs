@@ -7,6 +7,8 @@ use crate::workbench::{capture, Keep, Watch, WorkSession, PREVIEW_LIMIT};
 use crate::{plugin, Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -30,6 +32,8 @@ const DESKTOP_LOGINS: &[&str] = &[
 const SHELLS: &[&str] = &[
     "sh", "bash", "zsh", "fish", "ksh", "dash", "tcsh", "csh", "nu",
 ];
+/// Those that can leave the line to the terminal while they wait at their prompt.
+const PLAIN_SHELLS: &[&str] = &["sh", "dash", "csh"];
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Work {
@@ -89,10 +93,32 @@ struct Seat<'a> {
     all: Vec<&'a Process>,
 }
 
+/// The name of a program without what an installation or a login adds: some shells are
+/// installed as zsh-5.9, and a login shell can be called -zsh.
+fn plain_name(name: &str) -> &str {
+    let name = name.trim_start_matches('-');
+    name.split_once('-').map_or(name, |(name, _)| name)
+}
+
 fn is_shell(name: &str) -> bool {
-    // Some are installed as zsh-5.9; a login shell can be called -zsh.
-    let name = name.trim_start_matches('-').split('-').next();
-    name.is_some_and(|name| SHELLS.contains(&name))
+    SHELLS.contains(&plain_name(name))
+}
+
+/// Whether a shell that is alone in front waits at its prompt. It can also run a script or a
+/// loop of its own commands, for which it starts no other program. `lines` says whether the
+/// terminal puts lines together itself. A shell that edits its line takes that over at its
+/// prompt, and gives it back for what it runs.
+fn at_prompt(shell: &Process, by_pid: &HashMap<i32, &Process>, lines: Option<bool>) -> bool {
+    match lines {
+        Some(false) => true,
+        Some(true) if !PLAIN_SHELLS.contains(&plain_name(&shell.name)) => false,
+        // The terminal does not tell. A shell that another one started there most likely runs
+        // a script, and one taken for that by mistake is listed, not hidden.
+        _ => !by_pid.get(&shell.parent).is_some_and(|parent| {
+            let same = |it: &Process| it.terminal.map(|(terminal, _)| terminal);
+            is_shell(&parent.name) && same(parent) == same(shell)
+        }),
+    }
 }
 
 /// The session of the work that opened the terminal of `process`: of its nearest forebear
@@ -118,6 +144,7 @@ fn seats<'a>(
     processes: &'a [Process],
     asking: i32,
     by_pid: &HashMap<i32, &Process>,
+    lines: impl Fn(u64) -> Option<bool>,
 ) -> (Vec<Seat<'a>>, usize) {
     let mut terminals = BTreeMap::<u64, (i32, Vec<&Process>)>::new();
     for process in processes {
@@ -128,7 +155,7 @@ fn seats<'a>(
     }
     let mut idle = 0;
     let mut seats = Vec::new();
-    for (front, mut all) in terminals.into_values() {
+    for (terminal, (front, mut all)) in terminals {
         if front == asking || !all.iter().any(|process| process.mine) {
             continue;
         }
@@ -140,19 +167,21 @@ fn seats<'a>(
         }
         all.sort_by_key(|process| (process.since, process.pid));
         let mut before = all.iter().filter(|process| process.group == front);
-        let nothing = before.clone().next().is_none();
-        if !nothing && before.all(|process| is_shell(&process.name)) {
+        let leader = before
+            .clone()
+            .find(|process| process.pid == front)
+            .or_else(|| before.clone().next())
+            .copied();
+        if before.all(|process| is_shell(&process.name))
+            && leader.is_some_and(|shell| at_prompt(shell, by_pid, lines(terminal)))
+        {
             idle += 1;
             continue;
         }
         seats.push(Seat {
             session: all[0].session,
             within: opened_by(all[0], by_pid),
-            front: all
-                .iter()
-                .find(|process| process.pid == front)
-                .or_else(|| all.iter().find(|process| process.group == front))
-                .copied(),
+            front: leader,
             all,
         });
     }
@@ -202,6 +231,16 @@ fn agent(session: &WorkSession) -> Option<String> {
     one_line(name, 40)
 }
 
+/// Whether `process` is the one that opened `session`. A number outlives its process and is
+/// given to another one, which a session left behind must not name.
+fn opened(session: &WorkSession, process: &Process) -> bool {
+    // A second for each of the two clocks that are read in whole ones.
+    let before = process.since <= session.started_at.saturating_add(2);
+    session.pid == process.pid
+        && process.name == "toimija"
+        && (session.pid_start.is_some() || before)
+}
+
 /// The work in `processes`, with what `sessions` say about it. A session whose process is
 /// not in front, stopped or started by another program, is work of its own.
 fn put_together(
@@ -209,9 +248,10 @@ fn put_together(
     asking: i32,
     sessions: &[WorkSession],
     folder: impl Fn(i32) -> Option<String>,
+    lines: impl Fn(u64) -> Option<bool>,
 ) -> (Vec<Work>, usize) {
     let by_pid: HashMap<_, _> = processes.iter().map(|it| (it.pid, it)).collect();
-    let (seats, idle) = seats(processes, asking, &by_pid);
+    let (seats, idle) = seats(processes, asking, &by_pid, lines);
     let mut told = HashSet::new();
     let mut work = Vec::new();
     for seat in &seats {
@@ -221,7 +261,7 @@ fn put_together(
             seat.all
                 .iter()
                 .filter(|process| process.group == front.group)
-                .find_map(|process| sessions.iter().find(|session| session.pid == process.pid))
+                .find_map(|process| sessions.iter().find(|session| opened(session, process)))
         });
         told.extend(session.map(|session| session.id.as_str()));
         let shell = seat.all.iter().find(|process| process.mine);
@@ -240,7 +280,7 @@ fn put_together(
         });
     }
     for session in sessions {
-        let Some(process) = processes.iter().find(|process| process.pid == session.pid) else {
+        let Some(process) = processes.iter().find(|process| opened(session, process)) else {
             continue;
         };
         if !told.insert(&session.id) {
@@ -282,6 +322,8 @@ struct Coverage {
     reason: Option<String>,
 }
 
+/// What toimija answers in `directory`, and whether it saw everything. What it writes beside
+/// its answer is among the warnings of the report.
 fn ask_toimija(toimija: &Path, directory: &Path, deadline: Instant) -> Result<(Report, bool)> {
     let output = capture(
         toimija,
@@ -291,11 +333,21 @@ fn ask_toimija(toimija: &Path, directory: &Path, deadline: Instant) -> Result<(R
         PREVIEW_LIMIT * 8,
         Watch::Until(deadline),
     )?;
+    let said = String::from_utf8_lossy(&output.stderr);
     if output.truncated || !matches!(output.code, Some(0 | 4)) {
-        return Err(Error::new("toimija gave no complete answer"));
+        let why = one_line(&said, INTENT_LIMIT).map(|said| format!(": {said}"));
+        let why = why.unwrap_or_default();
+        return Err(Error::new(format!("toimija gave no complete answer{why}")));
     }
-    let report: Report = serde_json::from_slice(&output.stdout)
+    let mut report: Report = serde_json::from_slice(&output.stdout)
         .map_err(|error| Error::new(format!("toimija's answer could not be read: {error}")))?;
+    report.warnings.extend(said.lines().map(|line| Remark {
+        message: line.into(),
+    }));
+    if output.stderr_truncated {
+        let message = "Toimija wrote more warnings than are kept here.".into();
+        report.warnings.push(Remark { message });
+    }
     let partial = output.code == Some(4) || report.coverage.status != "available";
     Ok((report, partial))
 }
@@ -361,6 +413,26 @@ fn keep(mut remarks: Vec<String>, open: &mut Open) {
     open.remarks = remarks;
 }
 
+/// Whether this terminal puts lines together itself, as for a program that only reads them.
+/// `None` where this user may not ask it. Nothing is read from it or changed in it.
+fn puts_lines_together(terminal: u64) -> Option<bool> {
+    system::names(terminal).iter().find_map(|name| {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+            .open(name)
+            .ok()?;
+        if file.metadata().ok()?.rdev() != terminal {
+            return None;
+        }
+        // SAFETY: the record is plain numbers, for which zeros are a value.
+        let mut modes: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: the file is open, and the call writes one record.
+        let read = unsafe { libc::tcgetattr(file.as_raw_fd(), &raw mut modes) };
+        (read == 0).then_some(modes.c_lflag & libc::ICANON != 0)
+    })
+}
+
 /// Whether a process still runs, whoever's it is.
 fn runs(pid: i32) -> bool {
     // SAFETY: signal 0 is never sent; the call only says whether it could be.
@@ -405,7 +477,8 @@ pub fn open() -> Result<Open> {
         let path = system::directory(pid)?;
         folder_name(&path.to_string_lossy())
     };
-    (open.work, open.idle) = put_together(&processes, asking, &sessions, folder);
+    (open.work, open.idle) =
+        put_together(&processes, asking, &sessions, folder, puts_lines_together);
     if open.work.len() > SHOWN {
         open.partial = true;
         let more = open.work.len() - SHOWN;
@@ -614,6 +687,12 @@ mod system {
         Ok(found.collect())
     }
 
+    /// What a terminal with this number can be called. Its file says whether it is that one.
+    pub fn names(terminal: u64) -> Vec<String> {
+        let number = libc::minor(terminal as libc::dev_t);
+        vec![format!("/dev/ttys{number:03}")]
+    }
+
     pub fn directory(pid: i32) -> Option<PathBuf> {
         let it: libc::proc_vnodepathinfo = about(pid, libc::PROC_PIDVNODEPATHINFO)?;
         let path: Vec<u8> = it
@@ -685,6 +764,12 @@ mod system {
         Ok(found)
     }
 
+    /// What a terminal with this number can be called. Its file says whether it is that one.
+    pub fn names(terminal: u64) -> Vec<String> {
+        let number = libc::minor(terminal);
+        vec![format!("/dev/pts/{number}"), format!("/dev/tty{number}")]
+    }
+
     pub fn directory(pid: i32) -> Option<PathBuf> {
         fs::read_link(format!("/proc/{pid}/cwd")).ok()
     }
@@ -718,7 +803,7 @@ mod tests {
         serde_json::from_value(serde_json::json!({
             "id": format!("1-{pid}"), "pid": pid, "agent": [agent, "--key", "secret"],
             "worktree": "/w", "branch": null, "intent": intent, "scope": [],
-            "started_at": 5, "liveness": "active", "pid_check": "alive",
+            "started_at": pid, "liveness": "active", "pid_check": "alive",
         }))
         .unwrap()
     }
@@ -727,22 +812,105 @@ mod tests {
         (pid != 99).then(|| format!("/folder/of/{pid}"))
     }
 
+    /// Every terminal has a shell that edits its line.
+    fn editing(_: u64) -> Option<bool> {
+        Some(false)
+    }
+
+    #[test]
+    fn a_shell_that_runs_something_of_its_own_is_not_at_its_prompt() {
+        let open = |processes: &[Process], lines: Option<bool>| {
+            let (work, idle) = put_together(processes, 0, &[], folder, |_| lines);
+            (work.len(), idle)
+        };
+        // `bash loop.sh`, and a loop typed at the prompt: no other program is there.
+        for name in ["bash", "sh"] {
+            let script = [process(10, 1, 10, 20, "zsh"), process(20, 10, 20, 20, name)];
+            assert_eq!(open(&script, Some(true)), (1, 0), "{name}");
+            assert_eq!(open(&script, None), (1, 0), "{name}");
+            // The same two, with the second at a prompt of its own.
+            assert_eq!(open(&script, Some(false)), (0, 1), "{name}");
+        }
+        assert_eq!(open(&[process(10, 1, 10, 10, "-zsh")], Some(true)), (1, 0));
+        assert_eq!(open(&[process(10, 1, 10, 10, "-zsh")], None), (0, 1));
+        // This one never edits its line, so its terminal says the same at its prompt.
+        assert_eq!(open(&[process(10, 1, 10, 10, "dash")], Some(true)), (0, 1));
+        // The shell of a terminal that another terminal's shell opened is not its script.
+        let opened = [
+            process(10, 1, 10, 10, "zsh"),
+            elsewhere(process(30, 10, 30, 30, "zsh"), 2, 30),
+        ];
+        assert_eq!(open(&opened, None), (0, 2));
+    }
+
+    #[test]
+    fn a_terminal_says_whether_it_puts_lines_together() {
+        let (mut ours, mut theirs) = (0, 0);
+        let none = std::ptr::null_mut();
+        // SAFETY: the call writes two numbers; it takes no name, modes or size.
+        let made = unsafe { libc::openpty(&mut ours, &mut theirs, none, none.cast(), none.cast()) };
+        assert_eq!(made, 0);
+        // SAFETY: both are open, and owned by nothing else.
+        let (_ours, theirs) = unsafe {
+            use std::os::fd::FromRawFd;
+            (
+                std::fs::File::from_raw_fd(ours),
+                std::fs::File::from_raw_fd(theirs),
+            )
+        };
+        let number = theirs.metadata().unwrap().rdev();
+        for lines in [true, false] {
+            // SAFETY: the file is open, and both calls work on one whole record.
+            unsafe {
+                let mut modes: libc::termios = std::mem::zeroed();
+                assert_eq!(libc::tcgetattr(theirs.as_raw_fd(), &mut modes), 0);
+                modes.c_lflag &= !libc::ICANON;
+                modes.c_lflag |= if lines { libc::ICANON } else { 0 };
+                assert_eq!(
+                    libc::tcsetattr(theirs.as_raw_fd(), libc::TCSANOW, &modes),
+                    0
+                );
+            }
+            assert_eq!(puts_lines_together(number), Some(lines));
+        }
+        assert_eq!(puts_lines_together(0), None);
+    }
+
+    #[test]
+    fn a_session_left_behind_does_not_name_what_got_its_number() {
+        let front = |name: &str| [process(10, 1, 10, 20, "zsh"), process(20, 10, 20, 20, name)];
+        let told = |processes: &[Process], pid_start: Option<u64>, started_at: u64| {
+            let mut left = session(20, "claude", Some("Old work"));
+            (left.pid_start, left.started_at) = (pid_start, started_at);
+            let (work, _) = put_together(processes, 0, &[left], folder, editing);
+            assert_eq!(work.len(), 1);
+            work[0].intent.is_some()
+        };
+        // The process started 20 seconds after 1970. Toimija keeps the time after that.
+        assert!(told(&front("toimija"), None, 20) && told(&front("toimija"), None, 19));
+        // Another session of toimija has the number now, and then another program.
+        assert!(!told(&front("toimija"), None, 5));
+        assert!(!told(&front("make"), None, 20) && !told(&front("make"), Some(1), 20));
+        // Toimija compared the times itself, by a clock that nobody sets.
+        assert!(told(&front("toimija"), Some(1), 5));
+    }
+
     #[test]
     fn a_terminal_is_open_work_only_while_something_else_than_a_shell_is_in_front() {
         let shell = process(10, 1, 10, 10, "zsh");
-        assert_eq!(put_together(&[shell], 0, &[], folder), (vec![], 1));
+        assert_eq!(put_together(&[shell], 0, &[], folder, editing), (vec![], 1));
         // A build in the background leaves the prompt in front.
         let behind = [
             process(10, 1, 10, 10, "-zsh"),
             process(20, 10, 20, 10, "make"),
         ];
-        assert_eq!(put_together(&behind, 0, &[], folder), (vec![], 1));
+        assert_eq!(put_together(&behind, 0, &[], folder, editing), (vec![], 1));
         let front = [
             process(10, 1, 10, 20, "zsh-5.9"),
             process(20, 10, 20, 20, "make"),
             process(21, 20, 20, 20, "cc"),
         ];
-        let (work, idle) = put_together(&front, 0, &[], folder);
+        let (work, idle) = put_together(&front, 0, &[], folder, editing);
         assert_eq!((work.len(), idle), (1, 0));
         assert_eq!(work[0].program.as_deref(), Some("make"));
         assert_eq!(work[0].directory.as_deref(), Some("/folder/of/20"));
@@ -753,7 +921,7 @@ mod tests {
             process(20, 10, 20, 20, "bash"),
             process(21, 20, 20, 20, "sleep"),
         ];
-        assert_eq!(put_together(&script, 0, &[], folder).0.len(), 1);
+        assert_eq!(put_together(&script, 0, &[], folder, editing).0.len(), 1);
     }
 
     #[test]
@@ -764,13 +932,14 @@ mod tests {
             process(21, 20, 20, 20, "node"),
         ];
         let said = session(20, "/opt/bin/claude", Some("Fix the\n redirect\u{202e}"));
-        let (work, _) = put_together(&front, 0, &[said], folder);
+        let (work, _) = put_together(&front, 0, &[said], folder, editing);
         assert_eq!(work.len(), 1);
         assert_eq!(work[0].intent.as_deref(), Some("Fix the redirect"));
         assert_eq!(work[0].program.as_deref(), Some("claude"));
         assert!(!format!("{work:?}").contains("secret"));
         for silent in [None, Some("unknown"), Some(" \n")] {
-            let (work, _) = put_together(&front, 0, &[session(20, "claude", silent)], folder);
+            let (work, _) =
+                put_together(&front, 0, &[session(20, "claude", silent)], folder, editing);
             assert_eq!(work[0].intent, None);
         }
     }
@@ -789,7 +958,7 @@ mod tests {
             session(40, "codex", Some("without a terminal")),
             session(50, "vibe", Some("gone")),
         ];
-        let (work, idle) = put_together(&stopped, 0, &sessions, folder);
+        let (work, idle) = put_together(&stopped, 0, &sessions, folder, editing);
         let said: Vec<_> = work
             .iter()
             .map(|work| (work.intent.as_deref().unwrap(), work.session))
@@ -812,7 +981,7 @@ mod tests {
             elsewhere(process(31, 30, 31, 31, "make"), 2, 30),
             elsewhere(process(35, 20, 35, 35, "zsh"), 3, 35),
         ];
-        let (work, idle) = put_together(&processes, 0, &[], folder);
+        let (work, idle) = put_together(&processes, 0, &[], folder, editing);
         let told: Vec<_> = work.iter().map(|it| (it.pid, it.within)).collect();
         assert_eq!(told, [(Some(31), Some(10)), (Some(20), None)]);
         assert_eq!(idle, 1);
@@ -879,7 +1048,7 @@ mod tests {
             elsewhere(process(30, 20, 30, 31, "zsh"), 2, 30),
             elsewhere(process(31, 30, 31, 31, "vim"), 2, 30),
         ];
-        let (work, idle) = put_together(&processes, 0, &[], folder);
+        let (work, idle) = put_together(&processes, 0, &[], folder, editing);
         assert_eq!((work.len(), work[0].within, idle), (1, None, 1));
         assert_eq!(work[0].program.as_deref(), Some("vim"));
     }
@@ -893,14 +1062,17 @@ mod tests {
             process(20, 10, 20, 20, "kajo"),
             other,
         ];
-        assert_eq!(put_together(&processes, 20, &[], folder), (vec![], 0));
+        assert_eq!(
+            put_together(&processes, 20, &[], folder, editing),
+            (vec![], 0)
+        );
     }
 
     #[test]
     fn a_program_that_may_not_be_seen_is_named_as_that_and_not_left_out() {
         // On a Mac `sudo` is not in the list; its group is in front all the same.
         let hidden = [process(10, 1, 10, 20, "zsh")];
-        let (work, idle) = put_together(&hidden, 0, &[], folder);
+        let (work, idle) = put_together(&hidden, 0, &[], folder, editing);
         assert_eq!((work.len(), idle), (1, 0));
         assert_eq!(work[0].program, None);
         assert_eq!(work[0].directory.as_deref(), Some("/folder/of/10"));
@@ -909,7 +1081,13 @@ mod tests {
         // On Linux it is, but its folder is not.
         let mut sudo = process(99, 10, 99, 99, "sudo");
         sudo.mine = false;
-        let (work, _) = put_together(&[process(10, 1, 10, 99, "zsh"), sudo], 0, &[], folder);
+        let (work, _) = put_together(
+            &[process(10, 1, 10, 99, "zsh"), sudo],
+            0,
+            &[],
+            folder,
+            editing,
+        );
         assert_eq!(work[0].program.as_deref(), Some("sudo"));
         assert_eq!(work[0].directory.as_deref(), Some("/folder/of/10"));
     }
@@ -924,14 +1102,14 @@ mod tests {
                 process(10, 5, 10, 10, leader),
                 process(11, 10, 10, 10, "gnome-session-i"),
             ];
-            put_together(&all, 0, &[], folder).0.len()
+            put_together(&all, 0, &[], folder, editing).0.len()
         };
         assert_eq!(shown("gdm-session-wor", "gdm-wayland-ses"), 0);
         assert_eq!(shown("sddm-helper", "startplasma-way"), 0);
         // `exec vim` in a login shell, and a session nobody can be seen to have opened.
         assert_eq!(shown("login", "vim"), 1);
         let alone = [process(10, 5, 10, 10, "gdm-wayland-ses")];
-        assert_eq!(put_together(&alone, 0, &[], folder).0.len(), 1);
+        assert_eq!(put_together(&alone, 0, &[], folder, editing).0.len(), 1);
     }
 
     #[test]
@@ -1056,7 +1234,7 @@ mod tests {
             let one = serde_json::to_string(&session(20, "claude", Some("Fix it"))).unwrap();
             let two = serde_json::to_string(&session(30, "codex", None)).unwrap();
             format!(
-                r#"[ "$*" = "sessions --json" ] || exit 1; echo '{{"sessions":[{one}],"elsewhere":[{two}],"warnings":[{{"message":"both"}}],"coverage":{{"status":"{status}","reason":null}}}}'"#
+                r#"[ "$*" = "sessions --json" ] || exit 1; printf 'one marker unreadable\nand another\n' >&2; echo '{{"sessions":[{one}],"elsewhere":[{two}],"warnings":[{{"message":"both"}}],"coverage":{{"status":"{status}","reason":null}}}}'"#
             )
         };
         let deadline = || Instant::now() + Duration::from_secs(20);
@@ -1066,13 +1244,27 @@ mod tests {
             std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
             answer.map(|(report, partial)| {
                 assert_eq!(report.warnings[0].message, "both");
+                let said: Vec<_> = report.warnings[1..].iter().map(|it| &it.message).collect();
+                assert_eq!(said, ["one marker unreadable", "and another"]);
                 (report.sessions.len(), report.elsewhere.len(), partial)
             })
         };
         assert_eq!(ask(answer("available")).unwrap(), (1, 1, false));
         assert_eq!(ask(answer("partial")).unwrap(), (1, 1, true));
         assert_eq!(ask(answer("available") + "; exit 4").unwrap(), (1, 1, true));
-        assert!(ask(answer("available") + "; exit 2").is_err());
+        let failed = ask(answer("available") + "; exit 2").unwrap_err();
+        assert!(failed
+            .to_string()
+            .ends_with("answer: one marker unreadable and another"));
+        // More than is kept is not lost in silence.
+        let path = stand_in(
+            "toimija",
+            &(answer("available") + "; yes warning | head -n 40000 >&2"),
+        );
+        let (report, _) = ask_toimija(&path, path.parent().unwrap(), deadline()).unwrap();
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        let last = &report.warnings.last().unwrap().message;
+        assert_eq!(last, "Toimija wrote more warnings than are kept here.");
         assert!(ask("echo nonsense".into()).is_err());
     }
 

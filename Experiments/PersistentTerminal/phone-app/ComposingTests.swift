@@ -1440,6 +1440,13 @@ enum PhoneLogicTests {
             check(holes.rows.count == 1, "\(holes.rows)")
             check(holes.note == "2 terminals are not shown: the machine gave them no handle.", holes.note)
 
+            // More work than any machine names is counted, not compared one by one.
+            let many = (1...30_000).map { ["program": "make", "session": $0, "within": $0 + 1] as [String: Any] }
+            let started = ContinuousClock.now
+            let flood = Listing.read(["list": ["terminals": [], "work": many, "partial": false]])
+            check(ContinuousClock.now - started < .seconds(2), "took \(ContinuousClock.now - started)")
+            check(!flood.whole && flood.note.hasPrefix("29800 more are open there"), flood.note)
+
             // A partial list says so, with the machine's own warnings.
             let partial = Listing.read(["list": ["terminals": [["handle": "a:b:c"]], "partial": true,
                 "warnings": ["store unreadable: /x", "second"]]])
