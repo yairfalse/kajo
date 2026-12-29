@@ -127,8 +127,13 @@ enum Action {
 }
 /// A view: its operation, where its frames go, how many it still takes, whether its
 /// connection lives and, once known, the signal that connection gives after each write.
-type View = (u8, Tx, u32, Arc<AtomicBool>, Option<Receiver<()>>);
+type View = (u8, Tx, u32, Arc<AtomicBool>, Option<Receiver<()>>, bool);
 const VIEWS: usize = 12;
+/// To a viewer that did not say it draws more than `wire::HOSTED_LIMIT`.
+const TOO_LARGE: &str =
+    "this terminal is larger than this Kajo can show; update Kajo on this device";
+/// What an owner answers, and always has, to an attachment that it does not understand.
+const BAD_ATTACH: &str = "invalid attach frame count";
 /// Each view of a desktop pane listens for signs too. The rest is for what they ask and type:
 /// panes that only watch may never keep the one in control from being heard.
 const CONNECTIONS: usize = VIEWS + signs::Teller::MOST + 4;
@@ -483,21 +488,39 @@ impl Owner {
         self.readers.shown(&self.exec.term, self.seq)?;
         Ok(b)
     }
+    /// Whether the screen is larger than what a viewer draws that does not say it draws more.
+    fn large(&self) -> Result<bool> {
+        let screen = self.exec.term.screen()?;
+        let [cols, rows] = wire::HOSTED_LIMIT;
+        Ok(screen.cols > cols || screen.rows > rows)
+    }
     fn event(&mut self, k: u8, p: &[u8]) {
         self.seq += 1;
+        if k == RESIZE && !matches!(self.large(), Ok(false)) {
+            // Who only watches does not decide the size. It learns why its view ends.
+            let why = Arc::new(frame(ERR, self.seq, TOO_LARGE.as_bytes()));
+            let before = self.views.len();
+            self.views.retain(|(_, tx, _, _, _, large)| {
+                if !large {
+                    let _ = tx.try_send(why.clone());
+                }
+                *large
+            });
+            self.dropped += (before - self.views.len()) as u64;
+        }
         let b = if k == END {
             Some(Arc::new(frame(k, self.seq, p)))
         } else if self
             .views
             .iter()
-            .any(|(op, _, _, alive, _)| *op == B && alive.load(Ordering::Acquire))
+            .any(|(op, _, _, alive, ..)| *op == B && alive.load(Ordering::Acquire))
         {
             match self.render(k == RESIZE) {
                 Ok(v) => Some(Arc::new(frame(ROWS, self.seq, &v))),
                 // Tell viewers why their view ends; they may attach again later.
                 Err(e) => {
                     let why = Arc::new(frame(ERR, self.seq, e.to_string().as_bytes()));
-                    for (_, tx, _, _, _) in &self.views {
+                    for (_, tx, ..) in &self.views {
                         let _ = tx.try_send(why.clone());
                     }
                     None
@@ -506,34 +529,35 @@ impl Owner {
         } else {
             None
         };
-        self.views.retain_mut(|(_, tx, remaining, alive, written)| {
-            if !alive.load(Ordering::Acquire) {
-                return false;
-            }
-            let x = b.as_ref();
-            let keep = x.is_some_and(|p| match tx.try_send(p.clone()) {
-                Ok(()) => {
-                    if k == END
-                        && let Some(written) = written.take()
-                    {
-                        self.ending.push((written, tx.signal.clone()));
+        self.views
+            .retain_mut(|(_, tx, remaining, alive, written, _)| {
+                if !alive.load(Ordering::Acquire) {
+                    return false;
+                }
+                let x = b.as_ref();
+                let keep = x.is_some_and(|p| match tx.try_send(p.clone()) {
+                    Ok(()) => {
+                        if k == END
+                            && let Some(written) = written.take()
+                        {
+                            self.ending.push((written, tx.signal.clone()));
+                        }
+                        true
                     }
-                    true
+                    Err(mpsc::TrySendError::Full(_)) => {
+                        self.overruns += 1;
+                        false
+                    }
+                    Err(_) => false,
+                });
+                if !keep {
+                    self.dropped += 1
                 }
-                Err(mpsc::TrySendError::Full(_)) => {
-                    self.overruns += 1;
-                    false
+                if *remaining != u32::MAX {
+                    *remaining -= 1;
                 }
-                Err(_) => false,
+                keep && *remaining > 0 && k != END
             });
-            if !keep {
-                self.dropped += 1
-            }
-            if *remaining != u32::MAX {
-                *remaining -= 1;
-            }
-            keep && *remaining > 0 && k != END
-        });
     }
     // Apply a terminal event, including any output produced during Stop.
     fn absorb(&mut self, e: E) -> Result<()> {
@@ -949,14 +973,16 @@ impl Owner {
     }
 
     fn attach_view(&mut self, r: &Req, tx: &Tx, alive: Arc<AtomicBool>) -> Result<()> {
-        let frames = u32::from_le_bytes(
-            r.data
-                .as_slice()
-                .try_into()
-                .map_err(|_| bad("invalid attach frame count"))?,
-        );
+        let (frames, large) = match *r.data.as_slice() {
+            [a, b, c, d] => (u32::from_le_bytes([a, b, c, d]), false),
+            [a, b, c, d, 1] => (u32::from_le_bytes([a, b, c, d]), true),
+            _ => return Err(bad(BAD_ATTACH)),
+        };
         if frames != u32::MAX && !(1..=65536).contains(&frames) {
-            return Err(bad("invalid attach frame count"));
+            return Err(bad(BAD_ATTACH));
+        }
+        if !large && self.large()? {
+            return Err(bad(TOO_LARGE));
         }
         if self.views.len() >= VIEWS {
             return Err(bad("subscriber limit"));
@@ -967,7 +993,8 @@ impl Owner {
             try_send(tx, frame(END, self.seq, b"PTY ended"));
             self.ended_at_attach = true;
         } else if frames > 1 {
-            self.views.push((r.op, tx.clone(), frames - 1, alive, None));
+            self.views
+                .push((r.op, tx.clone(), frames - 1, alive, None, large));
         }
         Ok(())
     }
@@ -979,7 +1006,7 @@ impl Owner {
         let c = u16::from_le_bytes(r.data[..2].try_into().unwrap());
         let rows = u16::from_le_bytes(r.data[2..].try_into().unwrap());
         self.readers.before_resize(&self.exec.term);
-        let resized = self.exec.resize(c, rows, wire::HOSTED_LIMIT);
+        let resized = self.exec.resize(c, rows, wire::LOCAL_LIMIT);
         self.readers.resized(&self.exec.term);
         if let Err(e) = resized {
             if !self.exec.retired {

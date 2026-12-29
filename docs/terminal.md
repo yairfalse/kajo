@@ -264,9 +264,8 @@ owners lack wrap information, so attachments across that boundary are refused.
 Keep the matching older client for existing executions. Shift at mouse-down selects locally
 until release, even if Shift changes. Paste is terminal input (newlines may
 run commands), text only, at most 16 MiB in a direct shell and 8,186 UTF-8
-bytes in a hosted one, with a space for each control character. The current
-hosted profile caps the grid at 160 × 60; a direct shell may use up to
-512 × 256. The direct engine reports focus and
+bytes in a hosted one, with a space for each control character. A shell has at most
+512 columns and 256 rows; the Mac app asks a hosted one for no more than 160 × 60. The direct engine reports focus and
 provides OSC 22 shapes (unmapped shapes use a visible I-beam); the hosted
 profile does not carry pointer shape or focus reporting. A hosted pane
 has no local child PID or child directory. This slice does not provide
@@ -402,6 +401,11 @@ A lasting tab scrolls, searches, selects and copies like any other, also while
 another window or device has control. Its place in the output is its own: nobody else's
 screen moves. It keeps the number of lines that Terminal Settings had when it started, at
 most 60,000, and after its shell ends only the last screen. A shell that an older Kajo started shows its running screen only.
+
+A lasting tab is as large as its window, up to 512 × 256 like any other. In a shell that an
+older Kajo started it stays at 160 × 60. A phone or a Kajo from before this cannot show
+more than that, and says so when somebody makes the window larger: who watches does not decide
+the size. The phone app paints a very large screen a little more coarsely, to save memory.
 
 A lasting tab has the name of the folder it started in until a program sets a title, and a
 bell marks it, like any other tab. Its cursor looks as the program asks. All three also while

@@ -825,6 +825,28 @@ enum PhoneLogicTests {
             }
             check(ink == [1], "only the middle cell has ink")
         }
+        test("a desktop's screen takes no more memory on a phone than a usual one") {
+            let fine = Painter(font: CTFontCreateWithName("Menlo" as CFString, 14, nil), scale: 3)
+            func pixels(_ painter: Painter, _ screen: Screen) -> CGFloat {
+                let size = painter.size(of: screen)
+                return size.width * size.height * painter.scale * painter.scale
+            }
+            let most: CGFloat = 16_000_000
+            var last = fine
+            for (columns, rows, scale) in [(80, 24, 3), (160, 60, 3), (251, 58, 2.5), (380, 100, 1.5), (512, 256, 1)] {
+                var screen = Screen()
+                (screen.columns, screen.rows) = (columns, rows)
+                let painter = fine.within(most, for: screen, last: last)
+                check(painter.scale == scale, "\(columns) x \(rows) at \(painter.scale), not \(scale)")
+                // A letter's box is whole pixels, so it can take a little more than its share.
+                check(pixels(painter, screen) < most * 1.2, "\(pixels(painter, screen)) pixels")
+                check(fine.within(most, for: screen, last: painter) === painter, "the same one again")
+                check(abs(painter.cell.height - fine.cell.height) <= 1, "about as large on the screen")
+                last = painter
+            }
+            let small = Screen(event: ["columns": 2, "rows": 1, "runs": [[0, "A"]]])
+            check(fine.within(most, for: small, last: last) === fine, "fine again when it is small again")
+        }
         test("compact rows preserve one-cell graphemes and distinguish black from default") {
             let accent = "e\u{301}"
             let runs = Run.row([6, 0, accent, 1, 0, -1, 0, 1, "x", 0, 1, 0, -1], columns: 2)

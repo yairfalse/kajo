@@ -331,7 +331,8 @@ fn lines(rest: &[String]) -> Result<(&[String], Option<u32>)> {
         _ => (rest, None),
     };
     // One that is left has no number, or is not at the end. It is no name of anything.
-    if names.iter().any(|word| word.starts_with("--lines")) {
+    let option = |word: &String| word == "--lines" || word.starts_with("--lines=");
+    if names.iter().any(option) {
         return Err(bad("--lines needs a number of lines, from 0, at the end"));
     }
     Ok((names, lines))
@@ -657,7 +658,7 @@ pub(super) fn send(w: &mut impl Write, k: u8, n: u64, b: &[u8]) -> Result<()> {
     w.flush()
 }
 fn endpoint(pane: bool) -> Result<()> {
-    let (k, _, b) = crate::protocol::read_max(&mut std::io::stdin().lock(), 8192)?;
+    let (k, said, b) = crate::protocol::read_max(&mut std::io::stdin().lock(), 8192)?;
     if k != CAPS {
         return Err(bad("expected v1 hello"));
     }
@@ -675,7 +676,13 @@ fn endpoint(pane: bool) -> Result<()> {
         if !matches!(policy.as_str(), "observe" | "control" | "interactive") {
             return Err(bad("invalid attachment policy"));
         }
-        return client::bridge(&d, i, policy, pane);
+        return client::bridge(
+            &d,
+            i,
+            policy,
+            pane,
+            said & kajo_client_core::wire::LARGE != 0,
+        );
     }
     let b = manage(&a, &root, &h)?;
     send(&mut std::io::stdout().lock(), ACK, 0, &b)

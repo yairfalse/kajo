@@ -128,6 +128,19 @@ as typing does.
 The owner's signs say whether it takes these (`hand`). An owner that does not say so gets a
 key as `INPUT` or `KEY`, and nothing of the mouse. The relay for other computers refuses them; a phone has `KEY` and `MOUSE`.
 
+### Grids larger than 160 × 60
+
+Every viewer draws 160 columns and 60 rows. One that draws up to 512 × 256 says so with 1 in the
+sequence field of the `CAPS` frame with which it attaches, which older relays ignore. The relay
+then asks the owner for the view with five bytes: the frame count (u32) and 1. An owner from
+before this answers `invalid attach frame count`, and is asked again with the four bytes it
+knows; it takes no larger grid.
+
+An owner refuses an attachment that did not say it while the grid is larger, and ends such a
+view, with the reason, when the grid becomes larger. It never limits the size for a viewer.
+A desktop pane asks for more than 160 × 60 only once the owner's signs say that it takes that
+(`large`).
+
 ### Native history pages (#97)
 
 The owner owns retention, the sequence and the VT row wrap flags. A relay

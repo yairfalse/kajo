@@ -6,7 +6,7 @@ use kajo_client_core::{
     protocol::{self, CAPS, ControlRefusal, FEATURES, INPUT, KEY, RENEW, SIZE},
     session::{Event, Intent, Reason, Role, Session as Core},
     submit::Shown,
-    view,
+    view, wire,
 };
 use serde_json::{Value, json};
 use std::{
@@ -150,7 +150,7 @@ impl Session {
                 closing: AtomicBool::new(false),
             }),
         };
-        session.send(CAPS, &attach)?;
+        session.send_frames(&protocol::frame(CAPS, wire::LARGE, &attach))?;
         session.send_frames(&protocol::frame(
             FEATURES,
             protocol::ASK_HISTORY,

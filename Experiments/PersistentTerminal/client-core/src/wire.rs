@@ -1,8 +1,11 @@
-/// The largest grid the attachment protocol carries, as columns and rows.
-/// Existing viewers refuse a larger one, so raising it needs negotiation.
+/// The largest grid, as columns and rows, that every viewer draws. One that draws more says
+/// so as it attaches (`LARGE`), and an owner that takes more says so in its signs.
 pub const HOSTED_LIMIT: [u16; 2] = [160, 60];
-/// The largest grid of a local execution, which no packet ever carries.
+/// The largest grid of all.
 pub const LOCAL_LIMIT: [u16; 2] = [512, 256];
+/// Beside the `CAPS` frame with which a viewer attaches: it draws up to `LOCAL_LIMIT`. An old
+/// relay does not look at this.
+pub const LARGE: u64 = 1;
 
 /// A set of grid rows, one bit for each row up to `LOCAL_LIMIT`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -65,13 +68,13 @@ impl View {
             }
             let y = u16::from_le_bytes(data[..2].try_into().unwrap());
             let n = u32::from_le_bytes(data[2..6].try_into().unwrap()) as usize;
-            if updates.len() >= usize::from(HOSTED_LIMIT[1]) || n > data.len() - 6 {
+            if updates.len() >= usize::from(LOCAL_LIMIT[1]) || n > data.len() - 6 {
                 return Err("row bounds or duplicate");
             }
             updates.push((y, &data[6..6 + n]));
             data = &data[6 + n..];
         }
-        self.commit(m, updates, HOSTED_LIMIT)
+        self.commit(m, updates)
     }
 
     /// Apply in-memory rows without a packet round trip. The result names changed
@@ -81,7 +84,7 @@ impl View {
         m: [u16; 10],
         rows: Vec<(u16, Vec<u8>)>,
     ) -> Result<RowSet, &'static str> {
-        self.commit(m, rows, LOCAL_LIMIT)
+        self.commit(m, rows)
     }
 
     // Both borrowed packet slices and owned local rows must pass the same
@@ -90,12 +93,11 @@ impl View {
         &mut self,
         m: [u16; 10],
         updates: Vec<(u16, T)>,
-        limit: [u16; 2],
     ) -> Result<RowSet, &'static str> {
         if m[2] >= m[0] || m[3] >= m[1] || m[4] > 1 || m[5] > 1 || m[6] > 1 || m[9] > 3 {
             return Err("cursor");
         }
-        if !(1..=limit[0]).contains(&m[0]) || !(1..=limit[1]).contains(&m[1]) {
+        if !(1..=LOCAL_LIMIT[0]).contains(&m[0]) || !(1..=LOCAL_LIMIT[1]).contains(&m[1]) {
             return Err("dimensions");
         }
         let reset = self.meta[..2] != m[..2];
@@ -240,16 +242,10 @@ fn only_local_rows_may_exceed_the_hosted_grid() {
             (0..rows).map(|y| (y, row.clone())).collect::<Vec<_>>(),
         )
     };
-    let [cols, rows] = HOSTED_LIMIT;
-    for (size, hosted) in [
-        ([cols, rows], true),
-        ([cols + 1, rows], false),
-        ([cols, rows + 1], false),
-        (LOCAL_LIMIT, false),
-    ] {
+    for size in [HOSTED_LIMIT, LOCAL_LIMIT] {
         let (meta, cells) = grid(size);
         let mut view = View::default();
-        assert_eq!(view.apply(&delta(meta, &cells)).is_ok(), hosted, "{size:?}");
+        view.apply(&delta(meta, &cells)).unwrap();
         let mut view = View::default();
         let changed = view.apply_rows(meta, cells).unwrap();
         assert_eq!(changed, RowSet::first(size[1]));

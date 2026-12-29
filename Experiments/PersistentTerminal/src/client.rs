@@ -37,6 +37,8 @@ pub struct Hosted {
     page: Option<std::result::Result<HistoryPage, HistoryError>>,
     look: Looking,
     signs: crate::signs::Heeded,
+    /// The columns and rows that there is room for, as last asked for.
+    room: (u16, u16),
     #[cfg(target_os = "macos")]
     previous: Vec<Arc<view::PaintedRow>>,
 }
@@ -108,6 +110,7 @@ impl Hosted {
                 Looking::default()
             },
             signs: Default::default(),
+            room: (0, 0),
             #[cfg(target_os = "macos")]
             previous: Vec::new(),
         })
@@ -168,7 +171,13 @@ impl Hosted {
                 continue;
             }
             if k == SIGNS {
+                let limit = self.signs.limit();
                 changed |= self.signs.hear(&p);
+                let (cols, rows) = self.room;
+                let more = self.signs.limit() != limit && (cols > limit[0] || rows > limit[1]);
+                if more && self.core.controls() {
+                    self.resize(cols, rows)?;
+                }
                 continue;
             }
             let event = self.core.frame(n, k, seq, &p);
@@ -346,8 +355,13 @@ impl Hosted {
         (asked == 0).then_some(bytes as usize)
     }
 
+    /// Ask for as much of this as the owner takes. If it says later that it takes more, the
+    /// rest is asked for then.
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
-        self.send(SIZE, &[cols.to_le_bytes(), rows.to_le_bytes()].concat())
+        self.room = (cols, rows);
+        let [most, tallest] = self.signs.limit();
+        let size = [cols.min(most), rows.min(tallest)];
+        self.send(SIZE, &size.map(u16::to_le_bytes).concat())
     }
 
     pub fn read_frame(&mut self) -> Result<Option<PaneFrame>> {
@@ -576,21 +590,33 @@ fn emit(out: &Mutex<RelayOutput<impl Write>>, k: u8, n: u64, b: &[u8]) -> Result
     out.ended |= k == END;
     Ok(())
 }
-pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Result<()> {
+pub(super) fn bridge(
+    dir: &Path,
+    inc: [u8; 16],
+    policy: &str,
+    pane: bool,
+    large: bool,
+) -> Result<()> {
     let query = |op, key, data| rpc(dir, Req { op, key, inc, data });
     if query(CAPS, [0; 32], vec![])?.as_slice() != PROFILE {
         return Err(bad("incompatible owner profile"));
     }
-    let mut view = UnixStream::connect(dir.join("socket"))?;
-    io::peer(&view)?;
-    Req {
-        op: B,
-        key: [0; 32],
-        inc,
-        data: u32::MAX.to_le_bytes().to_vec(),
-    }
-    .write(&mut view)?;
-    let (k, seq, p) = super::protocol::read(&mut view)?;
+    let attach = |large: bool| {
+        let mut view = UnixStream::connect(dir.join("socket"))?;
+        io::peer(&view)?;
+        let mut data = u32::MAX.to_le_bytes().to_vec();
+        data.extend(large.then_some(1));
+        let (op, key) = (B, [0; 32]);
+        let req = Req { op, key, inc, data };
+        req.write(&mut view)?;
+        let first = super::protocol::read(&mut view)?;
+        Ok::<_, std::io::Error>((view, first))
+    };
+    let (mut view, (k, seq, p)) = match attach(large)? {
+        // An owner that an older Kajo started has no larger grid, and asks nobody.
+        (_, (ERR, _, why)) if large && why == crate::BAD_ATTACH.as_bytes() => attach(false)?,
+        answer => answer,
+    };
     if k == ERR {
         return Err(bad(&clean(&p)));
     }
@@ -1388,7 +1414,7 @@ fn send_command(alias: Option<&str>, args: &[String]) -> Result<()> {
     send(
         &mut w,
         CAPS,
-        0,
+        wire::LARGE,
         &serde_json::to_vec(&["attach", handle.as_str(), "control"])?,
     )?;
     let id = u64::from_le_bytes(io::random::<8>()?);
@@ -1563,7 +1589,7 @@ fn watch_command(alias: Option<&str>, args: &[String]) -> Result<()> {
     send(
         &mut w,
         CAPS,
-        0,
+        wire::LARGE,
         &serde_json::to_vec(&["attach", handle.as_str(), "observe"])?,
     )?;
     let (replica, reached) = watch(r, target, timeout);
@@ -2312,7 +2338,7 @@ fn link_child(
     send(
         link.writer(),
         CAPS,
-        0,
+        wire::LARGE,
         &serde_json::to_vec(&["attach", handle, policy])?,
     )?;
     thread::spawn(move || {
@@ -3750,6 +3776,7 @@ mod final_frames {
             page: None,
             look: Looking::default(),
             signs: Default::default(),
+            room: (0, 0),
         };
         let push = move |kind, seq, bytes| {
             tx.send((generation, Ok((kind, seq, bytes)))).unwrap();
@@ -3804,6 +3831,46 @@ mod final_frames {
             pane.press(&key, None).unwrap();
         }
         assert!(pane.controls() && pane.notice.is_none());
+        pane.link.as_mut().unwrap().child.kill().unwrap();
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_pane_asks_an_owner_for_no_more_than_it_takes() {
+        let mut relay = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut asked = relay.stdout.take().unwrap();
+        let mut size = || {
+            let (kind, _, b) = crate::protocol::read(&mut asked).unwrap();
+            assert_eq!(kind, SIZE);
+            [b[0], b[1], b[2], b[3]]
+        };
+        let w = relay.stdin.take();
+        let (mut pane, mut push) = hosted(Some(Link { child: relay, w }));
+        push(ACK, 0, b"controller".to_vec());
+        pane.read_frame().unwrap();
+        // Nothing is known of the owner yet.
+        pane.resize(300, 90).unwrap();
+        assert_eq!(size(), [160, 0, 60, 0]);
+        let signs = |more: &str| {
+            let now = r#"{"title":"","bells":0,"shape":null,"steady":true"#;
+            format!("{now}{more}}}").into_bytes()
+        };
+        // An older one says that it is there, and no more.
+        push(SIGNS, 0, signs(r#","hand":true"#));
+        pane.read_frame().unwrap();
+        pane.resize(80, 90).unwrap();
+        assert_eq!(size(), [80, 0, 60, 0]);
+        // This one takes more, so it is asked for the rest at once, and only once.
+        for bells in [r#","large":true"#, r#","large":true,"hand":true"#] {
+            push(SIGNS, 0, signs(bells));
+            pane.read_frame().unwrap();
+        }
+        pane.resize(300, 90).unwrap();
+        assert_eq!(size(), [80, 0, 90, 0]);
+        assert_eq!(size(), [44, 1, 90, 0]);
         pane.link.as_mut().unwrap().child.kill().unwrap();
     }
     #[test]
@@ -3964,6 +4031,7 @@ mod final_frames {
             page: None,
             look: Looking::default(),
             signs: Default::default(),
+            room: (0, 0),
         };
         let mut push = |kind, bytes: &[u8]| {
             tx.send((generation, Ok((kind, 0, bytes.to_vec()))))

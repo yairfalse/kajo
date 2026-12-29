@@ -105,6 +105,10 @@ impl Lab {
         self.relay(id, mode, "rpc")
     }
     fn relay(&self, id: &str, mode: &str, relay: &str) -> R<Peer> {
+        self.relayed(id, mode, relay, 0)
+    }
+    /// `said` is what the viewer says of itself beside its first frame.
+    fn relayed(&self, id: &str, mode: &str, relay: &str, said: u64) -> R<Peer> {
         let mut c = self
             .cmd()
             .arg(relay)
@@ -118,7 +122,9 @@ impl Lab {
             r: c.stdout.take().unwrap(),
             c,
         };
-        p.send(19, &serde_json::to_vec(&["attach", id, mode])?)?;
+        let attach = serde_json::to_vec(&["attach", id, mode])?;
+        let first = kajo_client_core::protocol::frame(19, said, &attach);
+        p.w.as_mut().unwrap().write_all(&first)?;
         Ok(p)
     }
     fn file(&self, name: &str) -> R<String> {
@@ -704,6 +710,8 @@ fn a_terminal_keeps_as_many_lines_as_it_was_told_when_it_began() -> R<()> {
         );
     }
     assert!(!l.cli(&["list"])?.contains("wrong"));
+    // A folder may be called something like it, and its shell has the folder's name.
+    assert_eq!(kept("--lines-demo", &["--lines", "0"], 100)?.0, 0);
     Ok(())
 }
 #[test]
@@ -6181,6 +6189,9 @@ mod ssh_route {
             assert_eq!(desk.until("refused")?["reason"], "control-busy");
             desk.act(serde_json::json!({"act":"take-over"}))?;
             assert_eq!(desk.until("role")?["role"], "controller");
+            desk.act(serde_json::json!({"act":"resize","cols":251,"rows":58}))?;
+            phase("watch: wide")?;
+            desk.act(serde_json::json!({"act":"resize","cols":80,"rows":24}))?;
             phase("watch: took")?;
             assert_eq!(desk.until("role")?["role"], "observer");
             let before = desk.settled(200)?;
@@ -6959,7 +6970,7 @@ mod ssh_route {
 
 #[test]
 fn a_direct_shell_fills_a_grid_larger_than_an_attached_one_may_ask_for() -> R<()> {
-    use kajo_client_core::wire::{HOSTED_LIMIT, LOCAL_LIMIT};
+    use kajo_client_core::wire::LOCAL_LIMIT;
     let l = lab("largegrid")?;
     let mut d = local_shell(&l)?;
     d.resize(300, 100)?;
@@ -6995,14 +7006,110 @@ fn a_direct_shell_fills_a_grid_larger_than_an_attached_one_may_ask_for() -> R<()
     assert!(d.resize(80, LOCAL_LIMIT[1] + 1).is_err());
     assert_eq!(&d.snapshot()?.meta[..2], &LOCAL_LIMIT);
 
-    // The protocol's limit has not moved: a host still refuses more.
+    // A host takes no more than that either.
     let id = l.cli(&["create", "hosted", l.d.to_str().unwrap()])?;
     let _cleanup = Cleanup(&l, &id);
     let mut p = l.attach(&id, "control")?;
-    for (cols, rows) in [(HOSTED_LIMIT[0] + 1, 24), (80, HOSTED_LIMIT[1] + 1)] {
+    for (cols, rows) in [(LOCAL_LIMIT[0] + 1, 24), (80, LOCAL_LIMIT[1] + 1)] {
         p.send(6, &[cols.to_le_bytes(), rows.to_le_bytes()].concat())?;
         let why = String::from_utf8(p.until(0)?)?;
         assert!(why.contains("size outside limits"), "{why}");
     }
+    Ok(())
+}
+/// A terminal outlives the Kajo that started it, and an owner from before large grids
+/// refuses to be told of them.
+#[test]
+fn a_viewer_that_draws_large_grids_opens_a_terminal_of_an_older_kajo() -> R<()> {
+    use kajo_client_core::{protocol::Req, wire::LARGE};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let l = lab("pho")?;
+    let id = l.cli(&["create", "older", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let socket = (fs::read_dir(l.d.join("store"))?.flatten())
+        .map(|entry| entry.path().join("socket"))
+        .find(|path| path.exists())
+        .ok_or("no owner")?;
+    let real = socket.with_file_name("real");
+    fs::rename(&socket, &real)?;
+    let listener = UnixListener::bind(&socket)?;
+    let behind = real.clone();
+    thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let owner = behind.clone();
+            thread::spawn(move || -> std::io::Result<()> {
+                let mut client: UnixStream = client;
+                let ask = Req::read(&mut client)?;
+                if ask.op == 4 && ask.data.len() != 4 {
+                    let no = b"invalid attach frame count";
+                    client.write_all(&kajo_client_core::protocol::frame(0, 0, no))?;
+                    return Ok(());
+                }
+                let mut owner = UnixStream::connect(owner)?;
+                ask.write(&mut owner)?;
+                std::io::copy(&mut owner, &mut client)?;
+                Ok(())
+            });
+        }
+    });
+    let mut pane = l.relayed(&id, "control", "rpc", LARGE)?;
+    pane.until(12)?;
+    assert_eq!(pane.until(10)?, b"controller");
+    pane.send(5, b"echo yes > typed\r")?;
+    assert_eq!(l.file("typed")?.trim(), "yes");
+    drop(pane);
+    // For the clean-up, which asks the owner itself.
+    fs::rename(real, socket)?;
+    Ok(())
+}
+#[test]
+fn a_large_terminal_is_for_viewers_that_draw_it() -> R<()> {
+    use kajo_client_core::wire::{HOSTED_LIMIT, LARGE, LOCAL_LIMIT, View};
+    let l = lab("phb")?;
+    let id = l.cli(&["create", "large", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let size = |[cols, rows]: [u16; 2]| [cols.to_le_bytes(), rows.to_le_bytes()].concat();
+    // One that says nothing, as every Kajo before this one, and one that draws all.
+    let mut old = l.relayed(&id, "observe", "rpc", 0)?;
+    let mut desk = l.relayed(&id, "control", "rpc", LARGE)?;
+    old.until(10)?;
+    desk.until(10)?;
+    let shows = |pane: &mut Peer, size: [u16; 2]| -> R<()> {
+        let mut view = View::default();
+        while view.meta[..2] != size {
+            match pane.get()? {
+                // A view starts whole at each new size, and this one starts late.
+                (12, rows) => drop(view.apply(&rows)),
+                (0, why) => return Err(String::from_utf8(why)?.into()),
+                _ => (),
+            }
+        }
+        Ok(())
+    };
+    desk.send(6, &size(HOSTED_LIMIT))?;
+    shows(&mut old, HOSTED_LIMIT)?;
+    shows(&mut desk, HOSTED_LIMIT)?;
+    for wide in [
+        [HOSTED_LIMIT[0] + 1, 24],
+        [80, HOSTED_LIMIT[1] + 1],
+        LOCAL_LIMIT,
+    ] {
+        // Who watches does not decide the size, and learns why it cannot go on watching.
+        desk.send(6, &size(wide))?;
+        shows(&mut desk, wide)?;
+        let why = shows(&mut old, wide).unwrap_err().to_string();
+        assert!(why.contains("update Kajo on this device"), "{why}");
+        let mut late = l.relayed(&id, "observe", "rpc", 0)?;
+        let why = String::from_utf8(late.until(0)?)?;
+        assert!(why.contains("update Kajo on this device"), "{why}");
+        desk.send(6, &size([80, 24]))?;
+        shows(&mut desk, [80, 24])?;
+        old = l.relayed(&id, "observe", "rpc", 0)?;
+        old.until(10)?;
+    }
+    // What a program is told is the same number.
+    desk.send(6, &size([300, 90]))?;
+    desk.send(5, b"stty size > told\r")?;
+    assert_eq!(l.file("told")?.trim(), "90 300");
     Ok(())
 }

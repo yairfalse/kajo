@@ -1191,6 +1191,19 @@ extension WatchController {
         guard !offered() else { throw Failure(why: "Taking over is offered to whom has control") }
         fputs("watch: holding\n", stderr)
         try await wait("the desk to take control") { !composing.controller }
+        // A desktop's window has more columns than any phone. All of them are here, and where
+        // the display is fine painted more coarsely, so that they do not take more memory.
+        try await wait("a wide screen") { self.grid ?? (0, 0) == (251, 58) }
+        view.layoutIfNeeded()
+        let (fine, coarse) = (terminal.model.painter.scale, terminal.model.scale)
+        let wide = terminal.bounds.width * coarse * terminal.bounds.height * coarse
+        guard coarse < fine || fine < 3, terminal.contentScaleFactor == coarse, wide < 20_000_000,
+              terminal.bounds.width > 240 * terminal.model.painter.cell.width, well.minimumZoomScale < well.zoomScale
+        else {
+            throw Failure(why: "A wide screen: \(terminal.bounds) at \(terminal.contentScaleFactor), painted at \(coarse)")
+        }
+        fputs("watch: wide\n", stderr)
+        try await wait("a usual screen") { self.grid ?? (0, 0) != (251, 58) && terminal.contentScaleFactor == fine }
         try await wait("what happened, and a way to go on") {
             composing.outcome.contains("Another device may have taken it") && offered()
         }

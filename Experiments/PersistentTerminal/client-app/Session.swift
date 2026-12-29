@@ -67,7 +67,14 @@ final class Session {
 /// (Screen.swift) paints each screen when it arrives, as an app would, into a canvas kept
 /// between screens; a view takes an image of it when it draws, on its own thread.
 final class ScreenModel {
+    /// Paints at the scale of the display, and says how large a cell is.
     let painter: Painter
+    /// The most pixels of one screen. A larger one is painted more coarsely, so that a
+    /// desktop's window does not take all the memory of a phone, which holds every screen
+    /// three times: here, as the painter's rows and in the view.
+    private let most: CGFloat
+    /// Guarded by `lock`, as the canvas that it painted.
+    private var brush: Painter
     private(set) var screen = Screen()
     private(set) var rows: [String] = []
     private(set) var sequence: Int = -1
@@ -101,24 +108,35 @@ final class ScreenModel {
         paintFailed = false
     }
 
-    init(font: CTFont, scale: CGFloat, theme: Theme = Theme()) {
+    init(font: CTFont, scale: CGFloat, theme: Theme = Theme(), most: CGFloat = .infinity) {
         painter = Painter(font: font, scale: scale, theme: theme)
+        (brush, self.most) = (painter, most)
     }
+
+    /// Pixels per point of the last painted screen.
+    var scale: CGFloat {
+        lock.lock()
+        defer { lock.unlock() }
+        return brush.scale
+    }
+
 
     /// The size of the last painted screen, in points; nil before the first.
     var painted: CGSize? {
         lock.lock()
         defer { lock.unlock() }
         guard let canvas else { return nil }
-        return CGSize(width: CGFloat(canvas.width) / painter.scale, height: CGFloat(canvas.height) / painter.scale)
+        return CGSize(width: CGFloat(canvas.width) / brush.scale, height: CGFloat(canvas.height) / brush.scale)
     }
 
     /// The last painted screen, for a view to draw. Taken when drawing, not after each
     /// paint, so a screen that is never displayed costs no copy.
-    var image: CGImage? {
+    var image: CGImage? { last?.image }
+
+    private var last: (image: CGImage, scale: CGFloat)? {
         lock.lock()
         defer { lock.unlock() }
-        return canvas?.makeImage()
+        return canvas?.makeImage().map { ($0, brush.scale) }
     }
 
     func show(_ event: SessionEvent, decoded: Double = 0) -> Bool {
@@ -138,24 +156,29 @@ final class ScreenModel {
     }
 
     private func paint(_ screen: Screen) -> Bool {
-        let size = painter.size(of: screen)
-        let (w, h) = (Int(size.width * painter.scale), Int(size.height * painter.scale))
-        guard w > 0, h > 0 else { return false }
         lock.lock()
+        let next = painter.within(most, for: screen, last: brush)
+        let size = next.size(of: screen)
+        let (w, h) = (Int(size.width * next.scale), Int(size.height * next.scale))
+        guard w > 0, h > 0 else {
+            lock.unlock()
+            return false
+        }
         defer {
             lock.unlock()
             changed()
         }
-        if canvas?.width != w || canvas?.height != h {
+        if canvas?.width != w || canvas?.height != h || next !== brush {
+            brush = next
             paintedScreen = nil
             canvas = CGContext(
                 data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: Painter.space,
                 bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
-            canvas?.scaleBy(x: painter.scale, y: painter.scale)
+            canvas?.scaleBy(x: brush.scale, y: brush.scale)
             canvas?.translateBy(x: 0, y: size.height)
             canvas?.scaleBy(x: 1, y: -1)
         }
-        guard let canvas, painter.paint(screen, role: role, in: canvas, over: paintedScreen) else {
+        guard let canvas, brush.paint(screen, role: role, in: canvas, over: paintedScreen) else {
             // No reader can see the partially overwritten bitmap under this lock.
             self.canvas = nil
             paintedScreen = nil
@@ -170,8 +193,8 @@ final class ScreenModel {
     func draw(in ctx: CGContext, bounds: CGRect, margin: CGFloat) {
         ctx.setFillColor(painter.theme.ground.cg)
         ctx.fill(bounds)
-        guard let image else { return }
-        let size = CGSize(width: CGFloat(image.width) / painter.scale, height: CGFloat(image.height) / painter.scale)
+        guard let (image, scale) = last else { return }
+        let size = CGSize(width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale)
         ctx.saveGState()
         ctx.translateBy(x: margin, y: margin + size.height)
         ctx.scaleBy(x: 1, y: -1)

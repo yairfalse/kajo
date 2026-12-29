@@ -19,7 +19,9 @@ final class TerminalView: UIView, TerminalDisplay {
 
     init(frame: CGRect, font: CTFont, scale: CGFloat) {
         // The terminal sits in a well a shade under the ground, as the drawings have it.
-        model = ScreenModel(font: font, scale: scale, theme: Theme(ground: RGB(0x11, 0x10, 0x0F)))
+        // 160 columns and 60 rows at the finest scale are 12 million pixels.
+        model = ScreenModel(
+            font: font, scale: scale, theme: Theme(ground: RGB(0x11, 0x10, 0x0F)), most: 16_000_000)
         super.init(frame: frame)
         isOpaque = true
         let refresh = PaintNotice()
@@ -43,6 +45,8 @@ final class TerminalView: UIView, TerminalDisplay {
     /// reach every column and row the host has, then redraws.
     func fit() {
         if let painted = model.painted {
+            // Its own pixels are no finer than what it shows.
+            contentScaleFactor = model.scale
             let size = CGSize(
                 width: painted.width + 2 * TerminalView.margin, height: painted.height + 2 * TerminalView.margin)
             if let resized {
