@@ -48,7 +48,7 @@ not imply continuation. Owners, relays and clients must all agree on
 `wrap-v1`. Older executions keep running but require their matching tools;
 the new relay rejects an older owner before acquiring control.
 
-The owner coalesces adjacent PTY reads within a bounded 2 ms/256 KiB batch, never across a command fence. Observer queues are bounded; disconnect a slow observer rather than stalling the PTY. Reattach starts a fresh full cut. Only the host emulator answers terminal queries. The client interprets local gestures, translates supported keys/pointer events into typed requests; the host encodes mode-dependent keys, mouse and bracketed paste. Plain typed text travels as terminal input. A PTY write acknowledgment is not delivery to a foreground application. No client automatically retries uncertain input.
+The owner coalesces adjacent PTY reads within a bounded 2 ms/256 KiB batch, never across a command fence. A program can mark its output as one frame (DEC private mode 2026). Viewers get such a frame when it is finished, or as it is after one second, at a resize, when another viewer attaches and at the end; a direct tab does the same, and also shows it as its first screen and when the user moves the view. Observer queues are bounded; disconnect a slow observer rather than stalling the PTY. Reattach starts a fresh full cut. Only the host emulator answers terminal queries. The client interprets local gestures, translates supported keys/pointer events into typed requests; the host encodes mode-dependent keys, mouse and bracketed paste. Plain typed text travels as terminal input. A PTY write acknowledgment is not delivery to a foreground application. No client automatically retries uncertain input.
 
 ```mermaid
 sequenceDiagram

@@ -2181,6 +2181,47 @@ mod tests {
     }
 
     #[test]
+    fn a_pane_shows_only_whole_frames_and_rests_while_one_is_drawn() -> Result<()> {
+        let mut p = pane(shell(
+            "sleep .1; for n in 1 2 3 4 5 6; do printf '\\033[?2026h\\033[HTOP%s\\n' $n; sleep .03; \
+             printf 'END%s\\033[?2026l' $n; done; sleep .03; \
+             printf '\\033[?2026h\\033[Hstuck'; sleep 1.5",
+        )?);
+        let (reader, _writer) = UnixStream::pair()?;
+        let mut rows = vec![String::new(); 2];
+        let (mut whole, mut stuck, mut steps) = (String::new(), false, 0);
+        loop {
+            steps += 1;
+            let Some(frame) = p.step(reader.as_raw_fd(), None)? else {
+                continue;
+            };
+            for (i, text) in frame["text"].as_array().unwrap().iter().enumerate() {
+                let y = frame["changed"]
+                    .get(i)
+                    .map_or(i as u64, |y| y.as_u64().unwrap());
+                if let Some(row) = rows.get_mut(y as usize) {
+                    *row = text.as_str().unwrap().to_owned();
+                }
+            }
+            if frame["status"] == "ended" {
+                break;
+            }
+            stuck |= rows[0].starts_with("stuck");
+            if let Some(n) = rows[0].strip_prefix("TOP") {
+                assert_eq!(rows[1], format!("END{n}"), "half of a frame");
+                if !whole.ends_with(n) {
+                    whole += n;
+                }
+            }
+        }
+        // A busy machine can miss one, but never the last.
+        assert!(whole.len() >= 3 && whole.ends_with('6'), "{whole}");
+        assert!(stuck, "a frame that never ends was not shown");
+        assert!(steps < 150, "{steps} steps");
+        Ok(())
+    }
+
+    #[test]
     fn a_silent_shell_announces_its_pid_before_its_first_byte() -> Result<()> {
         let d = shell("exec sleep 3")?;
         let pid = d.pid();
