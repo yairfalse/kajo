@@ -1975,17 +1975,84 @@ enum PhoneLogicTests {
             _ = work.answer(list([terminal("h:1:1", "a"), terminal("h:2:1", "b", "child-exited"), terminal("h:3:1", "c", "stopped")]),
                             to: work.ask(home), at: noon)
             _ = work.answer(list([terminal("l:1:1", "a"), terminal("l:2:1", "z", "unknown")]), to: work.ask(lab), at: noon)
-            check(work.stops.map(\.handle) == ["h:1:1", "h:2:1", "l:1:1", "l:2:1"], "\(work.stops)")
-            check(work.stop(1, from: "h:2:1") == Work.Stop(machine: lab, handle: "l:1:1", name: "a"), "to the next machine")
-            check(work.stop(-1, from: "l:1:1")?.handle == "h:2:1", "and back")
-            check(work.stop(-1, from: "h:1:1") == nil && work.stop(1, from: "l:2:1") == nil, "past an end")
-            check(work.place(of: "l:1:1") == "3/4" && work.place(of: "x") == nil, "place")
+            func at(_ machine: Machine, _ handle: String) -> Stop { Stop(machine: machine, on: "", handle: handle, name: "") }
+            func next(_ step: Int, _ stop: Stop) -> String? { work.round.next(step, from: stop)?.handle }
+            check(work.round.stops.map(\.handle) == ["h:1:1", "h:2:1", "l:1:1", "l:2:1"], "\(work.round)")
+            check(work.round.next(1, from: at(home, "h:2:1")) == Stop(machine: lab, on: "lab", handle: "l:1:1", name: "a"), "to the next machine")
+            check(next(-1, at(lab, "l:1:1")) == "h:2:1", "and back")
+            check(next(-1, at(home, "h:1:1")) == nil && next(1, at(lab, "l:2:1")) == nil, "past an end")
+            check(work.round.place(of: at(lab, "l:1:1")) == "3/4" && work.round.place(of: at(lab, "x")) == nil, "place")
             // One that is not in the list, as the last terminal before any machine answered.
-            check(work.stop(1, from: "x")?.handle == "h:1:1" && work.stop(-1, from: "x") == nil, "from outside")
+            check(next(1, at(lab, "x")) == "h:1:1" && next(-1, at(lab, "x")) == nil, "from outside")
             // A machine out of reach is passed over.
             _ = work.answer(["error": "gone"], to: work.ask(home), at: later)
-            check(work.stops.map(\.handle) == ["l:1:1", "l:2:1"], "\(work.stops)")
-            check(working().stop(1, from: "x") == nil && working().place(of: "x") == nil, "nothing known")
+            check(work.round.stops.map(\.handle) == ["l:1:1", "l:2:1"], "\(work.round)")
+            check(Round().next(1, from: at(lab, "x")) == nil && Round().place(of: at(lab, "x")) == nil, "nothing known")
+        }
+
+        test("a machine saved under two addresses is gone through once, from either of them") {
+            var work = Work()
+            var away = home
+            away.address = "away:22"
+            work.know([home, away, lab], remembered: { _ in nil })
+            for machine in [home, away] {
+                _ = work.answer(list([terminal("h:1:1", "a"), terminal("h:2:1", "b")]), to: work.ask(machine), at: noon)
+            }
+            _ = work.answer(list([terminal("l:1:1", "c")]), to: work.ask(lab), at: noon)
+            for machine in [home, away] {
+                var (stop, seen) = (Stop(machine: machine, on: "", handle: "h:1:1", name: "a"), ["h:1:1"])
+                while let next = work.round.next(1, from: stop), seen.count < 9 {
+                    stop = next
+                    seen.append(next.handle)
+                }
+                check(seen == ["h:1:1", "h:2:1", "l:1:1"], "\(seen)")
+            }
+            check(work.count == (3, true), "\(work.count)")
+        }
+
+        test("a machine cannot take the place of another's terminal by naming its handle") {
+            var work = working()
+            _ = work.answer(list([terminal("h:1:1", "claimed")]), to: work.ask(home), at: noon)
+            _ = work.answer(list([terminal("h:1:1", "real"), terminal("l:2:1", "then")]), to: work.ask(lab), at: noon)
+            check(work.round.stops.map(\.name) == ["claimed", "real", "then"], "\(work.round)")
+            let real = Stop(machine: lab, on: "lab", handle: "h:1:1", name: "real")
+            check(work.round.next(1, from: real)?.name == "then" && work.round.place(of: real) == "2/3", "\(work.round)")
+        }
+
+        test("two logins on one address have two names, on the page and over their terminals") {
+            var work = Work()
+            var other = home
+            other.user = "bob"
+            work.know([home, other, lab], remembered: { _ in nil })
+            check([home, other, lab].map(work.name) == ["ada@home", "bob@home", "lab"], "\([home, other, lab].map(work.name))")
+            _ = work.answer(list([terminal("b:1:1", "build")]), to: work.ask(other), at: noon)
+            check(work.round.stops.map(\.on) == ["bob@home"], "\(work.round)")
+            check(work.machines == 2, "\(work.machines) machines")
+        }
+
+        test("a machine whose saved keys disagree is counted, and its list is missing") {
+            var work = Work()
+            check(work.machines == 0 && work.summary == (["no machines yet"], false), "\(work.summary)")
+            work.know([], unsettled: ["odd:22"], remembered: { _ in nil })
+            check(work.machines == 1 && work.summary == (["1 key to check"], true), "\(work.summary)")
+            work.know([home], unsettled: ["odd:22"], remembered: { _ in nil })
+            _ = work.answer(list([terminal("h:1:1", "a")]), to: work.ask(home), at: noon)
+            check(work.machines == 2 && work.count == (1, false), "\(work.count)")
+            check(work.summary == (["1 key to check"], true), "\(work.summary)")
+            _ = work.answer(["error": "gone"], to: work.ask(home), at: later)
+            check(work.summary == (["1 key to check, home out of reach", "1 key to check, 1 out of reach"], true), "\(work.summary)")
+        }
+
+        test("the page in a line says what is known, and no more") {
+            var work = working()
+            let (a, b) = (work.ask(home), work.ask(lab))
+            check(work.summary == (["asking 2 machines"], false), "\(work.summary)")
+            _ = work.answer(list([terminal("h:1:1", "a")]), to: a, at: noon)
+            check(work.summary == (["asking 2 machines"], false), "\(work.summary)")
+            _ = work.answer(list([]), to: b, at: noon)
+            check(work.summary == (["1 terminal on 2 machines"], false), "\(work.summary)")
+            _ = work.answer(list([], partial: true), to: work.ask(lab), at: noon)
+            check(work.summary == (["1 terminal, not the whole list"], false), "\(work.summary)")
         }
 
         test("the running come first and the order does not depend on the machine's") {

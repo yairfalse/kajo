@@ -5277,8 +5277,8 @@ mod ssh_route {
         all_work(&phone)
     }
 
-    /// The app's first page with two hosts whose terminals have the same names: one list of
-    /// both, what is left of it while one host is out of reach, the same terminals when it
+    /// The app's first page with two hosts whose terminals have the same names, the first
+    /// of them saved under two addresses: one list of all, what is left of it while one host is out of reach, the same terminals when it
     /// is back, and the way through all of them.
     #[cfg(target_os = "macos")]
     fn all_work(phone: &str) -> R<()> {
@@ -5293,6 +5293,8 @@ mod ssh_route {
         let handles: Vec<&str> = ids.iter().map(|(_, id)| id.as_str()).collect();
         let (sa, sb) = (sshd(&a)?, sshd(&b)?);
         let far = Proxy::to(sb.port)?;
+        // The first host once more, under another address, as one at home and one away.
+        let away = Proxy::to(sa.port)?;
         let route = |l: &Lab, s: &Sshd, port: u16| {
             serde_json::json!({
                 "address": format!("127.0.0.1:{port}"), "user": s.user, "key_file": s.key_file,
@@ -5300,7 +5302,11 @@ mod ssh_route {
             })
         };
         let machines = a.d.join("machines");
-        let routes = [route(&a, &sa, sa.port), route(&b, &sb, far.port)];
+        let routes = [
+            route(&a, &sa, sa.port),
+            route(&b, &sb, far.port),
+            route(&a, &sa, away.port),
+        ];
         fs::write(&machines, serde_json::to_vec(&routes)?)?;
         let log = a.d.join("work.log");
         let mut launch = Command::new("xcrun")
@@ -5351,7 +5357,8 @@ mod ssh_route {
             assert_eq!(known(&both, 0), handles[..2], "{both}");
             assert_eq!(known(&both, 1), handles[2..], "{both}");
             let rows = drawn(&both);
-            assert!(rows.len() == 4 && running(&rows), "{both}");
+            assert_eq!(known(&both, 2), handles[..2], "{both}");
+            assert!(rows.len() == 6 && running(&rows), "{both}");
             // The folder tells two terminals of one name apart.
             let folder = |l: &Lab| l.d.display().to_string();
             assert!(
@@ -5375,13 +5382,14 @@ mod ssh_route {
             );
             assert_ne!(cut["hosts"][1]["note"], "", "no reason: {cut}");
             let rows = drawn(&cut);
-            assert!(rows.len() == 4 && running(&rows[..2]), "{cut}");
+            assert!(rows.len() == 6 && running(&rows[..2]), "{cut}");
+            assert!(running(&rows[4..]), "{cut}");
             assert!(
-                rows[2..].iter().all(|r| r.contains(", last seen ")),
+                rows[2..4].iter().all(|r| r.contains(", last seen ")),
                 "{cut}"
             );
             assert!(
-                !rows[2..]
+                !rows[2..4]
                     .iter()
                     .any(|r| r.contains("running") || r.contains("ended")),
                 "{cut}"
@@ -5397,7 +5405,10 @@ mod ssh_route {
             assert!(running(&drawn(&back)), "{back}");
 
             let visited = until("visited")?;
+            // Each terminal once, though the first host is there twice.
             assert_eq!(visited["handles"], serde_json::json!(handles), "{visited}");
+            let alone = until("alone")?;
+            assert_eq!(alone["handles"], serde_json::json!(handles[..2]), "{alone}");
             wait_up_to("the page", Duration::from_secs(10), || {
                 matches!(launch.try_wait(), Ok(Some(_)))
             })?;
@@ -5407,7 +5418,7 @@ mod ssh_route {
                 assert_eq!(submitted(l, id)?, 0, "something was typed");
             }
             println!(
-                "work: two hosts in one list, one out of reach ({}), both back, and through all four terminals",
+                "work: two hosts in one list, one out of reach ({}), both back, through all four terminals, and through one host's two",
                 cut["hosts"][1]["note"]
             );
             Ok(())

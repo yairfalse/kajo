@@ -55,14 +55,18 @@ hub: the phone puts the lists together itself.
   contents) stay in the app's settings beside the list of machines, not in the
   Keychain. Forgetting a machine removes its list, and a machine that comes back
   with another key starts without one.
+- Two logins on one address are named with their login. A machine whose saved keys
+  disagree is not asked, but it is counted and named.
 - A swipe over the bar goes to the next terminal, on any machine that answered.
+  A machine saved under two addresses is gone through once; its pinned key says
+  that it is one machine. From a machine's own page, a swipe stays on that machine.
   It is optional: the way back and the page lead there too, and VoiceOver has
   both directions as actions. Leaving a terminal this way gives control back,
   the next one opens read-only, and a draft is never left behind.
 
-The simulator check runs two SSH hosts whose terminals have the same names,
-takes one out of reach and brings it back, and then goes through all four
-terminals. It does not cover a real phone or a slow network.
+The simulator check runs two SSH hosts whose terminals have the same names, one of
+them saved under two addresses. It takes one out of reach and brings it back, and
+then goes through all four terminals, each once. It does not cover a real phone or a slow network.
 
 ## Portable behavior, native interaction
 

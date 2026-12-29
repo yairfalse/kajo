@@ -69,7 +69,8 @@ final class HomeController: Page {
     @objc private func askAll() {
         scroll.refreshControl?.endRefreshing()
         do {
-            work.know(try store.catalog().machines, remembered: store.seen)
+            let saved = try store.catalog()
+            work.know(saved.machines, unsettled: saved.conflicts, remembered: store.seen)
             storageError = nil
         } catch {
             // An unreadable store is an error, not an empty list, and no stale row stays.
@@ -101,18 +102,10 @@ final class HomeController: Page {
     /// Draws the page again from what is known.
     private func fill() {
         list.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        var conflicts: [String] = []
-        if storageError == nil {
-            do {
-                conflicts = try store.catalog().conflicts
-                whereYouWere()
-            } catch {
-                storageError = machineStoreMessage(error)
-            }
-        }
-        let none = work.hosts.isEmpty && conflicts.isEmpty && storageError == nil
+        if storageError == nil { whereYouWere() }
+        let none = work.machines == 0 && storageError == nil
         show(art, none)
-        for address in conflicts {
+        for address in work.unsettled {
             list.addArrangedSubview(Note(
                 "Saved keys disagree for \(Listing.plain(address, most: 260)). Add this machine again and compare its key before opening it.",
                 edge: Look.signal))
@@ -131,22 +124,10 @@ final class HomeController: Page {
             again.addTarget(self, action: #selector(askAll), for: .touchUpInside)
             list.addArrangedSubview(none ? new : Page.pair([new, again]))
         }
-        summary(conflicts: !conflicts.isEmpty)
-    }
-
-    private func summary(conflicts: Bool) {
-        let (shown, whole) = work.count
-        let machines = "\(work.hosts.count) machine\(work.hosts.count == 1 ? "" : "s")"
-        let silent = work.hosts.filter { $0.stale && $0.asked == nil }.count
-        index.set("Kajo / Work", right: storageError == nil ? machines : "storage unavailable")
-        let terminals = "\(shown) terminal\(shown == 1 ? "" : "s")"
-        let said = storageError != nil ? "Storage unavailable"
-            : work.hosts.isEmpty ? "no machines yet"
-            : silent > 0 ? "\(silent) of \(machines) out of reach"
-            : whole ? "\(terminals) on \(machines)"
-            : work.hosts.contains { $0.asked != nil } ? "asking \(machines)" : "\(terminals), not the whole list"
-        bar.set("Work", firstOf: silent > 0 && storageError == nil ? [said, "\(silent) out of reach"] : [said],
-                attention: storageError != nil || conflicts || silent > 0)
+        index.set("Kajo / Work", right: storageError != nil ? "storage unavailable"
+            : "\(work.machines) machine\(work.machines == 1 ? "" : "s")")
+        let (words, attention) = storageError != nil ? (["Storage unavailable"], true) : work.summary
+        bar.set("Work", firstOf: words, attention: attention)
     }
 
     /// The last terminal, to open again in one tap, unless its machine says it is gone.
@@ -156,8 +137,8 @@ final class HomeController: Page {
             let line = Line()
             line.set("Where you were", right: Look.time(last.at))
             list.addArrangedSubview(line)
-            let open = Press(last.name, .sun)
-            open.said = "Open \(last.name) on \(Listing.machine(last.address)), where you were"
+            let open = Press("\(last.name) on \(work.name(of: machine))", .sun)
+            open.said = "Open \(last.name) on \(work.name(of: machine)), where you were"
             open.addTarget(self, action: #selector(openLast), for: .touchUpInside)
             list.addArrangedSubview(open)
         } catch {
@@ -172,7 +153,8 @@ final class HomeController: Page {
     private func section(_ host: Work.Host, _ at: Int) {
         list.addArrangedSubview(Look.rule())
         let silent = host.stale && host.asked == nil
-        let head = Head(Listing.machine(host.machine.address), right: host.age(Look.time), attention: silent)
+        let name = work.name(of: host.machine)
+        let head = Head(name, right: host.age(Look.time), attention: silent)
         head.tag = at
         head.addTarget(self, action: #selector(openMachine(_:)), for: .touchUpInside)
         list.addArrangedSubview(head)
@@ -190,27 +172,15 @@ final class HomeController: Page {
                 terminal.name, terminal.place(for: host.machine.user), host.stale ? host.age(Look.time) : terminal.word,
             ].joined(separator: ", ")
             line.addAction(UIAction { [weak self] _ in
-                self?.open(Work.Stop(machine: host.machine, handle: terminal.handle, name: terminal.name))
+                self?.open(Stop(machine: host.machine, on: name, handle: terminal.handle, name: terminal.name))
             }, for: .touchUpInside)
             list.addArrangedSubview(line)
         }
     }
 
-    private func open(_ stop: Work.Stop) {
-        navigationController?.pushViewController(terminal(stop), animated: true)
-    }
-
-    /// A terminal's screen, which finds its way to the others through this page.
-    private func terminal(_ stop: Work.Stop) -> WatchController {
-        let route = self.route
-        let page = WatchController(
-            machine: stop.machine, handle: stop.handle, name: stop.name, store: store, route: { try route(stop.machine) })
-        page.place = { [weak self] in self?.work.place(of: stop.handle) }
-        page.beside = { [weak self] step in
-            guard let self, let next = work.stop(step, from: stop.handle) else { return nil }
-            return terminal(next)
-        }
-        return page
+    private func open(_ stop: Stop) {
+        let page = WatchController(stop, store: store, route: route, round: { [weak self] in self?.work.round ?? Round() })
+        navigationController?.pushViewController(page, animated: true)
     }
 
     @objc private func clearShortcut() {
@@ -228,12 +198,14 @@ final class HomeController: Page {
 
     @objc private func openLast() {
         guard let (last, machine) = try? store.last() else { return fill() }
-        open(Work.Stop(machine: machine, handle: last.handle, name: last.name))
+        open(Stop(machine: machine, on: work.name(of: machine), handle: last.handle, name: last.name))
     }
 
     @objc private func openMachine(_ head: UIControl) {
         guard work.hosts.indices.contains(head.tag) else { return }
-        navigationController?.pushViewController(TerminalsController(machine: work.hosts[head.tag].machine), animated: true)
+        let machine = work.hosts[head.tag].machine
+        navigationController?.pushViewController(
+            TerminalsController(machine: machine, called: work.name(of: machine), store: store, route: route), animated: true)
     }
 }
 
@@ -294,7 +266,7 @@ extension HomeController {
             }
             fputs("work: \(word) \(json(["hosts": hosts, "drawn": drawn]))\n", stderr)
         }
-        try await wait("both machines") { work.hosts.count == 2 && work.hosts.allSatisfy { !$0.stale } }
+        try await wait("the machines") { !work.hosts.isEmpty && work.hosts.allSatisfy { !$0.stale } }
         tell("both")
         try await answer("cut")
         askAll()
@@ -308,6 +280,25 @@ extension HomeController {
         // From the first to the last, on both machines, and no further.
         guard let first = list.arrangedSubviews.compactMap({ $0 as? Row }).first else { throw Failure(why: "no row") }
         first.sendActions(for: .touchUpInside)
+        try await goThrough(navigation, "visited", depth: 2, wait)
+        navigation.popViewController(animated: false)
+        guard navigation.topViewController === self else { throw Failure(why: "the way back is not the page") }
+
+        // On a machine's own page, through that machine's.
+        guard let head = list.arrangedSubviews.compactMap({ $0 as? Head }).first else { throw Failure(why: "no machine") }
+        head.sendActions(for: .touchUpInside)
+        try await wait("the machine's list") {
+            navigation.transitionCoordinator == nil && (navigation.topViewController as? TerminalsController)?.openFirst() == true
+        }
+        try await goThrough(navigation, "alone", depth: 3, wait)
+        navigation.popViewController(animated: false)
+        guard navigation.topViewController is TerminalsController else { throw Failure(why: "the way back is not the machine") }
+    }
+
+    /// From the terminal that opens to the last one, by the same step a swipe takes.
+    private func goThrough(
+        _ navigation: UINavigationController, _ word: String, depth: Int, _ wait: (String, () -> Bool) async throws -> Void
+    ) async throws {
         var visited: [String] = []
         while true {
             try await wait("a terminal's screen") {
@@ -315,7 +306,7 @@ extension HomeController {
             }
             guard let page = navigation.topViewController as? WatchController else { throw Failure(why: "left the terminals") }
             visited.append(page.opened)
-            guard navigation.viewControllers.count == 2 else { throw Failure(why: "\(navigation.viewControllers.count) screens deep") }
+            guard navigation.viewControllers.count == depth else { throw Failure(why: "\(navigation.viewControllers.count) screens deep") }
             if visited.count == 1 {
                 page.draftForCheck = "not sent"
                 guard !page.turn(to: 1), navigation.topViewController === page else {
@@ -326,9 +317,7 @@ extension HomeController {
             }
             guard page.turn(to: 1) else { break }
         }
-        fputs("work: visited \(json(["handles": visited]))\n", stderr)
-        navigation.popViewController(animated: false)
-        guard navigation.topViewController === self else { throw Failure(why: "the way back is not the page") }
+        fputs("work: \(word) \(json(["handles": visited]))\n", stderr)
     }
 }
 #endif

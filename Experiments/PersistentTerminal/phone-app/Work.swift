@@ -51,6 +51,46 @@ struct Seen: Codable, Equatable {
     var at: Date
 }
 
+/// A terminal that can be opened, with the machine it is on.
+struct Stop: Equatable {
+    var machine: Machine
+    /// What its machine is called where it was chosen.
+    var on: String
+    var handle: String
+    var name: String
+
+    /// Whether both are one terminal. Its machine is known by its key: one machine may be
+    /// saved under two addresses, and another cannot claim a terminal by naming its handle.
+    func isSame(as other: Stop) -> Bool {
+        handle == other.handle && machine.hostKey == other.machine.hostKey
+    }
+}
+
+/// Terminals to go through one after another, each of them once.
+struct Round {
+    private(set) var stops: [Stop] = []
+
+    /// Every terminal but the ones that were stopped, in the order given.
+    init(_ terminals: [(stop: Stop, state: String)] = []) {
+        for (stop, state) in terminals where state != "stopped" && !stops.contains(where: stop.isSame) {
+            stops.append(stop)
+        }
+    }
+
+    /// The terminal `step` places on, or none past either end. From one that is not among
+    /// them, the first is next.
+    func next(_ step: Int, from stop: Stop) -> Stop? {
+        let at = (stops.firstIndex(where: stop.isSame) ?? -1) + step
+        return stops.indices.contains(at) ? stops[at] : nil
+    }
+
+    /// Which of them this one is, as "2/7".
+    func place(of stop: Stop) -> String? {
+        guard stops.count > 1, let at = stops.firstIndex(where: stop.isSame) else { return nil }
+        return "\(at + 1)/\(stops.count)"
+    }
+}
+
 /// Every machine's terminals on one page. Each machine is asked by itself, so one that
 /// does not answer changes nothing for the others.
 struct Work {
@@ -76,11 +116,14 @@ struct Work {
     }
 
     private(set) var hosts: [Host] = []
+    /// Addresses whose saved keys disagree. They are not asked, and not left out either.
+    private(set) var unsettled: [String] = []
     private var questions = 0
 
     /// The saved machines, with what is remembered of each. A machine that was already
     /// here keeps what it said; one that is gone, or has another key, is forgotten.
-    mutating func know(_ machines: [Machine], remembered: (Machine) -> Seen?) {
+    mutating func know(_ machines: [Machine], unsettled: [String] = [], remembered: (Machine) -> Seen?) {
+        self.unsettled = unsettled
         hosts = machines.map { machine in
             hosts.first { $0.machine == machine } ?? Host(machine: machine, seen: remembered(machine))
         }
@@ -117,40 +160,47 @@ struct Work {
         return seen.whole && !seen.rows.contains { $0.handle == handle }
     }
 
-    /// A terminal that can be opened, with the machine it is on.
-    struct Stop: Equatable {
-        var machine: Machine
-        var handle: String
-        var name: String
+    /// What a machine is called: its address, and the login too where another one is saved
+    /// for the same address.
+    func name(of machine: Machine) -> String {
+        let shared = hosts.contains { $0.machine.address == machine.address && $0.machine.user != machine.user }
+        return (shared ? Listing.plain(machine.user, most: 24) + "@" : "") + Listing.machine(machine.address)
     }
 
-    /// The terminals to go through one after another, in the order of the page: those of
-    /// machines that answered, but not the ones that were stopped.
-    var stops: [Stop] {
-        hosts.filter(\.current).flatMap { host in
-            (host.seen?.rows ?? []).filter { $0.state != "stopped" }.map {
-                Stop(machine: host.machine, handle: $0.handle, name: $0.name)
+    /// The terminals of every machine that answered, in the order of the page.
+    var round: Round {
+        Round(hosts.filter(\.current).flatMap { host in
+            (host.seen?.rows ?? []).map {
+                (Stop(machine: host.machine, on: name(of: host.machine), handle: $0.handle, name: $0.name), $0.state)
             }
+        })
+    }
+
+    /// How many machines are saved. Two logins on one address are one machine.
+    var machines: Int { Set(hosts.map(\.machine.address) + unsettled).count }
+
+    /// The page in a line, from the fullest way to say it to the shortest, and whether it
+    /// asks for a look.
+    var summary: (words: [String], attention: Bool) {
+        func many(_ count: Int, _ what: String) -> String { "\(count) \(what)\(count == 1 ? "" : "s")" }
+        guard machines > 0 else { return (["no machines yet"], false) }
+        let silent = hosts.filter { $0.stale && $0.asked == nil }
+        let keys = unsettled.isEmpty ? [] : ["\(many(unsettled.count, "key")) to check"]
+        if !silent.isEmpty {
+            // One is named where there is room for its name.
+            let ways = (silent.count == 1 ? [name(of: silent[0].machine)] : []) + ["\(silent.count)"]
+            return (ways.map { (keys + ["\($0) out of reach"]).joined(separator: ", ") }, true)
         }
+        if !keys.isEmpty { return (keys, true) }
+        let (shown, all) = count
+        if all { return (["\(many(shown, "terminal")) on \(many(machines, "machine"))"], false) }
+        if hosts.contains(where: { $0.asked != nil }) { return (["asking \(many(machines, "machine"))"], false) }
+        return (["\(many(shown, "terminal")), not the whole list"], false)
     }
 
-    /// The terminal `step` places on, or none past either end. From one that is not among
-    /// them, the first is next.
-    func stop(_ step: Int, from handle: String) -> Stop? {
-        let stops = self.stops
-        let at = (stops.firstIndex { $0.handle == handle } ?? -1) + step
-        return stops.indices.contains(at) ? stops[at] : nil
-    }
-
-    /// Which of them this one is, as "2/7".
-    func place(of handle: String) -> String? {
-        let stops = self.stops
-        guard stops.count > 1, let at = stops.firstIndex(where: { $0.handle == handle }) else { return nil }
-        return "\(at + 1)/\(stops.count)"
-    }
-
-    /// How many terminals there are, and whether that is all of them.
+    /// How many terminals there are, each counted once, and whether that is all of them.
     var count: (shown: Int, whole: Bool) {
-        (hosts.reduce(0) { $0 + ($1.seen?.rows.count ?? 0) }, hosts.allSatisfy { $0.current && $0.seen?.whole == true })
+        let each = Set(hosts.flatMap { host in (host.seen?.rows ?? []).map { [host.machine.hostKey, $0.handle] } })
+        return (each.count, unsettled.isEmpty && hosts.allSatisfy { $0.current && $0.seen?.whole == true })
     }
 }
