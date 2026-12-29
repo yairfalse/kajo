@@ -211,6 +211,9 @@ struct Composing {
     private var next: Intent?
     /// Return was pressed again while a line was still on its way.
     private var held = false
+    /// The draft was changed within the text that was asked for: what it starts with now
+    /// is not that text, even where it reads the same.
+    private var replaced = false
     private(set) var status = "Connecting…"
     /// After the connection was lost or could not be made: how many seconds to wait
     /// before attaching again, or nil where it is not tried again; `.infinity` waits for
@@ -296,6 +299,7 @@ struct Composing {
         unresolved = nil
         dictationNote = nil
         held = false
+        replaced = false
         self.next = next
         if controller {
             send(intent, id: id, act: act)
@@ -320,6 +324,13 @@ struct Composing {
 
     /// The draft was edited after a Return that is held: it is no longer what was meant.
     mutating func edited() { held = false }
+
+    /// The draft changed from this UTF-16 offset on, by whatever means.
+    mutating func changed(from offset: Int) {
+        var asked = sending?.text
+        if case .text(let text)? = waiting { asked = text }
+        if let asked, offset < asked.utf16.count { replaced = true }
+    }
 
     /// Whether to run the draft now, for a Return that was held. Once, and not after news
     /// about the line before.
@@ -456,12 +467,14 @@ struct Composing {
             }
             // Swift String equality folds canonically equivalent spellings.
             // A terminal receipt accounts for the exact UTF-8 bytes we sent.
-            let sameDraft = !sent.isReturn && draft.utf8.elementsEqual(sent.text.utf8)
+            let behind = !sent.isReturn && !replaced
+            let sameDraft = behind && draft.utf8.elementsEqual(sent.text.utf8)
             switch event.receipt {
             case .written:
                 going("\(what) reached the terminal.")
-                // What was typed behind it meanwhile stays.
-                if !sent.isReturn, draft.hasPrefix(sent.text), draft.utf8.starts(with: sent.text.utf8) {
+                // What was typed behind it meanwhile stays, and so does a draft that
+                // replaced it: cut short, that would be a command nobody wrote.
+                if behind, draft.hasPrefix(sent.text), draft.utf8.starts(with: sent.text.utf8) {
                     left = String(draft.dropFirst(sent.text.count))
                 }
                 if let next, !(controller && inFront && send(next, id: id, act: act)) {

@@ -16,7 +16,7 @@ import UIKit
 /// not sent until they are taken out. Each is one submission with one receipt
 /// (docs/input-receipts.md), one at a time, and none is ever sent again. A lost connection
 /// is made again by itself, to observe only.
-final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
+final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UIScrollViewDelegate {
     private let machine: Machine
     private let store: MachineStore
     private var visit = ShortcutVisit()
@@ -159,6 +159,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         draft.smartQuotesType = .no
         draft.smartDashesType = .no
         draft.delegate = self
+        draft.textStorage.delegate = self
         draft.accessibilityLabel = "Draft for \(called) on \(machine.address)"
         draft.accessibilityHint = "Return sends the draft and presses Return in the terminal. Stopping speech never sends."
         draft.run = { [weak self] in self?.runLine() }
@@ -602,6 +603,14 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         guard writing else { return }
         // The command line grew or the keyboard came: the terminal takes what is left.
         view.setNeedsLayout()
+    }
+
+    /// Every change of the draft comes by here, whatever made it: a key, a paste, undo.
+    func textStorage(
+        _ storage: NSTextStorage, didProcessEditing edited: NSTextStorage.EditActions, range: NSRange,
+        changeInLength delta: Int
+    ) {
+        if edited.contains(.editedCharacters) { composing.changed(from: range.location) }
     }
 
     func textViewDidChange(_ textView: UITextView) {
@@ -1054,20 +1063,31 @@ extension WatchController {
         guard try store.last()?.last == recent else { throw Failure(why: "Reconnect rewrote the shortcut") }
         try await check(false)
         // A pasted line break makes the draft taller, over no key, and runs nothing.
-        draft.insertText("two word")
+        draft.insertText("tw")
         UIPasteboard.general.string = "\n"
         draft.paste(nil)
-        try await wait("the pasted line break") { self.draft.text == "two word\n" }
+        try await wait("the pasted line break") { self.draft.text == "tw\n" }
         try await wait("room for the taller draft") {
             self.keyRow.convert(self.keyRow.bounds, to: self.view).maxY
                 <= self.inputRow.convert(self.inputRow.bounds, to: self.view).minY + 1
         }
         try await check(false)
         draft.deleteBackward()
-        draft.insertText("s")
-        // The keyboard's Return: the line, then Return once all of it is written.
+        draft.insertText("o")
+        // What is typed behind a line on its way stays without it.
+        typeText()
+        draft.insertText(" words")
+        try await wait("the rest of the line") {
+            composing.controller && composing.free && self.draft.text == " words"
+        }
+        // The keyboard's Return: the line, then Return once all of it is written. What
+        // replaces the line meanwhile stays whole, although it starts the same.
         draft.insertText("\n")
-        try await wait("Return receipt") { composing.controller && composing.free && self.draft.text.isEmpty }
+        draft.selectAll(nil)
+        draft.insertText(" words again")
+        try await wait("Return receipt") { composing.controller && composing.free }
+        guard draft.text == " words again" else { throw Failure(why: "The next draft was cut: \(draft.text ?? "")") }
+        draft.text = ""
         try await check(true, hidden: true)
         giveControlBack()
         try await check(false, hidden: true)

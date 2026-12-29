@@ -761,6 +761,38 @@ enum PhoneLogicTests {
             }
         }
 
+        test("a line replaced while it is on its way stays whole, and Return runs it whole") {
+            // Asked for with and without control: the draft can change in both waits.
+            for control in [true, false] {
+                let b = Bench.live()
+                if control { b.granted() }
+                b.draft = "echo"
+                b.ask(.text("echo"), then: .enter)
+                b.draft = "echo rm -rf build"
+                b.composing.changed(from: 0)
+                // What is typed behind it later does not make the old line part of it again.
+                b.composing.changed(from: 17)
+                b.composing.hold()
+                if !control { b.granted() }
+                b.take(["event": "receipt", "state": "written"])
+                check(b.draft == "echo rm -rf build", "cut to \(b.draft)")
+                b.take(["event": "receipt", "state": "written"])
+                check(b.composing.takeHeld() && b.draft == "echo rm -rf build", b.draft)
+                // The next line is a new one.
+                b.ask(.text(b.draft))
+                b.take(["event": "receipt", "state": "written"])
+                check(b.draft.isEmpty, "the sent draft stays: \(b.draft)")
+            }
+            let b = Bench.live()
+            b.granted()
+            b.draft = "\u{1F600}"
+            b.ask(.text(b.draft))
+            b.draft += "ls"
+            b.composing.changed(from: 2)
+            b.take(["event": "receipt", "state": "written"])
+            check(b.draft == "ls", "typed behind, by the editor's own count: \(b.draft)")
+        }
+
         test("Return follows a line once all of it is written, and only then") {
             let b = Bench.live()
             b.draft = "make"
