@@ -562,32 +562,45 @@ pub fn write_counted(
     b: &[u8],
     patience: std::time::Duration,
 ) -> (usize, Option<io::Error>) {
+    let room = |left: std::time::Duration| {
+        let mut p = libc::pollfd {
+            fd: f.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        unsafe { libc::poll(&mut p, 1, left.as_micros().div_ceil(1000) as i32) };
+    };
+    count_written(|b| f.write(b), room, b, patience)
+}
+fn count_written(
+    mut write: impl FnMut(&[u8]) -> io::Result<usize>,
+    room: impl Fn(std::time::Duration),
+    b: &[u8],
+    patience: std::time::Duration,
+) -> (usize, Option<io::Error>) {
     let start = std::time::Instant::now();
     let mut read = start;
     let mut done = 0;
     while done < b.len() {
-        match f.write(&b[done..]) {
+        let full = match write(&b[done..]) {
             Ok(0) => break,
             Ok(n) => {
                 done += n;
                 read = std::time::Instant::now();
+                false
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                let left = patience
-                    .saturating_sub(read.elapsed())
-                    .min((patience * SLOWEST).saturating_sub(start.elapsed()));
-                if left.is_zero() {
-                    break;
-                }
-                let mut p = libc::pollfd {
-                    fd: f.as_raw_fd(),
-                    events: libc::POLLOUT,
-                    revents: 0,
-                };
-                unsafe { libc::poll(&mut p, 1, left.as_micros().div_ceil(1000) as i32) };
-            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => false,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => true,
             Err(e) => return (done, Some(e)),
+        };
+        let left = patience
+            .saturating_sub(read.elapsed())
+            .min((patience * SLOWEST).saturating_sub(start.elapsed()));
+        if left.is_zero() {
+            break;
+        }
+        if full {
+            room(left);
         }
     }
     (done, None)
@@ -988,6 +1001,26 @@ mod writes {
         assert!(done < 16 << 20);
         assert!(took >= patience * (SLOWEST - 1), "{took:?}");
         assert!(took < patience * (SLOWEST + 8), "{took:?}");
+    }
+    #[test]
+    fn a_write_ends_even_if_the_terminal_is_never_full() {
+        let patience = std::time::Duration::from_millis(5);
+        let slow = |answer: fn() -> io::Result<usize>| {
+            let start = std::time::Instant::now();
+            let write = |_: &[u8]| {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                answer()
+            };
+            let (done, error) = count_written(write, |_| (), &[7; 1000], patience);
+            assert!(error.is_none(), "{error:?}");
+            (done, start.elapsed())
+        };
+        // A byte at a time.
+        let (done, took) = slow(|| Ok(1));
+        assert!(done > 0 && done < 1000, "{done}");
+        assert!(took >= patience * SLOWEST, "{took:?}");
+        // Interrupted every time.
+        assert_eq!(slow(|| Err(io::ErrorKind::Interrupted.into())).0, 0);
     }
     #[test]
     fn a_write_nobody_reads_reports_how_much_went_in() {
