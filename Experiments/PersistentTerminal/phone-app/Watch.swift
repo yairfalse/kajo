@@ -22,8 +22,6 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     private var visit = ShortcutVisit()
     private let handle: String
     private let called: String
-    private let heading = Look.heading("", size: 30)
-    private let strip = Line()
     private let well = UIScrollView()
     private let terminal = TerminalView(
         frame: CGRect(x: 0, y: 0, width: 10, height: 10), font: Look.terminal as CTFont, scale: UIScreen.main.scale)
@@ -32,31 +30,28 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     private var painted = CGSize.zero
     private var wellWidth: CGFloat = 0
     private let span = Span()
-    private let caption = Line()
-    private let columns = UIStackView()
-    private let drag = Note("Pinch to zoom. Double-tap to fit all columns. The machine is not resized.")
     /// The room the well last had, and whether the person set the size or the place
-    /// themselves: until then the size is the reading one and the cursor's row is kept.
+    /// themselves: until then all columns show and the cursor's row is kept.
     private var wellRoom: CGFloat = 0
     private enum Zoom {
-        case reading, whole, chosen(CGFloat)
+        case fitted, whole, chosen(CGFloat)
     }
-    private var zoom = Zoom.reading
+    private var zoom = Zoom.fitted
     private var follows = true
     private let stale = Note("", edge: Look.signal, color: Look.text)
-    private let looking = Note("Tap the screen to type. Looking does not take the keyboard.")
     private let draftBox = UIView()
     private let draft = CommandLineView()
     private lazy var preferredHeight = draft.heightAnchor.constraint(equalToConstant: 44)
-    private var keyRow = UIStackView()
+    private let keyRow = UIScrollView()
+    private let typing = UIStackView()
     private var inputRow = UIStackView()
     private let outcome = Note("", edge: Look.quiet)
     private var revealingOutcome = false
-    private let write = Press("Write a follow-up", .sun)
-    private let type = Press("Type", .key)
+    private let hint = Look.label("tap to type", font: Look.mono(14), color: Look.quiet)
+    private let type = Press("type", .key)
     private let retry = Press("Try now", .outline)
-    private let enter = Press("⏎", .go)
-    private let mic = Press("Mic", .key)
+    private let enter = Press("Run", .go)
+    private let mic = Press("mic", .key)
     private let shared = Shared()
     // Screens arrive on the session thread. Local release and role changes
     // run on main. Serialize the two paints, never a network operation.
@@ -86,7 +81,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
 
     /// A terminal is on Ink.
     override var onPaper: Bool { false }
-    override var scrollsIndex: Bool { true }
+    override var isTerminal: Bool { true }
 
     /// Over a draft the swipe from the edge does nothing: it would leave the terminal
     /// and lose the draft, where the way back on the screen only closes the draft.
@@ -104,9 +99,6 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        Look.title(heading, called, size: 30)
-        add(heading)
-        add(strip)
         well.backgroundColor = Look.well
         well.indicatorStyle = .white
         well.delegate = self
@@ -125,30 +117,19 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         well.addGestureRecognizer(once)
         wellHeight = well.heightAnchor.constraint(equalToConstant: 120)
         wellHeight?.isActive = true
-        add(Look.rule(), bleed: true)
         add(well, bleed: true)
-        add(Look.rule(), bleed: true)
-        columns.addArrangedSubview(span)
-        columns.addArrangedSubview(caption)
-        columns.axis = .horizontal
-        columns.alignment = .center
-        columns.spacing = 12
-        caption.setContentHuggingPriority(.required, for: .horizontal)
-        add(columns)
-        add(drag)
+        add(span, bleed: true)
         add(stale)
-        add(looking)
 
-        draftBox.layer.borderWidth = 1
-        draftBox.layer.borderColor = Look.quiet.resolvedColor(with: UITraitCollection(userInterfaceStyle: .dark)).cgColor
-        draftBox.layer.cornerRadius = 2
-        let prompt = Look.label("›", font: Look.mono(15), color: Look.quiet)
+        let prompt = Look.label("›", font: Look.mono(16, .semibold), color: Look.sun)
         prompt.isAccessibilityElement = false
+        hint.isAccessibilityElement = false
+        hint.isUserInteractionEnabled = false
         draft.font = Look.mono(14)
         draft.textColor = Look.text
         draft.tintColor = Look.signal
         draft.backgroundColor = .clear
-        draft.textContainerInset = UIEdgeInsets(top: 10, left: 0, bottom: 10, right: 8)
+        draft.textContainerInset = UIEdgeInsets(top: 13, left: 0, bottom: 13, right: 8)
         preferredHeight.priority = .defaultHigh
         preferredHeight.isActive = true
         draft.autocapitalizationType = .none
@@ -164,13 +145,15 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         draft.accessibilityHint = "Return sends the draft and presses Return in the terminal. Stopping speech never sends."
         draft.run = { [weak self] in self?.runLine() }
         draft.nothingToDelete = { [weak self] in self?.ask(Composing.backspace) }
-        for part in [prompt, draft] as [UIView] {
+        for part in [prompt, hint, draft] as [UIView] {
             part.translatesAutoresizingMaskIntoConstraints = false
             draftBox.addSubview(part)
         }
         NSLayoutConstraint.activate([
-            prompt.leadingAnchor.constraint(equalTo: draftBox.leadingAnchor, constant: 12),
-            prompt.topAnchor.constraint(equalTo: draftBox.topAnchor, constant: 10),
+            prompt.leadingAnchor.constraint(equalTo: draftBox.leadingAnchor, constant: 16),
+            prompt.firstBaselineAnchor.constraint(equalTo: hint.firstBaselineAnchor),
+            hint.leadingAnchor.constraint(equalTo: draft.leadingAnchor, constant: 5),
+            hint.topAnchor.constraint(equalTo: draft.topAnchor, constant: 13),
             draft.leadingAnchor.constraint(equalTo: prompt.trailingAnchor, constant: 6),
             draft.trailingAnchor.constraint(equalTo: draftBox.trailingAnchor),
             draft.topAnchor.constraint(equalTo: draftBox.topAnchor),
@@ -187,36 +170,43 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             button.addTarget(self, action: #selector(pressKey(_:)), for: .touchUpInside)
             return button
         }
-        // The four arrows stay together.
-        keyRow.axis = .vertical
-        keyRow.spacing = 6
-        keyRow.addArrangedSubview(Page.pair(Array(keyButtons.prefix(3)) + [type], spacing: 6))
-        keyRow.addArrangedSubview(Page.pair(Array(keyButtons.dropFirst(3)), spacing: 6))
-        for key in keyButtons + [type] {
+        // One row: what a phone's keyboard lacks, then the other ways to send. It scrolls
+        // where a phone is too narrow for all of them.
+        let keys = Page.pair(keyButtons + [type, mic], spacing: 0)
+        keys.translatesAutoresizingMaskIntoConstraints = false
+        keyRow.showsHorizontalScrollIndicator = false
+        keyRow.addSubview(keys)
+        NSLayoutConstraint.activate([
+            keys.topAnchor.constraint(equalTo: keyRow.contentLayoutGuide.topAnchor),
+            keys.bottomAnchor.constraint(equalTo: keyRow.contentLayoutGuide.bottomAnchor),
+            keys.leadingAnchor.constraint(equalTo: keyRow.contentLayoutGuide.leadingAnchor),
+            keys.trailingAnchor.constraint(equalTo: keyRow.contentLayoutGuide.trailingAnchor),
+            keys.heightAnchor.constraint(equalTo: keyRow.heightAnchor),
+            keys.widthAnchor.constraint(greaterThanOrEqualTo: keyRow.frameLayoutGuide.widthAnchor),
+        ])
+        for key in keyButtons + [type, mic] {
             key.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
         }
         type.said = "Type the draft without Return"
         type.addTarget(self, action: #selector(typeText), for: .touchUpInside)
         enter.addTarget(self, action: #selector(runLine), for: .touchUpInside)
         mic.addTarget(self, action: #selector(toggleMic), for: .touchUpInside)
-        // The command line: speak, the draft, run it. It sits on the keyboard, under the
-        // keys, and grows upward with the draft.
-        inputRow = UIStackView(arrangedSubviews: [mic, draftBox, enter])
+        // The command line: the draft and what runs it. It sits on the keyboard, under the
+        // keys, and grows upward with the draft; turned on its side, the phone has no
+        // height for two rows, so the keys stand beside it.
+        inputRow = UIStackView(arrangedSubviews: [draftBox, enter])
         inputRow.axis = .horizontal
         inputRow.alignment = .bottom
-        inputRow.spacing = 8
-        mic.widthAnchor.constraint(equalToConstant: 50).isActive = true
-        enter.widthAnchor.constraint(equalToConstant: 62).isActive = true
-
-        write.addTarget(self, action: #selector(startWriting), for: .touchUpInside)
+        enter.widthAnchor.constraint(equalToConstant: 56).isActive = true
         retry.addTarget(self, action: #selector(cameBack), for: .touchUpInside)
-        // Only the input line stays pinned. With a keyboard, larger text or
-        // a long receipt, Back and all terminal controls must still scroll.
         add(outcome)
         add(retry)
-        add(keyRow)
-        addAction(write)
-        addAction(inputRow)
+        typing.addArrangedSubview(keyRow)
+        typing.addArrangedSubview(inputRow)
+        addAction(Look.rule())
+        addAction(typing)
+        sideways()
+        registerForTraitChanges([UITraitVerticalSizeClass.self]) { (page: WatchController, _) in page.sideways() }
         let roomForBack = scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
         roomForBack.priority = UILayoutPriority(999)
         roomForBack.isActive = true
@@ -247,7 +237,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         terminal.frame = CGRect(origin: .zero, size: size)
         well.contentSize = size
         painted = size
-        (wellWidth, zoom, follows) = (0, .reading, true)
+        (wellWidth, zoom, follows) = (0, .fitted, true)
         view.setNeedsLayout()
     }
 
@@ -265,8 +255,6 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             }
         }
         guard painted.width > 0, well.bounds.width > 0 else { return }
-        // The hint must not depend on the zoom it leaves room for.
-        show(drag, !writing && painted.width > well.bounds.width)
         let room = max(writing ? 88 : 160, room(for: well))
         guard well.bounds.width != wellWidth || abs(room - wellRoom) > 0.5 else { return }
         (wellWidth, wellRoom) = (well.bounds.width, room)
@@ -274,7 +262,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         well.minimumZoomScale = whole
         well.maximumZoomScale = 1
         switch zoom {
-        case .reading: if !writing { well.zoomScale = reading }
+        case .fitted: well.zoomScale = fitted
         case .whole: well.zoomScale = whole
         case .chosen(let scale): well.zoomScale = max(whole, scale)
         }
@@ -290,16 +278,27 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         ) { self.view.layoutIfNeeded() }
     }
 
-    /// The size at which the host's rows fill the room: never smaller than the whole
-    /// screen, never larger than the terminal's own type.
-    private var reading: CGFloat {
-        min(1, max(well.minimumZoomScale, wellRoom / max(painted.height, 1)))
+    /// All columns, as long as their type stays legible on a phone.
+    private var fitted: CGFloat {
+        max(well.minimumZoomScale, min(1, 7.5 / Look.terminal.pointSize))
     }
 
-    /// The well is as tall as the screen in it, up to the room there is.
+    /// The keys above the command line, or beside it where the phone lies on its side.
+    private func sideways() {
+        let side = traitCollection.verticalSizeClass == .compact
+        typing.axis = side ? .horizontal : .vertical
+        typing.alignment = side ? .bottom : .fill
+        keysTall.isActive = true
+        keysWide.priority = .defaultHigh
+        keysWide.isActive = side
+    }
+    private lazy var keysTall = keyRow.heightAnchor.constraint(equalToConstant: 44)
+    private lazy var keysWide = keyRow.widthAnchor.constraint(equalTo: typing.widthAnchor, multiplier: 0.5)
+
+    /// The well fills the room there is, so a tap anywhere in it types.
     private func settle() {
         guard painted.width > 0, wellRoom > 0 else { return }
-        wellHeight?.constant = min(painted.height * well.zoomScale, wellRoom)
+        wellHeight?.constant = wellRoom
         view.layoutIfNeeded()
         // Where the well is shorter than the screen, the cursor's row is the one kept in
         // view, with the rows above it: that is where the work is.
@@ -313,32 +312,12 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         columnsInView()
     }
 
-    /// Says which of the host's columns are in view.
+    /// Marks which of the host's columns are in view, where some are not.
     private func columnsInView() {
-        guard let grid, grid.columns > 0 else { return }
-        let margin = TerminalView.margin * well.zoomScale
-        let width = (painted.width - 2 * TerminalView.margin) * well.zoomScale
+        let width = painted.width * well.zoomScale
         guard width > 0 else { return }
-        let left = well.contentOffset.x - margin
-        let from = min(width, max(0, left))
-        let to = min(width, max(0, left + well.bounds.width))
-        span.set(from / width, to / width)
-        let (first, last) = visibleColumns(from: from, to: to, width: width, count: grid.columns)
-        let all = first <= 1 && last >= grid.columns
-        caption.set(all ? "all \(grid.columns) columns" : "cols \(first)–\(last) of \(grid.columns)")
-    }
-
-    private func visibleColumns(from: CGFloat, to: CGFloat, width: CGFloat, count: Int) -> (Int, Int) {
-        let cell = width / CGFloat(count)
-        func edge(_ x: CGFloat) -> CGFloat {
-            let position = x / cell
-            let nearest = position.rounded()
-            // Pixel-aligned edges can land a few floating-point steps to
-            // either side of a cell after converting to points and zooming.
-            return abs(position - nearest) <= 8 * CGFloat(count).ulp ? nearest : position
-        }
-        return (min(count, Int(edge(from).rounded(.down)) + 1),
-                min(count, max(1, Int(edge(to).rounded(.up)))))
+        span.set(well.contentOffset.x / width, (well.contentOffset.x + well.bounds.width) / width)
+        span.alpha = width > well.bounds.width + 1 ? 1 : 0
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
@@ -372,7 +351,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             well.setZoomScale(whole, animated: false)
             follows = true
         } else {
-            let (at, scale) = (tap.location(in: terminal), max(reading, min(1, whole * 1.6)))
+            let (at, scale) = (tap.location(in: terminal), CGFloat(1))
             zoom = .chosen(scale)
             let size = CGSize(width: well.bounds.width / scale, height: well.bounds.height / scale)
             well.zoom(to: CGRect(x: at.x - size.width / 2, y: at.y - size.height / 2, width: size.width, height: size.height), animated: false)
@@ -414,6 +393,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     }
 
     @objc private func startWriting() {
+        guard !writing else { return _ = draft.becomeFirstResponder() }
         writing = true
         follows = true
         refresh()
@@ -473,24 +453,22 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         let live = composing.connected
         // Seen once and not live now: what is shown is an old screen.
         let old = !live && !composing.ended && grid != nil
-        let size = grid.map { "\($0.columns) × \($0.rows)" } ?? ""
-        index.set("Kajo / \(writing ? "Write" : "Terminal")", right: "\(Listing.plain(machine.address, most: 28)) / 02")
         back(to: writing ? "Terminal" : backName)
-        strip.set(composing.status, right: size, attention: old)
         terminal.alpha = old ? 0.5 : 1
+        // The bar has one line; what went wrong can take more, so it is said here whole.
+        let trouble = !live && !composing.ended && composing.again != nil
+        var said = [trouble || old ? "\(composing.status)." : ""]
         if let lastLive, old {
-            stale.text = "This is the screen as it was at \(Look.time(lastLive)); the program may have moved on."
-        } else {
-            stale.text = "This screen is not live; the program may have moved on."
+            said.append("This is the screen as it was at \(Look.time(lastLive)); the program may have moved on.")
+        } else if old {
+            said.append("This screen is not live; the program may have moved on.")
         }
-        show(heading, !writing)
-        show(columns, !writing)
-        // Failure details can wrap in the scrollable body, unlike the bar.
-        show(strip, !writing || !live || composing.needsDeliveryReview)
-        show(stale, old)
-        show(looking, !writing && live && !composing.controller)
-        for part in [keyRow, inputRow] as [UIView] { show(part, writing) }
-        show(write, !writing)
+        stale.text = said.joined(separator: " ")
+        show(stale, trouble || old)
+        show(keyRow, writing)
+        show(enter, writing)
+        show(typing, !composing.ended)
+        hint.isHidden = writing
         show(retry, composing.again != nil)
         let warning = visit.error.map { "Could not save the last-terminal shortcut. \(machineStoreMessage($0))" }
         // Over a draft, what the terminal shows anyway would only push it about.
@@ -509,45 +487,42 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         // Speaking only fills the draft, so it needs no connection and no control. Not
         // while something is on its way: its text is still in the draft.
         mic.isEnabled = dictation.isListening || (composing.sending == nil && composing.waiting == nil)
-        mic.text = dictation.isListening ? "Stop" : "Mic"
+        mic.text = dictation.isListening ? "stop" : "mic"
         mic.said = dictation.isListening ? "Stop listening" : "Speak into the draft"
 
-        // The bar stays above the keyboard while the page scrolls under it, so over
-        // a draft it names the terminal the text goes to. Its mode, which is never
-        // shortened, says who has control, also after a send that may not have arrived.
+        // The bar stays while the page scrolls under it, so it always names the terminal
+        // the text goes to. Its mode, which is never shortened, says who has control,
+        // also after a send that may not have arrived.
         let uncertain = composing.needsDeliveryReview
         let mode = composing.ended ? "Ended" : old ? "Not live" : !live ? "Wait"
             : composing.controller ? "Write" : writing ? "Read only" : "Live"
         let words: [String]
-        if writing && (live || uncertain) {
+        if live || (writing && uncertain) {
             words = Self.targets(called, on: machine.address,
-                                 warning: uncertain ? "Uncertain · " : composing.free ? "" : "Sending · ",
-                                 role: composing.controller ? " · you have control" : "")
+                                 warning: uncertain ? "Uncertain · " : composing.free ? "" : "Sending · ")
         } else if uncertain {
             words = Self.uncertainWords
-        } else if live {
-            words = [size + (composing.controller ? " · you have control" : " · read only")]
         } else {
             words = [composing.ended ? "Final screen · read only" : composing.status]
         }
-        bar.set(mode, firstOf: words, attention: uncertain || old)
+        bar.set(mode, firstOf: words, attention: uncertain || old,
+                strong: words.count > 1 ? Listing.plain(called, most: 24) : "", typing: composing.controller)
     }
 
     private static let uncertainWords = ["Delivery uncertain", "Uncertain"]
 
     /// Ways to say where the draft goes, from the fullest to the shortest. The
     /// terminal's name is never left out, nor is a warning before it.
-    private static func targets(_ name: String, on address: String, warning: String = "", role: String = "") -> [String] {
+    private static func targets(_ name: String, on address: String, warning: String = "") -> [String] {
         func short(_ text: String, _ most: Int) -> String {
             let whole = Listing.plain(text, most: most + 1)
             return whole.count > most ? whole.prefix(most - 1) + "…" : whole
         }
-        let both = "To \(short(name, 24)) on \(short(address, 28))"
-        var found = [warning + both + role, warning + both]
-        found.append("\(warning)To \(short(name, 14)) on \(short(address, 18))")
-        found += [14, 10, 7, 4, 2].map { "\(warning)To \(short(name, $0))" }
-        // The largest text on the narrowest phone has no room for "To" as well.
-        found += [4, 2].map { "\(warning)\(short(name, $0))" }
+        var found = ["\(warning)\(short(name, 24)) on \(short(address, 28))"]
+        found.append("\(warning)\(short(name, 14)) on \(short(address, 18))")
+        found += [14, 10, 7].map { "\(warning)\(short(name, $0))" }
+        // The largest text on the narrowest phone: a warning takes a line of its own.
+        found += [14, 10, 7, 4, 2].map { "\(warning)\(warning.isEmpty ? "" : "\n")\(short(name, $0))" }
         return found
     }
 
@@ -611,6 +586,10 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         changeInLength delta: Int
     ) {
         if edited.contains(.editedCharacters) { composing.changed(from: range.location) }
+    }
+
+    func textViewDidBeginEditing(_ textView: UITextView) {
+        startWriting()
     }
 
     func textViewDidChange(_ textView: UITextView) {
@@ -871,7 +850,7 @@ extension WatchController {
         let settled = ContinuousClock.now - sent
         // The bar stays in sight. An uncertain send must not hide whether there is control.
         func bar(says mode: String) throws {
-            guard page.bar.shown.mode == mode, page.bar.shown.text.hasPrefix("Uncertain · To Cursor") else {
+            guard page.bar.shown.mode == mode, page.bar.shown.text.hasPrefix("Uncertain · Cursor") else {
                 throw Failure(why: "\(page.composing.status), after an uncertain send, the bar says \(page.bar.shown)")
             }
         }
@@ -927,15 +906,6 @@ extension WatchController {
     }
 
     private func checkControl(released: String) async throws {
-        // A 3x screen, 23-pixel cells and an 18-pixel margin. Count a
-        // partial cell on either side, but never one exactly offscreen.
-        let width: CGFloat = 80 * (23.0 / 3)
-        let left: CGFloat = 179.0 / 3 - 6
-        let right: CGFloat = 340.0 / 3 - 6
-        guard visibleColumns(from: left, to: right, width: width, count: 80) == (8, 14),
-              visibleColumns(from: left - 1.0 / 3, to: right + 1.0 / 3, width: width, count: 80) == (7, 15) else {
-            throw Failure(why: "Incorrect column range at a cell edge")
-        }
         var announcements: [String] = []
         let post = announceControl
         announceControl = { announcements.append($0); post($0) }
@@ -1008,7 +978,7 @@ extension WatchController {
             }
         }
         // Where the text will go stays in sight, however far the page is scrolled.
-        guard bar.shown.text.contains("To \(called)"), bar.shown.whole, !bar.isHidden,
+        guard bar.shown.text.hasPrefix(called), bar.shown.whole, !bar.isHidden,
               bar.convert(bar.bounds, to: view).maxY <= view.keyboardLayoutGuide.layoutFrame.minY + 1 else {
             throw Failure(why: "The draft does not say where it goes: \(bar.shown)")
         }
@@ -1052,9 +1022,9 @@ extension WatchController {
         try await wait("loss") { !composing.connected }
         try await wait("stale cursor to disappear") { pixels() == 0 }
         view.layoutIfNeeded()
-        guard scroll.bounds.height >= 44, !strip.isHidden, strip.superview?.isHidden == false,
+        guard scroll.bounds.height >= 44, stale.text.hasPrefix("\(composing.status)."), stale.superview?.isHidden == false,
               bar.accessibilityLabel == "Not live. \(composing.status)" else {
-            throw Failure(why: "Offline draft: \(scroll.bounds.height) pt for Back, hidden status: \(strip.isHidden)")
+            throw Failure(why: "Offline draft: \(scroll.bounds.height) pt for the note, which says \(stale.text)")
         }
         guard !composing.free, !composing.controller else {
             throw Failure(why: "stale cursor or control")
@@ -1122,7 +1092,7 @@ extension WatchController {
         let address = String(repeating: "m", count: 60)
         // As when the phone is turned: only the width changes after the words are set.
         func line(_ mode: String, _ words: [String], attention: Bool) -> StatusLine {
-            let line = StatusLine(traits: traits)
+            let line = StatusLine(traits: traits, top: true)
             line.frame = CGRect(x: 0, y: 0, width: 1400, height: 40)
             line.layoutIfNeeded()
             line.set(mode, firstOf: words, attention: attention)

@@ -178,7 +178,7 @@ struct Composing {
     /// The keys a phone keyboard lacks: what the button shows, the binding's name, how
     /// VoiceOver and the outcome line say it.
     static let keys: [(shows: String, name: String, said: String)] = [
-        ("⌃C", "interrupt", "Interrupt"), ("Tab", "tab", "Tab"), ("Esc", "escape", "Escape"),
+        ("esc", "escape", "Escape"), ("tab", "tab", "Tab"), ("^C", "interrupt", "Interrupt"),
         ("←", "left", "Left"), ("↓", "down", "Down"), ("↑", "up", "Up"), ("→", "right", "Right"),
     ]
     static let tab = Intent.key(name: "tab", said: "Tab")
