@@ -445,6 +445,41 @@ enum PhoneLogicTests {
             check(!left.composing.outcome.contains("Not sent"), left.composing.outcome)
         }
 
+        test("control is taken from another device only after that device was named, and by a tap") {
+            let b = Bench.live()
+            check(!b.composing.canTakeOver, "offered though nobody has it")
+            b.composing.takeOver(act: b.act)
+            check(b.acts.isEmpty, "\(b.acts)")
+            b.ask(.text("ls"))
+            b.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            check(b.composing.canTakeOver && b.acts == ["control"], "\(b.acts)")
+            b.composing.takeOver(act: b.act)
+            check(b.acts == ["control", "take-over"] && !b.composing.canTakeOver, "\(b.acts)")
+            b.composing.takeOver(act: b.act)
+            b.granted()
+            // The line that was refused is not sent by it; the person looks and runs it.
+            check(b.acts == ["control", "take-over"] && b.composing.controller, "\(b.acts)")
+            check(b.composing.goesWell && !b.composing.canTakeOver, b.composing.outcome)
+
+            // Taken back at the other device: said, and it can be taken again.
+            b.take(["event": "role", "role": "observer"])
+            b.take(["event": "refused", "reason": "lease-lost", "why": "gone"])
+            check(!b.composing.controller && b.composing.canTakeOver, "\(b.composing.outcome)")
+            check(b.composing.outcome.contains("Another device may have taken it"), b.composing.outcome)
+
+            // A host that cannot do it says why, and it is not offered again.
+            b.composing.takeOver(act: b.act)
+            b.take(["event": "refused", "why": "this terminal was started by an older Kajo"])
+            check(b.composing.outcome.contains("older Kajo") && !b.composing.canTakeOver, b.composing.outcome)
+
+            // Nor on a connection that is gone.
+            let cut = Bench.live()
+            cut.composing.takeControl(act: cut.act)
+            cut.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            cut.take(["event": "disconnected", "why": "gone"])
+            check(!cut.composing.canTakeOver, "offered without a connection")
+        }
+
         test("what is pressed while the keyboard asks for control goes with the grant, once") {
             let b = Bench.live()
             b.composing.takeControl(act: b.act)

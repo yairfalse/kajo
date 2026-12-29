@@ -5879,8 +5879,15 @@ mod ssh_route {
                 "the host has {phones}: {}",
                 said()
             );
-            let before = desk.settled(200)?;
             fs::write(format!("{}.released.shaped", ssh.key_file), b"ok")?;
+            phase("watch: holding")?;
+            desk.act(serde_json::json!({"act":"control"}))?;
+            assert_eq!(desk.until("refused")?["reason"], "control-busy");
+            desk.act(serde_json::json!({"act":"take-over"}))?;
+            assert_eq!(desk.until("role")?["role"], "controller");
+            phase("watch: took")?;
+            assert_eq!(desk.until("role")?["role"], "observer");
+            let before = desk.settled(200)?;
             phase("watch: cut")?;
             if desk.settled(100)?["sequence"] != before["sequence"] {
                 return Err("terminal output changed during the cursor probe".into());
@@ -5906,7 +5913,7 @@ mod ssh_route {
                 matches!(launch.try_wait(), Ok(Some(_)))
             })?;
             println!(
-                "watch: busy, grant, release, loss, reattach, hidden cursor and final screen matched control and announcements"
+                "watch: busy, grant, taken over by the desk and back, release, loss, reattach, hidden cursor and final screen matched control and announcements"
             );
             Ok(())
         })();

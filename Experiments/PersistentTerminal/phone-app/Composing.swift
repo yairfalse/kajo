@@ -57,9 +57,10 @@ final class ActionLane: @unchecked Sendable {
         }
         if let prior = inFlight.last {
             switch (prior, action) {
-            case (_, .release), (.release, .control): break
+            case (_, .release), (.release, .control), (.release, .takeOver): break
             // A confirmed grant can beat the worker's return from write.
-            case (.control, .key), (.control, .submit), (.control, .resize):
+            case (.control, .key), (.control, .submit), (.control, .resize),
+                (.takeOver, .key), (.takeOver, .submit), (.takeOver, .resize):
                 guard control == nil else { throw Failure(why: "Waiting for control.") }
             // Nothing answers a size: what is typed next follows it in order.
             case (.resize, .key), (.resize, .submit): break
@@ -74,7 +75,10 @@ final class ActionLane: @unchecked Sendable {
         }
         guard !full else { throw Failure(why: "Previous action still pending.") }
         if inFlight.isEmpty { writing = .now }
-        if case .control = action { control = .now }
+        switch action {
+        case .control, .takeOver: control = .now
+        default: break
+        }
         if case .submit = action {
             receipt = .now
             queuedSubmission = true
@@ -205,6 +209,9 @@ struct Composing {
     // for release, but only offer control on a live screen.
     private var granted = false
     var controller: Bool { connected && granted }
+    /// Another device has control, as far as this one was last told: it can be taken over.
+    private var elsewhere = false
+    var canTakeOver: Bool { elsewhere && !granted && free }
     // The relay answers requests in order but does not tag grants with an
     // intent. Consume the cancelled request's answer before accepting another.
     private var cancelledRequest = false
@@ -348,6 +355,24 @@ struct Composing {
         }
     }
 
+    /// The person asked for control though another device has it. That one can then only
+    /// watch, and nothing it still sends is typed. What this device was refused before is not
+    /// sent with it: the terminal may have changed meanwhile.
+    mutating func takeOver(act: Act) {
+        guard canTakeOver else { return }
+        unresolved = nil
+        dictationNote = nil
+        waiting = .control
+        held = false
+        going("Taking control…")
+        do {
+            try act(.takeOver)
+        } catch {
+            waiting = nil
+            message = Composing.why(error)
+        }
+    }
+
     /// What waited for control will not be sent. Where that was nothing, nothing is said.
     private mutating func drop(_ why: String) {
         if waiting == .control { answered() } else if waiting != nil { message = why }
@@ -449,6 +474,7 @@ struct Composing {
             granted = event.controller
             sayRole()
             guard granted else { break }
+            elsewhere = false
             if !inFront {
                 // Granted while the app is not in front: given straight back, nothing sent.
                 drop("Not sent: you left before control was granted.")
@@ -465,9 +491,11 @@ struct Composing {
                 // This reports the previous grant. A newer control request
                 // (even a cancelled one) still needs its own answer.
                 granted = false
+                // Another device took it, or it ran out: the host does not say which.
+                elsewhere = true
                 sayRole()
                 if waiting == nil && !cancelledRequest && sending == nil {
-                    message = "Control expired. Ask for control again."
+                    message = "You no longer have control. Another device may have taken it."
                 }
                 break
             }
@@ -476,6 +504,7 @@ struct Composing {
                 break
             }
             let why = Listing.said(event.why, or: "no reason given")
+            elsewhere = event.reason == .busy
             let reason =
                 event.reason == .busy ? "Another device has control." : "The host refused: \(why)."
             switch waiting {
@@ -548,6 +577,7 @@ struct Composing {
             connected = false
             cancelledRequest = false
             granted = false
+            elsewhere = false
             held = false
             drop("Not sent: disconnected before control was granted.")
             if ended {

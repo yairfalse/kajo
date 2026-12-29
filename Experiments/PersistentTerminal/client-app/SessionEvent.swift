@@ -3,11 +3,13 @@
 import Foundation
 
 enum SessionAction {
-    case control, release, key(String), submit(UInt64, String), resize(Int, Int)
+    /// `takeOver` asks for control also while another device has it.
+    case control, takeOver, release, key(String), submit(UInt64, String), resize(Int, Int)
 
     var request: [String: Any] {
         switch self {
         case .control: return ["act": "control"]
+        case .takeOver: return ["act": "take-over"]
         case .release: return ["act": "release"]
         case .key(let name): return ["act": "key", "key": name]
         case .submit(let id, let text): return ["act": "submit", "id": id, "text": text]
