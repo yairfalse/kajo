@@ -19,6 +19,14 @@ const ASKED: usize = 32;
 const PATIENCE: Duration = Duration::from_secs(2);
 /// Longer than `kajo-host` waits for a machine.
 const ANSWER: Duration = Duration::from_secs(40);
+/// What starts a desktop after a login, by the 15 letters that Linux keeps of a name.
+/// One that is missing here shows its desktop as work, which hides nothing.
+const DESKTOP_LOGINS: &[&str] = &[
+    "gdm-session-wor",
+    "lightdm",
+    "plasmalogin-hel",
+    "sddm-helper",
+];
 const SHELLS: &[&str] = &[
     "sh", "bash", "zsh", "fish", "ksh", "dash", "tcsh", "csh", "nu",
 ];
@@ -120,14 +128,14 @@ fn seats<'a>(
     }
     let mut idle = 0;
     let mut seats = Vec::new();
-    for (terminal, (front, mut all)) in terminals {
+    for (front, mut all) in terminals.into_values() {
         if front == asking || !all.iter().any(|process| process.mine) {
             continue;
         }
-        // A Linux machine's own screen is a terminal too. A person who works in it logged in
-        // to a shell; anything else that started there is the desktop.
-        let shell = |process: &&Process| process.pid == process.session && is_shell(&process.name);
-        if system::is_screen(terminal) && !all.iter().any(shell) {
+        // The screen that a desktop runs on is a terminal of its own.
+        let leader = all.iter().find(|process| process.pid == process.session);
+        let opener = leader.and_then(|leader| by_pid.get(&leader.parent));
+        if opener.is_some_and(|opener| DESKTOP_LOGINS.contains(&opener.name.as_str())) {
             continue;
         }
         all.sort_by_key(|process| (process.since, process.pid));
@@ -550,11 +558,6 @@ mod system {
     use std::os::unix::ffi::OsStrExt;
     use std::path::PathBuf;
 
-    /// Nobody works in a Mac's own text screen.
-    pub fn is_screen(_terminal: u64) -> bool {
-        false
-    }
-
     /// One of the kernel's records about a process, or `None` where it gives none: the
     /// process is gone, or another user's.
     fn about<T>(pid: i32, kind: i32) -> Option<T> {
@@ -632,11 +635,6 @@ mod system {
     use std::fs;
     use std::os::unix::fs::MetadataExt;
     use std::path::PathBuf;
-
-    /// Whether this is one of the machine's own text screens, `/dev/tty1` to `/dev/tty63`.
-    pub fn is_screen(terminal: u64) -> bool {
-        (0x401..=0x43f).contains(&terminal)
-    }
 
     /// `/proc/PID/stat`. The name stands in parentheses and can hold any other character.
     pub(super) fn read(stat: &str, booted: u64, ticks: u64, mine: bool) -> Option<Process> {
@@ -917,6 +915,26 @@ mod tests {
     }
 
     #[test]
+    fn a_desktop_is_no_work_and_a_program_on_the_same_screen_is() {
+        let shown = |opener: &str, leader: &str| {
+            let mut login = process(5, 1, 5, 5, opener);
+            (login.terminal, login.session, login.mine) = (None, 5, false);
+            let all = [
+                login,
+                process(10, 5, 10, 10, leader),
+                process(11, 10, 10, 10, "gnome-session-i"),
+            ];
+            put_together(&all, 0, &[], folder).0.len()
+        };
+        assert_eq!(shown("gdm-session-wor", "gdm-wayland-ses"), 0);
+        assert_eq!(shown("sddm-helper", "startplasma-way"), 0);
+        // `exec vim` in a login shell, and a session nobody can be seen to have opened.
+        assert_eq!(shown("login", "vim"), 1);
+        let alone = [process(10, 5, 10, 10, "gdm-wayland-ses")];
+        assert_eq!(put_together(&alone, 0, &[], folder).0.len(), 1);
+    }
+
+    #[test]
     fn a_long_intent_is_cut_and_says_so() {
         let long = "word ".repeat(100);
         let line = one_line(&long, INTENT_LIMIT).unwrap();
@@ -1089,31 +1107,6 @@ exit 4"#,
         let alone = r#"echo '{"work":null,"terminals":[],"partial":true,"warnings":["no Kajo beside it"]}'; exit 4"#;
         let said = ask(alone).unwrap_err().to_string();
         assert_eq!(said, "no Kajo beside it");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_desktop_on_the_machines_own_screen_is_no_work_and_a_login_there_is() {
-        let desktop = [
-            process(10, 1, 10, 10, "gdm-wayland-ses"),
-            process(11, 10, 10, 10, "bash"),
-        ];
-        let (first, last, serial) = (0x401, 0x43f, 0x440);
-        let at = |all: &[Process], terminal| {
-            let all: Vec<_> = all
-                .iter()
-                .map(|it| elsewhere(it.clone(), terminal, 10))
-                .collect();
-            put_together(&all, 0, &[], folder).0.len()
-        };
-        assert_eq!((at(&desktop, first), at(&desktop, last)), (0, 0));
-        assert_eq!(at(&desktop, serial), 1, "only the machine's own screens");
-        assert_eq!(at(&desktop, 0x8800), 1, "a window is not a screen");
-        let login = [
-            process(10, 1, 10, 20, "bash"),
-            process(20, 10, 20, 20, "vim"),
-        ];
-        assert_eq!(at(&login, first), 1);
     }
 
     #[cfg(target_os = "linux")]
