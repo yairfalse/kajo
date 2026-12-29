@@ -68,11 +68,11 @@ final class Bench {
             what == "submit" ? "submit \(String(reflecting: intent["text"] as? String ?? ""))"
                 : what == "key" ? "key \(intent["key"] ?? "?")" : what)
     }
-    func ask(_ intent: Composing.Intent) {
-        composing.ask(intent, id: 7, act: act)
+    func ask(_ intent: Composing.Intent, then next: Composing.Intent? = nil) {
+        composing.ask(intent, then: next, id: 7, act: act)
     }
     func take(_ event: [String: Any], inFront: Bool = true) {
-        if composing.take(SessionEvent(event), draft: draft, inFront: inFront, id: 9, act: act) { draft = "" }
+        if let left = composing.take(SessionEvent(event), draft: draft, inFront: inFront, id: 9, act: act) { draft = left }
     }
     /// Attached and live, as an observer.
     static func live() -> Bench {
@@ -343,6 +343,24 @@ enum PhoneLogicTests {
             unblock.signal()
             check((try? lane.offer(.control)) == nil, "retired route cannot reacquire")
         }
+        test("Return may follow a receipt that beat the writer's return, but no unanswered line") {
+            let entered = DispatchSemaphore(value: 0), hold = DispatchSemaphore(value: 0)
+            let lock = NSLock()
+            var written: [String] = []
+            let lane = ActionLane(write: { action in
+                lock.withLock { written.append(action.request["text"] as? String ?? "?") }
+                if case .submit(1, _) = action { entered.signal(); hold.wait() }
+            }, close: {})
+            try! lane.offer(.submit(1, "make"))
+            entered.wait()
+            check((try? lane.offer(.submit(2, "\r"))) == nil, "Return overtook an unanswered line")
+            lane.observed(SessionEvent(["event": "receipt", "state": "written"]))
+            check((try? lane.offer(.submit(2, "\r"))) != nil, "the receipt did not make way for Return")
+            hold.signal()
+            lane.drainForTest()
+            check(lock.withLock { written } == ["make", "\r"], "\(written)")
+        }
+
         test("a stalled writer cannot hold Back or replay a retired action") {
             let started = DispatchSemaphore(value: 0), unblock = DispatchSemaphore(value: 0)
             let cancelled = DispatchSemaphore(value: 0), late = DispatchSemaphore(value: 0)
@@ -731,14 +749,133 @@ enum PhoneLogicTests {
             check(b.draft == "half a command", "Return cleared the draft")
         }
 
-        test("a draft changed while it was on its way is not cleared") {
+        test("what is typed while a line is on its way stays, without the line that arrived") {
+            for (typed, left) in [("ls", ""), ("lscd x", "cd x"), ("l", "l"), ("sl", "sl"), ("", "")] {
+                let b = Bench.live()
+                b.granted()
+                b.draft = "ls"
+                b.ask(.text("ls"))
+                b.draft = typed
+                b.take(["event": "receipt", "state": "written"])
+                check(b.draft == left, "\(typed) left \(b.draft)")
+            }
+        }
+
+        test("Return follows a line once all of it is written, and only then") {
+            let b = Bench.live()
+            b.draft = "make"
+            b.ask(.text("make"), then: .enter)
+            check(b.acts == ["control"], "\(b.acts)")
+            b.granted()
+            check(b.acts == ["control", "submit \"make\""], "Return did not wait: \(b.acts)")
+            check(!b.composing.free && b.composing.goesWell, b.composing.outcome)
+            b.take(["event": "receipt", "state": "written"])
+            check(b.acts == ["control", "submit \"make\"", "submit \"\\r\""], "\(b.acts)")
+            check(b.draft.isEmpty && !b.composing.free, "the line stays, or Return is not waited for")
+            b.take(["event": "receipt", "state": "written"])
+            check(b.acts.count == 3 && b.composing.free && b.composing.goesWell, "\(b.acts) \(b.composing.outcome)")
+        }
+
+        test("Return never follows a line that did not arrive whole, or arrived after control was given back") {
+            for state in ["partly-written", "may-have-been-sent", "busy", "duplicate", "refused"] {
+                let b = Bench.live()
+                b.granted()
+                b.draft = "rm -r build/old"
+                b.ask(.text(b.draft), then: .enter)
+                b.take(["event": "receipt", "state": state, "written": 11, "of": 15])
+                check(b.acts.count == 1 && !b.composing.goesWell, "\(state): \(b.acts) \(b.composing.outcome)")
+                // Nor does it come with the next thing that is written.
+                b.ask(.text("x"))
+                b.take(["event": "receipt", "state": "written"])
+                check(b.acts.count == 2, "\(state), then: \(b.acts)")
+            }
             let b = Bench.live()
             b.granted()
-            b.draft = "ls"
-            b.ask(.text("ls"))
-            b.draft = "ls -la"
+            b.ask(.text("make"), then: .enter)
+            b.composing.left(act: b.act)
+            b.take(["event": "receipt", "state": "written"], inFront: false)
+            check(b.acts == ["submit \"make\"", "release"], "\(b.acts)")
+            check(b.composing.outcome == "Your text reached the terminal. Return was not pressed.", b.composing.outcome)
+            check(!b.composing.goesWell, "a Return that was not pressed is not said")
+
+            let refused = Bench.live()
+            refused.granted()
+            refused.ask(.text("make"), then: .enter)
+            refused.refuses = "Not connected."
+            refused.take(["event": "receipt", "state": "written"])
+            check(refused.composing.outcome == "Your text reached the terminal. Return was not pressed.",
+                  refused.composing.outcome)
+            check(refused.composing.free, "still waiting for a Return that was not sent")
+        }
+
+        test("Tab follows a half-written word, so the shell completes it") {
+            let b = Bench.live()
+            b.granted()
+            b.draft = "cd pro"
+            b.ask(.text("cd pro"), then: .key(name: "tab", said: "Tab"))
+            check(b.acts == ["submit \"cd pro\""], "\(b.acts)")
             b.take(["event": "receipt", "state": "written"])
-            check(b.draft == "ls -la", b.draft)
+            check(b.acts == ["submit \"cd pro\"", "key tab"] && b.draft.isEmpty && b.composing.free, "\(b.acts)")
+        }
+
+        test("a Return pressed while a line is on its way runs the next one, unless something came between") {
+            func typedAhead() -> Bench {
+                let b = Bench.live()
+                b.granted()
+                b.draft = "ls"
+                b.ask(.text("ls"), then: .enter)
+                b.draft = "lscd x"
+                b.composing.hold()
+                check(!b.composing.takeHeld(), "a held Return ran before the line")
+                return b
+            }
+            let b = typedAhead()
+            b.take(["event": "receipt", "state": "written"])
+            check(!b.composing.takeHeld(), "a held Return overtook the first one")
+            b.take(["event": "receipt", "state": "written"])
+            check(b.composing.takeHeld() && b.draft == "cd x", b.draft)
+            check(!b.composing.takeHeld(), "one Return ran two lines")
+
+            let edited = typedAhead()
+            edited.composing.edited()
+            let left = typedAhead()
+            left.composing.left(act: left.act)
+            let broken = typedAhead()
+            broken.take(["event": "receipt", "state": "partly-written", "written": 1, "of": 2])
+            for (what, b) in [("edited", edited), ("left", left), ("broken", broken)] {
+                for _ in 0..<2 { b.take(["event": "receipt", "state": "written"]) }
+                b.granted()
+                check(!b.composing.takeHeld(), "\(what): a held Return ran")
+            }
+            let cut = typedAhead()
+            cut.take(["event": "disconnected", "why": "gone", "retry": "backoff"])
+            cut.take(["event": "screen", "status": "live"])
+            check(!cut.composing.takeHeld(), "a held Return ran on a new connection")
+        }
+
+        test("Return with nothing on its way is not held, and says why nothing ran") {
+            let b = Bench.live()
+            b.composing.hold()
+            check(!b.composing.takeHeld(), "held with nothing on its way")
+            b.take(["event": "screen", "status": "last-seen"])
+            b.composing.hold()
+            check(b.composing.outcome == "Not sent: the terminal is not live." && !b.composing.goesWell,
+                  b.composing.outcome)
+        }
+
+        test("only news that asks for a look is not going well") {
+            let b = Bench.live()
+            check(b.composing.goesWell, "nothing said yet")
+            b.ask(.key(name: "tab", said: "Tab"))
+            check(b.composing.goesWell, b.composing.outcome)
+            b.granted()
+            check(b.composing.goesWell, b.composing.outcome)
+            b.composing.say("The microphone is off.")
+            check(!b.composing.goesWell, b.composing.outcome)
+            let refused = Bench.live()
+            refused.ask(.enter)
+            refused.take(["event": "refused", "reason": "busy", "why": "held"])
+            check(!refused.composing.goesWell, refused.composing.outcome)
         }
 
         test("a receipt cannot clear a byte-different spelling of the same name") {
