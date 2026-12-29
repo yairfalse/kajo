@@ -508,7 +508,8 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
                     // The view thread can publish END before its message
                     // reaches this queue. Never forward a key after that cut.
                     if view_ended
-                        || (fenced && !over)
+                        // What this relay can do is asked right at the start. It types nothing.
+                        || (fenced && !over && op != FEATURES)
                         || (pane && out.lock().map_err(|_| bad("output closed"))?.ended)
                     {
                         if pane && !warned_unsent && matches!(op, INPUT | KEY | MOUSE) {

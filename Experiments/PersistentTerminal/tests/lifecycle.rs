@@ -178,6 +178,10 @@ fn a_desk_pane_takes_a_terminal_back_without_the_keys_it_had_on_the_way() -> R<(
     assert_eq!(desk.until(ACK)?, b"observer");
     let why = String::from_utf8(desk.until(ERR)?)?;
     assert!(why.contains("controller busy"), "{why}");
+    // What the relay can do is still answered: a pane that waits for that would take a later
+    // refusal for the answer.
+    desk.send(FEATURES, &[])?;
+    desk.until(FEATURES)?;
     // Asking is not enough for a pane that lost control: a key may stand before it.
     desk.send(ACQUIRE, &[])?;
     desk.send(INPUT, b"echo desk > early\r")?;

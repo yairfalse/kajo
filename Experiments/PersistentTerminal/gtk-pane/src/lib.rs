@@ -28,7 +28,7 @@ use std::{
     process::Command,
     rc::Rc,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// What a new pane shows.
@@ -748,6 +748,47 @@ impl Input {
             Self::Press(press) => press.action != 0,
             _ => false,
         }
+    }
+}
+
+/// How long after the focus came a key can still be the repeat of one that went down before.
+const SETTLED: Duration = Duration::from_secs(1);
+
+/// The key that went down last, and whether letting go of it takes control. Control moves
+/// only for a key that was pressed for that and let go: one that is held repeats, and may be
+/// meant for what was here before.
+struct Tap {
+    key: Cell<Option<(u32, bool)>>,
+    focused: Cell<Instant>,
+}
+
+impl Tap {
+    fn new() -> Self {
+        Self {
+            key: Cell::new(None),
+            focused: Cell::new(Instant::now()),
+        }
+    }
+
+    fn press(&self, code: u32, takes: bool, now: Instant) -> bool {
+        let repeats = self.key.get().is_some_and(|(down, _)| down == code);
+        let settled = now.saturating_duration_since(self.focused.get()) >= SETTLED;
+        let takes = takes && !repeats && settled;
+        self.key.set(Some((code, takes)));
+        takes
+    }
+
+    fn release(&self, code: u32) -> bool {
+        let last = self.key.get().filter(|(down, _)| *down == code);
+        if last.is_some() {
+            self.key.set(None);
+        }
+        last.is_some_and(|(_, takes)| takes)
+    }
+
+    fn focus(&self, now: Instant) {
+        self.key.set(None);
+        self.focused.set(now);
     }
 }
 
@@ -4531,6 +4572,38 @@ fn what_was_typed_before_control_was_lost_is_never_sent_after_it_comes_back() {
 }
 
 #[test]
+fn control_moves_only_for_a_key_that_went_down_for_it_and_up_again() {
+    const ENTER: u32 = 36;
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let tap = Tap::new();
+    tap.focus(start);
+    // Down since before the pane had the focus, as the Enter that chose this shell.
+    assert!(!tap.press(ENTER, true, at(500)));
+    assert!(!tap.release(ENTER));
+    assert!(tap.press(ENTER, true, at(1000)));
+    assert!(tap.release(ENTER));
+    assert!(!tap.release(ENTER), "one press took control twice");
+    // Held for the program while another device takes control.
+    assert!(!tap.press(ENTER, false, at(2000)));
+    assert!(!tap.press(ENTER, true, at(2500)));
+    assert!(!tap.release(ENTER));
+    // Held for this. It is not known to have ended before it is let go.
+    assert!(tap.press(ENTER, true, at(3000)));
+    assert!(!tap.press(ENTER, true, at(3500)));
+    assert!(!tap.release(ENTER));
+    // Another key came between.
+    assert!(tap.press(ENTER, true, at(4000)));
+    assert!(!tap.press(50, false, at(4100)));
+    assert!(!tap.release(ENTER));
+    assert!(!tap.release(50));
+    // The focus left while it was down.
+    assert!(tap.press(ENTER, true, at(5000)));
+    tap.focus(at(5100));
+    assert!(!tap.release(ENTER));
+}
+
+#[test]
 fn only_enter_by_itself_takes_control() {
     use gdk::{Key, ModifierType as M};
     let none = M::empty();
@@ -6490,15 +6563,16 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
             gdk::Display::default().unwrap().beep();
         }
     });
-    // The Enter that took control. Until it goes up, its repeats are not typed either.
-    let took = Rc::new(Cell::new(None));
+    let tap = Rc::new(Tap::new());
     let sender = tx.clone();
     let tell = notify.clone();
     let screen = visible.clone();
-    let taken = took.clone();
+    let pressed = tap.clone();
     keys.connect_key_pressed(move |controller, key, code, state| {
         use gdk::Key;
         let key = latin(key, code, state);
+        let watches = hosted && sender.watches();
+        let takes = pressed.press(code, watches && takes_over(key, state), Instant::now());
         if hosted
             && matches!(key, Key::D | Key::d)
             && state.contains(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
@@ -6519,15 +6593,10 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
             }
             return glib::Propagation::Stop;
         }
-        if taken.get() == Some(code) {
-            return glib::Propagation::Stop;
-        }
-        if sender.watches() {
+        if watches {
             let event = controller.current_event();
             let event = event.and_then(|e| e.downcast::<gdk::KeyEvent>().ok());
-            if takes_over(key, state) && sender.take_over() {
-                taken.set(Some(code));
-            } else if !event.is_some_and(|key| key.is_modifier()) {
+            if !takes && !event.is_some_and(|key| key.is_modifier()) {
                 tell(Event::ReadOnly);
             }
             return glib::Propagation::Stop;
@@ -6564,19 +6633,17 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
         glib::Propagation::Stop
     });
     let sender = tx.clone();
-    let taken = took.clone();
+    let released = tap.clone();
     keys.connect_key_released(move |_, _, code, state| {
-        if taken.get() == Some(code) {
-            taken.set(None);
+        if released.release(code) {
+            sender.take_over();
         }
         sender.release(code, state);
     });
     let sender = tx.clone();
     let focus = gtk::EventControllerFocus::new();
-    focus.connect_leave(move |_| {
-        took.set(None);
-        sender.let_go();
-    });
+    focus.connect_enter(move |_| tap.focus(Instant::now()));
+    focus.connect_leave(move |_| sender.let_go());
     area.add_controller(focus);
     let finished = Cell::new(false);
     let tell = notify.clone();
