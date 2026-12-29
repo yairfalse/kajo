@@ -66,6 +66,9 @@ final class ActionLane: @unchecked Sendable {
             // So can a receipt, and Return or Tab follows it.
             case (.submit, .key), (.submit, .submit):
                 guard receipt == nil else { throw Failure(why: "Previous action still pending.") }
+            // Nothing says that a key arrived, so a line does not wait for that: it follows
+            // in order. One line, whose receipt holds back everything after it.
+            case (.key, .submit): break
             default: throw Failure(why: "Previous action still pending.")
             }
         }

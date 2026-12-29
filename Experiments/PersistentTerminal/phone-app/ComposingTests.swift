@@ -318,6 +318,53 @@ enum PhoneLogicTests {
             lane.drainForTest()
             check(sent.wait(timeout: .now()) == .success, "follow-up sent")
         }
+        test("a Return held behind a line that ends in Tab follows the Tab, also while that is on its way") {
+            let started = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+            var written: [String] = []
+            let lane = ActionLane(write: { action in
+                written.append(action.request["act"] as! String)
+                if case .key = action {
+                    started.signal()
+                    _ = resume.wait(timeout: .now()+3)
+                }
+            }, close: {})
+            var composer = Bench.live().composing
+            _ = composer.take(SessionEvent(["event":"role","role":"controller"]), draft: "", inFront: true, id: 1, act: lane.offer)
+            composer.ask(.text("cd pro"), then: Composing.tab, id: 1, act: lane.offer)
+            composer.hold()
+            lane.drainForTest()
+            let receipt = SessionEvent(["event":"receipt","state":"written"])
+            lane.observed(receipt)
+            _ = composer.take(receipt, draft: "cd pro", inFront: true, id: 2, act: lane.offer)
+            check(started.wait(timeout: .now()+1) == .success, "Tab started")
+            check(composer.takeHeld(), "the held Return is due")
+            composer.ask(.enter, id: 3, act: lane.offer)
+            check(composer.sending?.isReturn == true, "Return was lost: \(composer.outcome)")
+            // Behind that line nothing more is taken while the writer stalls.
+            for more in [SessionAction.key("tab"), .submit(4, "x")] {
+                check((try? lane.offer(more)) == nil, "a stalled writer took more")
+            }
+            resume.signal()
+            lane.drainForTest()
+            check(written == ["submit", "key", "submit"], "\(written)")
+        }
+        test("a line behind a stalled key is not sent once the terminal is left") {
+            let started = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+            var written: [String] = []
+            let lane = ActionLane(write: { action in
+                written.append(action.request["act"] as! String)
+                started.signal()
+                _ = resume.wait(timeout: .now()+3)
+            }, close: {})
+            try! lane.offer(.key("tab"))
+            check(started.wait(timeout: .now()+1) == .success, "Tab started")
+            check((try? lane.offer(.submit(1, "\r"))) != nil, "the line follows")
+            try! lane.offer(.release)
+            check(lane.takeFailure()?.receipt == .refused, "it is known that it was not sent")
+            resume.signal()
+            lane.drainForTest()
+            check(written == ["key"], "\(written)")
+        }
         test("a failed release cannot skip a receipt already queued by the binding") {
             let lane = ActionLane(write: { action in
                 if case .release = action { throw Failure(why: "relay closed") }
