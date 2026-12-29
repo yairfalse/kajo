@@ -66,6 +66,9 @@ pub enum Event {
     /// An attached pane can only watch. Enter takes control. Also sent for each other key
     /// that does nothing because of that.
     ReadOnly,
+    /// Enter was pressed for control so soon after the pane got the focus that it can be one
+    /// that was held before. The next one counts.
+    Again,
     /// Control could not be taken from another device, and why.
     Refused(String),
     /// An attached shell ended. The pane keeps its last screen and never finishes.
@@ -751,48 +754,57 @@ impl Input {
     }
 }
 
-/// How long after the focus came a key can still be one that went down before.
+/// Until a held key repeats. This long after the focus came, one that went down before has
+/// been seen.
 const SETTLED: Duration = Duration::from_secs(1);
-/// Longer than a held key waits between two repeats, and shorter than most taps.
-const REPEAT: Duration = Duration::from_millis(60);
 
-/// The keys that are down, and the one that takes control when it is let go. Control moves
-/// only for a key that was pressed for that: one that is held repeats, and may be meant for
-/// what was here before.
+/// What letting go of a key does.
+#[derive(Debug, PartialEq, Eq)]
+enum Tapped {
+    Nothing,
+    /// It may have been down before the pane got the focus.
+    Unsure,
+    Takes,
+}
+
+/// The keys that were seen since the focus came, with whether they are down, and the one
+/// that takes control when it is let go. Control moves only for a key that was pressed for
+/// that: one that is held repeats, and may be meant for what was here before.
 struct Tap {
-    down: RefCell<HashSet<u32>>,
-    taking: Cell<Option<(u32, Instant)>>,
+    seen: RefCell<HashMap<u32, bool>>,
+    taking: Cell<Option<(u32, bool)>>,
     focused: Cell<Instant>,
 }
 
 impl Tap {
     fn new() -> Self {
         Self {
-            down: RefCell::default(),
+            seen: RefCell::default(),
             taking: Cell::new(None),
             focused: Cell::new(Instant::now()),
         }
     }
 
     fn press(&self, code: u32, takes: bool, now: Instant) {
-        let fresh = self.down.borrow_mut().insert(code);
-        self.taking.set((takes && fresh).then_some((code, now)));
+        let before = self.seen.borrow_mut().insert(code, true);
+        let settled = now.saturating_duration_since(self.focused.get()) >= SETTLED;
+        // Down and up is not told from one repeat of a key that is held.
+        let sure = settled || before == Some(false);
+        let fresh = before != Some(true);
+        self.taking.set((takes && fresh).then_some((code, sure)));
     }
 
-    fn release(&self, code: u32, now: Instant) -> bool {
-        self.down.borrow_mut().remove(&code);
-        let Some((_, since)) = self.taking.get().filter(|(taking, _)| *taking == code) else {
-            return false;
+    fn release(&self, code: u32) -> Tapped {
+        self.seen.borrow_mut().insert(code, false);
+        let Some((_, sure)) = self.taking.get().filter(|(taking, _)| *taking == code) else {
+            return Tapped::Nothing;
         };
         self.taking.set(None);
-        // Right after the focus came, the press can be the repeat of a key that went down
-        // before. Then the next one follows at once.
-        now.saturating_duration_since(since) >= REPEAT
-            || since.saturating_duration_since(self.focused.get()) >= SETTLED
+        if sure { Tapped::Takes } else { Tapped::Unsure }
     }
 
     fn focus(&self, now: Instant) {
-        self.down.borrow_mut().clear();
+        self.seen.borrow_mut().clear();
         self.taking.set(None);
         self.focused.set(now);
     }
@@ -4579,54 +4591,63 @@ fn what_was_typed_before_control_was_lost_is_never_sent_after_it_comes_back() {
 
 #[test]
 fn control_moves_only_for_a_key_that_went_down_for_it_and_up_again() {
+    use Tapped::{Nothing, Takes, Unsure};
     const ENTER: u32 = 36;
     const SHIFT: u32 = 50;
     let start = Instant::now();
     let at = |ms| start + Duration::from_millis(ms);
     let tap = Tap::new();
-    // One press that repeats at each of `held`, and whether letting go takes control.
-    let enter = |from: u64, held: &[u64], to: u64| {
+    // One press that repeats at each of `held`, and what letting go does.
+    let enter = |from: u64, held: &[u64]| {
         for ms in std::iter::once(&from).chain(held) {
             tap.press(ENTER, true, at(*ms));
         }
-        tap.release(ENTER, at(to))
+        tap.release(ENTER)
     };
+    // Down since before the pane had the focus, as the Enter that chose this shell. If it
+    // repeats once, that looks like a tap, however slow the keyboard is.
     tap.focus(start);
-    // Down since before the pane had the focus, as the Enter that chose this shell: once or
-    // more often it still repeats here.
-    assert!(!enter(500, &[], 520));
+    assert_eq!(enter(500, &[600, 700]), Nothing);
     tap.focus(start);
-    assert!(!enter(500, &[530, 560], 640));
-    // A tap is one, also right after the focus came. Later it can be as short as it likes.
-    assert!(enter(700, &[], 770));
-    assert!(enter(1000, &[], 1010));
-    assert!(
-        !tap.release(ENTER, at(1020)),
-        "one press took control twice"
-    );
+    assert_eq!(enter(500, &[]), Unsure);
+    // Now it is known to be up, so the next tap counts at once.
+    assert_eq!(enter(550, &[]), Takes);
+    assert_eq!(tap.release(ENTER), Nothing, "one press took control twice");
+    // Let go without a repeat. That is as good.
+    tap.focus(start);
+    assert_eq!(tap.release(ENTER), Nothing);
+    assert_eq!(enter(300, &[]), Takes);
+    // Another key that went up says nothing of this one.
+    tap.focus(start);
+    tap.press(SHIFT, false, at(100));
+    assert_eq!(tap.release(SHIFT), Nothing);
+    assert_eq!(enter(200, &[]), Unsure);
+    // It would have repeated by now.
+    tap.focus(start);
+    assert_eq!(enter(1000, &[]), Takes);
     // Held for this. It is not known to have ended before it is let go.
-    assert!(!enter(1500, &[2000, 2030], 2040));
+    assert_eq!(enter(1500, &[2000, 2030]), Nothing);
     // Held for the program while another device takes control, whatever else is pressed.
     tap.press(ENTER, false, at(2500));
-    assert!(!enter(3000, &[], 3010));
+    assert_eq!(enter(3000, &[]), Nothing);
     tap.press(ENTER, false, at(3500));
     tap.press(SHIFT, false, at(3600));
-    assert!(!tap.release(SHIFT, at(3700)));
-    assert!(!enter(4000, &[], 4100));
+    assert_eq!(tap.release(SHIFT), Nothing);
+    assert_eq!(enter(4000, &[]), Nothing);
     // Another key came between.
     tap.press(ENTER, true, at(4500));
     tap.press(SHIFT, false, at(4600));
-    assert!(!tap.release(ENTER, at(4700)));
-    assert!(!tap.release(SHIFT, at(4800)));
+    assert_eq!(tap.release(ENTER), Nothing);
+    assert_eq!(tap.release(SHIFT), Nothing);
     // One that was down already goes up first.
     tap.press(SHIFT, false, at(4850));
     tap.press(ENTER, true, at(4900));
-    assert!(!tap.release(SHIFT, at(4950)));
-    assert!(tap.release(ENTER, at(4970)));
+    assert_eq!(tap.release(SHIFT), Nothing);
+    assert_eq!(tap.release(ENTER), Takes);
     // The focus left while it was down.
     tap.press(ENTER, true, at(5000));
     tap.focus(at(5100));
-    assert!(!tap.release(ENTER, at(5200)));
+    assert_eq!(tap.release(ENTER), Nothing);
 }
 
 #[test]
@@ -6603,9 +6624,12 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
             pressed.press(code, takes, Instant::now());
             glib::Propagation::Proceed
         });
-        let (released, viewer) = (tap.clone(), tx.clone());
-        all.connect_key_released(move |_, _, code, _| {
-            if released.release(code, Instant::now()) {
+        let (released, viewer, tell) = (tap.clone(), tx.clone(), notify.clone());
+        all.connect_key_released(move |_, _, code, _| match released.release(code) {
+            Tapped::Nothing => (),
+            Tapped::Unsure if viewer.watches() => tell(Event::Again),
+            Tapped::Unsure => (),
+            Tapped::Takes => {
                 viewer.take_over();
             }
         });

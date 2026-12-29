@@ -392,7 +392,8 @@ or device controls a shell at a time. Where another one has control, the tab
 shows the screen and says so, and Enter by itself takes control when you let go
 of it; the shell then has the size of this tab again. That Enter is not typed,
 nor is anything that was still on its way when control was lost. An Enter that
-is held, or that was down before the tab had the focus, takes nothing. The phone app can take control in
+is held takes nothing. In the first second after the tab got the focus Kajo
+cannot know whether Enter was down before, and may ask for it once more. The phone app can take control in
 the same way. A shell that an older Kajo started can only be taken over once
 the other device has let go of it.
 

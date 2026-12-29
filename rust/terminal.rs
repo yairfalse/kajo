@@ -998,6 +998,7 @@ impl Deck {
                 // Only `lasting_pane` gets these.
                 Event::Hosted
                 | Event::ReadOnly
+                | Event::Again
                 | Event::Refused(_)
                 | Event::Ended
                 | Event::Detach => (),
@@ -1040,6 +1041,7 @@ impl Deck {
                     watching.set(true);
                     say("Another device or window has control. Press Enter to take over.");
                 }
+                Event::Again => say("Press Enter once more to take over."),
                 Event::Refused(why) => say(&format!("Could not take over: {why}.")),
                 Event::Ended => {
                     connected.set(true);
