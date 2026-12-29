@@ -220,6 +220,8 @@ fn a_lasting_shell_has_the_environment_of_whoever_asked_for_it() -> R<()> {
         .envs([("SSH_AUTH_SOCK", "/run/agent"), ("MINE", "a b")])
         .envs([("KAJO_PANE_TOKEN", "other"), ("KAJO_ATTENTION_TOKEN", "o")])
         .envs([("SSH_CONNECTION", "1 2 3 4"), ("TMUX", "/tmp/t,1,0")])
+        .envs([("KITTY_WINDOW_ID", "3"), ("WEZTERM_PANE", "4")])
+        .envs([("WEZTERM_UNIX_SOCKET", "/tmp/w")])
         .envs([("TERM", "dumb"), ("TERM_PROGRAM", "Other"), ("PWD", "/")])
         .args(["create", "env", l.d.to_str().unwrap()])
         .output()?;
@@ -244,6 +246,9 @@ fn a_lasting_shell_has_the_environment_of_whoever_asked_for_it() -> R<()> {
         "KAJO_ATTENTION_TOKEN",
         "SSH_CONNECTION",
         "TMUX",
+        "KITTY_WINDOW_ID",
+        "WEZTERM_PANE",
+        "WEZTERM_UNIX_SOCKET",
     ] {
         assert_eq!(of(gone), None, "{gone}");
     }

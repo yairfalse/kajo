@@ -416,7 +416,7 @@ folder where its shell is then, and Return, Git Graph and saved workspaces find 
 Its shell is the one from Terminal Settings, with the environment that Kajo has when the tab
 is made, so the SSH agent, the display and the session bus work in it as in any other tab. It
 keeps that environment for as long as it runs: after a new login its SSH agent can be gone. What
-names another terminal or an SSH connection is left out, and so are the tokens of a tab:
+SSH and the better known terminals say of themselves is left out, and so are the tokens of a tab:
 `kajo attention` and `kajo review` do not work in it. A saved workspace reopens it as a shell of the usual kind.
 
 A program in it gets the mouse, the wheel and whole keys such as Shift+Return as it asks for
