@@ -787,7 +787,9 @@ impl Owner {
             FEATURES => try_send(tx, frame(ACK, self.seq, RECEIPT_V1)),
             PAGE => self.page(&r, tx)?,
             LOOK => {
-                let answer = self.readers.answer(&mut self.exec.term, &r.data, look::SEARCH)?;
+                let answer = self
+                    .readers
+                    .answer(&mut self.exec.term, &r.data, look::SEARCH)?;
                 try_send(tx, frame(ACK, self.seq, &answer));
             }
             MOUSE => {

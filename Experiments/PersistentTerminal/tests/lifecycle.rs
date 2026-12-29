@@ -218,6 +218,21 @@ fn look(pane: &mut Peer, act: serde_json::Value) -> R<serde_json::Value> {
     Ok(serde_json::from_slice(head)?)
 }
 
+/// Reading apart is between a pane and its owner. A phone may not rely on it.
+#[test]
+fn another_computer_cannot_ask_for_a_reader() -> R<()> {
+    use kajo_client_core::protocol::{ACK, ERR, INPUT, LOOK};
+    let l = lab("pfn")?;
+    let id = l.cli(&["create", "far", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut phone = l.relay(&id, "control", "rpc")?;
+    assert_eq!(phone.until(ACK)?, b"controller");
+    phone.send(LOOK, b"\"Stay\"")?;
+    assert_eq!(phone.until(ERR)?, b"operation denied for attachment");
+    phone.send(INPUT, b"echo -n on >> typed\r")?;
+    settles_to(&l, "typed", "on")
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_desk_pane_reads_back_while_another_device_types() -> R<()> {

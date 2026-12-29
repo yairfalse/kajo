@@ -117,14 +117,6 @@ impl Marks {
         Ok(())
     }
 
-    /// The text at two cells of a view.
-    pub fn there(&self, term: &Engine, view: u32, at: [Cell; 2]) -> Result<Option<String>> {
-        match self.find(term, view, at)? {
-            Some([from, to]) => term.text(&term.track(from)?, &term.track(to)?),
-            None => Ok(None),
-        }
-    }
-
     /// Whether something is selected, or a selection has begun.
     pub fn any(&self) -> bool {
         self.on.is_some()

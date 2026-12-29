@@ -2178,6 +2178,8 @@ impl Face {
 
 #[derive(Default)]
 struct Viewport {
+    /// The shell of a host, which does not take the mouse yet.
+    hosted: bool,
     frame: Frame,
     face: Face,
     look: Look,
@@ -5064,7 +5066,7 @@ impl Viewport {
     /// mouse for the pane, and so does looking at earlier output.
     fn program(&self, state: gdk::ModifierType) -> Option<Program> {
         let meta = &self.frame.meta;
-        if self.frame.scrolled || state.contains(gdk::ModifierType::SHIFT_MASK) {
+        if self.hosted || self.frame.scrolled || state.contains(gdk::ModifierType::SHIFT_MASK) {
             None
         } else if meta[9] > 0 {
             Some(Program::Mouse)
@@ -5547,6 +5549,9 @@ fn the_pane_keeps_the_mouse_with_shift_or_above_the_screen() {
     assert_eq!(view.program(Mods::CONTROL_MASK), Some(Program::Mouse));
     assert_eq!(view.program(Mods::SHIFT_MASK), None);
     view.frame.scrolled = true;
+    assert_eq!(view.program(Mods::empty()), None);
+    // A host would drop it, so the wheel scrolls there.
+    (view.frame.scrolled, view.hosted) = (false, true);
     assert_eq!(view.program(Mods::empty()), None);
 }
 
@@ -6555,6 +6560,7 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
     content.append(&layers);
     let theme = Input::Theme([look.text, look.ground, look.cursor]);
     let mut view = Viewport {
+        hosted,
         look,
         ..Viewport::default()
     };

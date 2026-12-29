@@ -675,7 +675,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
                                 let p = query(PAGE, [0; 32], b)?;
                                 emit(&out, PAGE, 0, &p)?
                             }
-                            LOOK => look
+                            LOOK if pane => look
                                 .get_or_insert_with(|| Look::start(dir, inc, out.clone()))
                                 .ask(b)?,
                             RELEASE => {

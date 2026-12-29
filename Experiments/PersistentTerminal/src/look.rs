@@ -20,8 +20,8 @@ use std::{
 
 /// Names a reader. Its relay chooses it.
 pub(crate) const NAME: usize = 16;
-/// The most text that a request carries. A request is 8 KiB at most, and quoting can make
-/// two bytes of one.
+/// The most text that one request carries; a longer one takes several. A request is 8 KiB at
+/// most, and quoting can make two bytes of one.
 const TEXT: usize = 3500;
 
 /// How long one answer may search. The owner reads and writes nothing meanwhile.
@@ -46,13 +46,13 @@ pub(crate) enum Act {
     Place(i64),
     /// To the running screen, whatever was looked for.
     Home,
+    /// The text of the next request begins with this.
+    Begin(String),
     Find(String, bool),
     From {
         seen: Seen,
         at: Found,
         text: Option<String>,
-        /// The text goes on.
-        more: bool,
     },
     To {
         seen: Seen,
@@ -110,10 +110,19 @@ impl Answer {
     }
 }
 
+#[derive(Default)]
+struct Reader {
+    name: [u8; NAME],
+    aside: Aside,
+    reading: Reading,
+    /// What the text of the next request begins with.
+    begun: String,
+}
+
 /// The readers of one terminal, and where its running screen was in the last frames.
 #[derive(Default)]
 pub(crate) struct Readers {
-    list: Vec<([u8; NAME], Aside, Reading)>,
+    list: Vec<Reader>,
     /// From which frame on, on which screen, and its first row. A viewer points at what it
     /// saw, and output may have moved that since.
     tops: VecDeque<(u64, bool, Tracked)>,
@@ -142,13 +151,13 @@ impl Readers {
 
     /// Lines will wrap anew. A reader that fails is not worth the size of the terminal.
     pub fn before_resize(&mut self, term: &Engine) {
-        (self.list).retain_mut(|(_, _, reading)| reading.before_resize(term).is_ok());
+        (self.list).retain_mut(|reader| reader.reading.before_resize(term).is_ok());
     }
 
     /// No place in an earlier view means anything now.
     pub fn resized(&mut self, term: &Engine) {
         self.tops.clear();
-        (self.list).retain_mut(|(_, _, reading)| reading.resized(term).is_ok());
+        (self.list).retain_mut(|reader| reader.reading.resized(term).is_ok());
     }
 
     /// Answer one request: the name of its reader, and what that does.
@@ -157,33 +166,52 @@ impl Readers {
             .split_first_chunk::<NAME>()
             .ok_or_else(|| bad("invalid reader"))?;
         let act: Act = serde_json::from_slice(act).map_err(|_| bad("invalid reading"))?;
-        let at = self.list.iter().position(|(known, ..)| known == name);
+        let at = self.list.iter().position(|reader| reader.name == *name);
         let known = at.map(|at| self.list.remove(at));
         if act == Act::Leave {
             return Ok(Vec::new());
         }
-        let (_, mut aside, mut reading) = match known {
-            Some(known) => known,
-            None => (*name, Aside::default(), Reading::default()),
-        };
-        let tops = &self.tops;
-        let (rests, answer) = {
-            let away = aside.away();
-            term.aside(&mut aside, |term| {
-                act.perform(term, &mut reading, tops, away, patience)
-            })?
-        };
-        if !rests {
+        let mut reader = known.unwrap_or_else(|| Reader {
+            name: *name,
+            ..Reader::default()
+        });
+        let act = act.with(&mut reader.begun)?;
+        let (away, tops) = (reader.aside.away(), &self.tops);
+        let (rests, answer) = term.aside(&mut reader.aside, |term| {
+            act.perform(term, &mut reader.reading, tops, away, patience)
+        })?;
+        if !rests || !reader.begun.is_empty() {
             if self.list.len() == Self::MOST {
                 self.list.remove(0);
             }
-            self.list.push((*name, aside, reading));
+            self.list.push(reader);
         }
         Ok(answer)
     }
 }
 
 impl Act {
+    /// With the whole text, if it began in earlier requests.
+    fn with(mut self, begun: &mut String) -> Result<Self> {
+        match &mut self {
+            Self::Begin(text) => {
+                // A screen is far smaller.
+                if begun.len() + text.len() > crate::protocol::MAX {
+                    return Err(bad("this text is too long"));
+                }
+                begun.push_str(text);
+            }
+            Self::Find(text, _)
+            | Self::From {
+                text: Some(text), ..
+            } => {
+                text.insert_str(0, &std::mem::take(begun));
+            }
+            _ => begun.clear(),
+        }
+        Ok(self)
+    }
+
     fn perform(
         self,
         term: &mut Engine,
@@ -210,7 +238,7 @@ impl Act {
         };
         let mut answer = Answer::default();
         match self {
-            Self::Stay | Self::Leave => (),
+            Self::Stay | Self::Begin(_) | Self::Leave => (),
             Self::Scroll(by) => drop(reading.scroll(term, by)?),
             Self::Place(up) => drop(reading.scroll_to(term, up)?),
             Self::Home => {
@@ -218,19 +246,8 @@ impl Act {
                 reading.scroll(term, i32::MAX)?;
             }
             Self::Find(text, up) => reading.find(term, &text, up)?,
-            Self::From {
-                seen,
-                at,
-                mut text,
-                more,
-            } => {
+            Self::From { seen, at, text } => {
                 let view = number(term, reading, seen)?;
-                if more
-                    && let Some(now) = reading.text_at(term, view, at)?
-                    && text.as_ref().is_some_and(|text| now.starts_with(text))
-                {
-                    text = Some(now);
-                }
                 reading.mark(term, Mark::From { view, at, text })?;
             }
             Self::To { seen, at } => {
@@ -356,7 +373,7 @@ pub(crate) struct Looking {
     asks: VecDeque<(Act, u32)>,
     /// Whether it asks for a copy, and the last change to the selection before it.
     waiting: Option<(bool, u32)>,
-    /// The terminal changed under a view that is not the running screen.
+    /// The terminal changed since the last request was sent, or a search goes on.
     stale: bool,
     pub sight: Option<Sight>,
     /// The last change to the selection that an answer knew of, and the last one there was.
@@ -410,19 +427,11 @@ impl Looking {
             known.map_or(Seen::View(0), |(_, seen, _)| *seen)
         };
         let act = match mark {
-            Mark::From { view, at, text } => {
-                let whole = text.as_ref().map_or(0, String::len);
-                let text = text.map(|mut text| {
-                    text.truncate(text.floor_char_boundary(TEXT));
-                    text
-                });
-                Act::From {
-                    seen: seen(view),
-                    at,
-                    more: text.as_ref().map_or(0, String::len) < whole,
-                    text,
-                }
-            }
+            Mark::From { view, at, text } => Act::From {
+                seen: seen(view),
+                at,
+                text: text.map(|text| self.begin(text)),
+            },
             Mark::To { view, at } => Act::To {
                 seen: seen(view),
                 at,
@@ -434,12 +443,17 @@ impl Looking {
     }
 
     pub fn find(&mut self, text: String, up: bool) {
-        if text.len() > TEXT {
-            // No line is that long.
-            self.heard.push_back(Heard::Found(Matches::default()));
-        } else {
-            self.ask(Act::Find(text, up));
+        let text = self.begin(text);
+        self.ask(Act::Find(text, up));
+    }
+
+    /// Send what is too long for one request ahead. The rest goes with the request itself.
+    fn begin(&mut self, mut text: String) -> String {
+        while text.len() > TEXT {
+            let rest = text.split_off(text.floor_char_boundary(TEXT));
+            self.ask(Act::Begin(std::mem::replace(&mut text, rest)));
         }
+        text
     }
 
     /// The pane shows something else than the running screen, or soon will.
@@ -449,7 +463,8 @@ impl Looking {
 
     /// The running screen changed. True if the viewer is to see that now.
     pub fn changed(&mut self) -> bool {
-        self.stale |= self.sight.is_some();
+        // An answer on its way can be older than this.
+        self.stale |= self.sight.is_some() || self.waiting.is_some();
         self.sight.is_none()
     }
 
@@ -483,7 +498,8 @@ impl Looking {
             return;
         };
         (self.can, self.marks, self.sight) = (true, marks, sight);
-        self.stale |= answer.searching;
+        // At the running screen the viewer has every change already.
+        self.stale = answer.searching || self.stale && self.sight.is_some();
         if copy {
             self.heard.push_back(Heard::Copied(answer.copied));
         }
@@ -876,6 +892,26 @@ mod tests {
     }
 
     #[test]
+    fn output_that_overtakes_the_first_answer_is_shown_too() {
+        for (act, reads) in [(Act::Scroll(-900), true), (Act::Scroll(900), false)] {
+            let mut host = Host::new();
+            host.term.feed("line\r\n".repeat(90).as_bytes());
+            host.draw(false);
+            let mut desk = Desk::new(1, &mut host);
+            desk.look.ask(act);
+            let ask = [&desk.name[..], &desk.look.next().unwrap()].concat();
+            let answer = host.readers.answer(&mut host.term, &ask, SEARCH).unwrap();
+            // The owner answered, then the program wrote, and that came first.
+            host.term.feed(b"\x1b[Hnew");
+            host.draw(false);
+            assert!(desk.look.changed());
+            desk.look.hear(&answer);
+            assert_eq!(desk.look.sight.is_some(), reads);
+            assert_eq!(asked(&mut desk.look), reads.then_some(Act::Stay));
+        }
+    }
+
+    #[test]
     fn a_torn_answer_shows_the_running_screen_and_answers_every_copy() {
         let mut host = Host::new();
         host.term.feed("line\r\n".repeat(90).as_bytes());
@@ -932,7 +968,8 @@ mod tests {
     #[test]
     fn a_press_far_into_a_long_text_selects_all_of_it_if_it_is_still_there() {
         let long = "word ".repeat(1500);
-        for (output, copied) in [("", Some(long.trim_end())), ("\x1b[HX", None)] {
+        // The same words, but for one letter far behind the first request.
+        for (output, copied) in [("", Some(long.trim_end())), ("\x1b[41;1HX", None)] {
             let mut host = Host::new();
             host.resize(160, 60);
             host.term.feed(long.as_bytes());
@@ -957,6 +994,12 @@ mod tests {
                 panic!("{heard:?}")
             };
             assert_eq!(text.as_deref().map(str::trim_end), copied);
+            // A search can be as long.
+            desk.look.find(long.trim_end().into(), true);
+            desk.settle(&mut host);
+            let heard = desk.look.heard.pop_front();
+            let total = usize::from(copied.is_some());
+            assert!(matches!(heard, Some(Heard::Found(found)) if found.total == total));
         }
     }
 

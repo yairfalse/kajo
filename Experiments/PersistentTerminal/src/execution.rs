@@ -508,11 +508,6 @@ impl Reading {
         self.surface.marks.adopt(term, first)
     }
 
-    /// The text at two cells of a view.
-    pub(crate) fn text_at(&self, term: &Engine, view: u32, at: Found) -> Result<Option<String>> {
-        self.surface.marks.there(term, view, at)
-    }
-
     /// The whole view, for a viewer that cannot be told of changes alone.
     pub(crate) fn show(&mut self, term: &mut Engine) -> Result<Presentation<'_>> {
         self.surface.valid = false;
