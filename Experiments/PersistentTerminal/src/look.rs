@@ -421,7 +421,6 @@ impl Looking {
 
     /// A change to the selection, by its number for the pane.
     pub fn mark(&mut self, number: u32, mark: Mark) {
-        self.asked = number;
         let seen = |view| {
             let known = self.views.iter().find(|(number, ..)| *number == view);
             known.map_or(Seen::View(0), |(_, seen, _)| *seen)
@@ -439,6 +438,8 @@ impl Looking {
             Mark::All => Act::All,
             Mark::Clear => Act::Clear,
         };
+        // Not before: the answers to what went ahead know nothing of this change.
+        self.asked = number;
         self.ask(act);
     }
 
@@ -1050,6 +1051,26 @@ mod tests {
                 assert_eq!(row.text.trim_end(), format!("changed {step}"), "{act:?}");
             }
         }
+    }
+
+    #[test]
+    fn an_answer_between_the_parts_of_a_long_press_does_not_pass_for_the_press() {
+        let mut host = Host::new();
+        let mut desk = Desk::new(1, &mut host);
+        let (view, at) = (desk.look.view(host.frame, &host.live.meta), [(0, 0); 2]);
+        desk.look.mark(4, Mark::Clear);
+        desk.settle(&mut host);
+        assert_eq!(desk.look.marks, 4);
+        let text = Some("x".repeat(2 * TEXT + 1));
+        desk.look.mark(5, Mark::From { view, at, text });
+        let mut known = Vec::new();
+        while let Some(act) = desk.look.next() {
+            let ask = [&desk.name[..], &act].concat();
+            let answer = host.readers.answer(&mut host.term, &ask, SEARCH);
+            desk.look.hear(&answer.unwrap());
+            known.push(desk.look.marks);
+        }
+        assert_eq!(known, [4, 4, 5]);
     }
 
     /// What a press on `view` and a drag along the row select.
