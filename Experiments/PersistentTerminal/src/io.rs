@@ -451,31 +451,47 @@ fn signal(pgid: i32, sig: i32) -> io::Result<()> {
         _ => Err(e),
     }
 }
-/// Ends everything in the terminal, the jobs at once. The shell is then told that its
-/// terminal closed, as when a window closes, and has `LAST_WORDS` to save its history.
-/// It is ended by force if it does not use them.
+/// Ends everything in the terminal. A shell that can go without running anything more is
+/// first told that its terminal closed, so that it saves its history.
 ///
 /// Returns how many background groups of the session could not be signalled because
 /// they belong to someone else (a job started with sudo, say). They are reported, not
 /// treated as a failed Stop: the shell and everything this user owns is ended.
 pub fn stop_groups(master: &File, child: &Child) -> io::Result<usize> {
-    let foreign = end_groups(master, child, libc::SIGHUP)?;
     let pid = child.id() as i32;
-    let deadline = std::time::Instant::now() + LAST_WORDS;
-    while !exited(pid)? {
-        if std::time::Instant::now() >= deadline {
-            // Again from the start: what it did with its time can have opened new jobs.
-            return match end_groups(master, child, libc::SIGKILL) {
-                Err(_) if exited(pid)? => end_rest(pid).map(|more| foreign.max(more)),
-                result => result.map(|more| foreign.max(more)),
-            };
-        }
+    let told = pid > 1 && hang_up(master, pid)?;
+    let until = std::time::Instant::now() + LAST_WORDS;
+    while told && !exited(pid)? && std::time::Instant::now() < until {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    end_rest(pid).map(|more| foreign.max(more))
+    if told && exited(pid)? {
+        return end_rest(pid);
+    }
+    match end_by_force(master, child) {
+        // It went between the last look and the pause.
+        Err(_) if told && exited(pid)? => end_rest(pid),
+        result => result,
+    }
 }
 /// How long a shell has to save its history. Then it is ended by force.
 const LAST_WORDS: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Tells the shell that its terminal closed, if it then has nothing to go on with: it waits
+/// for a line at its prompt, or for the program in front, which is left alone. A shell can
+/// ignore this or do something of its own, and would go on to the next command of its list
+/// if that program ended first. False when it was not told.
+fn hang_up(master: &File, pid: i32) -> io::Result<bool> {
+    let front = unsafe { tcgetpgrp(master.as_raw_fd()) };
+    let waits = if front == pid {
+        let mut mode: libc::termios = unsafe { std::mem::zeroed() };
+        let known = unsafe { libc::tcgetattr(master.as_raw_fd(), &mut mode) } == 0;
+        known && mode.c_lflag & (libc::ICANON | libc::ECHO) == 0
+    } else {
+        // Someone else's program in front makes Stop fail, and then the shell stays.
+        front > 1 && signal(front, 0).is_ok()
+    };
+    Ok(waits && unsafe { kill(pid, libc::SIGHUP) } == 0)
+}
 
 /// Whether this child has exited. It is left unreaped, so its number stays its own.
 fn exited(pid: i32) -> io::Result<bool> {
@@ -492,8 +508,39 @@ fn exited(pid: i32) -> io::Result<bool> {
     }
 }
 
-/// Pauses the shell, ends every job of its session, and sends the shell `last`.
-fn end_groups(master: &File, child: &Child, last: i32) -> io::Result<usize> {
+/// Ends the jobs of a shell that has exited and is unreaped, so its PID still names exactly
+/// this session. Without job control they are in the shell's own group.
+fn end_rest(pid: i32) -> io::Result<usize> {
+    signal(pid, libc::SIGKILL)?;
+    end_jobs(pid, vec![pid])
+}
+
+/// Ends every group of the session that is not in `seen`. Jobs can fork while we work, so
+/// look again until a pass finds nothing new. Returns how many are someone else's.
+fn end_jobs(pid: i32, mut seen: Vec<i32>) -> io::Result<usize> {
+    let mut foreign = 0;
+    for _ in 0..5 {
+        let fresh: Vec<i32> = session_groups(pid)?
+            .into_iter()
+            .filter(|g| !seen.contains(g))
+            .collect();
+        if fresh.is_empty() {
+            break;
+        }
+        for group in fresh {
+            seen.push(group);
+            match signal(group, libc::SIGKILL) {
+                Ok(()) => {}
+                Err(e) if e.raw_os_error() == Some(libc::EPERM) => foreign += 1,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(foreign)
+}
+
+/// Pauses the shell, so that it cannot run its next command, ends its jobs and then it.
+fn end_by_force(master: &File, child: &Child) -> io::Result<usize> {
     let pid = child.id() as i32;
     if pid <= 1 || unsafe { kill(pid, libc::SIGSTOP) } != 0 {
         return Err(io::Error::last_os_error());
@@ -534,44 +581,19 @@ fn end_groups(master: &File, child: &Child, last: i32) -> io::Result<usize> {
         if fg > 1 && fg != pid {
             signal(fg, libc::SIGKILL)?;
         }
-        let foreign = end_rest(pid)?;
-        signal(pid, last)?;
+        // Background jobs are in the shell's session too. The shell is stopped and
+        // unreaped, so its PID still names exactly this session.
+        let foreign = end_jobs(pid, vec![pid, fg])?;
+        signal(pid, libc::SIGKILL)?;
         Ok(foreign)
     })();
     // Child has not been reaped: its numeric PID cannot have been reused.
-    // A paused shell takes the last signal only once it goes on, before anything else.
-    if result.is_err() || last != libc::SIGKILL {
+    if result.is_err() {
         unsafe {
             kill(pid, libc::SIGCONT);
         }
     }
     result
-}
-
-/// Ends the jobs in the session of this shell, which is paused or has exited and is
-/// unreaped, so its PID still names exactly this session. Jobs can fork while we work,
-/// so look again until a pass finds nothing new. Returns how many are someone else's.
-fn end_rest(pid: i32) -> io::Result<usize> {
-    let mut seen = vec![pid];
-    let mut foreign = 0;
-    for _ in 0..5 {
-        let fresh: Vec<i32> = session_groups(pid)?
-            .into_iter()
-            .filter(|g| !seen.contains(g))
-            .collect();
-        if fresh.is_empty() {
-            break;
-        }
-        for group in fresh {
-            seen.push(group);
-            match signal(group, libc::SIGKILL) {
-                Ok(()) => {}
-                Err(e) if e.raw_os_error() == Some(libc::EPERM) => foreign += 1,
-                Err(e) => return Err(e),
-            }
-        }
-    }
-    Ok(foreign)
 }
 
 /// Compares secrets without stopping at the first different byte.

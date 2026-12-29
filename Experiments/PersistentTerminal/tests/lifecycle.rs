@@ -1450,21 +1450,58 @@ fn a_stopped_shell_saves_its_history_and_runs_nothing_more() -> R<()> {
 }
 
 #[test]
-fn a_shell_that_will_not_go_is_ended_with_what_it_started_meanwhile() -> R<()> {
-    let l = lab("wg")?;
-    let id = l.cli(&["create", "stays", l.d.to_str().unwrap()])?;
+fn a_shell_that_does_not_go_when_told_still_runs_nothing_more() -> R<()> {
+    let l = lab("ng")?;
+    // It ignores that its terminal closed, does something of its own, or is not waiting.
+    for (n, line) in [
+        "trap '' HUP; echo $$ > ready; sleep 300; echo ran > successor",
+        "trap : HUP; echo $$ > ready; sleep 300; echo ran > successor",
+        "trap : HUP; echo $$ > ready; while [ ! -e successor ]; do [ -e go ] && echo ran > successor; done",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = l.cli(&["create", &format!("stays{n}"), l.d.to_str().unwrap()])?;
+        let _cleanup = Cleanup(&l, &id);
+        let mut p = l.attach(&id, "control")?;
+        p.send(5, b"exec /bin/bash --norc -i\n")?;
+        p.send(5, format!("{line}\n").as_bytes())?;
+        let shell = l.file("ready")?.trim().parse::<i32>()?;
+        assert!(l.cli(&["stop", &id])?.contains("reaped"));
+        fs::write(l.d.join("go"), "")?;
+        wait_for("the shell to end", || gone(shell))?;
+        assert!(!l.d.join("successor").exists(), "{line}");
+        l.cli(&["remove", &id])?;
+        fs::remove_file(l.d.join("ready"))?;
+        fs::remove_file(l.d.join("go"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_job_in_the_group_of_its_shell_ends_with_a_shell_that_goes_when_told() -> R<()> {
+    let l = lab("og")?;
+    let id = l.cli(&["create", "group", l.d.to_str().unwrap()])?;
     let _cleanup = Cleanup(&l, &id);
     let mut p = l.attach(&id, "control")?;
     p.send(
         5,
-        b"trap 'set -m; /bin/sleep 300 & echo $! > late; /bin/sleep 300' HUP; echo $$ > ready; while :; do :; done\n",
+        b"HISTFILE=$PWD/kept HISTSIZE=9 exec /bin/bash --norc -i\n",
     )?;
-    // Busy, as some shells hear nothing of a hang-up while they wait at their prompt.
-    let shell = l.file("ready")?.trim().parse::<i32>()?;
+    p.send(
+        5,
+        b"set +m; nohup /bin/sleep 300 >/dev/null 2>&1 & echo $! > job\n",
+    )?;
+    let job = l.file("job")?.trim().parse::<i32>()?;
+    // Until it waits at its prompt again; one that is busy is ended by force.
+    wait_for("the shell's prompt", || {
+        l.cli(&["inspect", &id])
+            .is_ok_and(|s| s.contains("running=true"))
+    })?;
+    thread::sleep(Duration::from_millis(300));
     assert!(l.cli(&["stop", &id])?.contains("reaped"));
-    let late = l.file("late")?.trim().parse::<i32>()?;
-    wait_for("the shell to end", || gone(shell))?;
-    wait_for("the job of its last moment to end", || gone(late))?;
+    assert!(l.d.join("kept").exists(), "the shell was not told");
+    wait_for("the job to end", || gone(job))?;
     l.cli(&["remove", &id])?;
     Ok(())
 }
