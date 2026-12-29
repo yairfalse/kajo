@@ -46,10 +46,20 @@ final class Shared: @unchecked Sendable {
         open(nil)
     }
 
-    /// The person is back, or the network changed: a wait before the next try ends now, and
-    /// a connection that looks alive has to show that it is.
+    /// The person is back: a wait before the next try ends now, and a connection that looks
+    /// alive has to show that it is.
     func hurry() {
         turn.hurry()
+        check()
+    }
+
+    /// The phone is on another network: the same, but nothing that waits for the person.
+    func move() {
+        turn.move()
+        check()
+    }
+
+    private func check() {
         if let session = lock.withLock({ self.session }) { kajo_client_check(session) }
     }
 

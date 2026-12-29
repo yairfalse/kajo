@@ -596,6 +596,7 @@ final class Turn: @unchecked Sendable {
     /// try, `.infinity` until the person is back; nil until the screen has decided.
     private var decided: TimeInterval??
     private var hurried = false
+    private var moved = false
 
     var isGone: Bool {
         lock.lock()
@@ -627,6 +628,15 @@ final class Turn: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// The phone is on another network: a wait for a time ends at once, now or the next
+    /// one. A wait for the person does not; what it waits for has nothing to do with it.
+    func move() {
+        lock.lock()
+        moved = true
+        lock.broadcast()
+        lock.unlock()
+    }
+
     /// Called by the session thread once its session has ended: waits for the screen's
     /// word, then for the time it named, and answers whether to attach again.
     func waitToTryAgain() -> Bool {
@@ -640,8 +650,8 @@ final class Turn: @unchecked Sendable {
         decided = nil
         // A return to the front that came while the screen was still deciding counts.
         let until = wait.isFinite ? Date().addingTimeInterval(wait) : Date.distantFuture
-        while !gone, !hurried, lock.wait(until: until) {}
-        hurried = false
+        while !gone, !hurried, !(moved && wait.isFinite), lock.wait(until: until) {}
+        (hurried, moved) = (false, false)
         return !gone
     }
 }

@@ -525,7 +525,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     /// and nothing tells it so. The first path is only the one there is.
     private func moved(to path: NWPath) {
         defer { self.path = path }
-        if let before = self.path, before != path { shared.hurry() }
+        if let before = self.path, before != path { shared.move() }
     }
 
     /// Closing the app or locking the phone: control goes back and listening stops. A
@@ -1206,17 +1206,24 @@ extension WatchController {
             throw Failure(why: "stale cursor or control")
         }
         try await wait("reconnect") { composing.connected }
-        // The network goes silent while the app is away. Back in front, it does not take
-        // the old screen for a live one until the connection gives up by itself.
-        fputs("watch: silent\n", stderr)
-        try await wait("the silence") { FileManager.default.fileExists(atPath: released + ".silent") }
-        guard composing.connected else { throw Failure(why: "The silence was no silence") }
-        let back = ContinuousClock.now
-        NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
-        try await wait("the silence to be noticed") { !composing.connected }
-        guard ContinuousClock.now - back < .seconds(6) else { throw Failure(why: "Noticed the silence late") }
-        fputs("watch: noticed\n", stderr)
-        try await wait("reconnect after the silence") { composing.connected }
+        // The network goes silent while the app is away, then because it is another one.
+        // The app does not take the old screen for a live one until the connection gives
+        // up by itself. What the system says of a new network cannot be made here.
+        for reason in ["away", "moved"] {
+            fputs("watch: silent \(reason)\n", stderr)
+            try await wait("the silence") { FileManager.default.fileExists(atPath: "\(released).\(reason)") }
+            guard composing.connected else { throw Failure(why: "The silence was no silence") }
+            let doubt = ContinuousClock.now
+            if reason == "away" {
+                NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+            } else {
+                shared.move()
+            }
+            try await wait("the silence to be noticed, \(reason)") { !composing.connected }
+            guard ContinuousClock.now - doubt < .seconds(6) else { throw Failure(why: "Noticed late, \(reason)") }
+            fputs("watch: noticed \(reason)\n", stderr)
+            try await wait("reconnect after the silence") { composing.connected }
+        }
         guard try store.last()?.last == recent else { throw Failure(why: "Reconnect rewrote the shortcut") }
         try await check(false)
         // A pasted line break makes the draft taller, over no key, and runs nothing.

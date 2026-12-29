@@ -5851,11 +5851,13 @@ mod ssh_route {
                 return Err("terminal output changed during the cursor probe".into());
             }
             proxy.cut_connections();
-            phase("watch: silent")?;
-            proxy.down.store(true, Ordering::SeqCst);
-            fs::write(format!("{}.released.silent", ssh.key_file), b"ok")?;
-            phase("watch: noticed")?;
-            proxy.cut_connections();
+            for reason in ["away", "moved"] {
+                phase(&format!("watch: silent {reason}"))?;
+                proxy.down.store(true, Ordering::SeqCst);
+                fs::write(format!("{}.released.{reason}", ssh.key_file), b"ok")?;
+                phase(&format!("watch: noticed {reason}"))?;
+                proxy.cut_connections();
+            }
             phase("watch: final")?;
             // Of the four Tabs asked for, one was refused and one was given up. The other two
             // may arrive: a key has no receipt, so one can still go with the connection.
