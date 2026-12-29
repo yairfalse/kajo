@@ -1192,18 +1192,23 @@ impl Direct {
 
     /// One local painter consumes accumulated damage; no packet or grid copy.
     pub fn present(&mut self) -> Result<Presentation<'_>> {
-        if std::mem::take(&mut self.held.whole) {
-            let e = self.inner.as_mut().unwrap();
-            self.surface.take(&mut e.term)?;
-        } else {
-            self.refresh()?;
-        }
+        self.read()?;
+        self.held.whole = false;
         Ok(self.surface.present())
+    }
+
+    /// The whole screen from before an unfinished frame, if that was not presented yet.
+    fn read(&mut self) -> Result<()> {
+        if self.held.whole {
+            let e = self.inner.as_mut().unwrap();
+            return self.surface.take(&mut e.term);
+        }
+        self.refresh()
     }
 
     /// Independent owned snapshot. Reading it never consumes paint damage.
     pub fn snapshot(&mut self) -> Result<super::wire::View> {
-        self.refresh()?;
+        self.read()?;
         Ok(self.surface.grid.clone())
     }
 }
@@ -2535,6 +2540,13 @@ fn a_finished_frame_is_presented_even_if_nobody_asked_whether_to() -> Result<()>
     program.write_all(b"old\x1b[?2026h and new\x1b[?2026l")?;
     assert!(d.pump(Duration::from_secs(1))?);
     assert_eq!(super::view::text(d.present()?.grid)[0], "old and new");
+    // A snapshot leaves the whole screen from before a frame for whoever presents it.
+    program.write_all(b"\x1b[Hnext\x1b[K\x1b[?2026h\x1b[Hha")?;
+    assert!(d.pump(Duration::from_secs(1))? && d.shows(true, false)?);
+    assert_eq!(super::view::text(&d.snapshot()?)[0], "next");
+    let cut = d.present()?;
+    assert_eq!(super::view::text(cut.grid)[0], "next");
+    assert_eq!(cut.repaint().next(), Some(0));
     Ok(())
 }
 
