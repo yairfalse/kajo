@@ -1707,12 +1707,11 @@ mod display_contract {
         for text in [family, thumb, flag, "😀", "界"] {
             assert_eq!(column_after(&mut t, text), 2, "{text}");
         }
-        // `reset` gives back what the terminal began with.
-        t.feed(b"\x1bc");
-        assert_eq!(column_after(&mut t, family), 2);
-        // A program that counts each part itself can still say so.
+        // A program that counts each part itself can say so, until `reset`.
         t.feed(b"\x1b[?2027l");
         assert_eq!(column_after(&mut t, family), 6);
+        t.feed(b"\x1bc");
+        assert_eq!(column_after(&mut t, family), 2);
     }
     #[test]
     fn retained_text_has_no_phantom_space_after_a_wide_grapheme() {
