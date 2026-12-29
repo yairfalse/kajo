@@ -398,6 +398,35 @@ enum PhoneLogicTests {
             check(!left.composing.outcome.contains("Not sent"), left.composing.outcome)
         }
 
+        test("what is pressed while the keyboard asks for control goes with the grant, once") {
+            let b = Bench.live()
+            b.composing.takeControl(act: b.act)
+            check(b.composing.ready && !b.composing.free, "a key does nothing until control is there")
+            b.ask(.key(name: "tab", said: "Tab"))
+            check(b.acts == ["control"], "asked for control twice: \(b.acts)")
+            check(!b.composing.ready, "a second key would replace the first")
+            b.ask(.key(name: "escape", said: "Escape"))
+            b.granted()
+            check(b.acts == ["control", "key tab"], "\(b.acts)")
+
+            // Refused, it is said not to have gone, as if control had been asked for with it.
+            let busy = Bench.live()
+            busy.composing.takeControl(act: busy.act)
+            busy.ask(.key(name: "tab", said: "Tab"))
+            busy.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            check(busy.composing.outcome == "Another device has control. The key was not sent.", busy.composing.outcome)
+            check(busy.acts == ["control"], "\(busy.acts)")
+
+            // Leaving still takes it back before the grant.
+            let left = Bench.live()
+            left.composing.takeControl(act: left.act)
+            left.ask(.key(name: "tab", said: "Tab"))
+            left.composing.left(act: left.act)
+            left.granted()
+            check(!left.acts.contains("key tab"), "sent after leaving: \(left.acts)")
+            check(left.composing.outcome.contains("Not sent"), left.composing.outcome)
+        }
+
         test("Return may follow a receipt that beat the writer's return, but no unanswered line") {
             let entered = DispatchSemaphore(value: 0), hold = DispatchSemaphore(value: 0)
             let lock = NSLock()

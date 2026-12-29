@@ -256,7 +256,12 @@ struct Composing {
 
     /// Whether anything may be sent now. The host types nothing while a submission is
     /// outstanding, so neither do the keys.
-    var free: Bool { connected && sending == nil && waiting == nil && !cancelledRequest }
+    var free: Bool { ready && waiting == nil }
+    /// Whether something may be asked for: also while the keyboard still waits for control,
+    /// which then brings it along.
+    var ready: Bool {
+        connected && sending == nil && (waiting == nil || waiting == .control) && !cancelledRequest
+    }
 
     /// The line breaks in a draft: each is a Return in the terminal, said before sending.
     static func lineBreaks(in draft: String) -> Int {
@@ -299,7 +304,8 @@ struct Composing {
     /// random number for a submission.
     mutating func ask(_ intent: Intent, then next: Intent? = nil, id: UInt64, act: Act) {
         if case .text(let text) = intent, text.isEmpty { return }
-        guard free else { return }
+        guard ready else { return }
+        let asking = waiting == .control
         unresolved = nil
         dictationNote = nil
         held = false
@@ -311,6 +317,7 @@ struct Composing {
         }
         waiting = intent
         going("Asking for control…")
+        if asking { return }
         do {
             try act(.control)
         } catch {

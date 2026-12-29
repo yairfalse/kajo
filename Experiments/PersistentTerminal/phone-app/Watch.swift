@@ -514,14 +514,14 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         view.setNeedsLayout()
 
         let empty = (draft.text ?? "").isEmpty
-        type.isEnabled = composing.free && !empty
+        type.isEnabled = composing.ready && !empty
         // While a line is on its way, Return is held for the next one (`runLine`).
         enter.isEnabled = composing.connected
         enter.said = empty ? "Press Return in the terminal" : "Run the draft"
-        keyButtons.forEach { $0.isEnabled = composing.free }
+        keyButtons.forEach { $0.isEnabled = composing.ready }
         // Speaking only fills the draft, so it needs no connection and no control. Not
         // while something is on its way: its text is still in the draft.
-        mic.isEnabled = dictation.isListening || (composing.sending == nil && composing.waiting == nil)
+        mic.isEnabled = dictation.isListening || (composing.sending == nil && [nil, .control].contains(composing.waiting))
         mic.text = dictation.isListening ? "stop" : "mic"
         mic.said = dictation.isListening ? "Stop listening" : "Speak into the draft"
 
@@ -534,7 +534,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         let words: [String]
         if live || (writing && uncertain) {
             words = Self.targets(called, on: machine.address,
-                                 warning: uncertain ? "Uncertain · " : composing.free ? "" : "Sending · ")
+                                 warning: uncertain ? "Uncertain · " : composing.ready ? "" : "Sending · ")
         } else if uncertain {
             words = Self.uncertainWords
         } else {
@@ -596,7 +596,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     /// One thing to send, and what follows once it is written. What is heard after it
     /// would land in the next draft unasked, so listening stops.
     private func ask(_ intent: Composing.Intent, then next: Composing.Intent? = nil) {
-        guard composing.free else { return }
+        guard composing.ready else { return }
         dictation.stop()
         revealingOutcome = false
         var admitted = false
@@ -605,7 +605,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             admitted = true
         }
         refresh()
-        if !admitted { reportOutcome() }
+        if !admitted, !composing.goesWell { reportOutcome() }
     }
 
     /// The keyboard is up, or the draft grew.
@@ -640,7 +640,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
 
     /// The draft and then Return, or Return alone where there is no draft.
     @objc private func runLine() {
-        guard composing.free else {
+        guard composing.ready else {
             composing.hold()
             return refresh()
         }
@@ -859,8 +859,10 @@ extension WatchController {
         navigation.pushViewController(page, animated: false)
         try await wait("first screen") { page.composing.connected }
         page.startWriting()
+        // Pressed before control is there: it goes with the grant.
         page.ask(.key(name: "tab", said: "Tab"))
         try await wait("control") { page.composing.controller && page.composing.free }
+        try await wait("the phone's shape") { page.hasItsShape }
         let before = footprint()
         // How long the main thread was ever away from a timer that asks for it every 10 ms.
         var last = ContinuousClock.now, longest = Duration.zero
@@ -941,6 +943,12 @@ extension WatchController {
         fputs("stall: passed\n", stderr)
     }
 
+    /// Whether the terminal's columns and rows are the ones this screen has room for.
+    private var hasItsShape: Bool {
+        guard let shape, let grid else { return false }
+        return grid == shape
+    }
+
     private func checkControl(released: String) async throws {
         var announcements: [String] = []
         let post = announceControl
@@ -996,6 +1004,9 @@ extension WatchController {
             view.layoutIfNeeded()
         }
         startWriting()
+        try await wait("a refusal on opening the keyboard") {
+            composing.outcome == "Another device has control. You can look, but not type."
+        }
         view.layoutIfNeeded()
         guard (keyButtons + [type, enter]).allSatisfy({ $0.bounds.width >= 44 && $0.bounds.height >= 44 }) else {
             throw Failure(why: "Terminal key target smaller than 44 points")
@@ -1033,7 +1044,7 @@ extension WatchController {
         scroll.setContentOffset(.zero, animated: false)
         let tab = Composing.Intent.key(name: "tab", said: "Tab")
         ask(tab)
-        try await wait("busy writer") { composing.outcome.contains("Another device has control") }
+        try await wait("busy writer") { composing.outcome == "Another device has control. The key was not sent." }
         try outcomeInView("Control refusal")
         try await rotate(landscape: false)
         try Self.checkBarWords()
@@ -1048,7 +1059,10 @@ extension WatchController {
         guard announcements.isEmpty else { throw Failure(why: "Announced a cancelled grant") }
         ask(tab)
         try await wait("grant") { composing.controller }
+        try await wait("the phone's shape") { self.hasItsShape }
         try await check(true)
+        fputs("watch: shaped \(grid?.columns ?? 0) x \(grid?.rows ?? 0)\n", stderr)
+        try await wait("the test to look") { FileManager.default.fileExists(atPath: released + ".shaped") }
         giveControlBack()
         try await check(false)
         ask(tab)
