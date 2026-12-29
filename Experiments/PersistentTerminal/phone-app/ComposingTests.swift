@@ -2122,6 +2122,31 @@ enum PhoneLogicTests {
             check(work.summary.words == ["2 running on 2 machines"], "\(work.summary)")
         }
 
+        test("a late answer from a machine's other address does not bring its terminals round again") {
+            var away = home
+            away.address = "away:22"
+            for slow in [home, away] {
+                var work = Work()
+                work.know([home, lab, away], remembered: { _ in nil })
+                let late = work.ask(slow)
+                _ = work.answer(list([terminal("l:1:1", "c")]), to: work.ask(lab), at: noon)
+                _ = work.answer(list([terminal("h:1:1", "a")]), to: work.ask(slow == home ? away : home), at: noon)
+                let before = work.round.stops.map(\.handle)
+                _ = work.answer(list([terminal("h:1:1", "a")]), to: late, at: later)
+                check(before == ["h:1:1", "l:1:1"], "\(before)")
+                check(work.round.stops.map(\.handle) == before, "\(before), then \(work.round.stops.map(\.handle))")
+            }
+        }
+
+        test("a question that was out when the page was emptied does not answer a later one") {
+            var work = working()
+            let old = work.ask(home)
+            work.know([], remembered: { _ in nil })
+            work.know([home, lab], remembered: { _ in nil })
+            _ = work.ask(home)
+            check(work.answer(list([terminal("h:1:1", "old")]), to: old, at: later) == nil, "an old answer was taken")
+        }
+
         test("a machine cannot take the place of another's terminal by naming its handle") {
             var work = working()
             _ = work.answer(list([terminal("h:1:1", "claimed")]), to: work.ask(home), at: noon)
