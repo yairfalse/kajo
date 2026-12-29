@@ -48,10 +48,10 @@ workspaces and leaves the file untouched.
 
 `kajo work` lists what is open on this machine: each terminal with a program in front, in
 any terminal app, with its folder and how long it has run. Terminals at a prompt are only
-counted. A shell that is busy with a script or a loop of its own is listed like any other
-program. The terminal's own settings tell the two apart; where they do not, as for `sh` and
-`dash` on Linux, a shell that another shell started is listed and the terminal's first one
-is counted as at its prompt. The list is read from the system when you ask, so it includes tabs that were open
+counted. A shell that another shell started, as for a script, is always listed. The first
+shell of a terminal is listed while it runs a loop of its own: the terminal's settings tell
+that from its prompt. They do not where the loop waits for a single key, nor for `sh` and
+`dash` on Linux, so such a terminal counts as at its prompt. The list is read from the system when you ask, so it includes tabs that were open
 before, and Kajo does not have to run.
 
 ```sh

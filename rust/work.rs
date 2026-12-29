@@ -109,16 +109,15 @@ fn is_shell(name: &str) -> bool {
 /// terminal puts lines together itself. A shell that edits its line takes that over at its
 /// prompt, and gives it back for what it runs.
 fn at_prompt(shell: &Process, by_pid: &HashMap<i32, &Process>, lines: Option<bool>) -> bool {
-    match lines {
-        Some(false) => true,
-        Some(true) if !PLAIN_SHELLS.contains(&plain_name(&shell.name)) => false,
-        // The terminal does not tell. A shell that another one started there most likely runs
-        // a script, and one taken for that by mistake is listed, not hidden.
-        _ => !by_pid.get(&shell.parent).is_some_and(|parent| {
-            let same = |it: &Process| it.terminal.map(|(terminal, _)| terminal);
-            is_shell(&parent.name) && same(parent) == same(shell)
-        }),
-    }
+    // A shell that another one started there can be at a prompt of its own, or run a script
+    // that waits for a key, and its terminal says the same of both. It is listed.
+    let started_by_a_shell = by_pid.get(&shell.parent).is_some_and(|parent| {
+        let same = |it: &Process| it.terminal.map(|(terminal, _)| terminal);
+        is_shell(&parent.name) && same(parent) == same(shell)
+    });
+    // Where the terminal does not tell, the first shell is most often at its prompt.
+    let busy = lines == Some(true) && !PLAIN_SHELLS.contains(&plain_name(&shell.name));
+    !started_by_a_shell && !busy
 }
 
 /// The session of the work that opened the terminal of `process`: of its nearest forebear
@@ -348,7 +347,8 @@ fn ask_toimija(toimija: &Path, directory: &Path, deadline: Instant) -> Result<(R
         let message = "Toimija wrote more warnings than are kept here.".into();
         report.warnings.push(Remark { message });
     }
-    let partial = output.code == Some(4) || report.coverage.status != "available";
+    let partial =
+        output.code == Some(4) || output.stderr_truncated || report.coverage.status != "available";
     Ok((report, partial))
 }
 
@@ -828,8 +828,8 @@ mod tests {
             let script = [process(10, 1, 10, 20, "zsh"), process(20, 10, 20, 20, name)];
             assert_eq!(open(&script, Some(true)), (1, 0), "{name}");
             assert_eq!(open(&script, None), (1, 0), "{name}");
-            // The same two, with the second at a prompt of its own.
-            assert_eq!(open(&script, Some(false)), (0, 1), "{name}");
+            // `read -n 1` in the script looks like a prompt of its own.
+            assert_eq!(open(&script, Some(false)), (1, 0), "{name}");
         }
         assert_eq!(open(&[process(10, 1, 10, 10, "-zsh")], Some(true)), (1, 0));
         assert_eq!(open(&[process(10, 1, 10, 10, "-zsh")], None), (0, 1));
@@ -1261,7 +1261,8 @@ mod tests {
             "toimija",
             &(answer("available") + "; yes warning | head -n 40000 >&2"),
         );
-        let (report, _) = ask_toimija(&path, path.parent().unwrap(), deadline()).unwrap();
+        let (report, partial) = ask_toimija(&path, path.parent().unwrap(), deadline()).unwrap();
+        assert!(partial);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
         let last = &report.warnings.last().unwrap().message;
         assert_eq!(last, "Toimija wrote more warnings than are kept here.");
