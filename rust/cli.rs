@@ -1,4 +1,4 @@
-use kajo::{transport, Error, Locations, Request, Result, Selection, OUTPUT_LIMIT};
+use kajo::{transport, work::Open, Error, Locations, Request, Result, Selection, OUTPUT_LIMIT};
 use std::{
     env,
     io::{self, IsTerminal, Read},
@@ -93,6 +93,66 @@ fn open_desktop() -> Result<()> {
     )))
 }
 
+/// `kajo work`: what is open on this machine and on each one named with `--ssh`, asked side
+/// by side. One that does not answer is said to be missing and hides none of the others.
+fn show_work(args: &[String]) -> Result<()> {
+    let mut json = false;
+    let mut machines = Vec::new();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match (arg.as_str(), rest.clone().next()) {
+            ("--json", _) => json = true,
+            ("--ssh", Some(machine)) => {
+                machines.push(machine.clone());
+                rest.next();
+            }
+            _ => return Err(Error::new("Usage: kajo work [--json] [--ssh MACHINE ...]")),
+        }
+    }
+    let answers: Vec<(Option<&str>, Result<Open>)> = std::thread::scope(|scope| {
+        let asked: Vec<_> = machines
+            .iter()
+            .map(|machine| {
+                let ask = || kajo::work::open_on(&kajo::lasting::host()?, machine);
+                (machine.as_str(), scope.spawn(ask))
+            })
+            .collect();
+        let mut answers = vec![(None, kajo::work::open())];
+        answers.extend(asked.into_iter().map(|(machine, asked)| {
+            let gone = |_| Err(Error::new("Kajo failed while it asked"));
+            (Some(machine), asked.join().unwrap_or_else(gone))
+        }));
+        answers
+    });
+    let complete = (answers.iter()).all(|(_, open)| open.as_ref().is_ok_and(|open| !open.partial));
+    if json {
+        let machines: Vec<_> = (answers.iter())
+            .map(|(machine, open)| match open {
+                Ok(open) => serde_json::json!({"machine": machine, "open": open}),
+                Err(error) => serde_json::json!({"machine": machine, "error": error.to_string()}),
+            })
+            .collect();
+        println!("{}", serde_json::json!({ "machines": machines }));
+    } else {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |now| now.as_secs());
+        for (at, (machine, open)) in answers.iter().enumerate() {
+            let gap = if at > 0 { "\n" } else { "" };
+            println!("{gap}{}", machine.unwrap_or("This machine"));
+            match open {
+                Ok(open) => open.lines(now).iter().for_each(|line| println!("  {line}")),
+                Err(error) => println!("  Not known: {error}."),
+            }
+        }
+    }
+    if !complete {
+        // As the other tools do: an answer that lacks something is not a success.
+        std::process::exit(4);
+    }
+    Ok(())
+}
+
 fn publish(args: &[String]) -> Result<()> {
     if args.is_empty() || args == ["open"] {
         Locations::check_desktop_launch()?;
@@ -127,6 +187,7 @@ fn publish(args: &[String]) -> Result<()> {
             }
             return Err(Command::new(host).args(args).exec().into());
         }
+        [work, args @ ..] if work == "work" => return show_work(args),
         [plugin, action, rest @ ..] if plugin == "plugin" => return manage_plugin(action, rest),
         [result, action, rest @ ..] if result == "result" => return manage_result(action, rest),
         [preferences, action, rest @ ..] if preferences == "preferences" => {
@@ -141,6 +202,7 @@ fn publish(args: &[String]) -> Result<()> {
             println!(
                 "Experimental persistent terminals: kajo terminal --help (optional kajo-host)."
             );
+            println!("Everything open here, and on machines you reach with ssh: kajo work [--json] [--ssh MACHINE ...]");
             println!("From a Kajo terminal: kajo attention REASON");
             println!("Hand off the current worktree from a Kajo terminal: kajo review SUMMARY [SAVED_DIAGNOSTIC]");
             println!("Save and share a diagnostic: kajo result save PATH:LINE[:COLUMN] MESSAGE [DIRECTORY]\n       kajo result show REFERENCE\n       kajo result open REFERENCE");

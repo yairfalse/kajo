@@ -753,6 +753,62 @@ fn existing_project_and_selected_return_result_when_integrated() -> R<()> {
     check
 }
 
+#[test]
+fn open_work_names_the_terminal_that_shows_it_and_leaves_out_one_at_its_prompt() -> R<()> {
+    // Like the test above, it needs the Kajo core beside the helper.
+    if std::env::var_os("KPT_PROVE_PROJECT").is_none() {
+        return Ok(());
+    }
+    let l = lab("work")?;
+    let folder = l.d.join("project");
+    fs::create_dir(&folder)?;
+    let ask = |args: &[&str]| -> R<String> {
+        let out = l.cmd().args(args).output()?;
+        if !matches!(out.status.code(), Some(0 | 4)) {
+            return Err(String::from_utf8_lossy(&out.stderr).into_owned().into());
+        }
+        Ok(String::from_utf8(out.stdout)?.trim().into())
+    };
+    let busy = ask(&["create", "busy", folder.to_str().unwrap()])?;
+    let idle = ask(&["create", "idle", folder.to_str().unwrap()])?;
+    let check = (|| -> R<()> {
+        // In a folder of its own, so that nothing else on this machine looks like it.
+        ask(&["send", &busy, "mkdir deep && cd deep && exec sleep 600\n"])?;
+        let deep = folder.join("deep");
+        let until = Instant::now() + Duration::from_secs(20);
+        let (open, row) = loop {
+            let open: serde_json::Value = serde_json::from_str(&ask(&["work"])?)?;
+            let rows = open["work"].as_array().ok_or("no work")?;
+            let row = rows
+                .iter()
+                .find(|row| row["directory"] == deep.to_str().unwrap());
+            // `exec` replaces the shell: before that the shell itself is there.
+            if let Some(row) = row.filter(|row| row["program"] == "sleep").cloned() {
+                break (open, row);
+            }
+            if Instant::now() > until {
+                return Err(format!("never listed: {open}").into());
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(row["terminal"], busy.as_str());
+        assert!(!open.to_string().contains("600"), "an argument was told");
+        let rows = open["work"].as_array().unwrap();
+        assert!(rows.iter().all(|row| row["terminal"] != idle.as_str()));
+        let terminals = open["terminals"].as_array().ok_or("no terminals")?;
+        for handle in [&busy, &idle] {
+            assert!(terminals.iter().any(|row| row["handle"] == handle.as_str()));
+        }
+        assert_eq!(open["host"], busy.split(':').next().unwrap());
+        Ok(())
+    })();
+    for handle in [&busy, &idle] {
+        let _ = ask(&["stop", handle]);
+        let _ = ask(&["remove", handle]);
+    }
+    check
+}
+
 // ---- Review of pull request 46: each test below failed before its fix. ----
 
 fn lab(tag: &str) -> R<Lab> {

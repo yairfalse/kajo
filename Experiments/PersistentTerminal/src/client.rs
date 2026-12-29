@@ -958,7 +958,7 @@ fn unanswered(alias: &str, exit: Option<i32>, said: &[u8]) -> String {
         _ => format!("Kajo's helper on {alias} ended without an answer: {why}"),
     }
 }
-const HELP: &str = "kajo terminal [--ssh ALIAS] new NAME [HOST_DIRECTORY [PROJECT]] | create NAME [HOST_DIRECTORY [PROJECT]] | list | inspect HANDLE | attach HANDLE [--control|--observe] | watch HANDLE [--until SEQUENCE | --quiet MS] [--timeout MS] | send HANDLE TEXT [--timeout MS] | history HANDLE [START [LIMIT [SEQUENCE]]] | search HANDLE TEXT | result HANDLE FILE:LINE MESSAGE | stop HANDLE | remove HANDLE [--lost]\nAttached view: Ctrl-] d detach, Ctrl-] a take control, Ctrl-] r release, Ctrl-] h history, Ctrl-] s send a line with a receipt (Enter sends it once, Esc cancels; needs control). An observer never changes the PTY.";
+const HELP: &str = "kajo terminal [--ssh ALIAS] new NAME [HOST_DIRECTORY [PROJECT]] | create NAME [HOST_DIRECTORY [PROJECT]] | list | work | inspect HANDLE | attach HANDLE [--control|--observe] | watch HANDLE [--until SEQUENCE | --quiet MS] [--timeout MS] | send HANDLE TEXT [--timeout MS] | history HANDLE [START [LIMIT [SEQUENCE]]] | search HANDLE TEXT | result HANDLE FILE:LINE MESSAGE | stop HANDLE | remove HANDLE [--lost]\nAttached view: Ctrl-] d detach, Ctrl-] a take control, Ctrl-] r release, Ctrl-] h history, Ctrl-] s send a line with a receipt (Enter sends it once, Esc cancels; needs control). An observer never changes the PTY.";
 pub(super) fn front(mut a: Vec<String>) -> Result<()> {
     if a.is_empty() || a == ["--help"] {
         println!("{HELP}");
@@ -1373,7 +1373,10 @@ pub(super) fn management_output<'a>(operation: &str, b: &'a [u8]) -> Result<(&'a
     if out.chars().any(char::is_control) {
         return Err(bad("unsafe management response"));
     }
-    let partial = if matches!(operation, "list" | "inspect" | "history" | "search") {
+    let partial = if matches!(
+        operation,
+        "list" | "work" | "inspect" | "history" | "search"
+    ) {
         let v: serde_json::Value = serde_json::from_str(out)?;
         v.get("partial").and_then(|x| x.as_bool()) == Some(true)
     } else {
