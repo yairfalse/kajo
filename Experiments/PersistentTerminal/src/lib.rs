@@ -1697,6 +1697,24 @@ mod display_contract {
         assert_eq!(cells[2], (0, "e\u{301}".into()));
     }
     #[test]
+    fn a_joined_emoji_takes_the_two_cells_of_one_character() {
+        let column_after = |t: &mut Engine, text: &str| {
+            t.feed(format!("\r{text}").as_bytes());
+            t.screen().unwrap().x
+        };
+        let (family, thumb, flag) = ("👨\u{200d}👩\u{200d}👧", "👍🏽", "🇫🇮");
+        let mut t = terminal().unwrap();
+        for text in [family, thumb, flag, "😀", "界"] {
+            assert_eq!(column_after(&mut t, text), 2, "{text}");
+        }
+        // `reset` gives back what the terminal began with.
+        t.feed(b"\x1bc");
+        assert_eq!(column_after(&mut t, family), 2);
+        // A program that counts each part itself can still say so.
+        t.feed(b"\x1b[?2027l");
+        assert_eq!(column_after(&mut t, family), 6);
+    }
+    #[test]
     fn retained_text_has_no_phantom_space_after_a_wide_grapheme() {
         let mut t = terminal().unwrap();
         t.feed("界e\u{301}\r\n".as_bytes());

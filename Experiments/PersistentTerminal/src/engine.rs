@@ -282,6 +282,17 @@ impl Engine {
                 TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
                 val(&c.scrollback_bytes),
             ))?;
+            // The library counts each part of a joined emoji, a skin tone or a flag by
+            // itself. As one character, like the Ghostty app and programs that draw a screen.
+            let joined = Mode {
+                mode: 2027,
+                value: true,
+            };
+            check(ghostty_terminal_set(
+                h,
+                TERMINAL_OPT_MODE_DEFAULT,
+                val(&joined),
+            ))?;
             check(ghostty_terminal_set(
                 h,
                 TERMINAL_OPT_COLOR_PALETTE,
@@ -1384,6 +1395,7 @@ mod abi {
         TERMINAL_OPT_SCROLLBACK_MAX_BYTES = 28;
         TERMINAL_OPT_SCROLLBACK_MAX_LINES = 29;
         TERMINAL_OPT_CONTINUATION_MAX_BYTES = 32;
+        TERMINAL_OPT_MODE_DEFAULT = 34;
         TERMINAL_DATA_COLS = 1;
         TERMINAL_DATA_ROWS = 2;
         TERMINAL_DATA_CURSOR_X = 3;
