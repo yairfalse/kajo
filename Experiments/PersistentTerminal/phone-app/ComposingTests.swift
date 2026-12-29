@@ -2028,6 +2028,16 @@ enum PhoneLogicTests {
             _ = work.answer(list([terminal("b:1:1", "build")]), to: work.ask(other), at: noon)
             check(work.round.stops.map(\.on) == ["bob@home"], "\(work.round)")
             check(work.machines == 2, "\(work.machines) machines")
+            // Out of reach, one of them is named with its login; both are one machine.
+            _ = work.answer(list([]), to: work.ask(lab), at: noon)
+            check(work.summary.words == ["ada@home out of reach", "1 out of reach"], "\(work.summary)")
+            _ = work.answer(["error": "gone"], to: work.ask(other), at: later)
+            check(work.summary.words == ["home out of reach", "1 out of reach"], "\(work.summary)")
+            var (long, longer) = (home, home)
+            long.user = String(repeating: "a", count: 40) + "1"
+            longer.user = String(repeating: "a", count: 40) + "2"
+            work.know([long, longer], remembered: { _ in nil })
+            check(work.name(of: long) != work.name(of: longer), "two long logins look the same")
         }
 
         test("a machine whose saved keys disagree is counted, and its list is missing") {

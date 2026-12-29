@@ -164,7 +164,7 @@ struct Work {
     /// for the same address.
     func name(of machine: Machine) -> String {
         let shared = hosts.contains { $0.machine.address == machine.address && $0.machine.user != machine.user }
-        return (shared ? Listing.plain(machine.user, most: 24) + "@" : "") + Listing.machine(machine.address)
+        return (shared ? Listing.plain(machine.user, most: 260) + "@" : "") + Listing.machine(machine.address)
     }
 
     /// The terminals of every machine that answered, in the order of the page.
@@ -187,8 +187,10 @@ struct Work {
         let silent = hosts.filter { $0.stale && $0.asked == nil }
         let keys = unsettled.isEmpty ? [] : ["\(many(unsettled.count, "key")) to check"]
         if !silent.isEmpty {
-            // One is named where there is room for its name.
-            let ways = (silent.count == 1 ? [name(of: silent[0].machine)] : []) + ["\(silent.count)"]
+            // One is named where there is room for its name. Two logins on it are one machine.
+            let places = Set(silent.map(\.machine.address)).count
+            let one = silent.count == 1 ? name(of: silent[0].machine) : Listing.machine(silent[0].machine.address)
+            let ways = (places == 1 ? [one] : []) + ["\(places)"]
             return (ways.map { (keys + ["\($0) out of reach"]).joined(separator: ", ") }, true)
         }
         if !keys.isEmpty { return (keys, true) }
