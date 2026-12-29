@@ -605,7 +605,7 @@ pub fn write_within(f: &File, b: &[u8], patience: std::time::Duration) -> io::Re
 // with CLOEXEC. Establish the last close before testing our immediate
 // probes. Request no readable events: final PTY bytes must stay queued.
 #[cfg(all(test, target_os = "linux"))]
-fn wait_for_last_close(peer: &impl AsRawFd) {
+pub(crate) fn wait_for_last_close(peer: &impl AsRawFd) {
     let mut fd = libc::pollfd {
         fd: peer.as_raw_fd(),
         events: 0,

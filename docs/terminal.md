@@ -36,7 +36,7 @@ A dash means it is missing.
 | Find | Yes | Yes | Yes | Yes | Yes |
 | Scroll bar | Yes | Yes, but not in a hosted shell | — | Yes | Yes |
 | After the shell ends: scroll, search, select, copy | Yes | Yes, but a hosted shell keeps only its last screen | Yes | Yes | Only its last screen |
-| Mouse in programs | Yes | Yes | Yes | Yes | — |
+| Mouse in programs | Yes | Yes | Yes | Yes | Yes |
 | Option or Alt as Meta | Yes | Yes, except where Option types an ASCII character | Yes | Yes | Yes |
 | Font, theme, text zoom | Yes | Yes | Yes | Yes | Yes |
 | Tells programs that ask the theme's text, ground and cursor | Not tested | Yes, but not in a hosted shell | Not tested | Yes | — |
@@ -50,13 +50,13 @@ A dash means it is missing.
 | The bell marks the tab | Yes | Yes, but not in a hosted shell | Yes | Yes | Yes |
 | Screen reader | SwiftTerm's | Text and ranges, by probe only | VTE's | Text, words, lines, caret, selection and what changed, by a test only | Not tested |
 | Agent panes | Yes | Yes | Yes | Yes | — |
-| Shift+Return and other keys that programs can ask for | Yes | Yes, but not in a hosted shell | Not checked | Yes, but not Ctrl with a digit | — |
+| Shift+Return and other keys that programs can ask for | Yes | Yes, but not in a hosted shell | Not checked | Yes, but not Ctrl with a digit | As in a Ghostty tab |
 | In a package | Yes | Yes | Yes | Only in an archive made with `KAJO_ENGINE=ghostty` | The same |
 
 Kajo turned Ghostty's images off. A direct Ghostty pane supports the
 [Kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) for a
 program that switches it on, as Claude Code and Codex do: Shift+Return is a key of its
-own, and releases and repeats are told. Hosted shells do not support it yet. On
+own, and releases and repeats are told. Hosted shells on the Mac do not support it yet. On
 Linux a key that has no bytes of its own, such as Ctrl with a digit, still goes to
 the window and its shortcuts.
 
@@ -407,6 +407,12 @@ another window or device has control. A bell from before the tab was opened does
 It does not follow the shell's directory yet. Its shell starts with a clean environment, so `kajo attention` and
 `kajo review` do not work in it. A saved workspace reopens it as a shell of the usual kind.
 
+A program in it gets the mouse, the wheel and whole keys such as Shift+Return as it asks for
+them, from whoever has control. In a tab that only watches, the mouse selects and scrolls and
+the program hears nothing. A program that does not read for a while misses how the mouse moved
+and the wheel turned, and nothing else. In a shell that an older Kajo started the mouse stays
+with the tab, and Shift+Return is Return.
+
 `rust/lasting.rs` starts, lists and forgets lasting shells for either desktop.
 The macOS app does not use it yet.
 
@@ -599,7 +605,7 @@ Page Down and F1–F12, with Shift, Alt and Ctrl. Alt with a character sends
 Escape first. Cursor keys, Home and End without modifiers follow the mode the
 program asked for. Shift with Home, End, Page Up, Page Down or Insert is not
 sent, because VTE scrolls or pastes with them. A direct pane scrolls too;
-pasting with Shift+Insert is still missing. In a direct pane a program can ask
+pasting with Shift+Insert is still missing. A program can ask
 for whole keys with the Kitty protocol. Then Shift+Return, for example, is not
 Return, and text that takes several keys arrives as text.
 

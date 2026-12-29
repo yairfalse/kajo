@@ -5,7 +5,9 @@ use kajo_client_core::protocol::LOCAL_PASTE;
 use kajo_client_core::reader::in_word;
 use kajo_client_core::view::PaintedRow;
 use kajo_client_core::wire::{HOSTED_LIMIT, LOCAL_LIMIT};
-use kajo_host::{Direct, Heard, Hosted, KAJO_ANSI, Key as Pressed, Mark, PaneFrame as Frame, ROW};
+use kajo_host::{
+    Direct, Heard, Hosted, KAJO_ANSI, Key as Pressed, Mark, PaneFrame as Frame, Plain, ROW,
+};
 pub use kajo_host::{Matches, Shape};
 mod bar;
 mod blink;
@@ -283,6 +285,23 @@ struct Press {
     otherwise: Option<Box<Input>>,
 }
 
+impl Press {
+    fn key(&self) -> Pressed<'_> {
+        Pressed {
+            code: self.acts_as,
+            mods: self.mods,
+            consumed: if self.text.is_empty() {
+                0
+            } else {
+                self.mods & 1
+            },
+            text: &self.text,
+            plain: self.plain,
+            action: self.action,
+        }
+    }
+}
+
 /// A pointer event for the program, in xterm's button codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Mouse {
@@ -432,8 +451,7 @@ struct Inbox {
     /// Something was typed, so the view goes back to the running screen. Not when the
     /// keys are sent: a search or the wheel may have moved the view since.
     home: bool,
-    /// The parts of the Kitty keyboard protocol that the program asked for. Always 0 for
-    /// a shell of a host, which does not say.
+    /// The parts of the Kitty keyboard protocol that the program asked for.
     keyboard: u8,
     /// The keys and buttons that are down as far as the program knows.
     down: HashSet<(bool, u16)>,
@@ -533,7 +551,7 @@ impl Inbox {
         let woken = self.ready();
         self.access = Access::ReadOnly;
         for input in std::mem::take(&mut self.pending) {
-            self.unsent |= !matches!(input, Input::Resize(..));
+            self.unsent |= !input.passes();
             self.reading |= input.waiting();
         }
         self.resize = None;
@@ -577,7 +595,7 @@ impl Inbox {
     }
 
     fn check_detached(&self) -> Result<()> {
-        if self.unsent || self.pending.iter().any(|i| !matches!(i, Input::Resize(..))) {
+        if self.unsent || self.pending.iter().any(|input| !input.passes()) {
             return Err(Error::other(
                 "Detached with unsent keys. Check the line before continuing.",
             ));
@@ -743,6 +761,15 @@ impl Input {
             self,
             Self::Mouse(Mouse { up: true, .. }) | Self::Press(Press { action: 0, .. })
         )
+    }
+
+    /// Nobody misses it if it is never sent.
+    fn passes(&self) -> bool {
+        match self {
+            Self::Resize(..) | Self::Wheel(_) => true,
+            Self::Mouse(mouse) => mouse.button >= 32,
+            _ => false,
+        }
     }
 
     fn typed(&self) -> bool {
@@ -1139,7 +1166,11 @@ fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStrea
         if !controls && !host.watching() {
             continue;
         }
-        let (home, next) = rx.lock().unwrap().take(&mut socket, !controls)?;
+        let (home, next) = {
+            let mut inbox = rx.lock().unwrap();
+            inbox.keyboard = host.keyboard();
+            inbox.take(&mut socket, !controls)?
+        };
         if home {
             host.home();
         }
@@ -1164,24 +1195,31 @@ fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStrea
             Some(Input::Key(key)) if controls => host.cursor_key(key)?,
             Some(Input::Paste(text)) if controls => host.paste(&text)?,
             Some(Input::Text(text)) if controls => host.text(&text)?,
+            Some(Input::Press(mut press)) if controls => {
+                let otherwise = press.otherwise.take().and_then(|input| match *input {
+                    Input::Key(key) => Some(Plain::Key(key)),
+                    Input::Text(text) => Some(Plain::Text(text)),
+                    _ => None,
+                });
+                host.press(&press.key(), otherwise)?;
+            }
+            Some(Input::Mouse(Mouse { button, up, x, y })) if controls => {
+                host.pointer(button, up, x, y)?;
+            }
+            Some(Input::Wheel(rows)) if controls => host.wheel(rows)?,
             // Only who has control sends these, and only who has not takes it.
             Some(
                 Input::Resize(..)
                 | Input::Key(_)
                 | Input::Paste(_)
                 | Input::Text(_)
-                | Input::TakeOver,
-            ) => (),
-            // A host has its own scrollback and colors, and does not take whole keys and the
-            // mouse yet.
-            Some(
-                Input::Keep(_)
-                | Input::Theme(_)
                 | Input::Press(_)
                 | Input::Mouse(_)
-                | Input::Wheel(_),
-            )
-            | None => (),
+                | Input::Wheel(_)
+                | Input::TakeOver,
+            ) => (),
+            // A host has its own scrollback and colors.
+            Some(Input::Keep(_) | Input::Theme(_)) | None => (),
         }
     }
 
@@ -1235,7 +1273,10 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
     }
     let mut title = String::new();
     let mut exited = false;
-    let mut frame = Frame::default();
+    let mut frame = Frame {
+        hand: true,
+        ..Frame::default()
+    };
     let mut initial = true;
     let mut suffix = Vec::new();
     let mut offset = 0;
@@ -1331,18 +1372,7 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                             offset = 0;
                         }
                         Some(Input::Press(press)) => {
-                            let whole = direct.press_bytes(&Pressed {
-                                code: press.acts_as,
-                                mods: press.mods,
-                                consumed: if press.text.is_empty() {
-                                    0
-                                } else {
-                                    press.mods & 1
-                                },
-                                text: &press.text,
-                                plain: press.plain,
-                                action: press.action,
-                            })?;
+                            let whole = direct.press_bytes(&press.key())?;
                             suffix = match (whole, press.otherwise.map(|input| *input)) {
                                 (Some(whole), _) => whole,
                                 (None, Some(Input::Key(key))) => direct.cursor_bytes(key)?,
@@ -2184,8 +2214,6 @@ impl Face {
 
 #[derive(Default)]
 struct Viewport {
-    /// The shell of a host, which does not take the mouse yet.
-    hosted: bool,
     frame: Frame,
     face: Face,
     look: Look,
@@ -5072,7 +5100,8 @@ impl Viewport {
     /// mouse for the pane, and so does looking at earlier output.
     fn program(&self, state: gdk::ModifierType) -> Option<Program> {
         let meta = &self.frame.meta;
-        if self.hosted || self.frame.scrolled || state.contains(gdk::ModifierType::SHIFT_MASK) {
+        if !self.frame.hand || self.frame.scrolled || state.contains(gdk::ModifierType::SHIFT_MASK)
+        {
             None
         } else if meta[9] > 0 {
             Some(Program::Mouse)
@@ -5548,6 +5577,7 @@ fn a_busy_program_loses_movement_but_never_a_release() {
 fn the_pane_keeps_the_mouse_with_shift_or_above_the_screen() {
     use gdk::ModifierType as Mods;
     let mut view = Viewport::default();
+    view.frame.hand = true;
     assert_eq!(view.program(Mods::empty()), None);
     view.frame.meta[4] = 1;
     assert_eq!(view.program(Mods::empty()), Some(Program::Keys));
@@ -5556,8 +5586,8 @@ fn the_pane_keeps_the_mouse_with_shift_or_above_the_screen() {
     assert_eq!(view.program(Mods::SHIFT_MASK), None);
     view.frame.scrolled = true;
     assert_eq!(view.program(Mods::empty()), None);
-    // A host would drop it, so the wheel scrolls there.
-    (view.frame.scrolled, view.hosted) = (false, true);
+    // Another device has control: the wheel and a selection are for reading here.
+    (view.frame.scrolled, view.frame.hand) = (false, false);
     assert_eq!(view.program(Mods::empty()), None);
 }
 
@@ -6566,7 +6596,6 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
     content.append(&layers);
     let theme = Input::Theme([look.text, look.ground, look.cursor]);
     let mut view = Viewport {
-        hosted,
         look,
         ..Viewport::default()
     };
@@ -6605,9 +6634,7 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
     let bar = Bar::new(&area, &visible, &tx);
     layers.add_overlay(&bar.widget);
     area.add_controller(wheel(&tx, &visible, &cell));
-    if !hosted {
-        area.add_controller(pointer(&tx, &visible, &cell));
-    }
+    area.add_controller(pointer(&tx, &visible, &cell));
     let sender = tx.clone();
     resume.connect_clicked(move |button| {
         sender.input.lock().unwrap().paused = false;

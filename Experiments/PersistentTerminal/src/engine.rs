@@ -429,6 +429,11 @@ impl Engine {
     pub fn consume_replies(&mut self, written: usize) {
         self.replies.borrow_mut().buf.drain(..written);
     }
+    /// The program took only the start of something that was no reply. The rest goes the same
+    /// way, before anything else.
+    pub fn owe(&mut self, rest: &[u8]) {
+        self.replies.borrow_mut().buf.extend_from_slice(rest);
+    }
     pub fn abandon_replies(&mut self) {
         let mut r = self.replies.borrow_mut();
         if !r.buf.is_empty() {

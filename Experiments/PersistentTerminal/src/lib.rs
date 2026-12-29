@@ -15,6 +15,9 @@ mod marks;
 pub use look::Heard;
 mod signs;
 pub use marks::Marked;
+mod hand;
+use hand::Hand;
+pub use hand::Plain;
 mod registry;
 use engine::Engine;
 use io::{bad, hex};
@@ -765,7 +768,7 @@ impl Owner {
         }
         if matches!(
             r.op,
-            INPUT | SIZE | INTERRUPT | RELEASE | RENEW | KEY | MOUSE
+            INPUT | SIZE | INTERRUPT | RELEASE | RENEW | KEY | MOUSE | HAND
         ) && !self.lease.as_ref().is_some_and(|x| io::same(&x.0, &r.key))
         {
             return Err(bad(
@@ -809,6 +812,17 @@ impl Owner {
                 let x = u16::from_le_bytes([x0, x1]);
                 let y = u16::from_le_bytes([y0, y1]);
                 self.exec.mouse(button, end, x, y)?;
+                try_send(tx, frame(ACK, self.seq, b"written"))
+            }
+            HAND => {
+                let hand: Hand = serde_json::from_slice(&r.data)?;
+                let ended = self.exec.status.is_some() || self.exec.eof;
+                if ended && !hand.passes() {
+                    return Err(bad("child ended"));
+                }
+                if !ended {
+                    self.exec.hand(&hand)?;
+                }
                 try_send(tx, frame(ACK, self.seq, b"written"))
             }
             KEY => {

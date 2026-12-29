@@ -221,7 +221,7 @@ fn look(pane: &mut Peer, act: serde_json::Value) -> R<serde_json::Value> {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_desk_pane_hears_the_title_the_bell_and_the_cursor() -> R<()> {
-    use kajo_client_core::protocol::{END, INPUT, SIGNS};
+    use kajo_client_core::protocol::{END, ERR, INPUT, SIGNS};
     let l = lab("pfh")?;
     let id = l.cli(&["create", "signs", l.d.to_str().unwrap()])?;
     let _cleanup = Cleanup(&l, &id);
@@ -250,9 +250,16 @@ fn a_desk_pane_hears_the_title_the_bell_and_the_cursor() -> R<()> {
     assert_eq!(hear(&mut late)?, said);
     // It is no part of the screens' order, so both still end as they should.
     desk.send(INPUT, b"exit\r")?;
+    // The second was also told, before or after that, that the first has control.
+    loop {
+        match late.get()? {
+            (END, _) => break,
+            (ERR, why) => assert!(String::from_utf8(why)?.contains("controller busy")),
+            _ => (),
+        }
+    }
+    desk.until(END)?;
     for pane in [&mut desk, &mut late] {
-        // The second was also told, at some point, that the first has control.
-        while pane.get()?.0 != END {}
         drop(pane.w.take());
         assert!(pane.c.wait()?.success());
     }
@@ -279,17 +286,73 @@ fn as_many_desk_panes_as_there_can_be_leave_room_for_the_one_that_types() -> R<(
     Ok(())
 }
 
-/// Reading apart is between a pane and its owner. A phone may not rely on it.
+#[cfg(target_os = "linux")]
 #[test]
-fn another_computer_cannot_ask_for_a_reader() -> R<()> {
-    use kajo_client_core::protocol::{ACK, ERR, INPUT, LOOK};
+fn a_desk_pane_gives_a_program_whole_keys_and_the_mouse_as_it_asks() -> R<()> {
+    use kajo_client_core::protocol::{END, HAND, INPUT, SIGNS};
+    use serde_json::json;
+    let l = lab("pfw")?;
+    let id = l.cli(&["create", "hand", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut desk = l.relay(&id, "control", "pane-rpc")?;
+    let titled = |desk: &mut Peer, title: &str| -> R<()> {
+        loop {
+            let said: serde_json::Value = serde_json::from_slice(&desk.until(SIGNS)?)?;
+            assert_eq!(said["hand"], true);
+            if said["title"] == title {
+                return Ok(());
+            }
+        }
+    };
+    titled(&mut desk, "")?;
+    let enter = json!({"Press": {"code": 36, "mods": 1, "consumed": 0, "text": "", "plain": 13,
+        "action": 1, "otherwise": {"Text": b"\r"}}});
+    let mouse = |button: u8| json!({"Mouse": {"button": button, "up": false, "x": 3, "y": 2}});
+    let hand = |desk: &mut Peer, hand: &serde_json::Value| -> R<()> {
+        desk.send(HAND, &serde_json::to_vec(hand)?)
+    };
+    let asks = "\\033[>5u\\033[?1000h\\033[?1006h\\033]2;asks\\007";
+    let leaves = "\\033[<u\\033[?1000l\\033]2;left\\007";
+    let program = format!(
+        "stty raw -echo; printf '{asks}'; head -c 16 > heard; stty sane; printf '{leaves}'\r"
+    );
+    desk.send(INPUT, program.as_bytes())?;
+    titled(&mut desk, "asks")?;
+    for event in [&enter, &mouse(35), &mouse(0)] {
+        hand(&mut desk, event)?;
+    }
+    titled(&mut desk, "left")?;
+    assert_eq!(l.file("heard")?, "\x1b[13;2u\x1b[<0;3;2M");
+    // The shell asks for neither. What comes late is Return again, and nothing.
+    desk.send(INPUT, b"echo on > typed")?;
+    for event in [&mouse(0), &mouse(64), &enter] {
+        hand(&mut desk, event)?;
+    }
+    assert_eq!(l.file("typed")?.trim(), "on");
+    // Nor does moving the mouse over a shell that ends cost the end.
+    desk.send(INPUT, b"exit\r")?;
+    for _ in 0..50 {
+        if hand(&mut desk, &mouse(35)).is_err() {
+            break;
+        }
+    }
+    desk.until(END)?;
+    Ok(())
+}
+
+/// Reading apart and whole keys are between a pane and its owner. A phone may not rely on them.
+#[test]
+fn another_computer_cannot_ask_for_a_reader_or_send_whole_keys() -> R<()> {
+    use kajo_client_core::protocol::{ACK, ERR, HAND, INPUT, LOOK};
     let l = lab("pfn")?;
     let id = l.cli(&["create", "far", l.d.to_str().unwrap()])?;
     let _cleanup = Cleanup(&l, &id);
     let mut phone = l.relay(&id, "control", "rpc")?;
     assert_eq!(phone.until(ACK)?, b"controller");
-    phone.send(LOOK, b"\"Stay\"")?;
-    assert_eq!(phone.until(ERR)?, b"operation denied for attachment");
+    for (op, data) in [(LOOK, "\"Stay\""), (HAND, "{\"Wheel\":1}")] {
+        phone.send(op, data.as_bytes())?;
+        assert_eq!(phone.until(ERR)?, b"operation denied for attachment");
+    }
     phone.send(INPUT, b"printf on >> typed\r")?;
     settles_to(&l, "typed", "on")
 }
