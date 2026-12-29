@@ -50,7 +50,8 @@ workspaces and leaves the file untouched.
 any terminal app, with its folder and how long it has run. Terminals at a prompt are only
 counted. A shell that runs a script, or a loop typed at its prompt, is listed like any other
 program: Kajo looks at what the shell was started with and at its terminal's settings, and
-neither leaves the machine. Two things typed at a prompt cannot be told from it: a wait for
+neither leaves the machine. A shell started with options that Kajo does not know is listed even at
+its prompt. Two things typed at a prompt cannot be told from it: a wait for
 a single key that is not shown, and in `sh` and `dash` on Linux a loop of the shell's own.
 The list is read from the system when you ask, so it includes tabs that were open before,
 and Kajo does not have to run.

@@ -34,16 +34,23 @@ const SHELLS: &[&str] = &[
 ];
 /// Those that can leave the line to the terminal while they wait at their prompt.
 const PLAIN_SHELLS: &[&str] = &["sh", "dash", "csh"];
-/// Options of a shell that are followed by a word of their own. One that is missing here
-/// shows an idle shell as work, which hides nothing.
-const WORD_FOLLOWS: &[&str] = &[
-    "-o",
-    "+o",
-    "-O",
-    "+O",
+/// All that a shell which comes to a prompt is started with. Another short option takes a word
+/// in one shell and none in the next, so it does not say where a script begins. One that is
+/// missing here shows an idle shell as work, which hides nothing.
+const TO_A_PROMPT: &[&str] = &[
+    "-i",
+    "-l",
+    "-il",
+    "-li",
+    "--interactive",
+    "--login",
+    "--norc",
+    "--noprofile",
+];
+/// The same, for those that are followed by a word of their own.
+const TO_A_PROMPT_WITH: &[&str] = &[
     "--rcfile",
     "--init-file",
-    "-C",
     "--init-command",
     "--config",
     "--env-config",
@@ -118,25 +125,25 @@ fn is_shell(name: &str) -> bool {
     SHELLS.contains(&plain_name(name))
 }
 
-/// Whether a shell started with these arguments, its own name first, runs a script or a
-/// command that it was given, and never comes to a prompt.
-fn runs_a_script(arguments: &[String]) -> bool {
+/// Whether a shell started with these arguments, its own name first, was given nothing to run
+/// and so comes to a prompt.
+fn comes_to_a_prompt(arguments: &[String]) -> bool {
     let mut left = arguments.iter().skip(1);
     while let Some(argument) = left.next() {
-        if WORD_FOLLOWS.contains(&argument.as_str()) {
+        if TO_A_PROMPT_WITH.contains(&argument.as_str()) {
             left.next();
-        } else if !argument.starts_with(['-', '+']) {
-            return true;
+        } else if !TO_A_PROMPT.contains(&argument.as_str()) {
+            return false;
         }
     }
-    false
+    true
 }
 
 /// Whether a shell that is alone in front waits at its prompt, by what it was started with
 /// and by whether a line is being edited in its terminal. It can also run a script or a loop
 /// of its own commands, for which it starts no other program. What is not known is listed.
 fn at_prompt(name: &str, arguments: Option<&[String]>, edits: Option<bool>) -> bool {
-    arguments.is_some_and(|arguments| !runs_a_script(arguments))
+    arguments.is_some_and(comes_to_a_prompt)
         && (edits == Some(true) || PLAIN_SHELLS.contains(&plain_name(name)))
 }
 
@@ -900,7 +907,8 @@ mod tests {
             "-zsh",
             "/bin/zsh -i",
             "bash --init-file /code/start.sh -i",
-            "zsh -o vi +o beep",
+            "bash --norc --noprofile",
+            "zsh -il",
             "fish --init-command x",
         ] {
             assert!(waits(shell, Some(true)), "{shell}");
@@ -914,6 +922,11 @@ mod tests {
             "zsh -c x",
             "bash -lc x",
             "bash -- x",
+            // An option that takes a word in one shell takes none in another.
+            "sh -C loop.sh",
+            "dash -O loop.sh",
+            "csh -o loop.sh",
+            "fish --command=x",
         ] {
             assert!(
                 !waits(script, Some(true)) && !waits(script, Some(false)),
