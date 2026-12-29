@@ -334,7 +334,7 @@ pub fn open_on(host: &Path, machine: &str) -> Result<Open> {
     )?;
     if output.truncated || !matches!(output.code, Some(0 | 4)) {
         let said = String::from_utf8_lossy(&output.stderr);
-        let said = said.trim().trim_start_matches("kajo-host: ");
+        let said = said.trim().trim_start_matches("kajo terminal: ");
         if said.contains("expected create, list") {
             return Err(Error::new(
                 "its Kajo is too old to say what is open. Update Kajo there",
@@ -835,9 +835,9 @@ exit 4"#,
         assert_eq!(open.work[0].program.as_deref(), Some("make"));
         assert_eq!((open.idle, open.partial), (2, true));
         assert_eq!(open.warnings, ["not all"]);
-        let old = "echo 'kajo-host: expected create, list, inspect, attach' >&2; exit 1";
+        let old = "echo 'kajo terminal: expected create, list, inspect, attach' >&2; exit 1";
         assert!(ask(old).unwrap_err().to_string().contains("too old"));
-        let gone = "echo 'kajo-host: no connection to desk: timed out' >&2; exit 1";
+        let gone = "echo 'kajo terminal: no connection to desk: timed out' >&2; exit 1";
         let said = ask(gone).unwrap_err().to_string();
         assert_eq!(said, "no connection to desk: timed out");
         assert!(ask("exit 1").unwrap_err().to_string().contains("no reason"));
