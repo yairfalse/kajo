@@ -3743,6 +3743,64 @@ fn a_desk_client_whose_control_lapsed_gets_a_refused_receipt_after_a_phone_takes
     Ok(())
 }
 
+#[test]
+fn a_device_takes_control_only_when_asked_to_and_the_other_can_then_only_watch() -> R<()> {
+    use kajo_client_core::protocol::{ACK, ACQUIRE, ERR, RELEASE, RENEW, TAKE_OVER};
+    let l = lab("rt")?;
+    let id = l.cli(&["create", "over", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let ready = |policy| -> R<Peer> {
+        let mut peer = l.attach(&id, policy)?;
+        peer.send(FEATURES, &[])?;
+        peer.until(FEATURES)?;
+        Ok(peer)
+    };
+    let role = |peer: &mut Peer| peer.until(ACK);
+    let mut desk = ready("control")?;
+    let mut phone = ready("interactive")?;
+    let a = b"printf a >> over\n";
+    desk.send(SUBMIT, &submission(1, a))?;
+    assert_eq!(next_receipt(&mut desk)?.outcome, WRITTEN);
+    // Asking is refused while the desk has it, and an unknown word is only asking.
+    for asked in [b"".as_slice(), b"please"] {
+        phone.send(ACQUIRE, asked)?;
+        let refused = role(&mut phone).unwrap_err().to_string();
+        assert!(refused.contains("controller busy"), "{refused}");
+    }
+    phone.send(ACQUIRE, TAKE_OVER)?;
+    assert_eq!(role(&mut phone)?, b"controller");
+    // What the desk still sends is not typed, and it is told that it only watches.
+    desk.send(SUBMIT, &submission(2, b"printf X >> over\n"))?;
+    let r = next_receipt(&mut desk)?;
+    assert_eq!((r.outcome, r.written), (REFUSED, 0), "{r:?}");
+    desk.send(RENEW, &[])?;
+    assert_eq!(role(&mut desk)?, b"observer");
+    let why = String::from_utf8(desk.until(ERR)?)?;
+    assert!(why.contains("take control again"), "{why}");
+    let b = b"printf b >> over\n";
+    phone.send(SUBMIT, &submission(3, b))?;
+    assert_eq!(next_receipt(&mut phone)?.outcome, WRITTEN);
+    // The desk goes on on the same attachment: refused when it asks, not when it takes.
+    desk.send(ACQUIRE, &[])?;
+    assert!(role(&mut desk).is_err());
+    desk.send(ACQUIRE, TAKE_OVER)?;
+    assert_eq!(role(&mut desk)?, b"controller");
+    // The phone leaves, which gives back nothing that is not its own any more.
+    phone.send(RELEASE, &[])?;
+    role(&mut phone)?;
+    let c = b"printf c >> over\n";
+    desk.send(SUBMIT, &submission(4, c))?;
+    assert_eq!(next_receipt(&mut desk)?.outcome, WRITTEN);
+    settles_to(&l, "over", "abc")?;
+    assert_eq!(submitted(&l, &id)?, (a.len() + b.len() + c.len()) as u64);
+    // Who only observes cannot take control either.
+    let mut watcher = ready("observe")?;
+    watcher.send(ACQUIRE, TAKE_OVER)?;
+    assert!(role(&mut watcher).is_err());
+    assert_eq!(observed(&l, &id, "controller_active")?, "true");
+    Ok(())
+}
+
 // ---- The binding (docs/platform-boundary.md): what a native app calls ----
 use std::ffi::{CStr, CString, c_char};
 

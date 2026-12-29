@@ -836,21 +836,22 @@ impl Owner {
         if self.exec.eof {
             return Err(bad("terminal stream ended"));
         }
-        if self.lease.is_some() {
+        let (ttl, over) = match r.data.as_slice() {
+            [ttl @ .., OVER] if ttl.len() == 4 => (ttl, true),
+            ttl => (ttl, false),
+        };
+        if self.lease.is_some() && !over {
             return Err(bad(&ControlRefusal::Busy.tag("controller busy")));
         }
         if self.exec.status.is_some() {
             return Err(bad("child ended"));
         }
-        let ttl = u32::from_le_bytes(
-            r.data
-                .as_slice()
-                .try_into()
-                .map_err(|_| bad("lease duration"))?,
-        );
+        let ttl = u32::from_le_bytes(ttl.try_into().map_err(|_| bad(OLD_LEASE))?);
         if !(100..=5000).contains(&ttl) {
             return Err(bad("lease duration out of bounds"));
         }
+        // Whoever had control holds a token that now opens nothing: its next key or renewal
+        // is refused, and its relay tells it that it only watches.
         let token = io::random()?;
         self.lease = Some((token, now + Duration::from_millis(ttl.into())));
         try_send(tx, frame(ACK, self.seq, &token));
@@ -1180,19 +1181,27 @@ fn rpc_within(dir: &Path, r: Req, patience: Duration) -> Result<Vec<u8>> {
         _ => Err(bad("unexpected response")),
     }
 }
-fn lease(dir: &Path, inc: [u8; 16], key: [u8; 32], ms: u32) -> Result<[u8; 32]> {
-    rpc(
-        dir,
-        Req {
-            inc,
-            key,
-            op: ACQUIRE,
-            data: ms.to_le_bytes().to_vec(),
-        },
-    )?
-    .try_into()
-    .map_err(|_| bad("lease response"))
+/// Control for `ms`; with `over`, also while another client has it.
+fn lease(dir: &Path, inc: [u8; 16], key: [u8; 32], ms: u32, over: bool) -> Result<[u8; 32]> {
+    let mut data = ms.to_le_bytes().to_vec();
+    if over {
+        data.push(OVER);
+    }
+    let op = ACQUIRE;
+    let answer = rpc(dir, Req { inc, key, op, data });
+    // The owner of a terminal is as old as the terminal, and knows only the duration.
+    let old = |why: &str| over && why.contains(OLD_LEASE);
+    match answer {
+        Err(why) if old(&why.to_string()) => Err(bad(
+            "this terminal was started by an older Kajo, which cannot take control from another device",
+        )),
+        answer => answer?.try_into().map_err(|_| bad("lease response")),
+    }
 }
+/// After the duration in an ACQUIRE: also from a client that has control now.
+const OVER: u8 = 1;
+/// What an owner from before `OVER` says to it.
+const OLD_LEASE: &str = "lease duration";
 
 pub fn run_host() -> Result<()> {
     registry::entry()

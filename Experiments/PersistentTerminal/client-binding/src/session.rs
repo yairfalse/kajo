@@ -260,11 +260,11 @@ impl Session {
     pub fn act(&self, intent: &Value) -> Result<(), String> {
         match intent["act"].as_str() {
             Some("history" | "search") => self.history(intent),
-            Some(action @ ("control" | "release")) => {
-                let intent = if action == "control" {
-                    Intent::Control
-                } else {
-                    Intent::Release
+            Some(action @ ("control" | "take-over" | "release")) => {
+                let intent = match action {
+                    "control" => Intent::Control,
+                    "take-over" => Intent::TakeOver,
+                    _ => Intent::Release,
                 };
                 let mut st = lock(&self.shared.0);
                 let (kind, data) = st.core.intent(intent).map_err(|why| why.detail())?;
