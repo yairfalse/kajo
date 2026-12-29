@@ -1484,7 +1484,33 @@ enum PhoneLogicTests {
                 b.take(["event": "failed", "retry": "stop", "why": why])
                 check(b.composing.again == nil, "\(why): tried again")
                 check(b.composing.status == why, b.composing.status)
+                check(b.composing.gaveUp, "\(why): not said to be final")
+                b.composing.trying()
+                check(!b.composing.gaveUp, "given up while it tries")
             }
+            let b = Bench.live()
+            b.take(["event": "disconnected", "retry": "stop", "why": "changed"])
+            check(b.composing.gaveUp && b.composing.again == nil, "a lost connection that is final")
+            for (event, retry) in [("disconnected", "backoff"), ("failed", "backoff"), ("failed", "foreground")] {
+                let b = Bench()
+                b.take(["event": event, "retry": retry, "why": "x"])
+                check(!b.composing.gaveUp, "\(event), \(retry): given up")
+            }
+        }
+
+        test("a grant or a refusal of control does not wipe what was said meanwhile") {
+            let mic = "The microphone is off for Kajo. Turn it on in Settings."
+            for leaves in [false, true] {
+                let b = Bench.live()
+                b.composing.takeControl(act: b.act)
+                b.composing.say(mic)
+                if leaves { b.composing.left(act: b.act) } else { b.granted() }
+                check(b.composing.outcome == mic, "leaves \(leaves): “\(b.composing.outcome)”")
+            }
+            let quiet = Bench.live()
+            quiet.composing.takeControl(act: quiet.act)
+            quiet.granted()
+            check(quiet.composing.outcome.isEmpty, quiet.composing.outcome)
         }
 
         test("a failure on the phone itself waits for the person to come back, then tries again") {

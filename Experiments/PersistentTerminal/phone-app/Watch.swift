@@ -536,13 +536,19 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             }
             announceControl(composing.connected || composing.ended ? composing.status : "Control lost. Read only.")
         }
+        // Nothing is left to type into and no draft to keep: the keyboard goes as well.
+        if composing.ended, writing, (draft.text ?? "").isEmpty {
+            writing = false
+            follows = true
+            draft.resignFirstResponder()
+        }
         let live = composing.connected
         // Seen once and not live now: what is shown is an old screen.
         let old = !live && !composing.ended && grid != nil
         back(to: writing ? "Terminal" : backName)
         terminal.alpha = old ? 0.5 : 1
         // The bar has one line; what went wrong can take more, so it is said here whole.
-        let trouble = !live && !composing.ended && composing.again != nil
+        let trouble = !live && !composing.ended && (composing.again != nil || composing.gaveUp)
         var said = [trouble || old ? "\(composing.status)." : ""]
         if let lastLive, old {
             said.append("This is the screen as it was at \(Look.time(lastLive)); the program may have moved on.")
@@ -581,7 +587,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         // the text goes to. Its mode, which is never shortened, says who has control,
         // also after a send that may not have arrived.
         let uncertain = composing.needsDeliveryReview
-        let mode = composing.ended ? "Ended" : old ? "Not live" : !live ? "Wait"
+        let mode = composing.ended ? "Ended" : old ? "Not live" : composing.gaveUp ? "Failed" : !live ? "Wait"
             : composing.controller ? "Write" : writing ? "Read only" : "Live"
         let round = self.round()
         bar.ways = [("Next terminal", 1), ("Previous terminal", -1)].filter { round.next($0.1, from: here) != nil }.map { name, step in
@@ -596,7 +602,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         } else {
             words = [composing.ended ? "Final screen · read only" : composing.status]
         }
-        bar.set(mode, firstOf: words, attention: uncertain || old,
+        bar.set(mode, firstOf: words, attention: uncertain || old || composing.gaveUp,
                 strong: words.count > 1 ? Listing.plain(called, most: 24) : "", typing: composing.controller)
     }
 
@@ -853,12 +859,13 @@ extension WatchController {
         let suite = "kajo.watch.\(UUID().uuidString)"
         guard let defaults = UserDefaults(suiteName: suite) else { exit(2) }
         let store = machineStore(defaults: defaults)
-        func terminal() -> WatchController {
-            let route = ["address": a[3], "user": a[4], "key_file": a[5], "host_key": a[6], "command": a[7]]
+        func terminal(key: String) -> WatchController {
+            let route = ["address": a[3], "user": a[4], "key_file": a[5], "host_key": key, "command": a[7]]
             let stop = Stop(machine: machine, on: Listing.machine(machine.address), handle: a[2], name: "Cursor")
             let page = WatchController(stop, store: store, route: { _ in route })
             return page
         }
+        func terminal() -> WatchController { terminal(key: a[6]) }
         Task { @MainActor in
             do {
                 defer { defaults.removePersistentDomain(forName: suite) }
@@ -866,6 +873,11 @@ extension WatchController {
                 try store.keepLast(machine, handle: "previous", name: "Previous")
                 if a[1] == "--stall-probe" {
                     try await checkStalls(in: window, answers: a[5], terminal)
+                    // The same machine, pinned with a key that differs in one letter.
+                    var other = Array(a[6].split(separator: " ")[1])
+                    other[other.count - 10] = other[other.count - 10] == "A" ? "B" : "A"
+                    try await terminal(key: "ssh-ed25519 " + String(other)).checkRefusedKey(in: window)
+                    fputs("stall: passed\n", stderr)
                     exit(0)
                 }
                 let page = terminal()
@@ -1004,7 +1016,23 @@ extension WatchController {
         fputs(
             "stall: an answer after \(ms(settled)) ms, Back in \(ms(gone)) ms, main thread away for at most "
                 + "\(ms(longest)) ms, \(Int(before)) MiB before and \(Int(after)) after\n", stderr)
-        fputs("stall: passed\n", stderr)
+    }
+
+    /// A machine that shows another key than the pinned one is final, and the whole reason
+    /// is on the screen: nobody should have to guess it from the start of a line.
+    private func checkRefusedKey(in window: UIWindow) async throws {
+        window.rootViewController = self
+        loadViewIfNeeded()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(12))
+        while !composing.gaveUp {
+            guard ContinuousClock.now < deadline else { throw Failure(why: "Another key: \(composing.status)") }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        view.layoutIfNeeded()
+        let note = stale.convert(stale.bounds, to: view)
+        guard composing.status.contains("key"), stale.text == "\(composing.status).", stale.superview?.isHidden == false,
+              view.bounds.contains(note), note.height > 0, bar.shown.mode == "FAILED", composing.again == nil
+        else { throw Failure(why: "Another key: \(bar.shown), the note at \(note) says “\(stale.text)”") }
     }
 
     /// Whether the terminal's columns and rows are the ones this screen has room for.
@@ -1208,6 +1236,7 @@ extension WatchController {
         draft.text = ""
         textViewDidChange(draft)
         guard !inSight() else { throw Failure(why: "An ended terminal still offers a command line") }
+        guard !draft.isFirstResponder else { throw Failure(why: "The keyboard stays over an ended terminal") }
     }
 
     /// The status bar never hides which terminal a draft goes to, whatever text size the
