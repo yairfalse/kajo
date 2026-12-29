@@ -455,6 +455,24 @@ impl Engine {
     pub fn paste(&self) -> Result<bool> {
         self.mode(2004)
     }
+    /// Whether the program is in the middle of a frame that it wants shown only as a whole.
+    pub fn held(&self) -> Result<bool> {
+        self.mode(2026)
+    }
+    /// Ends that frame for a program that does not.
+    pub fn let_go(&mut self) -> Result<()> {
+        let shown = Mode {
+            mode: 2026,
+            value: false,
+        };
+        unsafe {
+            check(ghostty_terminal_set(
+                self.term,
+                TERMINAL_OPT_MODE,
+                val(&shown),
+            ))
+        }
+    }
     /// Whether the wheel sends arrow keys to a full-screen program.
     pub fn alternate_scroll(&self) -> Result<bool> {
         self.mode(1007)
@@ -1384,6 +1402,7 @@ mod abi {
         TERMINAL_OPT_SCROLLBACK_MAX_BYTES = 28;
         TERMINAL_OPT_SCROLLBACK_MAX_LINES = 29;
         TERMINAL_OPT_CONTINUATION_MAX_BYTES = 32;
+        TERMINAL_OPT_MODE = 35;
         TERMINAL_DATA_COLS = 1;
         TERMINAL_DATA_ROWS = 2;
         TERMINAL_DATA_CURSOR_X = 3;

@@ -1423,6 +1423,112 @@ fn stop_ends_background_jobs_of_the_session_and_tells_viewers_it_ended() -> R<()
     Ok(())
 }
 
+/// A viewer that takes each screen as it comes.
+struct Watcher(Peer, kajo_client_core::wire::View);
+impl Watcher {
+    fn new(l: &Lab, id: &str) -> R<Self> {
+        let mut peer = l.open(id, "observe")?;
+        peer.until(19)?;
+        let mut grid = kajo_client_core::wire::View::default();
+        grid.apply(&peer.until(12)?)?;
+        Ok(Self(peer, grid))
+    }
+    /// Every screen up to one that says `last`, or to the end of the terminal.
+    fn screens(&mut self, last: &str) -> R<Vec<Vec<String>>> {
+        let mut seen = vec![];
+        for _ in 0..2000 {
+            let (kind, body) = self.0.get()?;
+            if kind == 15 {
+                return Ok(seen);
+            }
+            if kind == 12 {
+                self.1.apply(&body)?;
+                seen.push(kajo_client_core::view::text(&self.1));
+                if seen.last().unwrap().iter().any(|row| row.contains(last)) {
+                    return Ok(seen);
+                }
+            }
+        }
+        Err(format!("no {last}").into())
+    }
+}
+
+#[test]
+fn a_viewer_sees_only_whole_frames_of_a_program_that_marks_them() -> R<()> {
+    let l = lab("wf")?;
+    let id = l.cli(&["create", "frames", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.attach(&id, "control")?;
+    let mut watcher = Watcher::new(&l, &id)?;
+    // With a rest after each frame, and with the next one right behind it.
+    for (round, rest) in [("A", "sleep .04"), ("B", ":")] {
+        p.send(
+            5,
+            format!(
+                "clear; for n in 1 2 3 4 5 6 7 8; do printf '\\033[?2026h\\033[HTOP%s\\n' {round}$n; \
+                 sleep .04; printf 'END%s\\033[?2026l' {round}$n; {rest}; done; \
+                 printf '\\nov%s\\n' er{round}\n"
+            )
+            .as_bytes(),
+        )?;
+        let mut whole = String::new();
+        for screen in watcher.screens(&format!("over{round}"))? {
+            if let Some(n) = screen[0].strip_prefix(&format!("TOP{round}")) {
+                assert_eq!(screen[1], format!("END{round}{n}"), "half of a frame");
+                if !whole.ends_with(n) {
+                    whole += n;
+                }
+            }
+        }
+        assert_eq!(whole, "12345678", "{rest}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_frame_that_never_ends_is_shown_after_a_second_and_at_the_end() -> R<()> {
+    let l = lab("ne")?;
+    let id = l.cli(&["create", "stuck", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.attach(&id, "control")?;
+    let mut watcher = Watcher::new(&l, &id)?;
+    p.send(
+        5,
+        b"printf '\\033[?2026hst%s' uck; echo $$ > held; sleep 3\n",
+    )?;
+    l.file("held")?;
+    let begun = Instant::now();
+    watcher.screens("stuck")?;
+    let waited = begun.elapsed();
+    assert!(
+        waited > Duration::from_millis(700) && waited < Duration::from_millis(2500),
+        "{waited:?}"
+    );
+    p.send(5, b"printf '\\033[?2026hb%s' ye; exit\n")?;
+    watcher.screens("nothing says this")?;
+    let last = kajo_client_core::view::text(&watcher.1);
+    assert!(last.iter().any(|row| row.contains("bye")), "{last:?}");
+    Ok(())
+}
+
+#[test]
+fn one_who_comes_in_the_middle_of_a_frame_takes_nothing_from_the_others() -> R<()> {
+    let l = lab("mf")?;
+    let id = l.cli(&["create", "middle", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.attach(&id, "control")?;
+    let mut watcher = Watcher::new(&l, &id)?;
+    p.send(
+        5,
+        b"clear; printf '\\033[?2026h\\033[5;1Hfi%s' rst; echo $$ > held; sleep .5; printf '\\033[6;1Hsec%s\\033[?2026l' ond; sleep 9\n",
+    )?;
+    l.file("held")?;
+    cells_of(&l, &id)?;
+    watcher.screens("second")?;
+    assert_eq!(watcher.1.rows, cells_of(&l, &id)?.rows);
+    Ok(())
+}
+
 #[test]
 fn every_viewer_is_told_of_a_stop_before_the_owner_goes() -> R<()> {
     // The owner exits right after a stop. Each viewer's end is written by a thread of

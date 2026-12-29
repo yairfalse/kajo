@@ -201,7 +201,7 @@ impl Source {
                 }
                 (
                     e.master.as_raw_fd(),
-                    frames.timeout(now, if replies { 5 } else { 500 }),
+                    frames.timeout(now, d.patience(if replies { 5 } else { 500 })),
                 )
             }
             Self::Remote(h) => (h.wake.as_raw_fd(), 500),
@@ -821,7 +821,7 @@ impl Pane {
             Source::Local(d) => {
                 let running = d.desktop().status.is_none();
                 let mut wrote = false;
-                let mut changed = dirty || self.serial == 0;
+                let mut moved = dirty || self.serial == 0;
                 if !self.pending.is_empty() {
                     match d.try_input(self.pending.make_contiguous()) {
                         Ok(written) => {
@@ -833,15 +833,15 @@ impl Pane {
                                 return Err(e);
                             }
                             self.pending.clear();
-                            changed = true;
+                            moved = true;
                         }
                     }
                 }
-                changed |= drain.read(d, &mut self.frames)?;
+                let output = drain.read(d, &mut self.frames)?;
                 finds = d.find_step()?;
-                changed |= finds.is_some();
+                moved |= finds.is_some();
                 let ended = d.ended();
-                if changed {
+                if output || moved {
                     self.history_sequence += 1;
                 }
                 // Even an uninterrupted run of page requests must drain the
@@ -853,6 +853,7 @@ impl Pane {
                 let lifecycle = (ended && !self.over)
                     || finds.is_some()
                     || running != d.desktop().status.is_none();
+                let changed = d.shows(output, moved)?;
                 let now = Instant::now();
                 let present = if wrote && !lifecycle {
                     self.frames.after_write(now, changed)

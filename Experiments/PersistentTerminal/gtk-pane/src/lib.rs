@@ -1053,10 +1053,11 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
     loop {
         #[cfg(test)]
         TURNS.set(TURNS.get() + 1);
-        let mut dirty = direct.drain_desktop()? || initial || std::mem::take(&mut last);
+        let output = direct.drain_desktop()?;
+        let mut dirty = initial || std::mem::take(&mut last);
         let mut interactive = std::mem::take(&mut initial);
         let mut report = false;
-        if dirty {
+        if output || dirty {
             // Before the viewer can see anything of this output, its title included.
             rx.lock().unwrap().keyboard = direct.keyboard()?;
             let now = direct.title()?;
@@ -1204,6 +1205,7 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                 draining = true;
             }
         }
+        let dirty = direct.shows(output, dirty)?;
         if let Some(cut) = direct.present_if_due(dirty, interactive)? {
             #[cfg(test)]
             CUTS.set(CUTS.get() + 1);

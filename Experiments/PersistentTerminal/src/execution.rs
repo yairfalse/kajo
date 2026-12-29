@@ -451,6 +451,49 @@ impl FrameClock {
     }
 }
 
+/// How long a program can take for a frame that it wants shown only as a whole.
+pub(super) const WHOLE: Duration = Duration::from_secs(1);
+const FRAME_BEGINS: &[u8] = b"\x1b[?2026h";
+
+/// Where the last such frame begins in this output.
+pub(super) fn last_frame(output: &[u8]) -> Option<usize> {
+    let size = FRAME_BEGINS.len();
+    output
+        .windows(size)
+        .rposition(|bytes| bytes == FRAME_BEGINS)
+}
+
+/// A frame that the program has not finished.
+#[derive(Default)]
+struct Held {
+    since: Option<Instant>,
+    /// The surface has the screen from before it, which was not presented yet.
+    whole: bool,
+    /// The same, and the viewer was not told.
+    fresh: bool,
+    /// There is output that the viewer was not told of.
+    withheld: bool,
+    /// The end of the last block, as the mark can be cut in two.
+    tail: Vec<u8>,
+}
+
+impl Held {
+    /// Where to stop feeding this block to look at a whole screen.
+    fn begins(&mut self, block: &[u8]) -> Option<usize> {
+        let most = FRAME_BEGINS.len() - 1;
+        let head = &block[..block.len().min(most)];
+        self.tail.extend(head);
+        let cut = last_frame(&self.tail).map(|_| 0);
+        if block.len() >= most {
+            self.tail.clear();
+            self.tail.extend(&block[block.len() - most..]);
+        } else {
+            self.tail.drain(..self.tail.len().saturating_sub(most));
+        }
+        last_frame(block).or(cut)
+    }
+}
+
 /// Where the selected match is in the view, cut to its first row.
 fn found(term: &mut Engine) -> Result<Option<Found>> {
     let Some([from, to]) = term.searched()? else {
@@ -472,6 +515,7 @@ pub struct Direct {
     surface: Surface,
     clock: FrameClock,
     deferred: bool,
+    held: Held,
     /// Which ways to go, up or down, once the running search has seen enough.
     finding: Vec<bool>,
     /// What the search is for, and whether it has seen everything.
@@ -528,6 +572,7 @@ impl Direct {
             surface: Surface::default(),
             clock: FrameClock::default(),
             deferred: false,
+            held: Held::default(),
             finding: Vec::new(),
             sought: Default::default(),
             #[cfg(target_os = "macos")]
@@ -602,14 +647,15 @@ impl Direct {
         listen: bool,
     ) -> Result<bool> {
         let ended = self.ended();
+        let patience = self.patience(500);
         let e = self.inner.as_mut().unwrap();
         let replies = self.remaining == 0 && !e.term.pending_replies().is_empty();
         // A descendant can hold the PTY open silently after leader exit.
         // Keep reaping bounded, but don't wake for queued keys behind a suffix.
         let timeout = if replies {
-            e.retry_delay.as_millis() as i32
+            patience.min(e.retry_delay.as_millis() as i32)
         } else {
-            500
+            patience
         };
         let timeout = self.clock.timeout(Instant::now(), self.deferred, timeout);
         // A search goes on between two looks at the terminal and the viewer.
@@ -723,8 +769,21 @@ impl Direct {
         .inspect_err(|_| e.retired = true)?;
         match block {
             Some(0) => e.end(),
-            Some(n) if self.remaining != 0 => e.term.feed(&buf[..n]),
-            Some(n) => e.feed(&buf[..n]),
+            Some(n) => {
+                let begins = self.held.begins(&buf[..n]);
+                let (seen, rest) = buf[..n].split_at(begins.unwrap_or(0));
+                e.term.feed(seen);
+                if begins.is_some() && !e.term.held()? {
+                    // One that draws without a rest is never seen between two frames.
+                    self.surface.refresh(&mut e.term)?;
+                    self.held.since = None;
+                    (self.held.whole, self.held.fresh) = (true, true);
+                }
+                e.term.feed(rest);
+                if self.remaining == 0 {
+                    e.flush_replies();
+                }
+            }
             None if self.remaining == 0 => e.flush_replies(),
             None => (),
         }
@@ -1051,6 +1110,39 @@ impl Direct {
         self.surface.refresh(&mut e.term)
     }
 
+    /// Whether there is something to present, after a read that brought `output` and with
+    /// `view` if the user moved or marked the view. Output waits for the end of its frame.
+    /// One that takes longer than `WHOLE` is shown as it is, as a program can forget to
+    /// end it.
+    pub fn shows(&mut self, output: bool, view: bool) -> Result<bool> {
+        self.held.withheld |= output;
+        let e = self.inner.as_mut().unwrap();
+        let mut held = !e.eof && !e.retired && e.term.held()?;
+        if held {
+            let since = self.held.since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= WHOLE {
+                e.term.let_go()?;
+                held = false;
+            }
+        }
+        if held && !view {
+            return Ok(std::mem::take(&mut self.held.fresh));
+        }
+        if !held {
+            self.held.since = None;
+        }
+        (self.held.whole, self.held.fresh) = (false, false);
+        Ok(std::mem::take(&mut self.held.withheld) || view)
+    }
+
+    /// How many milliseconds to wait, `normal` at most, if a frame is not finished.
+    pub(super) fn patience(&self, normal: i32) -> i32 {
+        self.held.since.map_or(normal, |since| {
+            let left = WHOLE.saturating_sub(since.elapsed()).as_nanos();
+            normal.min(left.div_ceil(1_000_000) as i32)
+        })
+    }
+
     /// For a viewer that drains before handling input. Flush on interaction and EOF;
     /// otherwise retain pending damage across turns, including dry polls.
     pub fn present_if_due(
@@ -1069,7 +1161,9 @@ impl Direct {
 
     /// One local painter consumes accumulated damage; no packet or grid copy.
     pub fn present(&mut self) -> Result<Presentation<'_>> {
-        self.refresh()?;
+        if !std::mem::take(&mut self.held.whole) {
+            self.refresh()?;
+        }
         Ok(self.surface.present())
     }
 
@@ -2258,5 +2352,106 @@ fn a_program_that_asks_hears_which_key_was_pressed() -> Result<()> {
 
     term.feed(b"\x1b[<u");
     assert_eq!(term.keyboard()?, 0, "and gives the keyboard back");
+    Ok(())
+}
+
+/// What a tab shows of `line`, as its first two rows, and how many turns that took.
+#[cfg(test)]
+fn turns(line: &str, typing: bool) -> Result<(Vec<[String; 2]>, usize)> {
+    use std::os::{fd::AsFd, unix::net::UnixStream};
+    let mut d = Direct::spawn({
+        let mut sh = Command::new("/bin/sh");
+        sh.args(["-c", line]);
+        sh
+    })?;
+    let (wake, _writer) = UnixStream::pair()?;
+    let (mut seen, mut turns) = (vec![], 0);
+    while !d.ended() {
+        turns += 1;
+        let output = d.drain_desktop()?;
+        let changed = d.shows(output, false)?;
+        if let Some(cut) = d.present_if_due(changed, typing)? {
+            let rows = super::view::text(cut.grid);
+            seen.push([rows[0].clone(), rows[1].clone()]);
+        }
+        // After the end it would wait for the viewer alone.
+        if !d.ended() {
+            assert!(d.wait_for_activity(wake.as_fd(), false, true)?);
+        }
+    }
+    Ok((seen, turns))
+}
+
+#[test]
+fn a_tab_shows_only_whole_frames_of_a_program_that_marks_them() -> Result<()> {
+    // With a rest after each frame, with the next one right behind it, and with a mark
+    // that comes in two parts. The user can type all the time.
+    for (rest, begin) in [
+        ("sleep .03", "'\\033[?2026h'"),
+        (":", "'\\033[?2026h'"),
+        (":", "'\\033[?20'; sleep .02; printf '26h'"),
+    ] {
+        for typing in [false, true] {
+            let (seen, turns) = turns(
+                &format!(
+                    "for n in 1 2 3 4 5 6; do printf {begin}; printf '\\033[HTOP%s\\n' $n; sleep .03; \
+                     printf 'END%s\\033[?2026l' $n; {rest}; done; sleep .03"
+                ),
+                typing,
+            )?;
+            let mut whole = String::new();
+            for [top, end] in seen {
+                if let Some(n) = top.strip_prefix("TOP") {
+                    assert_eq!(end, format!("END{n}"), "half of a frame: {rest} {begin}");
+                    if !whole.ends_with(n) {
+                        whole += n;
+                    }
+                }
+            }
+            assert_eq!(whole, "123456", "{rest} {begin}");
+            assert!(turns < 150, "{turns} turns");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_tab_shows_a_frame_that_never_ends_after_a_second() -> Result<()> {
+    let begun = Instant::now();
+    let (seen, turns) = turns(
+        "printf '\\033[?2026hstuck'; sleep 1.6; printf ' end'",
+        false,
+    )?;
+    assert!(begun.elapsed() > Duration::from_millis(1500));
+    assert!(seen.iter().any(|[top, _]| top == "stuck"), "{seen:?}");
+    assert!(turns < 50, "{turns} turns");
+    // At the end there is nothing to wait for.
+    let begun = Instant::now();
+    let mut d = Direct::spawn({
+        let mut sh = Command::new("/bin/sh");
+        sh.args(["-c", "printf '\\033[?2026hlast'"]);
+        sh
+    })?;
+    while !d.ended() {
+        d.pump(Duration::from_millis(10))?;
+    }
+    assert!(d.shows(true, false)?);
+    assert_eq!(super::view::text(d.present()?.grid)[0], "last");
+    assert!(begun.elapsed() < WHOLE);
+    Ok(())
+}
+
+#[test]
+fn moving_the_view_does_not_wait_for_a_frame() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.engine().feed(b"\x1b[?2026hhalf");
+    assert!(!d.shows(true, false)?);
+    assert!(d.shows(false, true)?);
+    assert_eq!(super::view::text(d.present()?.grid)[0], "half");
+    // The rest comes with the end, and only once.
+    d.engine().feed(b" and half\x1b[?2026l");
+    assert!(d.shows(true, false)?);
+    assert_eq!(super::view::text(d.present()?.grid)[0], "half and half");
+    assert!(!d.shows(false, false)?);
     Ok(())
 }
