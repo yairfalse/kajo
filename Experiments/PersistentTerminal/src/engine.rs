@@ -1041,7 +1041,7 @@ impl Engine {
             },
         })
     }
-    /// Whether the cursor is to blink, as of the last `rows`. It does until a program asks
+    /// Whether the cursor is to blink, as of the last `look`. It does until a program asks
     /// for a steady one.
     pub fn cursor_blinks(&self) -> Result<bool> {
         let mut blinks = false;
@@ -1054,7 +1054,7 @@ impl Engine {
         }
         Ok(blinks)
     }
-    /// The cursor a program asked for, as of the last `rows`.
+    /// The cursor a program asked for, as of the last `look`.
     pub fn cursor_shape(&self) -> Result<Option<Shape>> {
         let mut style = 0i32;
         // The pinned header specifies GhosttyCursorStyle (a C enum).
@@ -1076,10 +1076,24 @@ impl Engine {
         &mut self,
         all: bool,
         row_capacity: usize,
+        append: impl FnMut(&mut Vec<u8>, Cell<'_>),
+    ) -> Result<Vec<(u16, Vec<u8>)>> {
+        self.look()?;
+        self.seen_rows(all, row_capacity, append)
+    }
+    /// Keeps the screen as it is now for `seen_rows`, whatever comes after it.
+    pub fn look(&mut self) -> Result<()> {
+        unsafe { check(ghostty_render_state_update(self.state, self.term)) }
+    }
+    /// The rows of the last `look`: all of them, or those that changed since this was
+    /// last called.
+    pub fn seen_rows(
+        &mut self,
+        all: bool,
+        row_capacity: usize,
         mut append: impl FnMut(&mut Vec<u8>, Cell<'_>),
     ) -> Result<Vec<(u16, Vec<u8>)>> {
         unsafe {
-            check(ghostty_render_state_update(self.state, self.term))?;
             check(ghostty_render_state_get(
                 self.state,
                 RENDER_STATE_DATA_ROW_ITERATOR,

@@ -329,12 +329,21 @@ struct Surface {
     marks: super::marks::Marks,
     view: u32,
     marked: Option<super::Marked>,
+    /// What the engine looked at and `take` did not read yet: the state of the grid, and
+    /// of the row below it.
+    seen: Option<[[u16; 10]; 2]>,
 }
 
 impl Surface {
     fn refresh(&mut self, term: &mut Engine) -> Result<()> {
+        self.look(term)?;
+        self.take(term)
+    }
+
+    /// Keeps the view as it is now, to be read by `take` after more output. That costs a
+    /// program little that draws many more frames than anyone can see.
+    fn look(&mut self, term: &mut Engine) -> Result<()> {
         self.found = found(term)?;
-        let old = self.grid.meta;
         let mut meta = super::metadata(&term.screen()?);
         // The engine places the cursor on the running screen. Move it with a
         // view that is scrolled up, until it leaves the grid.
@@ -359,10 +368,26 @@ impl Surface {
                 next
             }
         };
+        term.look()?;
+        let shown = usize::from(meta[1]) + usize::from(self.part > 0);
+        (self.view, self.marked) = self.marks.show(term, shown, meta[0])?;
+        self.seen = Some([meta, next]);
+        if self.part > 0 {
+            // The row below is only there now.
+            self.take(term)?;
+        }
+        Ok(())
+    }
+
+    fn take(&mut self, term: &mut Engine) -> Result<()> {
+        let Some([meta, next]) = self.seen.take() else {
+            return Ok(());
+        };
+        let old = self.grid.meta;
         // Extracting rows consumes the engine's dirty flags. On any failure
         // rebuild from a full cut, never apply a delta to a stale base.
         let full = !std::mem::take(&mut self.valid) || old[..2] != meta[..2] || old[4] != meta[4];
-        let rows = term.rows(full, super::row_capacity(meta[0]), super::append_cell)?;
+        let rows = term.seen_rows(full, super::row_capacity(meta[0]), super::append_cell)?;
         if full && rows.len() != usize::from(meta[1]) {
             return Err(bad("incomplete viewport"));
         }
@@ -397,7 +422,6 @@ impl Surface {
                 self.below = Some(below);
             }
         }
-        (self.view, self.marked) = self.marks.show(term, &self.grid, self.below.as_ref())?;
         Ok(())
     }
 
@@ -467,8 +491,8 @@ pub(super) fn last_frame(output: &[u8]) -> Option<usize> {
 #[derive(Default)]
 struct Held {
     since: Option<Instant>,
-    /// Since when the surface has the screen from before it, which was not presented yet.
-    whole: Option<Instant>,
+    /// The surface has the screen from before it, which was not presented yet.
+    whole: bool,
     /// The same, and the viewer was not told.
     fresh: bool,
     /// There is output that the viewer was not told of.
@@ -491,13 +515,6 @@ impl Held {
             self.tail.drain(..self.tail.len().saturating_sub(most));
         }
         last_frame(block).or(cut)
-    }
-
-    /// Whether to look at the screen before a frame again. In a flood there are many more
-    /// than anyone can see, and one that is almost new will do if more follows at once.
-    fn due(&self, block: usize) -> bool {
-        let new = |at: Instant| at.elapsed() < Duration::from_millis(1);
-        block < 1024 || !self.whole.is_some_and(new)
     }
 }
 
@@ -775,18 +792,25 @@ impl Direct {
         )
         .inspect_err(|_| e.retired = true)?;
         match block {
-            Some(0) => e.end(),
+            Some(0) => {
+                e.end();
+                (self.held.whole, self.held.fresh) = (false, false);
+            }
             Some(n) => {
                 let begins = self.held.begins(&buf[..n]);
                 let (seen, rest) = buf[..n].split_at(begins.unwrap_or(0));
                 e.term.feed(seen);
-                if begins.is_some() && self.held.due(n) && !e.term.held()? {
+                if begins.is_some() && !e.term.held()? {
                     // One that draws without a rest is never seen between two frames.
-                    self.surface.refresh(&mut e.term)?;
+                    self.surface.look(&mut e.term)?;
                     self.held.since = None;
-                    (self.held.whole, self.held.fresh) = (Some(Instant::now()), true);
+                    (self.held.whole, self.held.fresh) = (true, true);
                 }
                 e.term.feed(rest);
+                if self.held.whole && !e.term.held()? {
+                    // There is a newer whole one.
+                    (self.held.whole, self.held.fresh) = (false, false);
+                }
                 if self.remaining == 0 {
                     e.flush_replies();
                 }
@@ -1138,7 +1162,7 @@ impl Direct {
         if !held {
             self.held.since = None;
         }
-        (self.held.whole, self.held.fresh) = (None, false);
+        (self.held.whole, self.held.fresh) = (false, false);
         Ok(std::mem::take(&mut self.held.withheld) || view)
     }
 
@@ -1168,7 +1192,10 @@ impl Direct {
 
     /// One local painter consumes accumulated damage; no packet or grid copy.
     pub fn present(&mut self) -> Result<Presentation<'_>> {
-        if self.held.whole.take().is_none() {
+        if std::mem::take(&mut self.held.whole) {
+            let e = self.inner.as_mut().unwrap();
+            self.surface.take(&mut e.term)?;
+        } else {
             self.refresh()?;
         }
         Ok(self.surface.present())
@@ -2442,15 +2469,73 @@ fn the_begin_of_a_frame_is_found_wherever_a_read_cuts_it() {
 }
 
 #[test]
-fn only_a_flood_leaves_out_a_frame_and_never_the_last_before_a_rest() {
-    let mut held = Held::default();
-    assert!(held.due(1024));
-    // One was kept just now and not presented yet.
-    held.whole = Some(Instant::now() + Duration::from_secs(9));
-    assert!(!held.due(1024));
-    assert!(held.due(1023), "a short read has nothing behind it");
-    held.whole = Instant::now().checked_sub(Duration::from_millis(1));
-    assert!(held.due(1024));
+fn a_view_that_is_read_later_is_the_one_that_was_looked_at() -> Result<()> {
+    let (mut term, mut reference) = (terminal()?, terminal()?);
+    let (mut kept, mut drawn) = (Surface::default(), super::wire::View::default());
+    let mut wanted = super::view::text(&drawn);
+    let mut number = 7u32;
+    let mut random = |below: u32| {
+        number = number.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        (number >> 16) % below
+    };
+    for step in 0..3000 {
+        let output = match random(8) {
+            0 => format!("\r\nline {step}"),
+            1 => "\x1b[2J".into(),
+            2 => format!("\x1b[?1049{}", if random(2) == 0 { 'h' } else { 'l' }),
+            3 => format!("\x1b[{};{}r", 1 + random(5), 8 + random(9)),
+            _ => format!("\x1b[{};{}Hat {step}\x1b[K", 1 + random(24), 1 + random(60)),
+        };
+        term.feed(output.as_bytes());
+        reference.feed(output.as_bytes());
+        // Some views are never read: a newer one takes their place.
+        if random(3) == 0 {
+            kept.look(&mut term)?;
+            let mut now = Surface::default();
+            now.refresh(&mut reference)?;
+            wanted = super::view::text(&now.grid);
+        }
+        if random(4) == 0 && kept.seen.is_some() {
+            kept.take(&mut term)?;
+            // What a viewer has that repaints only the damaged rows.
+            let cut = kept.present();
+            drawn.rows.resize(cut.grid.rows.len(), Default::default());
+            drawn.meta = cut.grid.meta;
+            for y in cut.repaint() {
+                drawn.rows[y] = cut.grid.rows[y].clone();
+            }
+            assert_eq!(super::view::text(&drawn), wanted, "step {step}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_finished_frame_is_presented_even_if_nobody_asked_whether_to() -> Result<()> {
+    // Also one that ends with its program.
+    for end in ["\\033[?2026l", ""] {
+        let mut d = Direct::spawn({
+            let mut sh = Command::new("/bin/sh");
+            let line = format!("printf '\\033[?2026hhalf'; sleep .2; printf ' and half{end}'");
+            sh.args(["-c", &line]);
+            sh
+        })?;
+        while !d.ended() {
+            d.pump(Duration::from_millis(10))?;
+        }
+        assert_eq!(super::view::text(d.present()?.grid)[0], "half and half");
+    }
+    // And one that begins and ends in a single read, while the program goes on.
+    use std::io::Write;
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    let (master, mut program) = std::os::unix::net::UnixStream::pair()?;
+    master.set_nonblocking(true)?;
+    let master = std::os::fd::OwnedFd::from(master).into();
+    let _real = std::mem::replace(&mut d.inner.as_mut().unwrap().master, master);
+    program.write_all(b"old\x1b[?2026h and new\x1b[?2026l")?;
+    assert!(d.pump(Duration::from_secs(1))?);
+    assert_eq!(super::view::text(d.present()?.grid)[0], "old and new");
+    Ok(())
 }
 
 #[test]

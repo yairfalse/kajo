@@ -483,6 +483,12 @@ impl Owner {
         self.event(VT, b"");
         Ok(())
     }
+    /// Shows a frame that is not finished as it is.
+    fn show_part(&mut self) {
+        if self.held.is_some() {
+            self.event(VT, b"");
+        }
+    }
     fn event(&mut self, k: u8, p: &[u8]) {
         // An end carries no screen, so it comes after the last one.
         if self.held.take().is_some() && k == END {
@@ -885,6 +891,8 @@ impl Owner {
     }
 
     fn page(&mut self, r: &Req, tx: &Tx) -> Result<()> {
+        // A sequence stands for one state of the earlier output.
+        self.show_part();
         if r.data.len() == 22 {
             let q = HistoryRequest::decode(&r.data).ok_or_else(|| bad("history bounds"))?;
             try_send(
@@ -954,9 +962,7 @@ impl Owner {
             return Err(bad("subscriber limit"));
         }
         // The whole screen for one takes from what is new for the others.
-        if self.held.is_some() {
-            self.event(VT, b"");
-        }
+        self.show_part();
         let (k, data) = (ROWS, self.render(true)?);
         try_send(tx, frame(k, self.seq, &data));
         if frames > 1 && self.exec.eof {

@@ -1514,6 +1514,27 @@ fn a_frame_that_never_ends_is_shown_after_a_second_and_at_the_end() -> R<()> {
 }
 
 #[test]
+fn pages_of_history_are_of_one_state_also_in_the_middle_of_a_frame() -> R<()> {
+    let l = lab("hf")?;
+    let id = l.cli(&["create", "pages", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.attach(&id, "control")?;
+    p.send(
+        5,
+        b"seq 1 60; printf '\\033[?2026h'; echo a > one; until test -f go; do sleep .01; done; seq 61 90; echo b > two; sleep 9\n",
+    )?;
+    l.file("one")?;
+    let page: serde_json::Value = serde_json::from_str(&l.cli(&["history", &id, "0", "4"])?)?;
+    let cut = page["sequence"].to_string();
+    fs::write(l.d.join("go"), b"")?;
+    l.file("two")?;
+    let next = l.cli(&["history", &id, "4", "4", &cut]);
+    let why = next.unwrap_err().to_string();
+    assert!(why.contains("history changed"), "{why}");
+    Ok(())
+}
+
+#[test]
 fn one_who_comes_in_the_middle_of_a_frame_takes_nothing_from_the_others() -> R<()> {
     let l = lab("mf")?;
     let id = l.cli(&["create", "middle", l.d.to_str().unwrap()])?;
