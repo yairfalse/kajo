@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 const INTENT_LIMIT: usize = 200;
 const SHOWN: usize = 100;
-const REMARKS: usize = 32;
+const REMARKS: usize = 100;
 /// Folders in which toimija is asked, and how long all of them may take.
 const ASKED: usize = 32;
 const PATIENCE: Duration = Duration::from_secs(2);
@@ -317,13 +317,20 @@ fn sessions(folders: BTreeMap<PathBuf, Vec<i32>>, open: &mut Open) -> Vec<WorkSe
             }
         }
     }
+    keep(remarks, open);
+    found
+}
+
+/// Takes toimija's remarks, and says how many there were too many.
+fn keep(mut remarks: Vec<String>, open: &mut Open) {
     if remarks.len() > REMARKS {
         let more = remarks.len() - REMARKS;
         remarks.truncate(REMARKS);
-        remarks.push(format!("and {more} more"));
+        open.partial = true;
+        let why = "more remarks of toimija are not kept. `toimija sessions` shows them.";
+        open.warnings.push(format!("{more} {why}"));
     }
     open.remarks = remarks;
-    found
 }
 
 /// Whether a process still runs, whoever's it is.
@@ -445,16 +452,26 @@ impl Open {
         let mut lines = Vec::new();
         // What a listed piece of work opened for itself is named with it, unless it says
         // itself what it is for.
-        let listed: HashSet<i32> = self.work.iter().filter_map(|it| it.session).collect();
+        let owner = |it: &Work| {
+            let session = it.within.filter(|_| it.intent.is_none())?;
+            self.work.iter().position(|it| it.session == Some(session))
+        };
+        // The one that is listed: what opened this can itself be named with another.
         let part_of = |it: &Work| {
-            let owner = it.within.filter(|_| it.intent.is_none());
-            owner.filter(|owner| listed.contains(owner))
+            let mut found = owner(it)?;
+            for _ in &self.work {
+                match owner(&self.work[found]) {
+                    Some(next) => found = next,
+                    None => return Some(found),
+                }
+            }
+            None
         };
         let name = |it: &Work| {
             let name = it.program.as_deref();
             name.unwrap_or("a program of another user").to_string()
         };
-        for work in &self.work {
+        for (at, work) in self.work.iter().enumerate() {
             if part_of(work).is_some() {
                 continue;
             }
@@ -475,7 +492,7 @@ impl Open {
                 lines.push(program);
             }
             let opened: Vec<String> = (self.work.iter())
-                .filter(|it| work.session.is_some() && part_of(it) == work.session)
+                .filter(|it| part_of(it) == Some(at))
                 .map(name)
                 .collect();
             if !opened.is_empty() {
@@ -783,6 +800,47 @@ mod tests {
         open.work[0].intent = None;
         open.work.pop();
         assert_eq!(open.lines(31)[0], "make");
+    }
+
+    #[test]
+    fn work_opened_by_work_that_was_opened_is_named_with_the_first() {
+        let work = |program: &str, session, within| Work {
+            intent: None,
+            program: Some(program.into()),
+            directory: None,
+            since: None,
+            pid: None,
+            session: Some(session),
+            within,
+        };
+        let mut open = Open {
+            work: vec![
+                work("make", 3, Some(2)),
+                work("nvim", 2, Some(1)),
+                work("xterm", 1, None),
+            ],
+            ..Open::default()
+        };
+        assert_eq!(open.lines(0), ["xterm", "  opened make, nvim"]);
+        // One whose opener is not in the list, as one that ended since, stands for itself.
+        open.work.push(work("top", 5, Some(99)));
+        assert_eq!(open.lines(0)[2], "top");
+        // An answer that makes no sense hides nothing either.
+        open.work[2].within = Some(3);
+        let lines = open.lines(0).join("\n");
+        assert!(["make", "nvim", "xterm"]
+            .iter()
+            .all(|it| lines.contains(it)));
+    }
+
+    #[test]
+    fn remarks_that_are_too_many_are_missed_aloud() {
+        let mut open = Open::default();
+        keep(vec!["one".into(); REMARKS], &mut open);
+        assert_eq!((open.remarks.len(), open.partial), (REMARKS, false));
+        keep(vec!["one".into(); REMARKS + 2], &mut open);
+        assert_eq!((open.remarks.len(), open.partial), (REMARKS, true));
+        assert!(open.warnings[0].starts_with("2 more remarks"));
     }
 
     #[test]
