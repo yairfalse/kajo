@@ -125,6 +125,10 @@ enum Action {
 /// A view: its operation, where its frames go, how many it still takes, whether its
 /// connection lives and, once known, the signal that connection gives after each write.
 type View = (u8, Tx, u32, Arc<AtomicBool>, Option<Receiver<()>>);
+const VIEWS: usize = 12;
+/// Each view of a desktop pane listens for signs too. The rest is for what they ask and type:
+/// panes that only watch may never keep the one in control from being heard.
+const CONNECTIONS: usize = VIEWS + signs::Teller::MOST + 4;
 const CALLS: usize = 64;
 const EVENTS: usize = 32;
 const REAPED: &[u8] = b"stopped; direct child reaped";
@@ -162,7 +166,7 @@ fn listen(sock: UnixListener, calls: Calls, q: SyncSender<E>) {
                     continue;
                 }
             };
-            if live.fetch_add(1, Ordering::AcqRel) >= 16 {
+            if live.fetch_add(1, Ordering::AcqRel) >= CONNECTIONS {
                 live.fetch_sub(1, Ordering::AcqRel);
                 let _ = s.set_write_timeout(Some(Duration::from_millis(100)));
                 let _ = s.write_all(&frame(ERR, 0, at_capacity(&calls)));
@@ -940,7 +944,7 @@ impl Owner {
         if frames != u32::MAX && !(1..=65536).contains(&frames) {
             return Err(bad("invalid attach frame count"));
         }
-        if self.views.len() >= 12 {
+        if self.views.len() >= VIEWS {
             return Err(bad("subscriber limit"));
         }
         let (k, data) = (ROWS, self.render(true)?);

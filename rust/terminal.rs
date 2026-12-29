@@ -41,14 +41,18 @@ pub struct Deck {
 struct Notices {
     line: glib::WeakRef<gtk::Label>,
     of: HashMap<PaneId, String>,
-    shown: String,
+    shown: Option<(PaneId, String)>,
 }
 
 impl Notices {
     #[cfg(any(test, feature = "ghostty-pane"))]
     fn set(&mut self, id: PaneId, line: &gtk::Label, text: &str, open: bool) {
         self.line = line.downgrade();
-        self.of.insert(id, text.into());
+        if text.is_empty() {
+            self.of.remove(&id);
+        } else {
+            self.of.insert(id, text.into());
+        }
         if open {
             self.show(id);
         }
@@ -56,13 +60,23 @@ impl Notices {
 
     /// This pane is the open one now.
     fn show(&mut self, id: PaneId) {
-        let own = self.of.get(&id).cloned().unwrap_or_default();
+        let own = self.of.get(&id).map(|text| (id, text.clone()));
         let was = std::mem::replace(&mut self.shown, own);
         let Some(line) = self.line.upgrade() else {
             return;
         };
-        if !self.shown.is_empty() || (!was.is_empty() && line.text() == was) {
-            line.set_text(&self.shown);
+        match (&self.shown, was) {
+            (Some((_, own)), _) => line.set_text(own),
+            (None, Some((_, was))) if line.text() == was => line.set_text(""),
+            _ => (),
+        }
+    }
+
+    /// This pane is closed. Another one need not be open after it.
+    fn forget(&mut self, id: PaneId) {
+        self.of.remove(&id);
+        if self.shown.as_ref().is_some_and(|(shown, _)| *shown == id) {
+            self.show(id);
         }
     }
 }
@@ -1236,6 +1250,7 @@ impl Deck {
         let close = self.close_button(id);
         let next = self.model.borrow_mut().close(id);
         self.panes.borrow_mut().retain(|pane| pane.id != id);
+        self.notices.borrow_mut().forget(id);
         if let Some(page) = terminal.parent().and_downcast::<gtk::Paned>() {
             if let Some(row) = close
                 .and_then(|button| button.parent())
@@ -2151,6 +2166,15 @@ mod tests {
             notices.set(lasting, &line, "", false);
             notices.show(lasting);
             assert_eq!(line.text(), "Workspace saved.");
+            // A closed tab takes its own notice along, and not the same one of another.
+            for id in [shell, lasting] {
+                notices.set(id, &line, "Another device has control.", id == lasting);
+            }
+            notices.forget(shell);
+            assert_eq!(line.text(), "Another device has control.");
+            notices.forget(lasting);
+            assert_eq!(line.text(), "");
+            assert!(notices.of.is_empty());
         });
     }
 

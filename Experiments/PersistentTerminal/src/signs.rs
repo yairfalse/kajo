@@ -33,8 +33,7 @@ pub(crate) struct Teller {
 }
 
 impl Teller {
-    /// As many as there can be views.
-    const MOST: usize = 12;
+    pub const MOST: usize = crate::VIEWS;
 
     /// Tell this one from now on, and how it stands.
     pub fn begin(&mut self, term: &mut Engine, tx: &Tx, alive: Arc<AtomicBool>) -> Result<()> {

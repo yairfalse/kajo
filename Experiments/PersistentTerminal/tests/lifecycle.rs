@@ -251,9 +251,30 @@ fn a_desk_pane_hears_the_title_the_bell_and_the_cursor() -> R<()> {
     // It is no part of the screens' order, so both still end as they should.
     desk.send(INPUT, b"exit\r")?;
     for pane in [&mut desk, &mut late] {
-        pane.until(END)?;
+        // The second was also told, at some point, that the first has control.
+        while pane.get()?.0 != END {}
         drop(pane.w.take());
         assert!(pane.c.wait()?.success());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn as_many_desk_panes_as_there_can_be_leave_room_for_the_one_that_types() -> R<()> {
+    use kajo_client_core::protocol::{INPUT, SIGNS};
+    let l = lab("pfm")?;
+    let id = l.cli(&["create", "many", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut panes = Vec::new();
+    for _ in 0..12 {
+        let mut pane = l.relay(&id, "control", "pane-rpc")?;
+        while pane.get()?.0 != SIGNS {}
+        panes.push(pane);
+    }
+    for n in 0..3 {
+        panes[0].send(INPUT, format!("echo {n} > typed-{n}\r").as_bytes())?;
+        assert_eq!(l.file(&format!("typed-{n}"))?.trim(), n.to_string());
     }
     Ok(())
 }
