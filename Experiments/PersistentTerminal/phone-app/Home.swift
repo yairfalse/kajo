@@ -290,8 +290,14 @@ extension HomeController {
         guard let first = list.arrangedSubviews.compactMap({ $0 as? Row }).first else { throw Failure(why: "no row") }
         first.sendActions(for: .touchUpInside)
         try await goThrough(navigation, "visited", depth: 2, wait)
+        let left = Date()
         navigation.popViewController(animated: false)
         guard navigation.topViewController === self else { throw Failure(why: "the way back is not the page") }
+        // Coming back asks every machine again. Only when those answers are in can a newer
+        // one be from a machine's own page.
+        try await wait("this page's own answers") {
+            work.hosts.allSatisfy { !$0.stale && $0.asked == nil && ($0.seen?.at ?? .distantPast) > left }
+        }
 
         // On a machine's own page, through that machine's.
         guard let head = list.arrangedSubviews.compactMap({ $0 as? Head }).first else { throw Failure(why: "no machine") }
