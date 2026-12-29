@@ -1424,6 +1424,51 @@ fn stop_ends_background_jobs_of_the_session_and_tells_viewers_it_ended() -> R<()
 }
 
 #[test]
+fn a_stopped_shell_saves_its_history_and_runs_nothing_more() -> R<()> {
+    let l = lab("sh")?;
+    let id = l.cli(&["create", "history", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.attach(&id, "control")?;
+    // Its own shell, as the one that a test starts may keep no history.
+    p.send(
+        5,
+        b"HISTFILE=$PWD/kept HISTSIZE=9 exec /bin/bash --norc -i\n",
+    )?;
+    p.send(5, b"echo $$ > ready; sleep 300; echo ran > successor\n")?;
+    l.file("ready")?;
+    let begun = Instant::now();
+    assert!(l.cli(&["stop", &id])?.contains("reaped"));
+    assert!(begun.elapsed() < Duration::from_secs(3));
+    assert!(l.file("kept")?.contains("echo ran > successor"));
+    thread::sleep(Duration::from_millis(200));
+    assert!(
+        !l.d.join("successor").exists(),
+        "the shell went on during Stop"
+    );
+    l.cli(&["remove", &id])?;
+    Ok(())
+}
+
+#[test]
+fn a_shell_that_will_not_go_is_ended_with_what_it_started_meanwhile() -> R<()> {
+    let l = lab("wg")?;
+    let id = l.cli(&["create", "stays", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.attach(&id, "control")?;
+    p.send(
+        5,
+        b"trap 'set -m; /bin/sleep 300 & echo $! > late; /bin/sleep 300' HUP; echo $$ > ready\n",
+    )?;
+    let shell = l.file("ready")?.trim().parse::<i32>()?;
+    assert!(l.cli(&["stop", &id])?.contains("reaped"));
+    let late = l.file("late")?.trim().parse::<i32>()?;
+    wait_for("the shell to end", || gone(shell))?;
+    wait_for("the job of its last moment to end", || gone(late))?;
+    l.cli(&["remove", &id])?;
+    Ok(())
+}
+
+#[test]
 fn every_viewer_is_told_of_a_stop_before_the_owner_goes() -> R<()> {
     // The owner exits right after a stop. Each viewer's end is written by a thread of
     // its own, so the owner must wait for those writes: a viewer that only sees the

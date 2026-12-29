@@ -432,28 +432,68 @@ fn session_groups(sid: i32) -> io::Result<Vec<i32>> {
     }
     Ok(groups)
 }
+/// Signals a process group. One with nothing left in it counts as signalled.
+fn signal(pgid: i32, sig: i32) -> io::Result<()> {
+    if pgid <= 1 {
+        return Err(bad("invalid process group"));
+    }
+    if unsafe { kill(-pgid, sig) } == 0 {
+        return Ok(());
+    }
+    let e = io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::ESRCH) => Ok(()),
+        // macOS refuses a signal to a group whose members have all exited but are
+        // not reaped, as when the paused shell has not collected its last job.
+        // Nothing in such a group is left to end.
+        #[cfg(target_os = "macos")]
+        Some(libc::EPERM) if !group_has_live_member(pgid)? => Ok(()),
+        _ => Err(e),
+    }
+}
+/// Ends everything in the terminal, the jobs at once. The shell is then told that its
+/// terminal closed, as when a window closes, and has `LAST_WORDS` to save its history.
+/// It is ended by force if it does not use them.
+///
 /// Returns how many background groups of the session could not be signalled because
 /// they belong to someone else (a job started with sudo, say). They are reported, not
 /// treated as a failed Stop: the shell and everything this user owns is ended.
 pub fn stop_groups(master: &File, child: &Child) -> io::Result<usize> {
-    let signal = |pgid: i32, sig: i32| -> io::Result<()> {
-        if pgid <= 1 {
-            return Err(bad("invalid process group"));
+    let foreign = end_groups(master, child, libc::SIGHUP)?;
+    let pid = child.id() as i32;
+    let deadline = std::time::Instant::now() + LAST_WORDS;
+    while !exited(pid)? {
+        if std::time::Instant::now() >= deadline {
+            // Again from the start: what it did with its time can have opened new jobs.
+            return match end_groups(master, child, libc::SIGKILL) {
+                Err(_) if exited(pid)? => end_rest(pid).map(|more| foreign.max(more)),
+                result => result.map(|more| foreign.max(more)),
+            };
         }
-        if unsafe { kill(-pgid, sig) } == 0 {
-            return Ok(());
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    end_rest(pid).map(|more| foreign.max(more))
+}
+/// How long a shell has to save its history. Then it is ended by force.
+const LAST_WORDS: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Whether this child has exited. It is left unreaped, so its number stays its own.
+fn exited(pid: i32) -> io::Result<bool> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let options = libc::WEXITED | libc::WNOWAIT | libc::WNOHANG;
+    loop {
+        if unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, options) } == 0 {
+            return Ok(info.si_code != 0);
         }
         let e = io::Error::last_os_error();
-        match e.raw_os_error() {
-            Some(libc::ESRCH) => Ok(()),
-            // macOS refuses a signal to a group whose members have all exited but are
-            // not reaped, as when the paused shell has not collected its last job.
-            // Nothing in such a group is left to end.
-            #[cfg(target_os = "macos")]
-            Some(libc::EPERM) if !group_has_live_member(pgid)? => Ok(()),
-            _ => Err(e),
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
         }
-    };
+    }
+}
+
+/// Pauses the shell, ends every job of its session, and sends the shell `last`.
+fn end_groups(master: &File, child: &Child, last: i32) -> io::Result<usize> {
     let pid = child.id() as i32;
     if pid <= 1 || unsafe { kill(pid, libc::SIGSTOP) } != 0 {
         return Err(io::Error::last_os_error());
@@ -494,38 +534,44 @@ pub fn stop_groups(master: &File, child: &Child) -> io::Result<usize> {
         if fg > 1 && fg != pid {
             signal(fg, libc::SIGKILL)?;
         }
-        // Background jobs are in the shell's session too. The shell is stopped and
-        // unreaped, so its PID still names exactly this session. Jobs can fork while
-        // we work, so look again until a pass finds nothing new.
-        let mut seen = vec![pid, fg];
-        let mut foreign = 0;
-        for _ in 0..5 {
-            let fresh: Vec<i32> = session_groups(pid)?
-                .into_iter()
-                .filter(|g| !seen.contains(g))
-                .collect();
-            if fresh.is_empty() {
-                break;
-            }
-            for group in fresh {
-                seen.push(group);
-                match signal(group, libc::SIGKILL) {
-                    Ok(()) => {}
-                    Err(e) if e.raw_os_error() == Some(libc::EPERM) => foreign += 1,
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        signal(pid, libc::SIGKILL)?;
+        let foreign = end_rest(pid)?;
+        signal(pid, last)?;
         Ok(foreign)
     })();
     // Child has not been reaped: its numeric PID cannot have been reused.
-    if result.is_err() {
+    // A paused shell takes the last signal only once it goes on, before anything else.
+    if result.is_err() || last != libc::SIGKILL {
         unsafe {
             kill(pid, libc::SIGCONT);
         }
     }
     result
+}
+
+/// Ends the jobs in the session of this shell, which is paused or has exited and is
+/// unreaped, so its PID still names exactly this session. Jobs can fork while we work,
+/// so look again until a pass finds nothing new. Returns how many are someone else's.
+fn end_rest(pid: i32) -> io::Result<usize> {
+    let mut seen = vec![pid];
+    let mut foreign = 0;
+    for _ in 0..5 {
+        let fresh: Vec<i32> = session_groups(pid)?
+            .into_iter()
+            .filter(|g| !seen.contains(g))
+            .collect();
+        if fresh.is_empty() {
+            break;
+        }
+        for group in fresh {
+            seen.push(group);
+            match signal(group, libc::SIGKILL) {
+                Ok(()) => {}
+                Err(e) if e.raw_os_error() == Some(libc::EPERM) => foreign += 1,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(foreign)
 }
 
 /// Compares secrets without stopping at the first different byte.
