@@ -23,6 +23,12 @@ and discards the queued reacquire. Leaving retires the writer and closes its rou
 during a blocked text or key write also retires the route; reconnect starts
 as an observer and never inherits an action.
 
+A long press on a terminal, "copy" among the keys, or the button under an ended one opens
+the text of the screen as it is at that moment: rows that run on are one line, the word that
+was pressed is selected, and one tap copies it, or all of it. Only a web address that is
+written out can be tapped, and it opens in the browser. What has scrolled away is not there
+yet.
+
 The reader checks ten-second waits for the initial live or ended screen,
 control, a write and a receipt. Unrelated output does not extend them.
 Before a grant, a draft is local. Once submitted, a missing outcome is

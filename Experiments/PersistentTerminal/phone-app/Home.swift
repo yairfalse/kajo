@@ -416,6 +416,7 @@ extension HomeController {
                 try await wait("all of them") { work.hosts.allSatisfy { !$0.stale } }
             }
             if visited.count == 1 {
+                if depth == 2 { try await page.checkText(wait) }
                 page.draftForCheck = "not sent"
                 guard !page.turn(to: 1), navigation.topViewController === page else {
                     throw Failure(why: "a swipe left a draft behind")
