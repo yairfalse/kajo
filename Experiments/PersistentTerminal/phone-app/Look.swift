@@ -344,7 +344,13 @@ final class Head: UIControl {
         }
         let block = Look.block()
         block.isHidden = !attention
-        let row = UIStackView(arrangedSubviews: [block, title, age, way])
+        // In the largest type the two do not fit side by side: the time goes under the name.
+        let large = UIApplication.shared.preferredContentSizeCategory.isAccessibilityCategory
+        let words = UIStackView(arrangedSubviews: [title, age])
+        words.axis = large ? .vertical : .horizontal
+        words.alignment = large ? .leading : .firstBaseline
+        words.spacing = large ? 2 : 10
+        let row = UIStackView(arrangedSubviews: [block, words, way])
         row.spacing = 10
         row.alignment = .firstBaseline
         row.isUserInteractionEnabled = false

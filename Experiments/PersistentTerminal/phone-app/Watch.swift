@@ -794,8 +794,9 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     /// Watches the terminal until this screen is left. The session thread holds the screen
     /// only weakly, so it never keeps one alive that was left.
     private func watch(_ model: ScreenModel) {
+        let route = self.route
         shared.watch(
-            handle, route: route, model: model, drawing: drawing,
+            handle, route: { try route() }, model: model, drawing: drawing,
             take: { [weak self] in self?.take($0) },
             saw: { [weak self] screen, lines in
                 self?.saw(

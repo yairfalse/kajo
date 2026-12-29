@@ -145,7 +145,8 @@ final class HomeController: Page {
             : silent > 0 ? "\(silent) of \(machines) out of reach"
             : whole ? "\(terminals) on \(machines)"
             : work.hosts.contains { $0.asked != nil } ? "asking \(machines)" : "\(terminals), not the whole list"
-        bar.set("Work", said, attention: storageError != nil || conflicts || silent > 0)
+        bar.set("Work", firstOf: silent > 0 && storageError == nil ? [said, "\(silent) out of reach"] : [said],
+                attention: storageError != nil || conflicts || silent > 0)
     }
 
     /// The last terminal, to open again in one tap, unless its machine says it is gone.
