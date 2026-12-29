@@ -751,43 +751,49 @@ impl Input {
     }
 }
 
-/// How long after the focus came a key can still be the repeat of one that went down before.
+/// How long after the focus came a key can still be one that went down before.
 const SETTLED: Duration = Duration::from_secs(1);
+/// Longer than a held key waits between two repeats, and shorter than most taps.
+const REPEAT: Duration = Duration::from_millis(60);
 
-/// The key that went down last, and whether letting go of it takes control. Control moves
-/// only for a key that was pressed for that and let go: one that is held repeats, and may be
-/// meant for what was here before.
+/// The keys that are down, and the one that takes control when it is let go. Control moves
+/// only for a key that was pressed for that: one that is held repeats, and may be meant for
+/// what was here before.
 struct Tap {
-    key: Cell<Option<(u32, bool)>>,
+    down: RefCell<HashSet<u32>>,
+    taking: Cell<Option<(u32, Instant)>>,
     focused: Cell<Instant>,
 }
 
 impl Tap {
     fn new() -> Self {
         Self {
-            key: Cell::new(None),
+            down: RefCell::default(),
+            taking: Cell::new(None),
             focused: Cell::new(Instant::now()),
         }
     }
 
-    fn press(&self, code: u32, takes: bool, now: Instant) -> bool {
-        let repeats = self.key.get().is_some_and(|(down, _)| down == code);
-        let settled = now.saturating_duration_since(self.focused.get()) >= SETTLED;
-        let takes = takes && !repeats && settled;
-        self.key.set(Some((code, takes)));
-        takes
+    fn press(&self, code: u32, takes: bool, now: Instant) {
+        let fresh = self.down.borrow_mut().insert(code);
+        self.taking.set((takes && fresh).then_some((code, now)));
     }
 
-    fn release(&self, code: u32) -> bool {
-        let last = self.key.get().filter(|(down, _)| *down == code);
-        if last.is_some() {
-            self.key.set(None);
-        }
-        last.is_some_and(|(_, takes)| takes)
+    fn release(&self, code: u32, now: Instant) -> bool {
+        self.down.borrow_mut().remove(&code);
+        let Some((_, since)) = self.taking.get().filter(|(taking, _)| *taking == code) else {
+            return false;
+        };
+        self.taking.set(None);
+        // Right after the focus came, the press can be the repeat of a key that went down
+        // before. Then the next one follows at once.
+        now.saturating_duration_since(since) >= REPEAT
+            || since.saturating_duration_since(self.focused.get()) >= SETTLED
     }
 
     fn focus(&self, now: Instant) {
-        self.key.set(None);
+        self.down.borrow_mut().clear();
+        self.taking.set(None);
         self.focused.set(now);
     }
 }
@@ -4574,33 +4580,53 @@ fn what_was_typed_before_control_was_lost_is_never_sent_after_it_comes_back() {
 #[test]
 fn control_moves_only_for_a_key_that_went_down_for_it_and_up_again() {
     const ENTER: u32 = 36;
+    const SHIFT: u32 = 50;
     let start = Instant::now();
     let at = |ms| start + Duration::from_millis(ms);
     let tap = Tap::new();
+    // One press that repeats at each of `held`, and whether letting go takes control.
+    let enter = |from: u64, held: &[u64], to: u64| {
+        for ms in std::iter::once(&from).chain(held) {
+            tap.press(ENTER, true, at(*ms));
+        }
+        tap.release(ENTER, at(to))
+    };
     tap.focus(start);
-    // Down since before the pane had the focus, as the Enter that chose this shell.
-    assert!(!tap.press(ENTER, true, at(500)));
-    assert!(!tap.release(ENTER));
-    assert!(tap.press(ENTER, true, at(1000)));
-    assert!(tap.release(ENTER));
-    assert!(!tap.release(ENTER), "one press took control twice");
-    // Held for the program while another device takes control.
-    assert!(!tap.press(ENTER, false, at(2000)));
-    assert!(!tap.press(ENTER, true, at(2500)));
-    assert!(!tap.release(ENTER));
+    // Down since before the pane had the focus, as the Enter that chose this shell: once or
+    // more often it still repeats here.
+    assert!(!enter(500, &[], 520));
+    tap.focus(start);
+    assert!(!enter(500, &[530, 560], 640));
+    // A tap is one, also right after the focus came. Later it can be as short as it likes.
+    assert!(enter(700, &[], 770));
+    assert!(enter(1000, &[], 1010));
+    assert!(
+        !tap.release(ENTER, at(1020)),
+        "one press took control twice"
+    );
     // Held for this. It is not known to have ended before it is let go.
-    assert!(tap.press(ENTER, true, at(3000)));
-    assert!(!tap.press(ENTER, true, at(3500)));
-    assert!(!tap.release(ENTER));
+    assert!(!enter(1500, &[2000, 2030], 2040));
+    // Held for the program while another device takes control, whatever else is pressed.
+    tap.press(ENTER, false, at(2500));
+    assert!(!enter(3000, &[], 3010));
+    tap.press(ENTER, false, at(3500));
+    tap.press(SHIFT, false, at(3600));
+    assert!(!tap.release(SHIFT, at(3700)));
+    assert!(!enter(4000, &[], 4100));
     // Another key came between.
-    assert!(tap.press(ENTER, true, at(4000)));
-    assert!(!tap.press(50, false, at(4100)));
-    assert!(!tap.release(ENTER));
-    assert!(!tap.release(50));
+    tap.press(ENTER, true, at(4500));
+    tap.press(SHIFT, false, at(4600));
+    assert!(!tap.release(ENTER, at(4700)));
+    assert!(!tap.release(SHIFT, at(4800)));
+    // One that was down already goes up first.
+    tap.press(SHIFT, false, at(4850));
+    tap.press(ENTER, true, at(4900));
+    assert!(!tap.release(SHIFT, at(4950)));
+    assert!(tap.release(ENTER, at(4970)));
     // The focus left while it was down.
-    assert!(tap.press(ENTER, true, at(5000)));
+    tap.press(ENTER, true, at(5000));
     tap.focus(at(5100));
-    assert!(!tap.release(ENTER));
+    assert!(!tap.release(ENTER, at(5200)));
 }
 
 #[test]
@@ -6567,12 +6593,28 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
     let sender = tx.clone();
     let tell = notify.clone();
     let screen = visible.clone();
+    if hosted {
+        // Before the input method, which keeps some keys to itself.
+        let all = gtk::EventControllerKey::new();
+        all.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let (pressed, viewer) = (tap.clone(), tx.clone());
+        all.connect_key_pressed(move |_, key, code, state| {
+            let takes = viewer.watches() && takes_over(key, state);
+            pressed.press(code, takes, Instant::now());
+            glib::Propagation::Proceed
+        });
+        let (released, viewer) = (tap.clone(), tx.clone());
+        all.connect_key_released(move |_, _, code, _| {
+            if released.release(code, Instant::now()) {
+                viewer.take_over();
+            }
+        });
+        area.add_controller(all);
+    }
     let pressed = tap.clone();
     keys.connect_key_pressed(move |controller, key, code, state| {
         use gdk::Key;
         let key = latin(key, code, state);
-        let watches = hosted && sender.watches();
-        let takes = pressed.press(code, watches && takes_over(key, state), Instant::now());
         if hosted
             && matches!(key, Key::D | Key::d)
             && state.contains(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
@@ -6593,10 +6635,10 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
             }
             return glib::Propagation::Stop;
         }
-        if watches {
+        if sender.watches() {
             let event = controller.current_event();
             let event = event.and_then(|e| e.downcast::<gdk::KeyEvent>().ok());
-            if !takes && !event.is_some_and(|key| key.is_modifier()) {
+            if pressed.taking.get().is_none() && !event.is_some_and(|key| key.is_modifier()) {
                 tell(Event::ReadOnly);
             }
             return glib::Propagation::Stop;
@@ -6633,11 +6675,7 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
         glib::Propagation::Stop
     });
     let sender = tx.clone();
-    let released = tap.clone();
     keys.connect_key_released(move |_, _, code, state| {
-        if released.release(code) {
-            sender.take_over();
-        }
         sender.release(code, state);
     });
     let sender = tx.clone();
