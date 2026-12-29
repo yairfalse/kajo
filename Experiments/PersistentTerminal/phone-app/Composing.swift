@@ -211,6 +211,8 @@ struct Composing {
     var controller: Bool { connected && granted }
     /// Another device has control, as far as this one was last told: it can be taken over.
     private var elsewhere = false
+    /// Control was asked for by taking it over.
+    private var takingOver = false
     var canTakeOver: Bool { elsewhere && !granted && free }
     // The relay answers requests in order but does not tag grants with an
     // intent. Consume the cancelled request's answer before accepting another.
@@ -258,13 +260,14 @@ struct Composing {
         progress = line
     }
     private var offlineDraft = false
-    private var dictationNote: String?
+    /// What was said after a warning that stays.
+    private var since: String?
     /// Whether the newest words in `outcome` come after a warning that stays.
-    var addsToWarning: Bool { unresolved != nil && dictationNote != nil }
+    var addsToWarning: Bool { unresolved != nil && since != nil }
     var outcome: String {
         if offlineDraft && unresolved == nil { return "Offline · Draft not sent." }
         guard let unresolved else { return message }
-        return unresolved + (dictationNote.map { " " + $0 } ?? "")
+        return unresolved + (since.map { " " + $0 } ?? "")
     }
 
     /// Whether anything may be sent now. The host types nothing while a submission is
@@ -283,7 +286,7 @@ struct Composing {
 
     mutating func say(_ line: String) {
         offlineDraft = false
-        dictationNote = line
+        since = line
         message = line
     }
 
@@ -321,7 +324,7 @@ struct Composing {
         guard ready else { return }
         let asking = waiting == .control
         unresolved = nil
-        dictationNote = nil
+        since = nil
         held = false
         replaced = false
         self.next = next
@@ -332,6 +335,7 @@ struct Composing {
         waiting = intent
         going("Asking for control…")
         if asking { return }
+        takingOver = false
         do {
             try act(.control)
         } catch {
@@ -345,6 +349,7 @@ struct Composing {
     mutating func takeControl(act: Act) {
         guard free, !controller else { return }
         waiting = .control
+        takingOver = false
         held = false
         going("Asking for control…")
         do {
@@ -360,16 +365,17 @@ struct Composing {
     /// sent with it: the terminal may have changed meanwhile.
     mutating func takeOver(act: Act) {
         guard canTakeOver else { return }
-        unresolved = nil
-        dictationNote = nil
+        // Nothing is sent by it, so a warning about what was sent before stays.
+        since = nil
+        takingOver = true
         waiting = .control
         held = false
         going("Taking control…")
         do {
             try act(.takeOver)
         } catch {
-            waiting = nil
-            message = Composing.why(error)
+            (waiting, takingOver) = (nil, false)
+            say(Composing.why(error))
         }
     }
 
@@ -474,7 +480,7 @@ struct Composing {
             granted = event.controller
             sayRole()
             guard granted else { break }
-            elsewhere = false
+            (elsewhere, takingOver) = (false, false)
             if !inFront {
                 // Granted while the app is not in front: given straight back, nothing sent.
                 drop("Not sent: you left before control was granted.")
@@ -504,9 +510,12 @@ struct Composing {
                 break
             }
             let why = Listing.said(event.why, or: "no reason given")
-            elsewhere = event.reason == .busy
+            // Only a helper that does not know the request says so to it.
+            let tooOld = takingOver && event.reason == .busy
+            elsewhere = event.reason == .busy && !tooOld
             let reason =
-                event.reason == .busy ? "Another device has control." : "The host refused: \(why)."
+                tooOld ? "Another device has control, and the Kajo on this machine is too old to take it over."
+                : event.reason == .busy ? "Another device has control." : "The host refused: \(why)."
             switch waiting {
             case .key: message = "\(reason) The key was not sent."
             case .control:
@@ -515,7 +524,8 @@ struct Composing {
             case .text, .enter: message = "\(reason) Your draft was not sent."
             case nil: message = reason
             }
-            waiting = nil
+            if takingOver { say(message) }
+            (waiting, takingOver) = (nil, false)
         case .receipt:
             guard let sent = sending else { break }
             sending = nil
@@ -577,7 +587,7 @@ struct Composing {
             connected = false
             cancelledRequest = false
             granted = false
-            elsewhere = false
+            (elsewhere, takingOver) = (false, false)
             held = false
             drop("Not sent: disconnected before control was granted.")
             if ended {

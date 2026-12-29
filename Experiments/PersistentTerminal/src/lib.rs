@@ -1183,19 +1183,31 @@ fn rpc_within(dir: &Path, r: Req, patience: Duration) -> Result<Vec<u8>> {
 }
 /// Control for `ms`; with `over`, also while another client has it.
 fn lease(dir: &Path, inc: [u8; 16], key: [u8; 32], ms: u32, over: bool) -> Result<[u8; 32]> {
-    let mut data = ms.to_le_bytes().to_vec();
-    if over {
-        data.push(OVER);
-    }
-    let op = ACQUIRE;
-    let answer = rpc(dir, Req { inc, key, op, data });
-    // The owner of a terminal is as old as the terminal, and knows only the duration.
-    let old = |why: &str| over && why.contains(OLD_LEASE);
+    let ask = |more: &[u8]| {
+        let data = [&ms.to_le_bytes(), more].concat();
+        let op = ACQUIRE;
+        rpc(dir, Req { inc, key, op, data })
+    };
+    let answer = if over {
+        take_over(ask(&[OVER]), || ask(&[]))
+    } else {
+        ask(&[])
+    };
+    answer?.try_into().map_err(|_| bad("lease response"))
+}
+/// The owner of a terminal is as old as the terminal. One from before `OVER` says that
+/// another client has control, or that the duration is wrong: it is asked the old way, which
+/// works unless somebody really has it.
+fn take_over(answer: Result<Vec<u8>>, ask: impl FnOnce() -> Result<Vec<u8>>) -> Result<Vec<u8>> {
+    let busy = |why: &str| ControlRefusal::parse(why.as_bytes()) == ControlRefusal::Busy;
     match answer {
-        Err(why) if old(&why.to_string()) => Err(bad(
-            "this terminal was started by an older Kajo, which cannot take control from another device",
-        )),
-        answer => answer?.try_into().map_err(|_| bad("lease response")),
+        Err(e) if busy(&e.to_string()) || e.to_string() == OLD_LEASE => match ask() {
+            Err(e) if busy(&e.to_string()) => Err(bad(
+                "another device has control, and this terminal was started by an older Kajo, which cannot take it over",
+            )),
+            answer => answer,
+        },
+        answer => answer,
     }
 }
 /// After the duration in an ACQUIRE: also from a client that has control now.
@@ -1290,6 +1302,27 @@ mod ledger {
         assert_eq!(l.seen(1), Some(None));
         assert_eq!(l.seen(2), Some(None));
         assert_eq!(l.seen(5001), None);
+    }
+}
+#[cfg(test)]
+mod taking_over {
+    use super::*;
+    #[test]
+    fn an_older_owner_is_asked_the_old_way_and_named_as_old_only_while_it_refuses() {
+        let busy = || Err(bad(&ControlRefusal::Busy.tag("controller busy")));
+        let never = || -> Result<Vec<u8>> { panic!("asked again") };
+        // One that knows the request is asked once, whatever it says.
+        assert_eq!(take_over(Ok(vec![1]), never).unwrap(), [1]);
+        let gone = take_over(Err(bad("host unavailable")), never);
+        assert_eq!(gone.unwrap_err().to_string(), "host unavailable");
+        // An older one looks at the lease first, and then at the length.
+        for old in [busy(), Err(bad(OLD_LEASE))] {
+            assert_eq!(take_over(old, || Ok(vec![2])).unwrap(), [2]);
+        }
+        let why = take_over(busy(), busy).unwrap_err().to_string();
+        assert!(why.contains("older Kajo"), "{why}");
+        // Not "busy", which offers to take over once more.
+        assert_eq!(ControlRefusal::parse(why.as_bytes()), ControlRefusal::Other);
     }
 }
 #[cfg(test)]

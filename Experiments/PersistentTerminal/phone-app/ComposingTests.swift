@@ -472,6 +472,46 @@ enum PhoneLogicTests {
             b.take(["event": "refused", "why": "this terminal was started by an older Kajo"])
             check(b.composing.outcome.contains("older Kajo") && !b.composing.canTakeOver, b.composing.outcome)
 
+            // Nor by a helper from before it, which hears only that control is asked for.
+            let old = Bench.live()
+            old.composing.takeControl(act: old.act)
+            old.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            old.composing.takeOver(act: old.act)
+            old.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            check(old.composing.outcome.contains("too old") && !old.composing.canTakeOver, old.composing.outcome)
+            // Asked for in the ordinary way again, it is as before.
+            old.composing.takeControl(act: old.act)
+            old.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            check(!old.composing.outcome.contains("too old") && old.composing.canTakeOver, old.composing.outcome)
+
+            // One that was given up does not colour the next refusal.
+            let gone = Bench.live()
+            gone.composing.takeControl(act: gone.act)
+            gone.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            gone.composing.takeOver(act: gone.act)
+            gone.composing.left(act: gone.act)
+            gone.take(["event": "refused", "why": "no"])
+            gone.composing.takeControl(act: gone.act)
+            gone.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            check(!gone.composing.outcome.contains("too old") && gone.composing.canTakeOver, gone.composing.outcome)
+
+            // A warning that a line may have arrived outlives it, granted or not.
+            let warned = Bench.live()
+            warned.ask(.text("ls"))
+            warned.granted()
+            warned.take(["event": "receipt", "state": "partly-written", "written": 1, "of": 2])
+            let warning = warned.composing.outcome
+            check(warned.composing.needsDeliveryReview, warning)
+            for refused in [true, false] {
+                warned.take(["event": "role", "role": "observer"])
+                warned.take(["event": "refused", "reason": "lease-lost", "why": "gone"])
+                warned.composing.takeOver(act: warned.act)
+                if refused { warned.take(["event": "refused", "why": "no"]) } else { warned.granted() }
+                check(warned.composing.needsDeliveryReview && warned.composing.outcome.hasPrefix(warning),
+                      warned.composing.outcome)
+                check(warned.composing.outcome.contains("The host refused: no.") == refused, warned.composing.outcome)
+            }
+
             // Nor on a connection that is gone.
             let cut = Bench.live()
             cut.composing.takeControl(act: cut.act)
