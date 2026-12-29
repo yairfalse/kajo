@@ -1,15 +1,16 @@
-use crate::{bad, client, hex, io, protocol::*, rpc, serve};
+use crate::{PATIENCE, Req, bad, client, hex, io, protocol::*, rpc, rpc_within, serve};
 use serde::{Deserialize, Serialize};
 use std::{
     env,
     fs::{self, File, OpenOptions},
-    io::{Result, Write},
+    io::{ErrorKind, Result, Write},
     os::unix::{
         fs::{DirBuilderExt, OpenOptionsExt},
         process::CommandExt,
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Mutex,
     thread,
     time::Duration,
 };
@@ -192,7 +193,35 @@ pub(super) fn secret(d: &Path) -> Result<[u8; 32]> {
 fn label(s: &str) -> bool {
     !s.is_empty() && s.len() <= 96 && !s.chars().any(char::is_control)
 }
-fn inspect(d: &Path, r: &Record, h: &str) -> serde_json::Value {
+/// How long a list waits for one owner. An owner answers in a few milliseconds, also
+/// under a flood of output; `inspect` waits longer for a single terminal.
+const LIST_PATIENCE: Duration = Duration::from_millis(400);
+/// Owners a list asks at the same time.
+const ASKED_AT_ONCE: usize = 16;
+/// Every terminal in `found`, in that order. Owners are asked side by side, so one
+/// that does not answer costs the list its patience and no other terminal its state.
+fn inspect_all(found: &[(PathBuf, Record)], h: &str) -> Vec<serde_json::Value> {
+    let next = Mutex::new(found.iter().enumerate());
+    let ask = || {
+        let mut rows = vec![];
+        loop {
+            let taken = next.lock().unwrap().next();
+            let Some((i, (d, r))) = taken else {
+                return rows;
+            };
+            rows.push((i, inspect(d, r, h, LIST_PATIENCE)));
+        }
+    };
+    let mut rows: Vec<_> = thread::scope(|s| {
+        let asking: Vec<_> = (0..found.len().min(ASKED_AT_ONCE))
+            .map(|_| s.spawn(ask))
+            .collect();
+        asking.into_iter().flat_map(|a| a.join().unwrap()).collect()
+    });
+    rows.sort_by_key(|(i, _)| *i);
+    rows.into_iter().map(|(_, row)| row).collect()
+}
+fn inspect(d: &Path, r: &Record, h: &str, patience: Duration) -> serde_json::Value {
     let f = format!("{h}:{}:{}", r.id, r.inc.as_deref().unwrap_or("unconfirmed"));
     let ended = r
         .inc
@@ -202,7 +231,15 @@ fn inspect(d: &Path, r: &Record, h: &str) -> serde_json::Value {
         .inc
         .as_ref()
         .and_then(|s| io::unhex(s).ok())
-        .and_then(|i| owner(d, i, INSPECT, [0; 32], vec![]).ok())
+        .and_then(|inc| {
+            let ask = Req {
+                inc,
+                op: INSPECT,
+                key: [0; 32],
+                data: vec![],
+            };
+            rpc_within(d, ask, patience).ok()
+        })
         .and_then(|b| String::from_utf8(b).ok());
     let state = if ended {
         "stopped"
@@ -337,7 +374,7 @@ fn manage(a: &[String], root: &Path, h: &str) -> Result<Vec<u8>> {
             ))
         }
         [cmd] if cmd == "list" => {
-            let mut rows = vec![];
+            let mut found = vec![];
             let mut warnings = vec![];
             for e in fs::read_dir(root)? {
                 let d = e?.path();
@@ -354,12 +391,13 @@ fn manage(a: &[String], root: &Path, h: &str) -> Result<Vec<u8>> {
                     .is_some_and(|s| io::unhex::<16>(s).is_ok())
                 {
                     match rec(&d) {
-                        Ok(r) => rows.push(inspect(&d, &r, h)),
+                        Ok(r) => found.push((d, r)),
                         Err(e) => warnings
                             .push(format!("{}: {e}", d.file_name().unwrap().to_string_lossy())),
                     }
                 }
             }
+            let rows = inspect_all(&found, h);
             Ok(serde_json::to_vec(
                 &serde_json::json!({"host":h,"terminals":rows,"partial":!warnings.is_empty(),"warnings":warnings}),
             )?)
@@ -367,7 +405,7 @@ fn manage(a: &[String], root: &Path, h: &str) -> Result<Vec<u8>> {
         [cmd, handle, rest @ ..] => {
             let (d, i, r) = target(root, h, handle)?;
             match (cmd.as_str(), rest) {
-                ("inspect", []) => Ok(serde_json::to_vec(&inspect(&d, &r, h))?),
+                ("inspect", []) => Ok(serde_json::to_vec(&inspect(&d, &r, h, PATIENCE))?),
                 ("stop", []) => {
                     let life = OpenOptions::new()
                         .read(true)
@@ -538,7 +576,12 @@ fn target(root: &Path, h: &str, handle: &str) -> Result<(PathBuf, [u8; 16], Reco
     io::unhex::<16>(id)?;
     let i = io::unhex(inc)?;
     let d = root.join(id);
-    let r = rec(&d)?;
+    let r = rec(&d).map_err(|e| match e.kind() {
+        ErrorKind::NotFound => {
+            bad("this host has no terminal with this handle; it may have been removed")
+        }
+        _ => e,
+    })?;
     if r.inc.as_deref() != Some(*inc) {
         return Err(bad("stale execution incarnation"));
     }
