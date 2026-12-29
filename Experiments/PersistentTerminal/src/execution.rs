@@ -467,8 +467,8 @@ pub(super) fn last_frame(output: &[u8]) -> Option<usize> {
 #[derive(Default)]
 struct Held {
     since: Option<Instant>,
-    /// The surface has the screen from before it, which was not presented yet.
-    whole: bool,
+    /// Since when the surface has the screen from before it, which was not presented yet.
+    whole: Option<Instant>,
     /// The same, and the viewer was not told.
     fresh: bool,
     /// There is output that the viewer was not told of.
@@ -491,6 +491,13 @@ impl Held {
             self.tail.drain(..self.tail.len().saturating_sub(most));
         }
         last_frame(block).or(cut)
+    }
+
+    /// Whether to look at the screen before a frame again. In a flood there are many more
+    /// than anyone can see, and one that is almost new will do if more follows at once.
+    fn due(&self, block: usize) -> bool {
+        let new = |at: Instant| at.elapsed() < Duration::from_millis(1);
+        block < 1024 || !self.whole.is_some_and(new)
     }
 }
 
@@ -773,11 +780,11 @@ impl Direct {
                 let begins = self.held.begins(&buf[..n]);
                 let (seen, rest) = buf[..n].split_at(begins.unwrap_or(0));
                 e.term.feed(seen);
-                if begins.is_some() && !e.term.held()? {
+                if begins.is_some() && self.held.due(n) && !e.term.held()? {
                     // One that draws without a rest is never seen between two frames.
                     self.surface.refresh(&mut e.term)?;
                     self.held.since = None;
-                    (self.held.whole, self.held.fresh) = (true, true);
+                    (self.held.whole, self.held.fresh) = (Some(Instant::now()), true);
                 }
                 e.term.feed(rest);
                 if self.remaining == 0 {
@@ -1131,7 +1138,7 @@ impl Direct {
         if !held {
             self.held.since = None;
         }
-        (self.held.whole, self.held.fresh) = (false, false);
+        (self.held.whole, self.held.fresh) = (None, false);
         Ok(std::mem::take(&mut self.held.withheld) || view)
     }
 
@@ -1161,7 +1168,7 @@ impl Direct {
 
     /// One local painter consumes accumulated damage; no packet or grid copy.
     pub fn present(&mut self) -> Result<Presentation<'_>> {
-        if !std::mem::take(&mut self.held.whole) {
+        if self.held.whole.take().is_none() {
             self.refresh()?;
         }
         Ok(self.surface.present())
@@ -2432,6 +2439,34 @@ fn the_begin_of_a_frame_is_found_wherever_a_read_cuts_it() {
         .filter_map(|(at, byte)| held.begins(byte).map(|_| at))
         .collect();
     assert_eq!(found, [7, 26]);
+}
+
+#[test]
+fn only_a_flood_leaves_out_a_frame_and_never_the_last_before_a_rest() {
+    let mut held = Held::default();
+    assert!(held.due(1024));
+    // One was kept just now and not presented yet.
+    held.whole = Some(Instant::now() + Duration::from_secs(9));
+    assert!(!held.due(1024));
+    assert!(held.due(1023), "a short read has nothing behind it");
+    held.whole = Instant::now().checked_sub(Duration::from_millis(1));
+    assert!(held.due(1024));
+}
+
+#[test]
+fn the_last_of_many_quick_frames_is_shown_while_the_next_one_takes_its_time() -> Result<()> {
+    let quick: String = (100..160)
+        .map(|n| format!("\\033[?2026h\\033[HTOP{n}\\nEND{n}\\033[?2026l"))
+        .collect();
+    for _ in 0..5 {
+        let line = format!("sleep .05; printf '{quick}\\033[?2026h\\033[Hslow'; sleep .2");
+        let (seen, _) = turns(&line, false)?;
+        assert!(
+            seen.contains(&["TOP159", "END159"].map(String::from)),
+            "{seen:?}"
+        );
+    }
+    Ok(())
 }
 
 #[test]
