@@ -2145,6 +2145,9 @@ mod tests {
             generation,
             renew: Instant::now(),
             notice: None,
+            joined: false,
+            taking: false,
+            refusal: None,
             page: None,
             previous: Vec::new(),
         };

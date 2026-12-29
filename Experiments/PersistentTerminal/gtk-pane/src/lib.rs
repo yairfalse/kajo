@@ -63,8 +63,11 @@ pub enum Event {
     Exited(Option<u8>),
     /// An attached pane has control.
     Hosted,
-    /// An attached pane can only watch.
+    /// An attached pane can only watch. Enter takes control. Also sent for each other key
+    /// that does nothing because of that.
     ReadOnly,
+    /// Control could not be taken from another device, and why.
+    Refused(String),
     /// An attached shell ended. The pane keeps its last screen and never finishes.
     Ended,
     /// The user asked to leave an attached shell.
@@ -259,6 +262,8 @@ enum Input {
         primary: bool,
         copy: u32,
     },
+    /// Take control from the device that has it.
+    TakeOver,
 }
 
 /// A key as it went down or up. The program may have stopped asking for whole keys by the
@@ -367,7 +372,7 @@ struct Report {
     found: Option<Matches>,
     /// The selected text, and whether it is for the primary clipboard.
     copied: Vec<Copied>,
-    /// `Hosted`, `ReadOnly` or `Ended`, for an attached pane.
+    /// `Hosted`, `ReadOnly`, `Refused` or `Ended`, for an attached pane.
     attached: Option<Event>,
 }
 
@@ -401,6 +406,11 @@ struct Inbox {
     /// The shell belongs to a host, which takes a paste in one request.
     hosted: bool,
     pending: VecDeque<Input>,
+    /// Something was typed and not sent when another device took control.
+    unsent: bool,
+    /// The clipboard is still being read for a paste that was dropped with it.
+    reading: bool,
+    take_over: bool,
     paused: bool,
     resize: Option<(u16, u16)>,
     /// Sends nothing to the program, so it need not wait behind keys.
@@ -435,6 +445,7 @@ impl Inbox {
             || !self.marks.is_empty()
             || self.scroll.is_some()
             || self.place.is_some()
+            || self.take_over
             || self.ready_to_send()
     }
 
@@ -475,6 +486,9 @@ impl Inbox {
     }
 
     fn finish_paste(&mut self, bytes: Option<Vec<u8>>) -> bool {
+        if std::mem::take(&mut self.reading) {
+            return false;
+        }
         if self.access != Access::Writable {
             // Keep the unresolved slot and its suffix for detach accounting.
             return false;
@@ -504,6 +518,26 @@ impl Inbox {
         }
         self.paused = true;
         false
+    }
+
+    /// Another device has control. What was still to be sent never is: the terminal may have
+    /// changed by the time that control comes back.
+    fn lose(&mut self, socket: &mut UnixStream) -> Result<()> {
+        if self.take_over {
+            // Asked for since. The worker has still to send that.
+            return Ok(());
+        }
+        let woken = self.ready();
+        self.access = Access::ReadOnly;
+        for input in std::mem::take(&mut self.pending) {
+            self.unsent |= !matches!(input, Input::Resize(..));
+            self.reading |= input.waiting();
+        }
+        self.resize = None;
+        if woken && !self.ready() {
+            socket.read_exact(&mut [0])?;
+        }
+        Ok(())
     }
 
     /// The program is gone. Nothing can be typed. Of what was, only the last size still
@@ -540,7 +574,7 @@ impl Inbox {
     }
 
     fn check_detached(&self) -> Result<()> {
-        if self.pending.iter().any(|i| !matches!(i, Input::Resize(..))) {
+        if self.unsent || self.pending.iter().any(|i| !matches!(i, Input::Resize(..))) {
             return Err(Error::other(
                 "Detached with unsent keys. Check the line before continuing.",
             ));
@@ -611,6 +645,15 @@ impl Inbox {
             self.scroll = Some(self.scroll.unwrap_or(0).saturating_add(rows));
             return true;
         }
+        if let Input::TakeOver = input {
+            if self.access != Access::ReadOnly {
+                return false;
+            }
+            // Whoever asks looks at the line first. The size goes along, as at the start.
+            (self.access, self.unsent) = (Access::Connecting, false);
+            self.take_over = true;
+            return true;
+        }
         let wraps = self.over && matches!(input, Input::Resize(..));
         if matches!(self.access, Access::ReadOnly | Access::Ended) && !wraps
             || (self.access == Access::Connecting && !matches!(input, Input::Resize(..)))
@@ -642,7 +685,7 @@ impl Inbox {
             }
             _ => (),
         }
-        if input.waiting() && self.pending.iter().any(Input::waiting) {
+        if input.waiting() && (self.reading || self.pending.iter().any(Input::waiting)) {
             self.paused = true;
             return false;
         }
@@ -708,6 +751,15 @@ impl Input {
     }
 }
 
+/// Enter by itself. With a modifier it is a program's own key.
+fn takes_over(key: gdk::Key, state: gdk::ModifierType) -> bool {
+    use gdk::ModifierType as M;
+    matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)
+        && !state.intersects(
+            M::CONTROL_MASK | M::SHIFT_MASK | M::ALT_MASK | M::SUPER_MASK | M::META_MASK,
+        )
+}
+
 /// Whether `text` is what this key types by itself.
 fn types(key: gdk::Key, text: &str) -> bool {
     key.to_unicode().is_some_and(|own| text.chars().eq([own]))
@@ -768,6 +820,12 @@ impl Viewer {
         }
     }
 
+    /// Take control from another device, with the size of this pane.
+    fn take_over(&self) -> bool {
+        let (w, h) = self.grid.get();
+        self.offer(Input::TakeOver) && (w == 0 || self.offer(Input::Resize(w, h)))
+    }
+
     fn offer(&self, input: Input) -> bool {
         // Typing returns to the running screen. Nothing may carry on from there.
         if input.typed() {
@@ -807,6 +865,11 @@ impl Viewer {
             self.answered(ECHO);
         }
         accepted
+    }
+
+    /// Another device has control, and nobody has asked for it here.
+    fn watches(&self) -> bool {
+        self.input.lock().unwrap().access == Access::ReadOnly
     }
 
     fn keyboard(&self) -> u8 {
@@ -905,7 +968,9 @@ impl Inbox {
         if !self.ready() {
             return Ok((home, None));
         }
-        let next = if let Some(rows) = self.keep.take() {
+        let next = if std::mem::take(&mut self.take_over) {
+            Some(Input::TakeOver)
+        } else if let Some(rows) = self.keep.take() {
             Some(Input::Keep(rows))
         } else if let Some(colors) = self.theme.take() {
             Some(Input::Theme(colors))
@@ -952,23 +1017,30 @@ fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStrea
                 eprintln!("{message}");
             }
             let ended = frame.ended;
-            if frame.read_only {
-                rx.lock().unwrap().access = if ended {
-                    Access::Ended
-                } else {
-                    Access::ReadOnly
-                };
+            {
+                let mut inbox = rx.lock().unwrap();
+                if ended {
+                    inbox.access = Access::Ended;
+                } else if host.watching() {
+                    inbox.lose(&mut socket)?;
+                } else if host.controls() && inbox.access == Access::ReadOnly {
+                    // Writable once its screen is drawn.
+                    inbox.access = Access::Connecting;
+                }
             }
             // Not from the draw function: a background tab is never drawn.
             let state = if ended {
-                Event::Ended
-            } else if frame.read_only {
-                Event::ReadOnly
+                Some(Event::Ended)
+            } else if let Some(why) = frame.refusal.take() {
+                Some(Event::Refused(why))
+            } else if host.watching() {
+                // Until control is asked for again, what it was refused for stays said.
+                (!matches!(told, Some(Event::Refused(_)))).then_some(Event::ReadOnly)
             } else {
-                Event::Hosted
+                host.controls().then_some(Event::Hosted)
             };
             let mut report = false;
-            if told.as_ref() != Some(&state) {
+            if let Some(state) = state.filter(|state| told.as_ref() != Some(state)) {
                 told = Some(state.clone());
                 report = rx.lock().unwrap().tell(|r| r.attached = Some(state));
             }
@@ -990,7 +1062,14 @@ fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStrea
                 Some(Input::Press(_) | Input::Mouse(_) | Input::Wheel(_) | Input::Find(..)) => (),
                 // Its frames have no number, so nothing asks.
                 Some(Input::Mark(..) | Input::Copy { .. }) => (),
+                // It has control already.
+                Some(Input::TakeOver) => (),
             }
+        } else if host.watching()
+            && let (_, Some(Input::TakeOver)) = rx.lock().unwrap().take(&mut socket, true)?
+        {
+            told = None;
+            host.take_over()?;
         }
     }
 
@@ -1184,7 +1263,8 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                             | Input::Theme(_)
                             | Input::Find(..)
                             | Input::Mark(..)
-                            | Input::Copy { .. },
+                            | Input::Copy { .. }
+                            | Input::TakeOver,
                         )
                         | None => (),
                     }
@@ -4404,6 +4484,69 @@ fn watch_frames(
 }
 
 #[test]
+fn what_was_typed_before_control_was_lost_is_never_sent_after_it_comes_back() {
+    let (viewer, mut worker) = Viewer::pair().unwrap();
+    worker.set_nonblocking(true).unwrap();
+    viewer.input.lock().unwrap().hosted = true;
+    viewer.grid.set((90, 30));
+    // Nothing to take while this pane has control.
+    assert!(!viewer.take_over());
+    assert!(viewer.offer(Input::Text(b"rm old".to_vec())));
+    assert!(viewer.offer(Input::Paste(Vec::new())));
+    assert!(viewer.offer(Input::Text(vec![13])));
+    viewer.input.lock().unwrap().lose(&mut worker).unwrap();
+    // The worker does not wake again for it, and it is accounted for at detach.
+    let idle = |worker: &mut UnixStream| {
+        let none = worker.read(&mut [0]).unwrap_err().kind();
+        assert_eq!(none, ErrorKind::WouldBlock);
+    };
+    idle(&mut worker);
+    assert!(viewer.watches());
+    assert!(viewer.input.lock().unwrap().check_detached().is_err());
+    assert!(!viewer.offer(Input::Text(vec![b'x'])));
+    assert!(viewer.take_over());
+    assert!(!viewer.take_over(), "asked twice");
+    // An older frame that still says "read-only" does not take the request back.
+    let mut inbox = viewer.input.lock().unwrap();
+    inbox.lose(&mut worker).unwrap();
+    let next = inbox.take(&mut worker, true).unwrap().1;
+    assert!(matches!(next, Some(Input::TakeOver)));
+    inbox.access = Access::Writable;
+    drop(inbox);
+    // The clipboard answers for the paste that is gone: not into a newer one.
+    assert!(!viewer.offer(Input::Paste(Vec::new())));
+    viewer.input.lock().unwrap().paused = false;
+    assert!(!viewer.update(|q| q.finish_paste(Some(b"old".to_vec()))));
+    assert!(viewer.offer(Input::Text(vec![b'y'])));
+    let mut inbox = viewer.input.lock().unwrap();
+    let first = inbox.pop(&mut worker).unwrap();
+    assert!(matches!(first, Some(Input::Resize(90, 30))));
+    let second = inbox.pop(&mut worker).unwrap();
+    assert!(matches!(second, Some(Input::Text(v)) if v == b"y"));
+    assert!(inbox.pop(&mut worker).unwrap().is_none());
+    assert!(inbox.check_detached().is_ok());
+    drop(inbox);
+    idle(&mut worker);
+}
+
+#[test]
+fn only_enter_by_itself_takes_control() {
+    use gdk::{Key, ModifierType as M};
+    let none = M::empty();
+    assert!(takes_over(Key::Return, none) && takes_over(Key::KP_Enter, M::LOCK_MASK));
+    for (key, state) in [
+        (Key::Return, M::CONTROL_MASK),
+        (Key::Return, M::SHIFT_MASK),
+        (Key::Return, M::ALT_MASK),
+        (Key::space, none),
+        (Key::a, none),
+        (Key::Escape, none),
+    ] {
+        assert!(!takes_over(key, state), "{key:?} {state:?}");
+    }
+}
+
+#[test]
 fn only_geometry_can_wait_for_control_and_no_input_survives_end() {
     let (viewer, mut worker) = Viewer::pair().unwrap();
     viewer.input.lock().unwrap().access = Access::Connecting;
@@ -6313,7 +6456,11 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
     let sender = tx.clone();
     let banner = resume.clone();
     let typing = keys.downgrade();
+    let tell = notify.clone();
     im.connect_commit(move |_, s| {
+        if sender.watches() {
+            return tell(Event::ReadOnly);
+        }
         if sender.input.lock().unwrap().access != Access::Writable {
             gdk::Display::default().unwrap().beep();
             return;
@@ -6342,9 +6489,12 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
             gdk::Display::default().unwrap().beep();
         }
     });
+    // The Enter that took control. Until it goes up, its repeats are not typed either.
+    let took = Rc::new(Cell::new(None));
     let sender = tx.clone();
     let tell = notify.clone();
     let screen = visible.clone();
+    let taken = took.clone();
     keys.connect_key_pressed(move |controller, key, code, state| {
         use gdk::Key;
         let key = latin(key, code, state);
@@ -6365,6 +6515,19 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
                     sender.glide.set(Glide::default());
                     sender.offer(Input::Scroll(rows));
                 }
+            }
+            return glib::Propagation::Stop;
+        }
+        if taken.get() == Some(code) {
+            return glib::Propagation::Stop;
+        }
+        if sender.watches() {
+            let event = controller.current_event();
+            let event = event.and_then(|e| e.downcast::<gdk::KeyEvent>().ok());
+            if takes_over(key, state) && sender.take_over() {
+                taken.set(Some(code));
+            } else if !event.is_some_and(|key| key.is_modifier()) {
+                tell(Event::ReadOnly);
             }
             return glib::Propagation::Stop;
         }
@@ -6400,12 +6563,19 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
         glib::Propagation::Stop
     });
     let sender = tx.clone();
+    let taken = took.clone();
     keys.connect_key_released(move |_, _, code, state| {
+        if taken.get() == Some(code) {
+            taken.set(None);
+        }
         sender.release(code, state);
     });
     let sender = tx.clone();
     let focus = gtk::EventControllerFocus::new();
-    focus.connect_leave(move |_| sender.let_go());
+    focus.connect_leave(move |_| {
+        took.set(None);
+        sender.let_go();
+    });
     area.add_controller(focus);
     let finished = Cell::new(false);
     let tell = notify.clone();

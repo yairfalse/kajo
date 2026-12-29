@@ -73,7 +73,7 @@ fn run() -> Result<()> {
                     return;
                 }
                 Event::Hosted => "Kajo · Hosted",
-                Event::ReadOnly => "Kajo · Hosted — Read-only",
+                Event::ReadOnly | Event::Refused(_) => "Kajo · Hosted — Read-only",
                 Event::Ended => "Kajo · Hosted — Ended",
             };
             if let Some(window) = view.upgrade() {

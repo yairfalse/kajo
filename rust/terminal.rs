@@ -996,7 +996,11 @@ impl Deck {
                     }
                 }
                 // Only `lasting_pane` gets these.
-                Event::Hosted | Event::ReadOnly | Event::Ended | Event::Detach => (),
+                Event::Hosted
+                | Event::ReadOnly
+                | Event::Refused(_)
+                | Event::Ended
+                | Event::Detach => (),
             }
         })
         .map_err(|error| Error::new(format!("Could not open a Ghostty pane: {error}")))?;
@@ -1012,7 +1016,7 @@ impl Deck {
         use kajo_gtk_pane::{Event, Pane, Source};
         let deck = self.downgrade();
         let id = run.id;
-        let connected = Cell::new(false);
+        let (connected, watching) = (Cell::new(false), Cell::new(false));
         let source = Source::Attached(handle.clone());
         let look = terminal_settings::look(&self.preferences.borrow());
         let pane = Pane::open(source, look, move |event| {
@@ -1025,11 +1029,18 @@ impl Deck {
                 }
             };
             match event {
-                Event::Hosted => connected.set(true),
+                Event::Hosted => {
+                    connected.set(true);
+                    if watching.replace(false) {
+                        say("");
+                    }
+                }
                 Event::ReadOnly => {
                     connected.set(true);
-                    say("This lasting shell is read-only now. Close the tab and open it again to type.");
+                    watching.set(true);
+                    say("Another device or window has control. Press Enter to take over.");
                 }
+                Event::Refused(why) => say(&format!("Could not take over: {why}.")),
                 Event::Ended => {
                     connected.set(true);
                     deck.exited(id, &run.workspace, None);
@@ -1055,7 +1066,7 @@ impl Deck {
                         say(if connected.get() {
                             "Lost the lasting shell. It may still be running: try Open Lasting Shell."
                         } else {
-                            "Could not open the lasting shell. It may be open in another window."
+                            "Could not open the lasting shell."
                         });
                     }
                 }

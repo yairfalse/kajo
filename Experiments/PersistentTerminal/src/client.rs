@@ -28,6 +28,11 @@ pub struct Hosted {
     generation: u64,
     renew: Instant,
     notice: Option<String>,
+    /// The relay said once whether this pane has control.
+    joined: bool,
+    /// Control was asked for although another device has it, and no answer has come.
+    taking: bool,
+    refusal: Option<String>,
     page: Option<std::result::Result<HistoryPage, HistoryError>>,
     #[cfg(target_os = "macos")]
     previous: Vec<Arc<view::PaintedRow>>,
@@ -89,6 +94,9 @@ impl Hosted {
             generation,
             renew: Instant::now(),
             notice: None,
+            joined: false,
+            taking: false,
+            refusal: None,
             page: None,
             #[cfg(target_os = "macos")]
             previous: Vec::new(),
@@ -138,10 +146,12 @@ impl Hosted {
                 continue;
             }
             let (k, seq, p) = f.map_err(|_| bad("host disconnected; delivery unknown"))?;
-            if k == ERR && self.core.acknowledged_role().is_none() {
+            if k == ERR && !self.joined {
                 return Err(bad(&format!("Could not take control: {}", clean(&p))));
             }
-            match self.core.frame(n, k, seq, &p) {
+            let event = self.core.frame(n, k, seq, &p);
+            self.joined |= matches!(event, Event::Role(_));
+            match event {
                 Event::Screen => changed = true,
                 Event::Features => changed = true,
                 Event::Page => {
@@ -149,8 +159,21 @@ impl Hosted {
                         self.page = Some(result);
                     }
                 }
-                Event::Role(_) if self.core.controls() => changed = true,
+                Event::Role(_) if self.core.controls() => {
+                    self.taking = false;
+                    changed = true;
+                }
                 Event::End => return Ok(true),
+                // An answer to what was typed before control was asked for again.
+                Event::Refusal(why)
+                    if self.taking && (why == ControlRefusal::Lost || p == UNSENT) => {}
+                Event::Refusal(_) if self.taking => {
+                    self.taking = false;
+                    self.refusal = Some(clean(&p));
+                    changed = true;
+                }
+                // The role that came with it says enough.
+                Event::Refusal(ControlRefusal::Busy) if cfg!(target_os = "linux") => (),
                 Event::Refusal(_) => {
                     self.notice = Some(format!("Host input may be partial. {}", clean(&p)));
                 }
@@ -169,7 +192,7 @@ impl Hosted {
                 _ => (),
             }
         }
-        Ok(changed && self.core.acknowledged_role().is_some())
+        Ok(changed && self.joined)
     }
 }
 impl Drop for Hosted {
@@ -213,6 +236,8 @@ pub struct PaneFrame {
     pub ended: bool,
     pub read_only: bool,
     pub notice: Option<String>,
+    /// Why control could not be taken from another device.
+    pub refusal: Option<String>,
 }
 
 impl Hosted {
@@ -257,7 +282,24 @@ impl Hosted {
             blinks: true,
             read_only: !self.controls(),
             notice,
+            refusal: self.refusal.take(),
         }))
+    }
+
+    /// Whether another device has control, as far as is known, and nobody asked for it here.
+    pub fn watching(&self) -> bool {
+        self.joined && !self.controls() && !self.taking
+    }
+
+    /// Asks for control also while another device has it. Nothing typed before is sent.
+    pub fn take_over(&mut self) -> Result<()> {
+        let asked = self.core.intent(Intent::TakeOver);
+        let (op, data) = asked.map_err(|why| bad(why.detail()))?;
+        let writer = self.link.as_mut().and_then(|link| link.w.as_mut());
+        let writer = writer.ok_or_else(|| bad("relay input closed"))?;
+        send(writer, op, 0, &data)?;
+        (self.taking, self.renew) = (true, Instant::now());
+        Ok(())
     }
 
     /// Closing stdin asks the local relay to release control. Keep reading
@@ -286,7 +328,8 @@ impl Hosted {
     }
 
     /// Ignore queued geometry until control is granted, but always watch for
-    /// close. Idle panes only need to wake up to renew or time out the grant.
+    /// close. Without control the viewer can still ask to take it over. Idle panes
+    /// only need to wake up to renew or time out the grant.
     pub fn wait_for_activity(&self, viewer: std::os::fd::BorrowedFd<'_>) -> Result<bool> {
         use std::os::fd::AsRawFd;
         let mut fds = [
@@ -297,7 +340,11 @@ impl Hosted {
             },
             libc::pollfd {
                 fd: viewer.as_raw_fd(),
-                events: if self.controls() { libc::POLLIN } else { 0 },
+                events: if self.controls() || self.watching() {
+                    libc::POLLIN
+                } else {
+                    0
+                },
                 revents: 0,
             },
         ];
@@ -310,7 +357,7 @@ impl Hosted {
                     .saturating_sub(self.renew.elapsed())
                     .as_millis() as i32
                     + 1
-            } else if self.core.acknowledged_role().is_some() {
+            } else if self.joined && !self.taking {
                 -1
             } else {
                 let left = REATTACH_LIMIT
@@ -406,9 +453,15 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
     if ended()? {
         return final_view();
     }
+    let mut refused = None;
     let mut token = if policy == "control" {
         match lease(dir, inc, secret(dir)?, LEASE_MS, false) {
             Ok(key) => Some(key),
+            // A pane shows a terminal that another device types in, and can take it over.
+            Err(e) if pane && is_busy(&e.to_string()) => {
+                refused = Some(e.to_string());
+                None
+            }
             // EOF can win between INSPECT and ACQUIRE. Do not lose the
             // final rows or turn a live owner's refusal into an attachment.
             Err(_) if ended()? => return final_view(),
@@ -433,7 +486,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
     let mut repeat_totals = false;
     let mut cli_refusals = false;
     let mut view_ended = false;
-    let mut fenced = false;
+    let mut fenced = refused.is_some();
     let mut warned_unsent = false;
 
     let result = (|| {
@@ -442,21 +495,30 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
         } else {
             emit(&out, ACK, 0, b"observer")?
         }
+        if let Some(why) = refused {
+            emit(&out, ERR, 0, why.as_bytes())?;
+        }
         let mut last_renewal = Instant::now();
         loop {
             match rx.recv_timeout(Duration::from_secs(1)) {
                 Ok(Msg::Command(op, flags, b)) => {
+                    // It stands behind every key that was typed before control was lost.
+                    // Those are dropped, and what is typed after it counts again.
+                    let over = pane && op == ACQUIRE && b == TAKE_OVER;
                     // The view thread can publish END before its message
                     // reaches this queue. Never forward a key after that cut.
                     if view_ended
-                        || fenced
+                        || (fenced && !over)
                         || (pane && out.lock().map_err(|_| bad("output closed"))?.ended)
                     {
                         if pane && !warned_unsent && matches!(op, INPUT | KEY | MOUSE) {
-                            emit(&out, ERR, 0, b"queued input not sent")?;
+                            emit(&out, ERR, 0, UNSENT)?;
                             warned_unsent = true;
                         }
                         continue;
+                    }
+                    if over {
+                        (token, fenced, warned_unsent) = (None, false, false);
                     }
                     let action = (|| -> Result<()> {
                         match op {
@@ -3413,6 +3475,9 @@ mod final_frames {
                 generation,
                 renew: Instant::now(),
                 notice: None,
+                joined: false,
+                taking: false,
+                refusal: None,
                 page: None,
             };
             let mut push = |kind, seq, bytes| {
@@ -3430,11 +3495,14 @@ mod final_frames {
                     let refused = pane.read_frame().unwrap().unwrap();
                     assert!(refused.read_only && !refused.ended && refused.notice.is_some());
                     assert!(pane.text(b"\r").is_err());
-                    // A queued key is still readable. Only relay output or
-                    // viewer close can wake this read-only worker.
+                    // The viewer can ask to take over. Without that, only relay
+                    // output or viewer close can wake this read-only worker.
                     use std::os::fd::AsFd;
-                    let (mut viewer, worker) = UnixStream::pair().unwrap();
+                    let (mut viewer, mut worker) = UnixStream::pair().unwrap();
+                    assert!(pane.watching());
                     viewer.write_all(&[1]).unwrap();
+                    assert!(pane.wait_for_activity(worker.as_fd()).unwrap());
+                    worker.read_exact(&mut [0]).unwrap();
                     thread::scope(|scope| {
                         let (done, woke) = mpsc::channel();
                         let waiting = &mut pane;
@@ -3490,6 +3558,76 @@ mod final_frames {
                 assert!(pane.read_frame().is_err(), "EOF is not END");
             }
         }
+    }
+
+    /// The relay's answers are pushed here. `cat` stands in for it, and keeps nothing.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_pane_that_takes_over_waits_for_its_own_answer() {
+        let (core, generation) = live_at(7);
+        let (mut notify, wake) = UnixStream::pair().unwrap();
+        wake.set_nonblocking(true).unwrap();
+        let (tx, rx) = mpsc::sync_channel(8);
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let w = child.stdin.take();
+        let mut pane = Hosted {
+            link: Some(Link { w, child }),
+            wake,
+            rx,
+            core,
+            generation,
+            renew: Instant::now(),
+            notice: None,
+            joined: false,
+            taking: false,
+            refusal: None,
+            page: None,
+        };
+        let mut push = |kind, bytes: &[u8]| {
+            tx.send((generation, Ok((kind, 0, bytes.to_vec()))))
+                .unwrap();
+            notify.write_all(&[1]).unwrap();
+        };
+        let busy = ControlRefusal::Busy.tag("controller busy");
+        let lost = ControlRefusal::Lost.tag("control expired");
+        // Opened while another device has control: shown, not an error.
+        push(ACK, b"observer");
+        push(ERR, busy.as_bytes());
+        let frame = pane.read_frame().unwrap().unwrap();
+        assert!(frame.read_only && frame.refusal.is_none() && pane.watching());
+        // What the relay still says of older keys is not the answer.
+        pane.take_over().unwrap();
+        assert!(!pane.watching());
+        push(ERR, UNSENT);
+        push(ERR, lost.as_bytes());
+        assert!(pane.read_frame().unwrap().is_none());
+        assert!(!pane.watching() && !pane.controls());
+        push(ERR, b"too old");
+        let frame = pane.read_frame().unwrap().unwrap();
+        assert_eq!(frame.refusal.as_deref(), Some("too old"));
+        assert!(frame.read_only && pane.watching());
+        // Asked again, it is granted. Then lost to a key that was only partly written, which
+        // leaves the relay's last role as it was, and taken once more.
+        for _ in 0..2 {
+            pane.take_over().unwrap();
+            push(ACK, b"controller");
+            assert!(!pane.read_frame().unwrap().unwrap().read_only);
+            assert!(pane.controls());
+            push(ERR, b"partly written");
+            let frame = pane.read_frame().unwrap().unwrap();
+            assert!(frame.read_only && frame.notice.is_some() && pane.watching());
+        }
+        pane.take_over().unwrap();
+        push(ERR, b"too old");
+        let frame = pane.read_frame().unwrap().unwrap();
+        assert!(
+            frame.refusal.is_some() && pane.watching(),
+            "gave up on the terminal"
+        );
     }
 
     #[test]
@@ -4332,6 +4470,11 @@ fn renewed(
         ));
     }
     Err(bad("control not renewed yet; last grant unconfirmed"))
+}
+/// What a pane's relay says once of keys that were on their way when control was lost.
+const UNSENT: &[u8] = b"queued input not sent";
+fn is_busy(error: &str) -> bool {
+    ControlRefusal::parse(error.as_bytes()) == ControlRefusal::Busy
 }
 fn lease_is_gone(error: &str) -> bool {
     ControlRefusal::parse(error.as_bytes()) == ControlRefusal::Lost

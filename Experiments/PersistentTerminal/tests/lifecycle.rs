@@ -167,6 +167,44 @@ fn pane_relay_never_executes_a_queued_return_after_an_input_refusal() -> R<()> {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_desk_pane_takes_a_terminal_back_without_the_keys_it_had_on_the_way() -> R<()> {
+    use kajo_client_core::protocol::{ACK, ACQUIRE, ERR, INPUT, RENEW, TAKE_OVER};
+    let l = lab("pfo")?;
+    let id = l.cli(&["create", "back", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut phone = l.attach(&id, "control")?;
+    // Opened while the phone types: shown, and said why it cannot be typed in.
+    let mut desk = l.relay(&id, "control", "pane-rpc")?;
+    assert_eq!(desk.until(ACK)?, b"observer");
+    let why = String::from_utf8(desk.until(ERR)?)?;
+    assert!(why.contains("controller busy"), "{why}");
+    // Asking is not enough for a pane that lost control: a key may stand before it.
+    desk.send(ACQUIRE, &[])?;
+    desk.send(INPUT, b"echo desk > early\r")?;
+    assert_eq!(desk.until(ERR)?, b"queued input not sent");
+    desk.send(ACQUIRE, TAKE_OVER)?;
+    assert_eq!(desk.until(ACK)?, b"controller");
+    desk.send(INPUT, b"echo -n desk >> typed\r")?;
+    settles_to(&l, "typed", "desk")?;
+    // The phone takes it; what the desk has on its way is dropped, and only that.
+    phone.send(RENEW, &[])?;
+    assert_eq!(phone.until(ACK)?, b"observer");
+    phone.until(ERR)?;
+    phone.send(ACQUIRE, TAKE_OVER)?;
+    assert_eq!(phone.until(ACK)?, b"controller");
+    desk.send(INPUT, b"echo -n lost >> typed")?;
+    desk.send(INPUT, b"\r")?;
+    desk.send(ACQUIRE, TAKE_OVER)?;
+    desk.send(INPUT, b"\x15echo -n back >> typed\r")?;
+    settles_to(&l, "typed", "deskback")?;
+    assert!(!l.d.join("early").exists());
+    drop(desk.w.take());
+    assert!(desk.c.wait()?.success());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn pane_relay_confirms_detach_when_pty_eof_already_revoked_control() -> R<()> {
     use kajo_client_core::protocol::{ACK, END, INPUT};
     let l = lab("pfe")?;
