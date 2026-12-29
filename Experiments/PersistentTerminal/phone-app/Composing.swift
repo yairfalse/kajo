@@ -480,7 +480,9 @@ struct Composing {
                 event.reason == .busy ? "Another device has control." : "The host refused: \(why)."
             switch waiting {
             case .key: message = "\(reason) The key was not sent."
-            case .control: message = "\(reason) You can look, but not type."
+            case .control:
+                // What was said meanwhile, as why there is no microphone, stays beside it.
+                message = "\(message == progress ? "" : message + " ")\(reason) You can look, but not type."
             case .text, .enter: message = "\(reason) Your draft was not sent."
             case nil: message = reason
             }
