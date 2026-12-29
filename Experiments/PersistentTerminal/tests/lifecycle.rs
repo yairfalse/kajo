@@ -1457,8 +1457,9 @@ fn a_shell_that_will_not_go_is_ended_with_what_it_started_meanwhile() -> R<()> {
     let mut p = l.attach(&id, "control")?;
     p.send(
         5,
-        b"trap 'set -m; /bin/sleep 300 & echo $! > late; /bin/sleep 300' HUP; echo $$ > ready\n",
+        b"trap 'set -m; /bin/sleep 300 & echo $! > late; /bin/sleep 300' HUP; echo $$ > ready; while :; do :; done\n",
     )?;
+    // Busy, as some shells hear nothing of a hang-up while they wait at their prompt.
     let shell = l.file("ready")?.trim().parse::<i32>()?;
     assert!(l.cli(&["stop", &id])?.contains("reaped"));
     let late = l.file("late")?.trim().parse::<i32>()?;
