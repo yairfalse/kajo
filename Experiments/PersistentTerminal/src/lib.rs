@@ -581,7 +581,9 @@ impl Owner {
         }
         Ok(())
     }
+    /// Looks each time: nobody may ask for anything while a job that was left behind draws.
     fn tell_shell(&mut self) -> Result<()> {
+        self.exec.reap()?;
         let shell = self.exec.shell();
         self.teller.shell(&mut self.exec.term, shell)
     }

@@ -299,24 +299,17 @@ fn a_desk_pane_hears_the_title_the_bell_and_the_cursor() -> R<()> {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_desk_pane_hears_that_the_shell_ended_while_something_holds_its_terminal() -> R<()> {
-    use kajo_client_core::protocol::{END, INPUT, RENEW, SIGNS};
+    use kajo_client_core::protocol::{END, INPUT, SIGNS};
     let l = lab("pfq")?;
     let id = l.cli(&["create", "held", l.d.to_str().unwrap()])?;
     let _cleanup = Cleanup(&l, &id);
     let mut desk = l.relay(&id, "control", "pane-rpc")?;
     let said: serde_json::Value = serde_json::from_slice(&desk.until(SIGNS)?)?;
-    let shell = said["shell"].as_u64().ok_or("no shell")?;
-    desk.send(INPUT, b"(trap '' HUP; sleep 3; echo > left) & exit\r")?;
-    // Gone, or not reaped yet.
-    let runs = || {
-        fs::read_to_string(format!("/proc/{shell}/stat")).is_ok_and(|stat| !stat.contains(") Z "))
-    };
-    let until = Instant::now() + Duration::from_secs(5);
-    while runs() {
-        assert!(Instant::now() < until, "the shell did not exit");
-        thread::sleep(Duration::from_millis(10));
-    }
-    desk.send(RENEW, &[])?;
+    assert!(said["shell"].is_u64(), "{said}");
+    // From here on this side is silent, as one that only watches. The job never is.
+    let job =
+        "(trap '' HUP; for n in 1 2 3 4 5 6 7 8 9 10; do echo $n; sleep .2; done; echo x > left)";
+    desk.send(INPUT, format!("{job} & exit\r").as_bytes())?;
     loop {
         if let (SIGNS, said) = desk.get()? {
             let said: serde_json::Value = serde_json::from_slice(&said)?;
