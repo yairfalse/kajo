@@ -592,21 +592,15 @@ pub const LINE: usize = if cfg!(target_os = "macos") {
     4096
 };
 
-/// Whether the terminal would drop a part of `text`, because the program in front reads
-/// whole lines, as a shell does while it starts.
-pub fn too_long(master: &File, text: &[u8]) -> bool {
-    text.len() >= LINE
-        && text
-            .split(|byte| matches!(byte, b'\r' | b'\n'))
-            .any(|line| line.len() >= LINE)
-        && {
-            // SAFETY: the descriptor is open, and the call only fills the structure.
-            unsafe {
-                let mut mode: libc::termios = std::mem::zeroed();
-                libc::tcgetattr(master.as_raw_fd(), &mut mode) == 0
-                    && mode.c_lflag & libc::ICANON != 0
-            }
-        }
+/// Whether the program in front reads whole lines, as a shell does while it starts, and
+/// then whether Return ends one.
+pub fn reads_lines(master: &File) -> Option<bool> {
+    // SAFETY: the descriptor is open, and the call only fills the structure.
+    let mode = unsafe {
+        let mut mode: libc::termios = std::mem::zeroed();
+        (libc::tcgetattr(master.as_raw_fd(), &mut mode) == 0).then_some(mode)?
+    };
+    (mode.c_lflag & libc::ICANON != 0).then_some(mode.c_iflag & libc::ICRNL != 0)
 }
 
 /// Writes all of `b` to a non-blocking terminal, waiting up to `patience` in total for

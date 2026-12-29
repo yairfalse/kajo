@@ -3193,10 +3193,13 @@ fn a_line_that_the_terminal_would_cut_is_refused_until_the_program_reads_keys() 
     assert_eq!(v["state"], "refused", "{v}");
     assert_eq!(v["written"], 0, "{v}");
     assert!(v["why"].as_str().unwrap().contains("whole lines"), "{v}");
-    // Nothing of it is in the way of what comes next.
-    send("short\n")?;
+    // Nothing of it is in the way of what comes next, but what was sent of a line counts.
+    let part = "b".repeat(if cfg!(target_os = "macos") { 600 } else { 2100 });
+    assert_eq!(send(&part)?["state"], "written");
+    assert_eq!(send(&part)?["state"], "refused");
+    send("\n")?;
     l.file("keys")?;
-    assert_eq!(l.file("short")?, "short\n");
+    assert_eq!(l.file("short")?.trim(), part);
     assert_eq!(send(&long)?["state"], "written");
     l.file("end")?;
     assert_eq!(l.file("long")?, long);

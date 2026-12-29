@@ -37,6 +37,8 @@ pub(super) struct Execution {
     pub retired: bool,
     reply_failed: bool,
     pub retry_delay: Duration,
+    /// How much of an unfinished line was written, for a program that reads whole lines.
+    line: usize,
 }
 
 impl Execution {
@@ -56,6 +58,7 @@ impl Execution {
             retired: false,
             reply_failed: false,
             retry_delay: RETRY_MIN,
+            line: 0,
         }
     }
     pub fn feed(&mut self, data: &[u8]) {
@@ -114,10 +117,35 @@ impl Execution {
 
     pub fn input(&mut self, bytes: &[u8]) -> Result<()> {
         self.before_input().map_err(bad)?;
-        if io::too_long(&self.master, bytes) {
+        if self.too_long(bytes) {
             return Err(bad(TOO_LONG));
         }
+        self.wrote(bytes);
         io::write_within(&self.master, bytes, PTY_WRITE)
+    }
+
+    /// Whether the terminal would drop a part of `text`, together with what it has of an
+    /// unfinished line.
+    pub(super) fn too_long(&mut self, text: &[u8]) -> bool {
+        if self.line + text.len() < io::LINE {
+            return false;
+        }
+        let Some(returns) = io::reads_lines(&self.master) else {
+            // The program took what there was.
+            self.line = 0;
+            return false;
+        };
+        let mut before = self.line;
+        text.split(|&byte| ends_line(byte) && (returns || byte != b'\r'))
+            .any(|line| std::mem::take(&mut before) + line.len() >= io::LINE)
+    }
+
+    /// Counts what was written of a line that is not finished.
+    pub(super) fn wrote(&mut self, bytes: &[u8]) {
+        self.line = match bytes.iter().rposition(|&byte| ends_line(byte)) {
+            Some(end) => bytes.len() - end - 1,
+            None => self.line + bytes.len(),
+        };
     }
 
     pub fn key(&mut self, key: &[u8]) -> Result<()> {
@@ -454,6 +482,12 @@ impl FrameClock {
         }
         normal
     }
+}
+
+/// Whether nothing is left of a line after this: Return, a new line, or one of Ctrl with
+/// C, D, U, Z and \\, which end it or take it back.
+fn ends_line(byte: u8) -> bool {
+    matches!(byte, b'\r' | b'\n' | 3 | 4 | 21 | 26 | 28)
 }
 
 /// How long a line that the terminal would cut waits for a shell to start. A program that
@@ -825,13 +859,12 @@ impl Direct {
         if remaining == 0 && !e.input_ready().map_err(bad)? {
             return Ok(0);
         }
-        if remaining == 0 && io::too_long(&e.master, bytes) {
+        if remaining == 0 && e.too_long(bytes) {
             let since = *self.long.get_or_insert_with(Instant::now);
             if since.elapsed() < LINE_PATIENCE {
                 return Ok(0);
             }
         }
-        self.long = None;
         let e = self.live()?;
         let written = match (&e.master).write(bytes) {
             Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
@@ -842,7 +875,10 @@ impl Direct {
         if written == bytes.len() {
             e.flush_replies();
         }
+        e.wrote(&bytes[..written]);
         self.remaining = bytes.len() - written;
+        // Not before: the terminal can be full, and the wait does not begin again.
+        self.long = None;
         Ok(written)
     }
     /// Whether the input waits until the program can take a line of its length.
@@ -2354,9 +2390,29 @@ fn a_program_that_reads_whole_lines_holds_up_a_long_one_only_for_a_while() -> Re
     Ok(())
 }
 
+/// Changes how the terminal reads, as a program does.
+#[cfg(test)]
+fn mode(e: &Execution, change: impl Fn(&mut libc::termios)) -> Result<()> {
+    let fd = e.master.as_raw_fd();
+    // SAFETY: the master is open and the structure is filled before it is used.
+    unsafe {
+        let mut mode: libc::termios = std::mem::zeroed();
+        assert_eq!(libc::tcgetattr(fd, &mut mode), 0);
+        change(&mut mode);
+        assert_eq!(libc::tcsetattr(fd, libc::TCSANOW, &mode), 0);
+    }
+    Ok(())
+}
+
 #[test]
 fn a_host_refuses_a_line_that_the_terminal_would_cut() -> Result<()> {
-    let mut e = Execution::spawn(Command::new("/bin/cat"))?;
+    // It says nothing, as nobody reads that here.
+    let mut e = Execution::spawn({
+        let mut sh = Command::new("/bin/sh");
+        sh.args(["-c", "exec cat > /dev/null"]);
+        sh
+    })?;
+    mode(&e, |mode| mode.c_lflag &= !libc::ECHO)?;
     let most = io::LINE;
     let line = |n: usize| [vec![b'a'; n], vec![b'\r']].concat();
     let why = e.input(&line(most)).unwrap_err().to_string();
@@ -2364,21 +2420,38 @@ fn a_host_refuses_a_line_that_the_terminal_would_cut() -> Result<()> {
     e.input(&line(most - 1))?;
     // Many short ones are no long one, whatever ends them.
     e.input(&b"short\nand short\r".repeat(20))?;
-    let mode = |raw: bool| -> Result<()> {
-        use std::os::fd::AsRawFd;
-        let fd = e.master.as_raw_fd();
-        // SAFETY: the master is open and the structure is filled before it is used.
-        unsafe {
-            let mut mode: libc::termios = std::mem::zeroed();
-            assert_eq!(libc::tcgetattr(fd, &mut mode), 0);
-            if raw {
-                mode.c_lflag &= !libc::ICANON;
-            }
-            assert_eq!(libc::tcsetattr(fd, libc::TCSANOW, &mode), 0);
-        }
-        Ok(())
-    };
-    mode(true)?;
-    assert!(!io::too_long(&e.master, &line(most)));
+    // What came before in the same line counts, until it is finished or taken back.
+    e.input(&vec![b'a'; most / 2])?;
+    assert!(e.input(&vec![b'a'; most / 2]).is_err());
+    e.input(b"\x15")?;
+    e.input(&vec![b'a'; most / 2])?;
+    e.input(b"\r")?;
+    // Where Return is a character like others, it ends nothing.
+    let two = [line(most / 2), line(most / 2)].concat();
+    assert!(!e.too_long(&two));
+    mode(&e, |mode| mode.c_iflag &= !libc::ICRNL)?;
+    assert!(e.too_long(&two));
+    // A program that reads keys takes everything, and has taken what there was.
+    e.input(&vec![b'a'; most / 2])?;
+    mode(&e, |mode| mode.c_lflag &= !libc::ICANON)?;
+    assert!(!e.too_long(&line(most)));
+    mode(&e, |mode| mode.c_lflag |= libc::ICANON)?;
+    assert!(!e.too_long(&vec![b'a'; most / 2]));
+    Ok(())
+}
+
+#[test]
+fn a_full_terminal_does_not_make_a_long_line_wait_again() -> Result<()> {
+    let mut d = Direct::spawn({
+        let mut sleep = Command::new("/bin/sleep");
+        sleep.arg("9");
+        sleep
+    })?;
+    // Finished lines that nobody reads.
+    while d.try_input(b"\r")? == 1 {}
+    let since = Instant::now().checked_sub(LINE_PATIENCE);
+    d.long = since;
+    assert_eq!(d.try_input(&[b'a'; 6000])?, 0);
+    assert_eq!(d.long, since);
     Ok(())
 }
