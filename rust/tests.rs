@@ -14,7 +14,7 @@ use std::{
 };
 
 #[path = "../Tests/program/mod.rs"]
-mod program;
+pub(crate) mod program;
 
 #[test]
 fn workspace_directory_keeps_named_layout_when_recency_changes() {
