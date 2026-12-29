@@ -173,9 +173,11 @@ impl Execution {
     }
 
     /// The arrow keys that stand for `rows` turned on the wheel, up when
-    /// negative, in a full-screen program that does not follow the mouse.
+    /// negative, in a full-screen program that does not follow the mouse. A program may have
+    /// begun to since the wheel was turned.
     pub(super) fn wheel_bytes(&self, rows: i32) -> Result<Vec<u8>> {
-        if !self.term.screen()?.alternate || !self.term.alternate_scroll()? {
+        let screen = self.term.screen()?;
+        if !screen.alternate || screen.tracking > 0 || !self.term.alternate_scroll()? {
             return Ok(Vec::new());
         }
         let key = self.key_bytes(if rows < 0 { b"A" } else { b"B" })?;

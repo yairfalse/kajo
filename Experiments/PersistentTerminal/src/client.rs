@@ -311,26 +311,32 @@ impl Hosted {
     }
 
     fn hand(&mut self, hand: &Hand) -> Result<()> {
-        if hand.passes() && !(self.hands() && self.has_room()) {
+        if self.controls() && !self.signs.hand() {
+            // An owner that never said it takes these gets what it knows.
+            return match hand {
+                Hand::Press { otherwise, .. } => match otherwise {
+                    Some(crate::Plain::Key(key)) => self.cursor_key(*key),
+                    Some(crate::Plain::Text(text)) => self.text(text),
+                    None => Ok(()),
+                },
+                _ => Ok(()),
+            };
+        }
+        if hand.passes() && self.behind().is_none_or(|bytes| bytes > 1024) {
             return Ok(());
         }
         self.send(HAND, &serde_json::to_vec(hand)?)
     }
 
-    /// Whether the relay keeps up. A full pipe would cost the control of the terminal, and that
-    /// may not happen by moving the mouse. While this is true, there is room for keys too.
-    fn has_room(&self) -> bool {
+    /// How many bytes the relay has still to read. A full pipe costs the control of the
+    /// terminal. Moving the mouse may not do that, nor take the room that a paste needs.
+    fn behind(&self) -> Option<usize> {
         use std::os::fd::AsRawFd;
-        let Some(writer) = self.link.as_ref().and_then(|link| link.w.as_ref()) else {
-            return false;
-        };
-        let mut pipe = libc::pollfd {
-            fd: writer.as_raw_fd(),
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        // SAFETY: the single descriptor stays borrowed for the whole poll.
-        unsafe { libc::poll(&mut pipe, 1, 0) == 1 && pipe.revents & libc::POLLOUT != 0 }
+        let writer = self.link.as_ref()?.w.as_ref()?;
+        let mut bytes: libc::c_int = 0;
+        // SAFETY: the descriptor stays borrowed, and the kernel writes one integer.
+        let asked = unsafe { libc::ioctl(writer.as_raw_fd(), libc::FIONREAD, &mut bytes) };
+        (asked == 0).then_some(bytes as usize)
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
@@ -3763,14 +3769,6 @@ mod final_frames {
         push(ACK, 0, b"controller".to_vec());
         let frame = pane.read_frame().unwrap().unwrap();
         assert!(!frame.hand && !frame.read_only, "the owner did not say it");
-        pane.pointer(0, false, 1, 1).unwrap();
-        let signs = br#"{"title":"","bells":0,"shape":null,"steady":true,"hand":true}"#;
-        push(SIGNS, 0, signs.to_vec());
-        assert!(pane.read_frame().unwrap().unwrap().hand);
-        for n in 0..5000 {
-            pane.pointer(35, false, 1 + n % 80, 1).unwrap();
-            pane.wheel(1).unwrap();
-        }
         let key = crate::Key {
             code: 36,
             mods: 1,
@@ -3779,6 +3777,22 @@ mod final_frames {
             plain: 13,
             action: 1,
         };
+        // It gets what it knows: nothing of a click, and Return as text.
+        pane.pointer(0, false, 1, 1).unwrap();
+        pane.press(&key, None).unwrap();
+        assert_eq!(pane.behind(), Some(0));
+        pane.press(&key, Some(crate::Plain::Text(b"\r".to_vec())))
+            .unwrap();
+        assert_eq!(pane.behind(), Some(17 + 1));
+        let signs = br#"{"title":"","bells":0,"shape":null,"steady":true,"hand":true}"#;
+        push(SIGNS, 0, signs.to_vec());
+        assert!(pane.read_frame().unwrap().unwrap().hand);
+        for n in 0..5000 {
+            pane.pointer(35, false, 1 + n % 80, 1).unwrap();
+            pane.wheel(1).unwrap();
+        }
+        // The longest paste, and what is typed after it.
+        pane.paste(&[b'a'; 8192 - b"paste:".len()]).unwrap();
         for _ in 0..8 {
             pane.press(&key, None).unwrap();
         }

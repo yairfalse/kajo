@@ -125,8 +125,8 @@ program does not read or the relay is behind: they never cost the control of a t
 program took part of one, the owner sends the rest before anything else. A key or a click fails
 as typing does.
 
-The owner's signs say whether it takes these (`hand`). A pane sends none to an owner that does
-not say so. The relay for other computers refuses them; a phone has `KEY` and `MOUSE`.
+The owner's signs say whether it takes these (`hand`). An owner that does not say so gets a
+key as `INPUT` or `KEY`, and nothing of the mouse. The relay for other computers refuses them; a phone has `KEY` and `MOUSE`.
 
 ### Native history pages (#97)
 

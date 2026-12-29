@@ -154,7 +154,12 @@ mod tests {
         assert_eq!(sent("", mouse(0, 3)), "");
         assert_eq!(sent("\x1b[?1000h\x1b[?1006h", mouse(0, 3)), "\x1b[<0;3;2M");
         assert_eq!(sent("", mouse(35, 3)), "", "it did not ask for movement");
-        assert_eq!(sent("\x1b[?1049h", Hand::Wheel(-2)), "\x1bOA\x1bOA");
+        assert_eq!(
+            sent("\x1b[?1049h", Hand::Wheel(-2)),
+            "",
+            "it follows the mouse by now"
+        );
+        assert_eq!(sent("\x1b[?1000l", Hand::Wheel(-2)), "\x1bOA\x1bOA");
         Ok(())
     }
 
