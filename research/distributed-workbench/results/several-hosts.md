@@ -7,7 +7,8 @@ CLI and Mac hosts from `ba3fb20`, whose host code is that of `f68b84e`; Linux ho
 **Set-up.** Four hosts: two on the Mac with their own `KAJO_HOST_HOME`, and one on each Linux
 machine through the system's SSH with pinned keys. On each, three terminals: `build`, `build` and
 `shell`. A script asked all hosts at the same time with `kajo terminal [--ssh ALIAS] list`. It was
-a throwaway; the lasting version is the test that step 2 of the [plan](../README.md#7-plan) adds.
+a throwaway; the lasting version is the test that step 3 of the [plan](../README.md#7-plan) adds,
+when a client in this repository merges the lists.
 
 ```text
 A1 12 terminals on 4 hosts, 12 different handles, 4 host ids, names ['build', 'shell']; all lists together 98 ms

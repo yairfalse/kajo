@@ -180,7 +180,8 @@ newest screen; and G with real programs, because it decides whether "needs you" 
 - **One stream carries everything.** On SSH at 40 ms and 5 Mbit/s a keystroke behind 1 MiB took
   1.75 s. Lists, history and results must stay small or wait.
 - **A draft protocol moves.** Keep the reader small, and never let another part depend on its words.
-- **A phone's list of machines is sensitive.** It stays in the Keychain, with no copy elsewhere.
+- **A phone's list of machines is sensitive.** Only the phone's own key is in the Keychain. Addresses, user
+  names and pinned host keys are in the app's ordinary settings, which a backup of the phone may copy.
 - **Memory grows with terminals.** 60 cost about 190 MiB where tmux needs 4.5, shells not counted in either. Fine for people,
   not for hundreds; it is the price of one crash taking one terminal.
 
