@@ -44,9 +44,9 @@ final class TerminalView: UIView, TerminalDisplay {
     /// Takes the size of the last painted screen, with its margin, so the scroll view can
     /// reach every column and row the host has, then redraws.
     func fit() {
-        if let painted = model.painted {
+        if let (painted, scale) = model.painted {
             // Its own pixels are no finer than what it shows.
-            contentScaleFactor = model.scale
+            contentScaleFactor = scale
             let size = CGSize(
                 width: painted.width + 2 * TerminalView.margin, height: painted.height + 2 * TerminalView.margin)
             if let resized {

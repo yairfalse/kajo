@@ -30,11 +30,16 @@ pub(crate) struct Signs {
     /// It takes grids up to `LOCAL_LIMIT`.
     #[serde(default)]
     pub large: bool,
+    /// The process ID of the shell while it runs, on this same computer.
+    #[serde(default)]
+    pub shell: Option<u32>,
 }
 
 /// The owner's side.
 #[derive(Default)]
 pub(crate) struct Teller {
+    /// Set before each `begin`. That the shell ended is said by the end of the output.
+    pub shell: Option<u32>,
     now: Signs,
     heard_by: Vec<(Tx, Arc<AtomicBool>)>,
 }
@@ -80,6 +85,7 @@ impl Teller {
             steady: !blinks,
             hand: true,
             large: true,
+            shell: self.shell,
         })
     }
 }
@@ -90,6 +96,7 @@ pub(crate) struct Heeded {
     /// None until the owner said something. One that an older Kajo started never does.
     now: Option<Signs>,
     title: Option<String>,
+    shell: Option<u32>,
     rang: bool,
 }
 
@@ -104,6 +111,9 @@ impl Heeded {
         self.rang |= was.as_ref().is_some_and(|was| was.bells != said.bells);
         if was.as_ref().map_or("", |was| &was.title) != said.title {
             self.title = Some(said.title.clone());
+        }
+        if was.as_ref().and_then(|was| was.shell) != said.shell {
+            self.shell = said.shell;
         }
         let seen = |signs: &Signs| (signs.shape, signs.steady, signs.hand);
         let changed = seen(&was.unwrap_or_default()) != seen(&said);
@@ -132,6 +142,11 @@ impl Heeded {
     /// The title, if it changed since the last call.
     pub fn take_title(&mut self) -> Option<String> {
         self.title.take()
+    }
+
+    /// The process ID of the shell, once.
+    pub fn take_shell(&mut self) -> Option<u32> {
+        self.shell.take()
     }
 
     /// Whether the bell rang since the last call.
@@ -276,9 +291,10 @@ mod tests {
         // It says nothing of keys and the mouse, so it gets none.
         let older = br#"{"title":"","bells":0,"shape":null,"steady":true}"#;
         assert!(heeded.hear(older));
-        assert!(!heeded.hand());
-        let newer = br#"{"title":"","bells":0,"shape":null,"steady":true,"hand":true}"#;
+        assert!(!heeded.hand() && heeded.take_shell().is_none());
+        let newer = br#"{"title":"","bells":0,"shape":null,"steady":true,"hand":true,"shell":7}"#;
         assert!(heeded.hear(newer) && heeded.hand());
         assert!(!heeded.hear(newer));
+        assert_eq!((heeded.take_shell(), heeded.take_shell()), (Some(7), None));
     }
 }

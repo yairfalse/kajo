@@ -251,6 +251,16 @@ fn a_desk_pane_hears_the_title_the_bell_and_the_cursor() -> R<()> {
         (&said["bells"], &said["steady"]),
         (&1.into(), &false.into())
     );
+    // The shell's own number, so that a tab beside this one can start where it is.
+    let shell = said["shell"].as_u64().ok_or("no shell")?;
+    desk.send(
+        INPUT,
+        b"mkdir -p sub/way; cd sub/way; echo $$ > ../../number; pwd > ../../moved\r",
+    )?;
+    l.file("moved")?;
+    assert_eq!(l.file("number")?.trim(), shell.to_string());
+    let there = fs::read_link(format!("/proc/{shell}/cwd"))?;
+    assert_eq!(there, l.d.canonicalize()?.join("sub/way"));
     // One that comes later learns how it stands, though it has no control.
     let mut late = l.relay(&id, "control", "pane-rpc")?;
     assert_eq!(hear(&mut late)?, said);
@@ -269,6 +279,12 @@ fn a_desk_pane_hears_the_title_the_bell_and_the_cursor() -> R<()> {
         drop(pane.w.take());
         assert!(pane.c.wait()?.success());
     }
+    // The number may be another program's by now.
+    let inc = id.split(':').nth(2).unwrap();
+    let (kind, said) = raw(&l, &id, SIGNS, inc, &[0; 32], &[])?;
+    assert_eq!(kind, SIGNS, "{said}");
+    let said: serde_json::Value = serde_json::from_str(&said)?;
+    assert!(said["shell"].is_null(), "{said}");
     Ok(())
 }
 

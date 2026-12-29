@@ -54,7 +54,7 @@ impl Source {
 /// What a pane tells its owner, from a GTK callback on the main thread.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// A local shell started, with its process ID.
+    /// The shell runs on this computer, with this process ID.
     Started(u32),
     /// The program set this title, or cleared it.
     Title(String),
@@ -1101,6 +1101,9 @@ fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStrea
         let mut report = false;
         if let Some(title) = host.take_title() {
             report |= rx.lock().unwrap().tell(|r| r.title = Some(title));
+        }
+        if let Some(shell) = host.take_shell() {
+            report |= rx.lock().unwrap().tell(|r| r.started = Some(shell));
         }
         if host.take_bell() {
             report |= rx.lock().unwrap().tell(|r| r.bell = true);

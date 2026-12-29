@@ -1112,6 +1112,8 @@ impl Deck {
                         model.pane(id).is_some_and(|pane| !pane.finished)
                     };
                     notice("");
+                    // Nobody says any more when it ends, and its number can then be another's.
+                    run.child_pid.set(None);
                     if live {
                         deck.model.borrow_mut().failed(id);
                         deck.render();
@@ -1126,7 +1128,9 @@ impl Deck {
                 }
                 Event::Title(title) => deck.titled(id, &title),
                 Event::Bell => deck.rang(id),
-                Event::Started(_) | Event::Exited(_) => (),
+                // For its directory. The host owns it, and nothing here ends it.
+                Event::Started(pid) => run.child_pid.set(i32::try_from(pid).ok()),
+                Event::Exited(_) => (),
             }
         })
         .map_err(|error| Error::new(format!("Could not open a lasting shell: {error}")))?;

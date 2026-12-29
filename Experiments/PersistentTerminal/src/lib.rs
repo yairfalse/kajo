@@ -821,7 +821,10 @@ impl Owner {
             }
             FEATURES => try_send(tx, frame(ACK, self.seq, RECEIPT_V1)),
             PAGE => self.page(&r, tx)?,
-            SIGNS => self.teller.begin(&mut self.exec.term, tx, alive)?,
+            SIGNS => {
+                self.teller.shell = self.exec.shell();
+                self.teller.begin(&mut self.exec.term, tx, alive)?
+            }
             LOOK => {
                 let answer = self
                     .readers
