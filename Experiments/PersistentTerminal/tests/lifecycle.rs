@@ -5492,9 +5492,9 @@ mod ssh_route {
                 matches!(launch.try_wait(), Ok(Some(_)))
             })?;
             assert!(said().contains("work: passed"), "{}", said());
-            // Nothing was typed, also not where it had control.
+            // Nothing was submitted, also not where it had control.
             for (l, id) in &ids {
-                assert_eq!(submitted(l, id)?, 0, "something was typed");
+                assert_eq!(submitted(l, id)?, 0, "something was submitted");
             }
             println!(
                 "work: two hosts in one list, one out of reach ({}), both back, through all four terminals, and through one host's two",
