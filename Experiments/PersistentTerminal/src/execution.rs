@@ -1,5 +1,7 @@
 //! Single-threaded PTY and Ghostty state. No registry, lease, socket or renderer.
-use super::{Engine, PTY_WRITE, REPLY_FAILED, REPLY_PENDING, RETRY_MIN, bad, engine, io, terminal};
+use super::{
+    Engine, PTY_WRITE, REPLY_FAILED, REPLY_PENDING, RETRY_MIN, TOO_LONG, bad, engine, io, terminal,
+};
 use crate::wire::{LOCAL_LIMIT, RowSet};
 use std::{
     fs::File,
@@ -112,6 +114,9 @@ impl Execution {
 
     pub fn input(&mut self, bytes: &[u8]) -> Result<()> {
         self.before_input().map_err(bad)?;
+        if io::too_long(&self.master, bytes) {
+            return Err(bad(TOO_LONG));
+        }
         io::write_within(&self.master, bytes, PTY_WRITE)
     }
 
@@ -451,6 +456,12 @@ impl FrameClock {
     }
 }
 
+/// How long a line that the terminal would cut waits for a shell to start. A program that
+/// reads whole lines for good then gets what the system leaves of it, as anywhere else.
+const LINE_PATIENCE: Duration = Duration::from_secs(3);
+/// How often to look whether it can go.
+pub(super) const LINE_LOOK: i32 = 10;
+
 /// Where the selected match is in the view, cut to its first row.
 fn found(term: &mut Engine) -> Result<Option<Found>> {
     let Some([from, to]) = term.searched()? else {
@@ -484,6 +495,8 @@ pub struct Direct {
     inner: Option<Execution>,
     // Keep reports behind a partial input, without owning a second copy.
     remaining: usize,
+    /// Since when input waits because a line of it is too long.
+    long: Option<Instant>,
 }
 
 /// Whether nothing but shells runs in this process group, as at a prompt. A pager in a
@@ -533,6 +546,7 @@ impl Direct {
             #[cfg(target_os = "macos")]
             unseen: None,
             remaining: 0,
+            long: None,
         })
     }
     pub fn pid(&self) -> u32 {
@@ -602,6 +616,8 @@ impl Direct {
         listen: bool,
     ) -> Result<bool> {
         let ended = self.ended();
+        // The terminal takes bytes all the time, but the program is not ready for them.
+        let waits = writing && self.line_waits();
         let e = self.inner.as_mut().unwrap();
         let replies = self.remaining == 0 && !e.term.pending_replies().is_empty();
         // A descendant can hold the PTY open silently after leader exit.
@@ -612,6 +628,11 @@ impl Direct {
             500
         };
         let timeout = self.clock.timeout(Instant::now(), self.deferred, timeout);
+        let timeout = if waits {
+            timeout.min(LINE_LOOK)
+        } else {
+            timeout
+        };
         // A search goes on between two looks at the terminal and the viewer.
         let timeout = match self.finding.is_empty() {
             // Only the viewer can want something now.
@@ -623,7 +644,7 @@ impl Direct {
             libc::pollfd {
                 fd: if ended { -1 } else { e.master.as_raw_fd() },
                 events: libc::POLLIN
-                    | if writing && !replies {
+                    | if writing && !replies && !waits {
                         libc::POLLOUT
                     } else {
                         0
@@ -804,6 +825,14 @@ impl Direct {
         if remaining == 0 && !e.input_ready().map_err(bad)? {
             return Ok(0);
         }
+        if remaining == 0 && io::too_long(&e.master, bytes) {
+            let since = *self.long.get_or_insert_with(Instant::now);
+            if since.elapsed() < LINE_PATIENCE {
+                return Ok(0);
+            }
+        }
+        self.long = None;
+        let e = self.live()?;
         let written = match (&e.master).write(bytes) {
             Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
                 return Ok(0);
@@ -815,6 +844,10 @@ impl Direct {
         }
         self.remaining = bytes.len() - written;
         Ok(written)
+    }
+    /// Whether the input waits until the program can take a line of its length.
+    pub(super) fn line_waits(&self) -> bool {
+        self.long.is_some()
     }
     /// Encode the entire paste for one try_input sequence. A mode change
     /// during the paste must not remove its closing delimiter.
@@ -2258,5 +2291,94 @@ fn a_program_that_asks_hears_which_key_was_pressed() -> Result<()> {
 
     term.feed(b"\x1b[<u");
     assert_eq!(term.keyboard()?, 0, "and gives the keyboard back");
+    Ok(())
+}
+
+/// Sends `lines` one after another to `script` as a desktop does, and gives the first rows
+/// of the last screen, how long it took and in how many turns.
+#[cfg(test)]
+fn sends(script: &str, lines: &[Vec<u8>], done: &str) -> Result<(Vec<String>, Duration, usize)> {
+    use std::os::{fd::AsFd, unix::net::UnixStream};
+    let mut d = Direct::spawn({
+        let mut sh = Command::new("/bin/sh");
+        sh.args(["-c", script]);
+        sh
+    })?;
+    let (wake, _writer) = UnixStream::pair()?;
+    let (start, mut turns) = (Instant::now(), 0);
+    let mut lines = lines.iter();
+    let mut rest: &[u8] = lines.next().unwrap();
+    loop {
+        turns += 1;
+        d.drain_desktop()?;
+        if rest.is_empty() {
+            rest = lines.next().map_or(&[], |line| line);
+        }
+        if !rest.is_empty() {
+            rest = &rest[d.try_input(rest)?..];
+        }
+        let rows = super::view::text(&d.snapshot()?);
+        if rows.iter().any(|row| row.contains(done)) || start.elapsed() > Duration::from_secs(8) {
+            return Ok((rows, start.elapsed(), turns));
+        }
+        assert!(d.wait_for_activity(wake.as_fd(), !rest.is_empty(), true)?);
+    }
+}
+
+#[test]
+fn a_long_line_waits_for_a_program_that_is_still_starting() -> Result<()> {
+    let long = [vec![b'a'; 6000], vec![b'\r']].concat();
+    let script = "sleep .4; stty raw -echo; head -c 6001 | wc -c; echo done";
+    let (rows, took, turns) = sends(script, &[long], "done")?;
+    assert!(rows[0].contains("6001"), "{rows:?}");
+    assert!(took < LINE_PATIENCE, "{took:?}");
+    // It looks often enough to go soon, but does nothing else meanwhile.
+    assert!((12..200).contains(&turns), "{turns} turns");
+    Ok(())
+}
+
+#[test]
+fn a_program_that_reads_whole_lines_holds_up_a_long_one_only_for_a_while() -> Result<()> {
+    let long = [vec![b'a'; 6000], vec![b'\r']].concat();
+    // Ctrl-U first: what is left of a long line fills the terminal on macOS, which then
+    // drops Return as well.
+    let next = b"\x15next\r".to_vec();
+    let script = "stty -echo; while read -r line; do case $line in next) echo done;; esac; done";
+    let (rows, took, turns) = sends(script, &[long, next], "done")?;
+    assert!(rows.iter().any(|row| row == "done"), "{rows:?}");
+    assert!(took >= LINE_PATIENCE, "{took:?}");
+    assert!(turns < 1000, "{turns} turns");
+    // One that fits goes at once.
+    let (_, took, _) = sends(script, &[b"next\r".to_vec()], "done")?;
+    assert!(took < LINE_PATIENCE, "{took:?}");
+    Ok(())
+}
+
+#[test]
+fn a_host_refuses_a_line_that_the_terminal_would_cut() -> Result<()> {
+    let mut e = Execution::spawn(Command::new("/bin/cat"))?;
+    let most = io::LINE;
+    let line = |n: usize| [vec![b'a'; n], vec![b'\r']].concat();
+    let why = e.input(&line(most)).unwrap_err().to_string();
+    assert!(why.contains("nothing was written"), "{why}");
+    e.input(&line(most - 1))?;
+    // Many short ones are no long one, whatever ends them.
+    e.input(&b"short\nand short\r".repeat(20))?;
+    let mode = |raw: bool| -> Result<()> {
+        use std::os::fd::AsRawFd;
+        let fd = e.master.as_raw_fd();
+        // SAFETY: the master is open and the structure is filled before it is used.
+        unsafe {
+            let mut mode: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(fd, &mut mode), 0);
+            if raw {
+                mode.c_lflag &= !libc::ICANON;
+            }
+            assert_eq!(libc::tcsetattr(fd, libc::TCSANOW, &mode), 0);
+        }
+        Ok(())
+    };
+    mode(true)?;
+    assert!(!io::too_long(&e.master, &line(most)));
     Ok(())
 }

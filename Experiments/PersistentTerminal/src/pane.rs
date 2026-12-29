@@ -1,7 +1,7 @@
 //! Experimental AppKit adapter. One background thread owns this value from
 //! open through drop. Only decoded rows cross into the native view.
 use super::*;
-use crate::execution::FrameClock;
+use crate::execution::{FrameClock, LINE_LOOK};
 use crate::{Direct, Mark, Shape, wire::RowSet};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -206,6 +206,13 @@ impl Source {
             }
             Self::Remote(h) => (h.wake.as_raw_fd(), 500),
         };
+        // The terminal takes bytes all the time, but the program is not ready for them.
+        let waits = pending && matches!(self, Self::Local(d) if d.line_waits());
+        let timeout = if waits {
+            timeout.min(LINE_LOOK)
+        } else {
+            timeout
+        };
         // A search goes on between two looks at the terminal and the viewer.
         let searching = matches!(self, Self::Local(d) if d.searching());
         let timeout = if searching { 0 } else { timeout };
@@ -215,7 +222,9 @@ impl Source {
             revents: 0,
         });
         if pending {
-            fds[0].events |= libc::POLLOUT;
+            if !waits {
+                fds[0].events |= libc::POLLOUT;
+            }
             // Do not spin on more input behind an unwritten suffix. Closing
             // the wake pipe still interrupts the wait with POLLHUP.
             fds[1].events = 0;
@@ -2176,6 +2185,27 @@ mod tests {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(1));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_pane_waits_with_a_long_line_for_a_program_that_is_still_starting() -> Result<()> {
+        let mut p = pane(shell(
+            "sleep .4; stty raw -echo; head -c 3001 | wc -c; sleep 9",
+        )?);
+        let (reader, _writer) = UnixStream::pair()?;
+        let line = [vec![b'a'; 3000], vec![b'\r']].concat();
+        p.pending = line.into();
+        let (start, mut steps, mut shown) = (Instant::now(), 0, String::new());
+        while !shown.contains("3001") {
+            assert!(start.elapsed() < Duration::from_secs(3), "{shown}");
+            steps += 1;
+            if let Some(frame) = p.step(reader.as_raw_fd(), None)? {
+                shown = frame["text"].to_string();
+            }
+        }
+        // It looks often enough to go soon, but does nothing else meanwhile.
+        assert!((12..200).contains(&steps), "{steps} steps");
         Ok(())
     }
 

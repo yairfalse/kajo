@@ -583,6 +583,32 @@ pub fn write_counted(
     }
     (done, None)
 }
+/// The longest line, with its end, that reaches a program that reads whole lines. The
+/// system drops what is over without an error: on macOS most often the whole line, on
+/// Linux the end of a command that then runs without it.
+pub const LINE: usize = if cfg!(target_os = "macos") {
+    1024
+} else {
+    4096
+};
+
+/// Whether the terminal would drop a part of `text`, because the program in front reads
+/// whole lines, as a shell does while it starts.
+pub fn too_long(master: &File, text: &[u8]) -> bool {
+    text.len() >= LINE
+        && text
+            .split(|byte| matches!(byte, b'\r' | b'\n'))
+            .any(|line| line.len() >= LINE)
+        && {
+            // SAFETY: the descriptor is open, and the call only fills the structure.
+            unsafe {
+                let mut mode: libc::termios = std::mem::zeroed();
+                libc::tcgetattr(master.as_raw_fd(), &mut mode) == 0
+                    && mode.c_lflag & libc::ICANON != 0
+            }
+        }
+}
+
 /// Writes all of `b` to a non-blocking terminal, waiting up to `patience` in total for
 /// the program to read. The error says how much went in: the caller must not resend.
 pub fn write_within(f: &File, b: &[u8], patience: std::time::Duration) -> io::Result<()> {

@@ -81,6 +81,7 @@ impl Ledger {
 }
 const REPLY_PENDING: &str = "terminal reply pending; no input written";
 const REPLY_FAILED: &str = "terminal reply failed; input disabled";
+const TOO_LONG: &str = "a line of this text is too long for a program that reads whole lines, as a shell does while it starts; nothing was written";
 const RETRY_MIN: Duration = Duration::from_millis(5);
 #[derive(Clone)]
 struct Tx {
@@ -677,6 +678,8 @@ impl Owner {
             )
         } else if let Err(why) = self.exec.before_input() {
             answer(Outcome::Refused, 0, why)
+        } else if io::too_long(&self.exec.master, text) {
+            answer(Outcome::Refused, 0, TOO_LONG)
         } else if !caller.load(Ordering::Acquire) || peer.is_some_and(io::peer_closed) {
             // The caller gave up waiting (a relay says "may have been sent" after its
             // patience) and may already be submitting the next one: never write this
