@@ -16,6 +16,10 @@ final class HomeController: Page {
     /// The way to a machine. A check gives its own.
     private let route: @Sendable (Machine) throws -> [String: Any]
     private var work = Work()
+    #if targetEnvironment(simulator)
+    /// How many answers came, also late ones.
+    private var taken = 0
+    #endif
     private let art = Plate()
     private let list = UIStackView()
     private var storageError: String?
@@ -73,8 +77,9 @@ final class HomeController: Page {
             work.know(saved.machines, unsettled: saved.conflicts, remembered: store.seen)
             storageError = nil
         } catch {
-            // An unreadable store is an error, not an empty list, and no stale row stays.
-            work = Work()
+            // An unreadable store is an error, not an empty list, and no stale row stays. The
+            // questions keep their numbers: one that is still out must not answer a new one.
+            work.know([], remembered: { _ in nil })
             storageError = machineStoreMessage(error)
         }
         for host in work.hosts {
@@ -101,6 +106,9 @@ final class HomeController: Page {
         }
         fill()
         (navigationController?.topViewController as? WatchController)?.roundChanged()
+        #if targetEnvironment(simulator)
+        taken += 1
+        #endif
     }
 
     /// Draws the page again from what is known.
@@ -262,14 +270,14 @@ extension HomeController {
     /// Keeps the next question from leaving until it is let go.
     private final class Hold: @unchecked Sendable {
         private let (lock, gate) = (NSLock(), DispatchSemaphore(value: 0))
-        private var next = false
-        private(set) var holding = false
+        private var (next, held) = (false, false)
+        var holding: Bool { lock.withLock { held } }
         func theNext() { lock.withLock { next = true } }
         func letGo() { gate.signal() }
         func pass() {
             let mine = lock.withLock {
                 defer { next = false }
-                holding = holding || next
+                held = held || next
                 return next
             }
             if mine { gate.wait() }
@@ -349,8 +357,9 @@ extension HomeController {
         navigation.popViewController(animated: false)
         try await wait("the newer answers") { answered(after: gone) }
         let newest = store.seen(machine)
+        let already = taken
         hold.letGo()
-        try await Task.sleep(for: .seconds(1))
+        try await wait("the late answer") { taken > already }
         guard store.seen(machine) == newest, work.hosts[last.tag].seen == newest else {
             throw Failure(why: "an older answer took the place of a newer one")
         }
