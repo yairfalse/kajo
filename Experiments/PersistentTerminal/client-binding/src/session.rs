@@ -299,11 +299,15 @@ impl Session {
                 Some("interrupt") => self.send(INPUT, &[3]),
                 Some("tab") => self.send(INPUT, b"\t"),
                 Some("escape") => self.send(INPUT, &[27]),
+                Some("backspace") => self.send(INPUT, &[127]),
                 Some("up") => self.send(KEY, b"A"),
                 Some("down") => self.send(KEY, b"B"),
                 Some("right") => self.send(KEY, b"C"),
                 Some("left") => self.send(KEY, b"D"),
-                _ => Err("unknown key: use interrupt, tab, escape, up, down, left or right".into()),
+                _ => Err(
+                    "unknown key: use interrupt, tab, escape, backspace, up, down, left or right"
+                        .into(),
+                ),
             },
             _ => Err(
                 "unknown act: use capabilities, history, search, control, release, submit or key"

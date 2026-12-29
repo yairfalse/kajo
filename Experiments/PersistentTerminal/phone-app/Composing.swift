@@ -61,6 +61,12 @@ final class ActionLane: @unchecked Sendable {
             // A confirmed grant can beat the worker's return from write.
             case (.control, .key), (.control, .submit):
                 guard control == nil else { throw Failure(why: "Waiting for control.") }
+            // So can a receipt, and Return or Tab follows it.
+            case (.submit, .key), (.submit, .submit):
+                guard receipt == nil else { throw Failure(why: "Previous action still pending.") }
+            // Nothing says that a key arrived, so a line does not wait for that: it follows
+            // in order. One line, whose receipt holds back everything after it.
+            case (.key, .submit): break
             default: throw Failure(why: "Previous action still pending.")
             }
         }
@@ -178,6 +184,8 @@ struct Composing {
         ("⌃C", "interrupt", "Interrupt"), ("Tab", "tab", "Tab"), ("Esc", "escape", "Escape"),
         ("←", "left", "Left"), ("↓", "down", "Down"), ("↑", "up", "Up"), ("→", "right", "Right"),
     ]
+    static let tab = Intent.key(name: "tab", said: "Tab")
+    static let backspace = Intent.key(name: "backspace", said: "Backspace")
 
     /// An act for the session; throws with the reason when it was not sent.
     typealias Act = (SessionAction) throws -> Void
@@ -200,6 +208,15 @@ struct Composing {
     private(set) var sending: (id: UInt64, text: String, isReturn: Bool)?
     /// What waits for control to be granted.
     private(set) var waiting: Intent?
+    /// What follows the text just asked for, once the host has written all of it: a
+    /// Return, or a Tab. Two sends, so that a command cut short is never run, and a
+    /// program that takes a burst for a paste still sees the key.
+    private var next: Intent?
+    /// Return was pressed again while a line was still on its way.
+    private var held = false
+    /// The draft was changed within the text that was asked for: what it starts with now
+    /// is not that text, even where it reads the same.
+    private var replaced = false
     private(set) var status = "Connecting…"
     /// After the connection was lost or could not be made: how many seconds to wait
     /// before attaching again, or nil where it is not tried again; `.infinity` waits for
@@ -218,6 +235,14 @@ struct Composing {
         status = "\(shown == .live ? "Live" : shown.rawValue) · \(controller ? "You have control" : "Read only")"
     }
     private var message = ""
+    /// The last thing said that only tells what the terminal shows anyway.
+    private var progress = ""
+    /// Whether all goes as asked, so that nothing need be read. Anything else is news.
+    var goesWell: Bool { outcome == progress || outcome.isEmpty }
+    private mutating func going(_ line: String) {
+        message = line
+        progress = line
+    }
     private var offlineDraft = false
     private var dictationNote: String?
     /// Whether the newest words in `outcome` come after a warning that stays.
@@ -268,16 +293,23 @@ struct Composing {
         tries += 1
     }
 
-    /// The person asked for `intent`: sent at once as the controller, otherwise control
-    /// is asked for first. `id` is a fresh random number for a submission.
-    mutating func ask(_ intent: Intent, id: UInt64, act: Act) {
+    /// The person asked for `intent`, and for `next` once all of it is written: sent at
+    /// once as the controller, otherwise control is asked for first. `id` is a fresh
+    /// random number for a submission.
+    mutating func ask(_ intent: Intent, then next: Intent? = nil, id: UInt64, act: Act) {
         if case .text(let text) = intent, text.isEmpty { return }
         guard free else { return }
         unresolved = nil
         dictationNote = nil
-        if controller { return send(intent, id: id, act: act) }
+        held = false
+        replaced = false
+        self.next = next
+        if controller {
+            send(intent, id: id, act: act)
+            return
+        }
         waiting = intent
-        message = "Asking for control…"
+        going("Asking for control…")
         do {
             try act(.control)
         } catch {
@@ -286,23 +318,51 @@ struct Composing {
         }
     }
 
-    private mutating func send(_ intent: Intent, id: UInt64, act: Act) {
+    /// Return was pressed where nothing can be sent. While a line is on its way the next
+    /// one runs after it (`takeHeld`); a Return without effect would look like a lost one.
+    mutating func hold() {
+        if sending != nil || waiting != nil { held = true }
+        else if !connected { message = "Not sent: the terminal is not live." }
+    }
+
+    /// The draft was edited after a Return that is held: it is no longer what was meant.
+    mutating func edited() { held = false }
+
+    /// The draft changed from this UTF-16 offset on, by whatever means.
+    mutating func changed(from offset: Int) {
+        var asked = sending?.text
+        if case .text(let text)? = waiting { asked = text }
+        if let asked, offset < asked.utf16.count { replaced = true }
+    }
+
+    /// Whether to run the draft now, for a Return that was held. Once, and not after news
+    /// about the line before.
+    mutating func takeHeld() -> Bool {
+        guard held, free else { return false }
+        held = false
+        return goesWell
+    }
+
+    @discardableResult
+    private mutating func send(_ intent: Intent, id: UInt64, act: Act) -> Bool {
         do {
             switch intent {
             case .key(let name, let said):
                 try act(.key(name))
                 // A key has no receipt: it was sent, nothing says it arrived.
-                message = "\(said) key requested. Look at the terminal."
+                going("\(said) key requested. Look at the terminal.")
             case .text, .enter:
                 let text: String
                 if case .text(let draft) = intent { text = draft } else { text = "\r" }
                 // An error here means it was not sent; after this only its receipt speaks.
                 try act(.submit(id, text))
                 sending = (id, text, intent == .enter)
-                message = "Sending…"
+                going("Sending…")
             }
+            return true
         } catch {
             message = "Not sent: \(Composing.why(error))"
+            return false
         }
     }
 
@@ -312,6 +372,7 @@ struct Composing {
     /// an observer, so the next send asks again whatever the host has answered by then.
     mutating func left(act: Act) {
         let waited = waiting != nil
+        held = false
         if waited { message = "Not sent: you left before control was granted." }
         waiting = nil
         guard granted || waited else { return }
@@ -322,11 +383,11 @@ struct Composing {
     }
 
     /// An event from the session. `inFront` is whether the app is on screen, not in the background;
-    /// `id` is for a submission that was waiting for control. Answers whether the draft
-    /// (`draft`, as it is now) is to be cleared.
-    mutating func take(_ event: SessionEvent, draft: String, inFront: Bool, id: UInt64, act: Act) -> Bool {
-        if displayLost && (event.kind == .role || event.kind == .screen) { return false }
-        var clear = false
+    /// `id` is for a submission that was waiting for control or for the text before it.
+    /// Answers what is left of the draft (`draft`, as it is now), or nil to leave it alone.
+    mutating func take(_ event: SessionEvent, draft: String, inFront: Bool, id: UInt64, act: Act) -> String? {
+        if displayLost && (event.kind == .role || event.kind == .screen) { return nil }
+        var left: String?
         switch event.kind {
         case .screen:
             connected = event.screen == .live
@@ -386,6 +447,8 @@ struct Composing {
         case .receipt:
             guard let sent = sending else { break }
             sending = nil
+            let next = self.next
+            self.next = nil
             let what = sent.isReturn ? "The Return key" : "Your text"
             if event.repeated {
                 let earlier = "Not sent again. The earlier submission"
@@ -403,15 +466,25 @@ struct Composing {
                 case .duplicate:
                     message = "Not sent again. The earlier outcome is no longer available. Look at the terminal."
                 }
-                return false
+                return nil
             }
             // Swift String equality folds canonically equivalent spellings.
             // A terminal receipt accounts for the exact UTF-8 bytes we sent.
-            let sameDraft = !sent.isReturn && draft.utf8.elementsEqual(sent.text.utf8)
+            let behind = !sent.isReturn && !replaced
+            let sameDraft = behind && draft.utf8.elementsEqual(sent.text.utf8)
             switch event.receipt {
             case .written:
-                message = "\(what) reached the terminal."
-                clear = sameDraft
+                going("\(what) reached the terminal.")
+                // What was typed behind it meanwhile stays, and so does a draft that
+                // replaced it: cut short, that would be a command nobody wrote.
+                if behind, draft.hasPrefix(sent.text), draft.utf8.starts(with: sent.text.utf8) {
+                    left = String(draft.dropFirst(sent.text.count))
+                }
+                if let next, !(controller && inFront && send(next, id: id, act: act)) {
+                    var key = "Return"
+                    if case .key(_, let said) = next { key = said }
+                    message = "\(what) reached the terminal. \(key) was not pressed."
+                }
             case .partly:
                 unresolved =
                     "Only \(Listing.said(event.written, or: "part")) of \(Listing.said(event.total, or: "it")) bytes were written. "
@@ -420,7 +493,7 @@ struct Composing {
                 unresolved =
                     "May have been sent: \(sent.isReturn ? "Return" : "“\(Listing.quoted(sent.text))”"). "
                     + "Look at the terminal; it is not sent again."
-                clear = sameDraft
+                if sameDraft { left = "" }
             case .busy:
                 message = "Not sent: another submission to this terminal is still outstanding."
             case .duplicate:
@@ -432,6 +505,7 @@ struct Composing {
             connected = false
             cancelledRequest = false
             granted = false
+            held = false
             if waiting != nil { message = "Not sent: disconnected before control was granted." }
             waiting = nil
             if ended {
@@ -460,7 +534,7 @@ struct Composing {
         case .none:
             break
         }
-        return clear
+        return left
     }
 
     private static func why(_ error: Error) -> String {

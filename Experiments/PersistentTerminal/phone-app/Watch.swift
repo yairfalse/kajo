@@ -6,15 +6,17 @@ import UIKit
 /// dragged sideways; a double tap shows all of it small, and a pinch sets any size
 /// between. Its last written lines are what VoiceOver reads of it.
 ///
-/// "Write a follow-up" opens a command line over the keyboard, with the terminal still
-/// above it and the extra keys in two rows between. Writing is a local draft in
-/// a native editor, so the keyboard's dictation works as anywhere, and Mic puts what
-/// is heard there too; Return in the editor, leaving or locking never sends. "Send text"
-/// writes the draft to the terminal's input and "Return" is a tap of its own: never both
-/// in one, so a draft with line breaks is not sent until they are taken out. Each is one
-/// submission with one receipt (docs/input-receipts.md), one at a time, and none is ever
-/// sent again. A lost connection is made again by itself, to observe only.
-final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
+/// A tap on the screen or "Write a follow-up" opens a command line over the keyboard, with
+/// the terminal still above it and the extra keys in two rows between. Writing is a local
+/// draft in a native editor, so the keyboard's dictation works as anywhere, and Mic puts
+/// what is heard there too; speech, leaving or locking never sends. Return, on the keyboard
+/// or beside the draft, runs the line: the draft, and a Return once the host has written
+/// all of it. "Type" leaves the Return out, Tab completes what is in the draft, and on an
+/// empty draft Return, Tab and Backspace go to the terminal alone. Pasted line breaks are
+/// not sent until they are taken out. Each is one submission with one receipt
+/// (docs/input-receipts.md), one at a time, and none is ever sent again. A lost connection
+/// is made again by itself, to observe only.
+final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UIScrollViewDelegate {
     private let machine: Machine
     private let store: MachineStore
     private var visit = ShortcutVisit()
@@ -42,20 +44,18 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
     private var zoom = Zoom.reading
     private var follows = true
     private let stale = Note("", edge: Look.signal, color: Look.text)
-    private let looking = Note("Looking does not take the keyboard.")
-    private let draftTitle = Line()
-    private let to = Note("", font: Look.mono(11))
+    private let looking = Note("Tap the screen to type. Looking does not take the keyboard.")
     private let draftBox = UIView()
-    private let draft = UITextView()
+    private let draft = CommandLineView()
     private lazy var preferredHeight = draft.heightAnchor.constraint(equalToConstant: 44)
     private var keyRow = UIStackView()
     private var inputRow = UIStackView()
     private let outcome = Note("", edge: Look.quiet)
     private var revealingOutcome = false
     private let write = Press("Write a follow-up", .sun)
-    private let send = Press("Send", .go)
+    private let type = Press("Type", .key)
     private let retry = Press("Try now", .outline)
-    private let enter = Press("⏎", .key)
+    private let enter = Press("⏎", .go)
     private let mic = Press("Mic", .key)
     private let shared = Shared()
     // Screens arrive on the session thread. Local release and role changes
@@ -120,6 +120,9 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         let twice = UITapGestureRecognizer(target: self, action: #selector(closer(_:)))
         twice.numberOfTapsRequired = 2
         well.addGestureRecognizer(twice)
+        let once = UITapGestureRecognizer(target: self, action: #selector(typeHere))
+        once.require(toFail: twice)
+        well.addGestureRecognizer(once)
         wellHeight = well.heightAnchor.constraint(equalToConstant: 120)
         wellHeight?.isActive = true
         add(Look.rule(), bleed: true)
@@ -150,11 +153,17 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         preferredHeight.isActive = true
         draft.autocapitalizationType = .none
         draft.autocorrectionType = .no
+        // Without suggestions the keyboard drops their row, and the terminal gets it.
+        draft.spellCheckingType = .no
+        draft.inlinePredictionType = .no
         draft.smartQuotesType = .no
         draft.smartDashesType = .no
         draft.delegate = self
+        draft.textStorage.delegate = self
         draft.accessibilityLabel = "Draft for \(called) on \(machine.address)"
-        draft.accessibilityHint = "Stopping speech never sends. Text and Return are two taps, never one."
+        draft.accessibilityHint = "Return sends the draft and presses Return in the terminal. Stopping speech never sends."
+        draft.run = { [weak self] in self?.runLine() }
+        draft.nothingToDelete = { [weak self] in self?.ask(Composing.backspace) }
         for part in [prompt, draft] as [UIView] {
             part.translatesAutoresizingMaskIntoConstraints = false
             draftBox.addSubview(part)
@@ -171,7 +180,6 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         ])
         prompt.setContentHuggingPriority(.required, for: .horizontal)
         prompt.setContentCompressionResistancePriority(.required, for: .horizontal)
-        to.text = "To \(called) on \(Listing.plain(machine.address, most: 80)). Kept on this screen only: closing the app loses it."
         keyButtons = Composing.keys.enumerated().map { at, key in
             let button = Press(key.shows, .key)
             button.said = "\(key.said) key"
@@ -179,36 +187,33 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
             button.addTarget(self, action: #selector(pressKey(_:)), for: .touchUpInside)
             return button
         }
-        // Keep Return separate from Send, and the four arrows together.
+        // The four arrows stay together.
         keyRow.axis = .vertical
         keyRow.spacing = 6
-        keyRow.addArrangedSubview(Page.pair(Array(keyButtons.prefix(3)) + [enter], spacing: 6))
+        keyRow.addArrangedSubview(Page.pair(Array(keyButtons.prefix(3)) + [type], spacing: 6))
         keyRow.addArrangedSubview(Page.pair(Array(keyButtons.dropFirst(3)), spacing: 6))
-        for key in keyButtons + [enter] {
+        for key in keyButtons + [type] {
             key.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
         }
-        enter.said = "Press Return in the terminal"
-        enter.addTarget(self, action: #selector(pressReturn), for: .touchUpInside)
+        type.said = "Type the draft without Return"
+        type.addTarget(self, action: #selector(typeText), for: .touchUpInside)
+        enter.addTarget(self, action: #selector(runLine), for: .touchUpInside)
         mic.addTarget(self, action: #selector(toggleMic), for: .touchUpInside)
-        send.said = "Send text"
-        // The command line: speak, the draft, send. It sits on the keyboard, under the
+        // The command line: speak, the draft, run it. It sits on the keyboard, under the
         // keys, and grows upward with the draft.
-        inputRow = UIStackView(arrangedSubviews: [mic, draftBox, send])
+        inputRow = UIStackView(arrangedSubviews: [mic, draftBox, enter])
         inputRow.axis = .horizontal
         inputRow.alignment = .bottom
         inputRow.spacing = 8
         mic.widthAnchor.constraint(equalToConstant: 50).isActive = true
-        send.widthAnchor.constraint(equalToConstant: 62).isActive = true
+        enter.widthAnchor.constraint(equalToConstant: 62).isActive = true
 
         write.addTarget(self, action: #selector(startWriting), for: .touchUpInside)
-        send.addTarget(self, action: #selector(sendText), for: .touchUpInside)
         retry.addTarget(self, action: #selector(cameBack), for: .touchUpInside)
         // Only the input line stays pinned. With a keyboard, larger text or
         // a long receipt, Back and all terminal controls must still scroll.
         add(outcome)
         add(retry)
-        add(draftTitle)
-        add(to)
         add(keyRow)
         addAction(write)
         addAction(inputRow)
@@ -252,7 +257,12 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         if writing, draft.bounds.width > 0 {
             let tall = draft.sizeThatFits(CGSize(width: draft.bounds.width, height: .greatestFiniteMagnitude)).height
             let wanted = min(120, max(44, ceil(tall)))
-            if preferredHeight.constant != wanted { preferredHeight.constant = wanted }
+            if preferredHeight.constant != wanted {
+                preferredHeight.constant = wanted
+                // Applied now: the terminal's room below is what this leaves, and a request
+                // for another pass is lost inside this one.
+                view.layoutIfNeeded()
+            }
         }
         guard painted.width > 0, well.bounds.width > 0 else { return }
         // The hint must not depend on the zoom it leaves room for.
@@ -399,6 +409,10 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         glide()
     }
 
+    @objc private func typeHere() {
+        if !composing.ended { startWriting() }
+    }
+
     @objc private func startWriting() {
         writing = true
         follows = true
@@ -475,19 +489,22 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         show(strip, !writing || !live || composing.needsDeliveryReview)
         show(stale, old)
         show(looking, !writing && live && !composing.controller)
-        for part in [draftTitle, to, keyRow, inputRow] as [UIView] { show(part, writing) }
+        for part in [keyRow, inputRow] as [UIView] { show(part, writing) }
         show(write, !writing)
         show(retry, composing.again != nil)
         let warning = visit.error.map { "Could not save the last-terminal shortcut. \(machineStoreMessage($0))" }
-        let message = composing.outcome
+        // Over a draft, what the terminal shows anyway would only push it about.
+        let message = writing && composing.goesWell ? "" : composing.outcome
         outcome.text = warning.map { message.isEmpty ? $0 : "\(message)\n\($0)" } ?? message
         show(outcome, !message.isEmpty || warning != nil)
-        draftTitle.set("Draft", number: "01", right: (draft.text ?? "").isEmpty ? "" : "unsent")
         // What is shown changed, so the room for the terminal may have: measured again.
         view.setNeedsLayout()
 
-        send.isEnabled = composing.free && !(draft.text ?? "").isEmpty
-        enter.isEnabled = composing.free
+        let empty = (draft.text ?? "").isEmpty
+        type.isEnabled = composing.free && !empty
+        // While a line is on its way, Return is held for the next one (`runLine`).
+        enter.isEnabled = composing.connected
+        enter.said = empty ? "Press Return in the terminal" : "Run the draft"
         keyButtons.forEach { $0.isEnabled = composing.free }
         // Speaking only fills the draft, so it needs no connection and no control. Not
         // while something is on its way: its text is still in the draft.
@@ -503,7 +520,8 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
             : composing.controller ? "Write" : writing ? "Read only" : "Live"
         let words: [String]
         if writing && (live || uncertain) {
-            words = Self.targets(called, on: machine.address, warning: uncertain ? "Uncertain · " : "",
+            words = Self.targets(called, on: machine.address,
+                                 warning: uncertain ? "Uncertain · " : composing.free ? "" : "Sending · ",
                                  role: composing.controller ? " · you have control" : "")
         } else if uncertain {
             words = Self.uncertainWords
@@ -549,7 +567,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
 
     private func reportOutcome() {
         guard !composing.outcome.isEmpty, composing.sending == nil, composing.waiting == nil else { return }
-        revealingOutcome = true
+        revealingOutcome = !(writing && composing.goesWell)
         view.setNeedsLayout()
         UIAccessibility.post(notification: .announcement, argument: composing.outcome)
     }
@@ -565,14 +583,14 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         UInt64.random(in: 1...(1 << 53))
     }
 
-    /// One thing to send. What is heard after it would land in the next draft unasked,
-    /// so listening stops.
-    private func ask(_ intent: Composing.Intent) {
+    /// One thing to send, and what follows once it is written. What is heard after it
+    /// would land in the next draft unasked, so listening stops.
+    private func ask(_ intent: Composing.Intent, then next: Composing.Intent? = nil) {
         guard composing.free else { return }
         dictation.stop()
         revealingOutcome = false
         var admitted = false
-        composing.ask(intent, id: WatchController.freshID()) { [shared] action in
+        composing.ask(intent, then: next, id: WatchController.freshID()) { [shared] action in
             try shared.act(action)
             admitted = true
         }
@@ -587,7 +605,16 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         view.setNeedsLayout()
     }
 
+    /// Every change of the draft comes by here, whatever made it: a key, a paste, undo.
+    func textStorage(
+        _ storage: NSTextStorage, didProcessEditing edited: NSTextStorage.EditActions, range: NSRange,
+        changeInLength delta: Int
+    ) {
+        if edited.contains(.editedCharacters) { composing.changed(from: range.location) }
+    }
+
     func textViewDidChange(_ textView: UITextView) {
+        composing.edited()
         bringDraftUp()
         // What is heard next would replace what was just typed: typing ends listening.
         if dictation.isListening {
@@ -597,25 +624,36 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         refresh()
     }
 
-    @objc private func sendText() {
+    /// The draft and then Return, or Return alone where there is no draft.
+    @objc private func runLine() {
+        guard composing.free else {
+            composing.hold()
+            return refresh()
+        }
+        let text = draft.text ?? ""
+        text.isEmpty ? ask(.enter) : sendDraft(then: .enter)
+    }
+
+    /// The draft without Return: an answer of one key, or the start of a line.
+    @objc private func typeText() {
+        sendDraft(then: nil)
+    }
+
+    private func sendDraft(then next: Composing.Intent?) {
         let text = draft.text ?? ""
         let breaks = Composing.lineBreaks(in: text)
-        guard breaks > 0 else { return ask(.text(text)) }
-        // Not sent as it is: text and Return never go in one (docs/mobile-companion.md).
+        guard breaks > 0 else { return ask(.text(text), then: next) }
+        // A paste can hold commands nobody read: none runs unasked (docs/mobile-companion.md).
         let alert = UIAlertController(
             title: "This draft has line breaks",
             message: "It has \(breaks) line break\(breaks == 1 ? "" : "s"), and each would press Return in the "
-                + "terminal. Take them out and send it, then press Return yourself.",
+                + "terminal. Take them out, then run it.",
             preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "Edit the draft", style: .cancel))
         present(alert, animated: true)
     }
 
-    @objc private func pressReturn() {
-        ask(.enter)
-    }
-
-    /// Speech goes into the draft and stays there: only Send or Return sends anything.
+    /// Speech goes into the draft and stays there: only a tap or Return sends anything.
     @objc private func toggleMic() {
         if dictation.isListening {
             dictation.stop()
@@ -647,16 +685,19 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
 
     @objc private func pressKey(_ button: UIControl) {
         let key = Composing.keys[button.tag]
-        ask(.key(name: key.name, said: key.said))
+        let intent = Composing.Intent.key(name: key.name, said: key.said)
+        // The shell completes what it has, so it gets the draft first.
+        if intent == Composing.tab, !(draft.text ?? "").isEmpty { return sendDraft(then: intent) }
+        ask(intent)
     }
 
     /// An event from the session thread, on the main thread.
     private func take(_ event: SessionEvent) {
         let previous = composing.outcome
-        let clear = composing.take(
+        let left = composing.take(
             event, draft: draft.text ?? "", inFront: UIApplication.shared.applicationState != .background,
             id: WatchController.freshID(), act: shared.act)
-        if clear { draft.text = "" }
+        if let left, left != draft.text { draft.text = left }
         // Opening a route is only an attempt. Remember the first usable
         // screen, not an unsuccessful visit or each automatic reattachment.
         if event.kind == .screen, composing.connected || composing.ended,
@@ -669,6 +710,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         }
         refresh()
         if composing.outcome != previous { reportOutcome() }
+        if composing.takeHeld() { runLine() }
     }
 
     /// The session thread is about to attach again.
@@ -700,6 +742,26 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
                     live: screen.live)
             },
             trying: { [weak self] in self?.trying() })
+    }
+}
+
+/// The draft's editor. The keyboard's Return runs the line, and on an empty draft Backspace
+/// is for the line in the terminal.
+private final class CommandLineView: UITextView {
+    var run: () -> Void = {}
+    var nothingToDelete: () -> Void = {}
+
+    /// A key comes this way and a paste does not, so a pasted line break only changes the
+    /// draft. So does one that was spoken, or that ends the choice of a character.
+    override func insertText(_ text: String) {
+        guard text == "\n", markedTextRange == nil, textInputMode?.primaryLanguage != "dictation" else {
+            return super.insertText(text)
+        }
+        run()
+    }
+
+    override func deleteBackward() {
+        text.isEmpty ? nothingToDelete() : super.deleteBackward()
     }
 }
 
@@ -929,7 +991,7 @@ extension WatchController {
         }
         startWriting()
         view.layoutIfNeeded()
-        guard (keyButtons + [enter]).allSatisfy({ $0.bounds.width >= 44 && $0.bounds.height >= 44 }) else {
+        guard (keyButtons + [type, enter]).allSatisfy({ $0.bounds.width >= 44 && $0.bounds.height >= 44 }) else {
             throw Failure(why: "Terminal key target smaller than 44 points")
         }
         try await check(false)
@@ -1000,8 +1062,32 @@ extension WatchController {
         try await wait("reconnect") { composing.connected }
         guard try store.last()?.last == recent else { throw Failure(why: "Reconnect rewrote the shortcut") }
         try await check(false)
-        ask(.enter)
+        // A pasted line break makes the draft taller, over no key, and runs nothing.
+        draft.insertText("tw")
+        UIPasteboard.general.string = "\n"
+        draft.paste(nil)
+        try await wait("the pasted line break") { self.draft.text == "tw\n" }
+        try await wait("room for the taller draft") {
+            self.keyRow.convert(self.keyRow.bounds, to: self.view).maxY
+                <= self.inputRow.convert(self.inputRow.bounds, to: self.view).minY + 1
+        }
+        try await check(false)
+        draft.deleteBackward()
+        draft.insertText("o")
+        // What is typed behind a line on its way stays without it.
+        typeText()
+        draft.insertText(" words")
+        try await wait("the rest of the line") {
+            composing.controller && composing.free && self.draft.text == " words"
+        }
+        // The keyboard's Return: the line, then Return once all of it is written. What
+        // replaces the line meanwhile stays whole, although it starts the same.
+        draft.insertText("\n")
+        draft.selectAll(nil)
+        draft.insertText(" words again")
         try await wait("Return receipt") { composing.controller && composing.free }
+        guard draft.text == " words again" else { throw Failure(why: "The next draft was cut: \(draft.text ?? "")") }
+        draft.text = ""
         try await check(true, hidden: true)
         giveControlBack()
         try await check(false, hidden: true)

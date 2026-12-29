@@ -527,12 +527,13 @@ fn bad_requests_get_an_error_and_never_crash() {
 fn a_named_key_goes_as_typing_and_an_unknown_one_is_not_sent() {
     let (s, mut relay) = session();
     attached(s, &mut relay, b"controller", Some(b"receipt-v1"));
-    // Keys a phone keyboard lacks. Interrupt, Tab and Escape are single bytes; the
+    // Keys a phone keyboard lacks. Interrupt, Tab, Escape and Backspace are single bytes; the
     // arrows go by name, because the host knows which form the program asked for.
     for (key, kind, bytes) in [
         ("interrupt", INPUT, &b"\x03"[..]),
         ("tab", INPUT, b"\t"),
         ("escape", INPUT, b"\x1b"),
+        ("backspace", INPUT, b"\x7f"),
         ("up", KEY, b"A"),
         ("down", KEY, b"B"),
         ("right", KEY, b"C"),
@@ -554,7 +555,7 @@ fn a_named_key_goes_as_typing_and_an_unknown_one_is_not_sent() {
     ] {
         assert_eq!(
             act(s, json!({"act": "key", "key": bad})),
-            json!({"error": "unknown key: use interrupt, tab, escape, up, down, left or right"})
+            json!({"error": "unknown key: use interrupt, tab, escape, backspace, up, down, left or right"})
         );
     }
     // The refused ones sent nothing: the next request is the one made now.
