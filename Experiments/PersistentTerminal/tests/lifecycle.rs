@@ -754,6 +754,41 @@ fn existing_project_and_selected_return_result_when_integrated() -> R<()> {
 }
 
 #[test]
+fn a_helper_without_its_kajo_still_lists_its_terminals_and_does_not_call_the_rest_empty() -> R<()> {
+    let l = lab("alone")?;
+    let bin = l.d.join("kajo-host");
+    fs::copy(&l.bin, &bin)?;
+    let ask = |args: &[&str]| -> R<(Option<i32>, String)> {
+        let cmd = l.cmd();
+        let out = Command::new(&bin)
+            .env_clear()
+            .envs(cmd.get_envs().filter_map(|(k, v)| Some((k, v?))))
+            .args(args)
+            .output()?;
+        Ok((
+            out.status.code(),
+            String::from_utf8(out.stdout)?.trim().into(),
+        ))
+    };
+    let (_, id) = ask(&["create", "alone", l.d.to_str().unwrap()])?;
+    let answer = ask(&["work"]);
+    let _ = ask(&["stop", &id]);
+    let _ = ask(&["remove", &id]);
+    let (code, answer) = answer?;
+    let open: serde_json::Value = serde_json::from_str(&answer)?;
+    assert_eq!(code, Some(4), "{open}");
+    assert!(open["work"].is_null() && open["partial"] == true, "{open}");
+    assert_eq!(open["terminals"][0]["handle"], id.as_str(), "{open}");
+    assert!(
+        open["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("update both")
+    );
+    Ok(())
+}
+
+#[test]
 fn open_work_names_the_terminal_that_shows_it_and_leaves_out_one_at_its_prompt() -> R<()> {
     // Like the test above, it needs the Kajo core beside the helper.
     if std::env::var_os("KPT_PROVE_PROJECT").is_none() {
@@ -770,43 +805,41 @@ fn open_work_names_the_terminal_that_shows_it_and_leaves_out_one_at_its_prompt()
         Ok(String::from_utf8(out.stdout)?.trim().into())
     };
     let busy = ask(&["create", "busy", folder.to_str().unwrap()])?;
+    let _busy = Cleanup(&l, &busy);
     let idle = ask(&["create", "idle", folder.to_str().unwrap()])?;
-    let check = (|| -> R<()> {
-        // In a folder of its own, so that nothing else on this machine looks like it.
-        ask(&["send", &busy, "mkdir deep && cd deep && exec sleep 600\n"])?;
-        let deep = folder.join("deep");
-        let until = Instant::now() + Duration::from_secs(20);
-        let (open, row) = loop {
-            let open: serde_json::Value = serde_json::from_str(&ask(&["work"])?)?;
-            let rows = open["work"].as_array().ok_or("no work")?;
-            let row = rows
-                .iter()
-                .find(|row| row["directory"] == deep.to_str().unwrap());
-            // `exec` replaces the shell: before that the shell itself is there.
-            if let Some(row) = row.filter(|row| row["program"] == "sleep").cloned() {
-                break (open, row);
-            }
-            if Instant::now() > until {
-                return Err(format!("never listed: {open}").into());
-            }
-            thread::sleep(Duration::from_millis(50));
-        };
-        assert_eq!(row["terminal"], busy.as_str());
-        assert!(!open.to_string().contains("600"), "an argument was told");
-        let rows = open["work"].as_array().unwrap();
-        assert!(rows.iter().all(|row| row["terminal"] != idle.as_str()));
-        let terminals = open["terminals"].as_array().ok_or("no terminals")?;
-        for handle in [&busy, &idle] {
-            assert!(terminals.iter().any(|row| row["handle"] == handle.as_str()));
+    let _idle = Cleanup(&l, &idle);
+    // In a folder of its own, so that nothing else on this machine looks like it.
+    ask(&["send", &busy, "mkdir deep && cd deep && exec sleep 600\n"])?;
+    let deep = folder.join("deep");
+    let until = Instant::now() + Duration::from_secs(20);
+    let (open, row) = loop {
+        let open: serde_json::Value = serde_json::from_str(&ask(&["work"])?)?;
+        let rows = open["work"].as_array().ok_or("no work")?;
+        let row = rows
+            .iter()
+            .find(|row| row["directory"] == deep.to_str().unwrap());
+        // `exec` replaces the shell: before that the shell itself is there.
+        if let Some(row) = row.filter(|row| row["program"] == "sleep").cloned() {
+            break (open, row);
         }
-        assert_eq!(open["host"], busy.split(':').next().unwrap());
-        Ok(())
-    })();
+        if Instant::now() > until {
+            return Err(format!("never listed: {open}").into());
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(row["terminal"], busy.as_str());
+    assert!(
+        !open.to_string().contains("sleep 600"),
+        "an argument was told"
+    );
+    let rows = open["work"].as_array().unwrap();
+    assert!(rows.iter().all(|row| row["terminal"] != idle.as_str()));
+    let terminals = open["terminals"].as_array().ok_or("no terminals")?;
     for handle in [&busy, &idle] {
-        let _ = ask(&["stop", handle]);
-        let _ = ask(&["remove", handle]);
+        assert!(terminals.iter().any(|row| row["handle"] == handle.as_str()));
     }
-    check
+    assert_eq!(open["host"], busy.split(':').next().unwrap());
+    Ok(())
 }
 
 // ---- Review of pull request 46: each test below failed before its fix. ----
