@@ -6,8 +6,9 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::{
-        fd::{AsRawFd, FromRawFd},
+        fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{
+            ffi::OsStrExt,
             fs::{MetadataExt, OpenOptionsExt},
             net::UnixStream,
             process::CommandExt,
@@ -15,6 +16,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    time::Duration,
 };
 #[repr(C)]
 struct Win {
@@ -43,6 +45,63 @@ pub fn bad(s: &str) -> io::Error {
 }
 pub fn uid() -> u32 {
     unsafe { geteuid() }
+}
+/// Connects to the socket at `path` within `patience`. A process that has stopped
+/// accepts nothing, and once its queue is full Linux keeps a caller waiting without
+/// end; the send timeout, set before connecting, bounds that wait. macOS refuses.
+pub fn connect(path: &Path, patience: Duration) -> io::Result<UnixStream> {
+    let name = path.as_os_str().as_bytes();
+    // SAFETY: an all-zero address is a valid one to fill in.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    // One byte stays zero, to end the name.
+    if name.len() >= address.sun_path.len() || name.contains(&0) {
+        return Err(bad("socket path"));
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (to, from) in address.sun_path.iter_mut().zip(name) {
+        *to = *from as libc::c_char;
+    }
+    // SAFETY: a plain call; the descriptor is owned from here on.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: just opened, and nothing else has it.
+    let s = UnixStream::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    // SAFETY: flags of a descriptor this function owns.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    s.set_write_timeout(Some(patience))?;
+    // SAFETY: a filled-in address of the size given, which outlives the call.
+    let done = unsafe {
+        libc::connect(
+            fd,
+            (&raw const address).cast(),
+            size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        )
+    };
+    if done == 0 {
+        Ok(s)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+#[test]
+fn connecting_to_a_stopped_process_with_a_full_queue_ends_in_time() {
+    let path = std::env::temp_dir().join(format!("kajo-full-{}", std::process::id()));
+    let _ = fs::remove_file(&path);
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    // The shortest queue there is. Nobody accepts, so callers that left stay in it.
+    // SAFETY: a socket this test owns.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    assert!(connect(&path, Duration::from_millis(100)).is_ok());
+    let asked = std::time::Instant::now();
+    let full = (0..200).find_map(|_| connect(&path, Duration::from_millis(100)).err());
+    let took = asked.elapsed();
+    let _ = fs::remove_file(&path);
+    assert!(full.is_some(), "the queue never filled");
+    assert!(took < Duration::from_secs(2), "it waited {took:?}");
 }
 pub fn peer(s: &UnixStream) -> io::Result<()> {
     #[cfg(target_os = "macos")]

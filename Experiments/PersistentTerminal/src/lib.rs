@@ -1148,20 +1148,30 @@ pub(crate) enum Rpc {
 /// One call to the owner, returning its raw answer frame. A request that fails to
 /// leave whole is never read as one by the owner, so it counts as not sent.
 fn rpc_frame(dir: &Path, r: Req) -> std::result::Result<(u8, u64, Vec<u8>), Rpc> {
-    let mut s = UnixStream::connect(dir.join("socket")).map_err(Rpc::NotSent)?;
+    let mut s = io::connect(&dir.join("socket"), PATIENCE).map_err(Rpc::NotSent)?;
     io::peer(&s).map_err(Rpc::NotSent)?;
-    s.set_read_timeout(Some(Duration::from_secs(3)))
-        .map_err(Rpc::NotSent)?;
+    s.set_read_timeout(Some(PATIENCE)).map_err(Rpc::NotSent)?;
     s.set_write_timeout(Some(Duration::from_secs(2)))
         .map_err(Rpc::NotSent)?;
     r.write(&mut s).map_err(Rpc::NotSent)?;
     protocol::read(&mut s).map_err(Rpc::Lost)
 }
+/// How long one call waits for its owner.
+const PATIENCE: Duration = Duration::from_secs(3);
 fn rpc(dir: &Path, r: Req) -> Result<Vec<u8>> {
-    let mut s = UnixStream::connect(dir.join("socket"))?;
+    rpc_within(dir, r, PATIENCE)
+}
+/// `rpc` that waits no longer than `patience`, for the owner to take the call and to
+/// answer it.
+fn rpc_within(dir: &Path, r: Req, patience: Duration) -> Result<Vec<u8>> {
+    let end = Instant::now() + patience;
+    let mut s = io::connect(&dir.join("socket"), patience)?;
     io::peer(&s)?;
-    s.set_read_timeout(Some(Duration::from_secs(3)))?;
-    s.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let left = end
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(1));
+    s.set_read_timeout(Some(left))?;
+    s.set_write_timeout(Some(left.min(Duration::from_secs(2))))?;
     r.write(&mut s)?;
     let (k, _, p) = protocol::read(&mut s)?;
     match k {

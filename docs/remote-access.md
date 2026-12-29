@@ -1,5 +1,13 @@
 # Reaching your machines from anywhere, with no server
 
+> **Partly withdrawn, 29 December 2026.** Kajo does not build the network. The person supplies a
+> reachable address, by a local network, a VPN of their own or any other way, and Kajo opens an
+> SSH session to it. Finding a host over the public DHT (section 2), asking routers for pinholes
+> (section 3) and the mesh (stage two) will not be built. Why: an iPhone reached a Linux host through a VPN
+> its owner already ran, so the network was not what was missing. Keys, pinning, the Kajo-only
+> key, receipts and reattaching stand. See
+> [the decisions](../research/distributed-workbench/decisions.md).
+
 **Proposal. Its direction was decided by Yair on 14 and 15 December 2026.** What exists
 today: `kajo-host` with its [input receipts](input-receipts.md), the SSH client inside
 the app and the phone app in the iOS Simulator ([platform boundary](platform-boundary.md)).
