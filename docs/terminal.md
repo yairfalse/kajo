@@ -346,7 +346,8 @@ Lasting tabs do not wait.
 
 The wheel, a touchpad and Shift with Page Up, Page Down, Home or End move
 through earlier output, in its colors. **Terminal Settings** sets how many
-lines to keep, as for VTE shells, and a change reaches open tabs at once.
+lines to keep, as for VTE shells, and a change reaches open tabs at once, but not a
+lasting tab: that keeps the number it started with.
 Ghostty drops old lines in blocks, so the number is not exact. The standalone
 pane keeps 512 KiB.
 

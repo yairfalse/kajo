@@ -323,13 +323,18 @@ fn work(root: &Path, h: &str) -> Result<serde_json::Value> {
 }
 /// `create … --lines N`: how many lines of earlier output to keep, from 0.
 fn lines(rest: &[String]) -> Result<(&[String], Option<u32>)> {
-    match rest {
-        [rest @ .., flag, lines] if flag == "--lines" => match lines.parse() {
-            Ok(lines) => Ok((rest, Some(lines))),
-            Err(_) => Err(bad("--lines needs a number of lines, from 0")),
+    let (names, lines) = match rest {
+        [names @ .., flag, lines] if flag == "--lines" => match lines.parse() {
+            Ok(lines) => (names, Some(lines)),
+            Err(_) => (rest, None),
         },
-        _ => Ok((rest, None)),
+        _ => (rest, None),
+    };
+    // One that is left has no number, or is not at the end. It is no name of anything.
+    if names.iter().any(|word| word.starts_with("--lines")) {
+        return Err(bad("--lines needs a number of lines, from 0, at the end"));
     }
+    Ok((names, lines))
 }
 fn manage(a: &[String], root: &Path, h: &str) -> Result<Vec<u8>> {
     match a {

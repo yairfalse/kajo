@@ -685,10 +685,23 @@ fn a_terminal_keeps_as_many_lines_as_it_was_told_when_it_began() -> R<()> {
     // Viewers count lines in 16 bits, so there is an end to it, before that count is full.
     let (most, _) = kept("most", &["--lines", "4000000000"], 70_000)?;
     assert!((60_000..65_535).contains(&most), "{most}");
-    for wrong in ["", "-1", "many", "4294967296"] {
-        let error = l.cli(&["create", "wrong", l.d.to_str().unwrap(), "--lines", wrong]);
-        let error = error.unwrap_err().to_string();
-        assert!(error.contains("--lines needs a number"), "{error}");
+    let here = l.d.to_str().unwrap();
+    for wrong in [
+        &["wrong", here, "--lines", ""][..],
+        &["wrong", here, "--lines", "-1"],
+        &["wrong", here, "--lines", "many"],
+        &["wrong", here, "--lines", "4294967296"],
+        // Without a number it is not the name of a project.
+        &["wrong", here, "--lines"],
+        &["wrong", here, "--lines=5"],
+        &["wrong", "--lines", "5", here],
+        &["wrong", "--lines"],
+    ] {
+        let error = l.cli(&[&["create"], wrong].concat()).unwrap_err();
+        assert!(
+            error.to_string().contains("--lines needs a number"),
+            "{wrong:?}: {error}"
+        );
     }
     assert!(!l.cli(&["list"])?.contains("wrong"));
     Ok(())
