@@ -3,7 +3,7 @@
 //! file only carries frames between a relay and the core and turns the core's state
 //! into events.
 use kajo_client_core::{
-    protocol::{self, CAPS, ControlRefusal, FEATURES, INPUT, KEY, RENEW},
+    protocol::{self, CAPS, ControlRefusal, FEATURES, INPUT, KEY, RENEW, SIZE},
     session::{Event, Intent, Reason, Role, Session as Core},
     submit::Shown,
     view,
@@ -309,8 +309,21 @@ impl Session {
                         .into(),
                 ),
             },
+            // The shape of the controller's own screen, as a desktop sends it.
+            Some("resize") => {
+                let size = |name: &str| {
+                    intent[name]
+                        .as_u64()
+                        .and_then(|n| u16::try_from(n).ok())
+                        .filter(|n| *n > 0)
+                };
+                let (Some(cols), Some(rows)) = (size("cols"), size("rows")) else {
+                    return Err("a size needs cols and rows".into());
+                };
+                self.send(SIZE, &[cols.to_le_bytes(), rows.to_le_bytes()].concat())
+            }
             _ => Err(
-                "unknown act: use capabilities, history, search, control, release, submit or key"
+                "unknown act: use capabilities, history, search, control, release, submit, key or resize"
                     .into(),
             ),
         }

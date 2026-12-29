@@ -59,8 +59,10 @@ final class ActionLane: @unchecked Sendable {
             switch (prior, action) {
             case (_, .release), (.release, .control): break
             // A confirmed grant can beat the worker's return from write.
-            case (.control, .key), (.control, .submit):
+            case (.control, .key), (.control, .submit), (.control, .resize):
                 guard control == nil else { throw Failure(why: "Waiting for control.") }
+            // Nothing answers a size: what is typed next follows it in order.
+            case (.resize, .key), (.resize, .submit): break
             // So can a receipt, and Return or Tab follows it.
             case (.submit, .key), (.submit, .submit):
                 guard receipt == nil else { throw Failure(why: "Previous action still pending.") }
@@ -176,12 +178,14 @@ struct Composing {
         case enter
         /// A key by the binding's name, and how it is said.
         case key(name: String, said: String)
+        /// Only control: the person is about to type.
+        case control
     }
 
     /// The keys a phone keyboard lacks: what the button shows, the binding's name, how
     /// VoiceOver and the outcome line say it.
     static let keys: [(shows: String, name: String, said: String)] = [
-        ("⌃C", "interrupt", "Interrupt"), ("Tab", "tab", "Tab"), ("Esc", "escape", "Escape"),
+        ("esc", "escape", "Escape"), ("tab", "tab", "Tab"), ("^C", "interrupt", "Interrupt"),
         ("←", "left", "Left"), ("↓", "down", "Down"), ("↑", "up", "Up"), ("→", "right", "Right"),
     ]
     static let tab = Intent.key(name: "tab", said: "Tab")
@@ -223,6 +227,9 @@ struct Composing {
     /// the person to come back to the app. Attaching again only observes: nothing waits
     /// and nothing is ever sent again.
     private(set) var again: TimeInterval?
+    /// The connection failed for a reason that trying again does not change, such as another
+    /// key than the pinned one. The person has to read it.
+    private(set) var gaveUp = false
     /// Tries since the last live screen.
     private var tries = 0
     /// The screen's state in the host's word, "Live" for the live one; nil until a
@@ -255,7 +262,12 @@ struct Composing {
 
     /// Whether anything may be sent now. The host types nothing while a submission is
     /// outstanding, so neither do the keys.
-    var free: Bool { connected && sending == nil && waiting == nil && !cancelledRequest }
+    var free: Bool { ready && waiting == nil }
+    /// Whether something may be asked for: also while the keyboard still waits for control,
+    /// which then brings it along.
+    var ready: Bool {
+        connected && sending == nil && (waiting == nil || waiting == .control) && !cancelledRequest
+    }
 
     /// The line breaks in a draft: each is a Return in the terminal, said before sending.
     static func lineBreaks(in draft: String) -> Int {
@@ -284,6 +296,7 @@ struct Composing {
     mutating func trying() {
         displayLost = false
         again = nil
+        gaveUp = false
         status = "Reconnecting…"
     }
 
@@ -298,7 +311,8 @@ struct Composing {
     /// random number for a submission.
     mutating func ask(_ intent: Intent, then next: Intent? = nil, id: UInt64, act: Act) {
         if case .text(let text) = intent, text.isEmpty { return }
-        guard free else { return }
+        guard ready else { return }
+        let asking = waiting == .control
         unresolved = nil
         dictationNote = nil
         held = false
@@ -310,12 +324,40 @@ struct Composing {
         }
         waiting = intent
         going("Asking for control…")
+        if asking { return }
         do {
             try act(.control)
         } catch {
             waiting = nil
             message = "Not sent: \(Composing.why(error))"
         }
+    }
+
+    /// The keyboard opened: control is asked for now, so that a refusal is not first heard
+    /// after a line was typed, and the terminal can take this phone's shape.
+    mutating func takeControl(act: Act) {
+        guard free, !controller else { return }
+        waiting = .control
+        held = false
+        going("Asking for control…")
+        do {
+            try act(.control)
+        } catch {
+            waiting = nil
+            message = Composing.why(error)
+        }
+    }
+
+    /// What waited for control will not be sent. Where that was nothing, nothing is said.
+    private mutating func drop(_ why: String) {
+        if waiting == .control { answered() } else if waiting != nil { message = why }
+        waiting = nil
+    }
+
+    /// Asking for control needs no words any more. What was said since, as why there is no
+    /// microphone, stays.
+    private mutating func answered() {
+        if message == progress { going("") }
     }
 
     /// Return was pressed where nothing can be sent. While a line is on its way the next
@@ -351,6 +393,7 @@ struct Composing {
                 try act(.key(name))
                 // A key has no receipt: it was sent, nothing says it arrived.
                 going("\(said) key requested. Look at the terminal.")
+            case .control: break
             case .text, .enter:
                 let text: String
                 if case .text(let draft) = intent { text = draft } else { text = "\r" }
@@ -373,8 +416,7 @@ struct Composing {
     mutating func left(act: Act) {
         let waited = waiting != nil
         held = false
-        if waited { message = "Not sent: you left before control was granted." }
-        waiting = nil
+        drop("Not sent: you left before control was granted.")
         guard granted || waited else { return }
         cancelledRequest = waited
         try? act(.release)
@@ -395,10 +437,9 @@ struct Composing {
             if connected { tries = 0 }
             if connected || ended { offlineDraft = false }
             sayRole()
-            if !connected, waiting != nil {
-                waiting = nil
-                message = ended ? "Not sent: the terminal is no longer live."
-                    : "Not sent: the terminal went offline before control was granted."
+            if !connected {
+                drop(ended ? "Not sent: the terminal is no longer live."
+                    : "Not sent: the terminal went offline before control was granted.")
             }
         case .role:
             if cancelledRequest, event.controller {
@@ -410,14 +451,13 @@ struct Composing {
             guard granted else { break }
             if !inFront {
                 // Granted while the app is not in front: given straight back, nothing sent.
-                if waiting != nil { message = "Not sent: you left before control was granted." }
-                waiting = nil
+                drop("Not sent: you left before control was granted.")
                 try? act(.release)
                 granted = false
                 sayRole()
             } else if controller, let next = waiting {
                 waiting = nil
-                send(next, id: id, act: act)
+                if next == .control { answered() } else { send(next, id: id, act: act) }
             }
         case .refused:
             if event.reason == .previous && (waiting != nil || cancelledRequest) { break }
@@ -440,6 +480,9 @@ struct Composing {
                 event.reason == .busy ? "Another device has control." : "The host refused: \(why)."
             switch waiting {
             case .key: message = "\(reason) The key was not sent."
+            case .control:
+                // What was said meanwhile, as why there is no microphone, stays beside it.
+                message = "\(message == progress ? "" : message + " ")\(reason) You can look, but not type."
             case .text, .enter: message = "\(reason) Your draft was not sent."
             case nil: message = reason
             }
@@ -506,14 +549,14 @@ struct Composing {
             cancelledRequest = false
             granted = false
             held = false
-            if waiting != nil { message = "Not sent: disconnected before control was granted." }
-            waiting = nil
+            drop("Not sent: disconnected before control was granted.")
             if ended {
                 sayRole()
                 again = nil
             } else {
                 status = "Disconnected: \(Listing.said(event.why, or: "the connection ended"))"
                 if event.retry == .backoff { tryAgain() }
+                gaveUp = event.retry == .stop
             }
             if let sent = sending {
                 sending = nil
@@ -531,6 +574,7 @@ struct Composing {
             case .backoff: tryAgain()
             case .stop: again = nil
             }
+            gaveUp = event.retry == .stop
         case .none:
             break
         }

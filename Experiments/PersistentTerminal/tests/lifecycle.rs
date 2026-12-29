@@ -5471,7 +5471,7 @@ mod ssh_route {
         assert_eq!(desk.until("role")?["role"], "observer");
         desk.act(serde_json::json!({"act":"control"}))?;
         assert_eq!(desk.until("role")?["role"], "controller");
-        let text = "stty -echo; printf '\\033[2J\\033[3;4H\\033[?25h'; echo ok > quiet; IFS= read -r line; printf '%s\\n' \"$line\" > ran; printf '\\033[?25l'; sleep 60\n";
+        let text = "stty -echo; printf '\\033[2J\\033[3;4H\\033[?25h'; echo ok > quiet; IFS= read -r line; printf '%s\\n' \"$line\" > ran; stty size > size; printf '\\033[?25l'; sleep 60\n";
         desk.act(serde_json::json!({"act":"submit","id":11,"text":text}))?;
         assert_eq!(desk.until("receipt")?["state"], "written");
         l.file("quiet")?;
@@ -5498,8 +5498,8 @@ mod ssh_route {
             .stderr(fs::File::create(&log)?)
             .spawn()?;
         let check = (|| -> R<()> {
+            let said = || fs::read_to_string(&log).unwrap_or_default();
             let mut phase = |name: &str| -> R<()> {
-                let said = || fs::read_to_string(&log).unwrap_or_default();
                 wait_up_to(name, Duration::from_secs(20), || {
                     said().contains(name) || matches!(launch.try_wait(), Ok(Some(_)))
                 })?;
@@ -5508,12 +5508,36 @@ mod ssh_route {
                 }
                 Ok(())
             };
+            let shape = || -> R<String> {
+                Ok(format!(
+                    "{} x {}",
+                    observed(l, &id, "cols")?,
+                    observed(l, &id, "rows")?
+                ))
+            };
+            let desks = shape()?;
             phase("watch: busy")?;
+            assert_eq!(
+                shape()?,
+                desks,
+                "a phone that only watched changed the shape"
+            );
             desk.act(serde_json::json!({"act":"release"}))?;
             if desk.until("role")?["role"] != "observer" {
                 return Err("desk did not release control".into());
             }
             fs::write(format!("{}.released", ssh.key_file), b"ok")?;
+            // With control the terminal takes the phone's shape, for whoever watches it.
+            phase("watch: shaped")?;
+            let phones = shape()?;
+            assert_ne!(phones, desks);
+            assert!(
+                said().contains(&format!("watch: shaped {phones}\n")),
+                "the host has {phones}: {}",
+                said()
+            );
+            let before = desk.settled(200)?;
+            fs::write(format!("{}.released.shaped", ssh.key_file), b"ok")?;
             phase("watch: cut")?;
             if desk.settled(100)?["sequence"] != before["sequence"] {
                 return Err("terminal output changed during the cursor probe".into());
@@ -5528,6 +5552,10 @@ mod ssh_route {
                 line == "two words\n" && ran.len() - line.len() <= 2,
                 "{ran:?}"
             );
+            // The program in the terminal was told, and the shape outlived the control.
+            assert_eq!(shape()?, phones);
+            let (cols, rows) = phones.split_once(" x ").unwrap_or_default();
+            assert_eq!(l.file("size")?, format!("{rows} {cols}\n"));
             assert_eq!(desk.settled(100)?["cursor_visible"], false);
             l.cli(&["stop", &id])?;
             phase("watch: passed")?;

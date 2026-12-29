@@ -69,6 +69,8 @@ char *kajo_client_ssh(const char *request);
 // {"act": "control"} | {"act": "release"} | {"act": "submit", "id": N, "text": "..."}
 // | {"act": "key", "key": "interrupt" | "tab" | "escape" | "backspace" | "up" | "down" | "left"
 // | "right"}.
+// | {"act": "resize", "cols": N, "rows": N}: the terminal takes this shape for everyone who
+// watches it, so it needs control, like typing. The next screens have the new size.
 // Answers {"ok": true} or {"error": "..."}; the outcome arrives later as an event.
 // A key needs control and has no receipt: ok means it was sent, and a host that did
 // not take it answers with a "refused" event. No other key name is sent.

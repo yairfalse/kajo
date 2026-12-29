@@ -390,6 +390,90 @@ enum PhoneLogicTests {
             unblock.signal()
             check((try? lane.offer(.control)) == nil, "retired route cannot reacquire")
         }
+        test("a new size follows a grant, goes before what is typed next and never past an unanswered line") {
+            let hold = DispatchSemaphore(value: 0), lock = NSLock()
+            var written: [String] = []
+            let lane = ActionLane(write: { action in
+                lock.withLock { written.append(action.request["act"] as? String ?? "?") }
+                if case .control = action { hold.wait() }
+            }, close: {})
+            try! lane.offer(.control)
+            check((try? lane.offer(.resize(50, 24))) == nil, "a size went out before control was granted")
+            lane.observed(SessionEvent(["event": "role", "role": "controller"]))
+            check((try? lane.offer(.resize(50, 24))) != nil, "the grant did not make way for the size")
+            check((try? lane.offer(.submit(1, "ls"))) != nil, "the size stands in the way of a line")
+            hold.signal()
+            lane.drainForTest()
+            check((try? lane.offer(.resize(50, 40))) != nil, "no new size after a line was written")
+            lane.drainForTest()
+            check(lock.withLock { written } == ["control", "resize", "submit", "resize"], "\(written)")
+            let request = SessionAction.resize(50, 24).request
+            check(request["cols"] as? Int == 50 && request["rows"] as? Int == 24, "\(request)")
+        }
+
+        test("opening the keyboard asks for control, sends nothing and says only a refusal") {
+            let b = Bench.live()
+            b.composing.takeControl(act: b.act)
+            check(b.acts == ["control"] && b.composing.goesWell, "\(b.acts) \(b.composing.outcome)")
+            b.composing.takeControl(act: b.act)
+            b.draft = "ls"
+            b.composing.hold()
+            b.granted()
+            check(b.acts == ["control"] && b.composing.controller && b.composing.free, "\(b.acts)")
+            check(b.composing.outcome.isEmpty, b.composing.outcome)
+            check(b.composing.takeHeld(), "the Return pressed meanwhile was lost")
+            b.composing.takeControl(act: b.act)
+            check(b.acts == ["control"], "asked again with control: \(b.acts)")
+
+            let busy = Bench.live()
+            busy.composing.takeControl(act: busy.act)
+            busy.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            check(busy.composing.outcome == "Another device has control. You can look, but not type.",
+                  busy.composing.outcome)
+            check(!busy.composing.goesWell && busy.composing.free, "the refusal is not said")
+
+            // Nothing was to be sent, so nothing is said not to have been.
+            for event in [["event": "screen", "status": "last-seen"], ["event": "disconnected", "why": "gone"]] {
+                let cut = Bench.live()
+                cut.composing.takeControl(act: cut.act)
+                cut.take(event)
+                check(cut.composing.waiting == nil && !cut.composing.outcome.contains("Not sent"), cut.composing.outcome)
+            }
+            let left = Bench.live()
+            left.composing.takeControl(act: left.act)
+            left.composing.left(act: left.act)
+            check(!left.composing.outcome.contains("Not sent"), left.composing.outcome)
+        }
+
+        test("what is pressed while the keyboard asks for control goes with the grant, once") {
+            let b = Bench.live()
+            b.composing.takeControl(act: b.act)
+            check(b.composing.ready && !b.composing.free, "a key does nothing until control is there")
+            b.ask(.key(name: "tab", said: "Tab"))
+            check(b.acts == ["control"], "asked for control twice: \(b.acts)")
+            check(!b.composing.ready, "a second key would replace the first")
+            b.ask(.key(name: "escape", said: "Escape"))
+            b.granted()
+            check(b.acts == ["control", "key tab"], "\(b.acts)")
+
+            // Refused, it is said not to have gone, as if control had been asked for with it.
+            let busy = Bench.live()
+            busy.composing.takeControl(act: busy.act)
+            busy.ask(.key(name: "tab", said: "Tab"))
+            busy.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            check(busy.composing.outcome == "Another device has control. The key was not sent.", busy.composing.outcome)
+            check(busy.acts == ["control"], "\(busy.acts)")
+
+            // Leaving still takes it back before the grant.
+            let left = Bench.live()
+            left.composing.takeControl(act: left.act)
+            left.ask(.key(name: "tab", said: "Tab"))
+            left.composing.left(act: left.act)
+            left.granted()
+            check(!left.acts.contains("key tab"), "sent after leaving: \(left.acts)")
+            check(left.composing.outcome.contains("Not sent"), left.composing.outcome)
+        }
+
         test("Return may follow a receipt that beat the writer's return, but no unanswered line") {
             let entered = DispatchSemaphore(value: 0), hold = DispatchSemaphore(value: 0)
             let lock = NSLock()
@@ -1447,7 +1531,38 @@ enum PhoneLogicTests {
                 b.take(["event": "failed", "retry": "stop", "why": why])
                 check(b.composing.again == nil, "\(why): tried again")
                 check(b.composing.status == why, b.composing.status)
+                check(b.composing.gaveUp, "\(why): not said to be final")
+                b.composing.trying()
+                check(!b.composing.gaveUp, "given up while it tries")
             }
+            let b = Bench.live()
+            b.take(["event": "disconnected", "retry": "stop", "why": "changed"])
+            check(b.composing.gaveUp && b.composing.again == nil, "a lost connection that is final")
+            for (event, retry) in [("disconnected", "backoff"), ("failed", "backoff"), ("failed", "foreground")] {
+                let b = Bench()
+                b.take(["event": event, "retry": retry, "why": "x"])
+                check(!b.composing.gaveUp, "\(event), \(retry): given up")
+            }
+        }
+
+        test("a grant or a refusal of control does not wipe what was said meanwhile") {
+            let mic = "The microphone is off for Kajo. Turn it on in Settings."
+            for leaves in [false, true] {
+                let b = Bench.live()
+                b.composing.takeControl(act: b.act)
+                b.composing.say(mic)
+                if leaves { b.composing.left(act: b.act) } else { b.granted() }
+                check(b.composing.outcome == mic, "leaves \(leaves): “\(b.composing.outcome)”")
+            }
+            let busy = Bench.live()
+            busy.composing.takeControl(act: busy.act)
+            busy.composing.say(mic)
+            busy.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            check(busy.composing.outcome == mic + " Another device has control. You can look, but not type.", busy.composing.outcome)
+            let quiet = Bench.live()
+            quiet.composing.takeControl(act: quiet.act)
+            quiet.granted()
+            check(quiet.composing.outcome.isEmpty, quiet.composing.outcome)
         }
 
         test("a failure on the phone itself waits for the person to come back, then tries again") {
