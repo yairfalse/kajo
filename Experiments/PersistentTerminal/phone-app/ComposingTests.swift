@@ -2136,6 +2136,13 @@ enum PhoneLogicTests {
                 check(before == ["h:1:1", "l:1:1"], "\(before)")
                 check(work.round.stops.map(\.handle) == before, "\(before), then \(work.round.stops.map(\.handle))")
             }
+            // Nor does one that lists only some of them.
+            var work = Work()
+            work.know([home, away], remembered: { _ in nil })
+            let late = work.ask(home)
+            _ = work.answer(list([terminal("h:1:1", "a"), terminal("h:2:1", "b")]), to: work.ask(away), at: noon)
+            _ = work.answer(list([terminal("h:2:1", "b")], partial: true), to: late, at: later)
+            check(work.round.stops.map(\.handle) == ["h:1:1", "h:2:1"], "\(work.round.stops.map(\.handle))")
         }
 
         test("a question that was out when the page was emptied does not answer a later one") {
