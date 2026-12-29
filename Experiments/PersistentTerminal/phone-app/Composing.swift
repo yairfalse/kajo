@@ -658,6 +658,13 @@ enum Listing {
         plain(address.hasSuffix(":22") ? String(address.dropLast(3)) : address, most: 260)
     }
 
+    /// A login and its machine in `most` letters. Both ends stay: what tells two of them
+    /// apart is as often at the end.
+    static func ends(_ text: String, most: Int) -> String {
+        let whole = plain(text, most: 260)
+        return whole.count > most ? "\(whole.prefix((most - 1) / 2))…\(whole.suffix(most / 2))" : whole
+    }
+
     /// How long an offered key is on the screen before it can be pinned. The button that
     /// asks for the key and the one that pins it share a place, so without this a fast
     /// answer between two taps would pin a key nobody read.

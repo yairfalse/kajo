@@ -2007,7 +2007,8 @@ enum PhoneLogicTests {
                 }
                 check(seen == ["h:1:1", "h:2:1", "l:1:1"], "\(seen)")
             }
-            check(work.count == (3, true), "\(work.count)")
+            check(work.count == (3, true) && work.machines == 2, "\(work.count), \(work.machines) machines")
+            check(work.summary.words == ["3 terminals on 2 machines"], "\(work.summary)")
         }
 
         test("a machine cannot take the place of another's terminal by naming its handle") {
@@ -2028,22 +2029,26 @@ enum PhoneLogicTests {
             _ = work.answer(list([terminal("b:1:1", "build")]), to: work.ask(other), at: noon)
             check(work.round.stops.map(\.on) == ["bob@home"], "\(work.round)")
             check(work.machines == 2, "\(work.machines) machines")
-            // Out of reach, one of them is named with its login; both are one machine.
+            // Out of reach, one of them is named with its login.
             _ = work.answer(list([]), to: work.ask(lab), at: noon)
-            check(work.summary.words == ["ada@home out of reach", "1 login out of reach"], "\(work.summary)")
+            check(work.summary.words == ["ada@home out of reach", "1 did not answer"], "\(work.summary)")
             _ = work.answer(["error": "gone"], to: work.ask(other), at: later)
-            check(work.summary.words == ["home out of reach", "1 out of reach"], "\(work.summary)")
-            // While a third login there answers, the machine is not out of reach.
+            check(work.summary.words == ["2 did not answer"], "\(work.summary)")
+            // A third login there answers: nothing says that the machine is out of reach.
             var third = home
             third.user = "cy"
             work.know([home, other, third, lab], remembered: { _ in nil })
             _ = work.answer(list([]), to: work.ask(third), at: later)
-            check(work.summary.words == ["2 logins on home out of reach", "2 logins out of reach"], "\(work.summary)")
+            check(work.summary.words == ["2 did not answer"], "\(work.summary)")
             var (long, longer) = (home, home)
             long.user = String(repeating: "a", count: 40) + "1"
             longer.user = String(repeating: "a", count: 40) + "2"
             work.know([long, longer], remembered: { _ in nil })
             check(work.name(of: long) != work.name(of: longer), "two long logins look the same")
+            // Also where there is room for less: both ends stay.
+            let cut = [long, longer].map { Listing.ends(work.name(of: $0), most: 18) }
+            check(cut[0] != cut[1] && cut.allSatisfy { $0.count == 18 }, "\(cut)")
+            check(Listing.ends("lab", most: 18) == "lab", "a short one is cut")
         }
 
         test("a machine whose saved keys disagree is counted, and its list is missing") {
@@ -2056,7 +2061,7 @@ enum PhoneLogicTests {
             check(work.machines == 2 && work.count == (1, false), "\(work.count)")
             check(work.summary == (["1 key to check"], true), "\(work.summary)")
             _ = work.answer(["error": "gone"], to: work.ask(home), at: later)
-            check(work.summary == (["1 key to check, home out of reach", "1 key to check, 1 out of reach"], true), "\(work.summary)")
+            check(work.summary == (["1 key to check, home out of reach", "1 key to check, 1 did not answer"], true), "\(work.summary)")
         }
 
         test("the page in a line says what is known, and no more") {

@@ -7,6 +7,8 @@ final class TerminalsController: Page {
     private let called: String
     private let store: MachineStore
     private let route: @Sendable (Machine) throws -> [String: Any]
+    /// Hears every answer of the machine, a failure as well.
+    var answered: ([String: Any]) -> Void = { _ in }
     private var rows: [Listed] = []
     private let list = UIStackView()
     private let count = Line()
@@ -81,6 +83,7 @@ final class TerminalsController: Page {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.currentRequest == request else { return }
                 self.currentRequest = nil
+                self.answered(reply)
                 self.fill(reply)
             }
         }

@@ -87,16 +87,20 @@ final class HomeController: Page {
                     reply = ["error": (error as? Failure)?.why ?? "\(error)"]
                 }
                 DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    if let answer = work.answer(reply, to: question, at: Date()) {
-                        // Only a copy, to show when the machine is out of reach.
-                        try? store.keepSeen(answer.seen, of: answer.machine)
-                    }
-                    fill()
+                    self?.take(reply, to: question)
                 }
             }
         }
         fill()
+    }
+
+    private func take(_ reply: [String: Any], to question: Int) {
+        if let answer = work.answer(reply, to: question, at: Date()) {
+            // Only a copy, to show when the machine is out of reach.
+            try? store.keepSeen(answer.seen, of: answer.machine)
+        }
+        fill()
+        (navigationController?.topViewController as? WatchController)?.roundChanged()
     }
 
     /// Draws the page again from what is known.
@@ -204,8 +208,13 @@ final class HomeController: Page {
     @objc private func openMachine(_ head: UIControl) {
         guard work.hosts.indices.contains(head.tag) else { return }
         let machine = work.hosts[head.tag].machine
-        navigationController?.pushViewController(
-            TerminalsController(machine: machine, called: work.name(of: machine), store: store, route: route), animated: true)
+        let page = TerminalsController(machine: machine, called: work.name(of: machine), store: store, route: route)
+        // What the machine says on its own page is the newest there is, here too.
+        page.answered = { [weak self] reply in
+            guard let self else { return }
+            take(reply, to: work.ask(machine))
+        }
+        navigationController?.pushViewController(page, animated: true)
     }
 }
 
@@ -286,9 +295,14 @@ extension HomeController {
 
         // On a machine's own page, through that machine's.
         guard let head = list.arrangedSubviews.compactMap({ $0 as? Head }).first else { throw Failure(why: "no machine") }
+        let machine = work.hosts[head.tag].machine
+        let before = store.seen(machine)
         head.sendActions(for: .touchUpInside)
         try await wait("the machine's list") {
             navigation.transitionCoordinator == nil && (navigation.topViewController as? TerminalsController)?.openFirst() == true
+        }
+        guard let before, let after = store.seen(machine), after.at > before.at, work.hosts[head.tag].seen == after else {
+            throw Failure(why: "what the machine said on its own page is not remembered")
         }
         try await goThrough(navigation, "alone", depth: 3, wait)
         navigation.popViewController(animated: false)
@@ -307,6 +321,15 @@ extension HomeController {
             guard let page = navigation.topViewController as? WatchController else { throw Failure(why: "left the terminals") }
             visited.append(page.opened)
             guard navigation.viewControllers.count == depth else { throw Failure(why: "\(navigation.viewControllers.count) screens deep") }
+            if visited.count == 1, depth == 2 {
+                // As if the machines answered only now, with this terminal already open.
+                work = Work()
+                page.roundChanged()
+                guard page.waysOffered == [] else { throw Failure(why: "a way to nowhere: \(page.waysOffered)") }
+                askAll()
+                try await wait("the way to machines that answered later") { page.waysOffered == ["Next terminal"] }
+                try await wait("all of them") { work.hosts.allSatisfy { !$0.stale } }
+            }
             if visited.count == 1 {
                 page.draftForCheck = "not sent"
                 guard !page.turn(to: 1), navigation.topViewController === page else {

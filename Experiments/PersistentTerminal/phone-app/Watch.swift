@@ -432,6 +432,12 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         glide()
     }
 
+    /// The page this terminal was opened from has other terminals now: which one this is,
+    /// and where a swipe leads, may have changed.
+    func roundChanged() {
+        if isViewLoaded { refresh() }
+    }
+
     @objc private func swiped(_ swipe: UISwipeGestureRecognizer) {
         turn(to: swipe.direction == .left ? 1 : -1)
     }
@@ -603,8 +609,8 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             let whole = Listing.plain(text, most: most + 1)
             return whole.count > most ? whole.prefix(most - 1) + "…" : whole
         }
-        var found = ["\(warning)\(short(name, 24)) on \(short(address, 28))"]
-        found.append("\(warning)\(short(name, 14)) on \(short(address, 18))")
+        var found = ["\(warning)\(short(name, 24)) on \(Listing.ends(address, most: 28))"]
+        found.append("\(warning)\(short(name, 14)) on \(Listing.ends(address, most: 18))")
         // Which one of several it is, while there is room: where a swipe leads is seen there.
         if let place { found = found.map { "\($0) · \(place)" } + found }
         found += [14, 10, 7].map { "\(warning)\(short(name, $0))" }
@@ -834,6 +840,7 @@ private final class CommandLineView: UITextView {
 extension WatchController {
     /// For the check of the page of all work (Home.swift).
     var isLive: Bool { composing.connected }
+    var waysOffered: [String] { bar.ways.map(\.name) }
     var opened: String { handle }
     var draftForCheck: String {
         get { draft.text ?? "" }
