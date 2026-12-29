@@ -173,6 +173,12 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         window.overrideUserInterfaceStyle = .dark
         window.tintColor = Look.signal
 #if targetEnvironment(simulator)
+        if CommandLine.arguments.dropFirst().first == "--work-probe" {
+            HomeController.probe(in: window, arguments: CommandLine.arguments)
+            window.makeKeyAndVisible()
+            self.window = window
+            return
+        }
         if ["--watch-probe", "--stall-probe"].contains(CommandLine.arguments.dropFirst().first) {
             WatchController.probe(in: window, arguments: CommandLine.arguments)
             window.makeKeyAndVisible()

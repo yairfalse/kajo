@@ -4587,6 +4587,8 @@ mod ssh_route {
         sent: Arc<AtomicUsize>,
         down: Arc<AtomicBool>,
         closed: Arc<AtomicBool>,
+        /// Hangs up on whoever connects, as a host does that is there but not serving.
+        refusing: Arc<AtomicBool>,
         connections: Arc<Mutex<Vec<Relayed>>>,
     }
     impl Proxy {
@@ -4598,8 +4600,10 @@ mod ssh_route {
                 sent: Default::default(),
                 down: Default::default(),
                 closed: Default::default(),
+                refusing: Default::default(),
                 connections: Default::default(),
             };
+            let refusing = p.refusing.clone();
             let (up, sent, down, closed, connections) = (
                 p.up.clone(),
                 p.sent.clone(),
@@ -4611,6 +4615,9 @@ mod ssh_route {
                 for client in listener.incoming().flatten() {
                     if closed.load(Ordering::SeqCst) {
                         break;
+                    }
+                    if refusing.load(Ordering::SeqCst) {
+                        continue;
                     }
                     let Ok(server) = TcpStream::connect(("127.0.0.1", target)) else {
                         continue;
@@ -5266,7 +5273,151 @@ mod ssh_route {
             report["warm_ms"]
         );
         watch_cursor(&phone, &l, &s)?;
-        stalls(&phone, &l, &s)
+        stalls(&phone, &l, &s)?;
+        all_work(&phone)
+    }
+
+    /// The app's first page with two hosts whose terminals have the same names: one list of
+    /// both, what is left of it while one host is out of reach, the same terminals when it
+    /// is back, and the way through all of them.
+    #[cfg(target_os = "macos")]
+    fn all_work(phone: &str) -> R<()> {
+        let (a, b) = (lab("wa")?, lab("wb")?);
+        let mut ids = vec![];
+        for (l, names) in [(&a, ["build", "shell"]), (&b, ["build", "shell"])] {
+            for name in names {
+                ids.push((l, l.cli(&["create", name, l.d.to_str().unwrap()])?));
+            }
+        }
+        let _cleanup: Vec<_> = ids.iter().map(|(l, id)| Cleanup(l, id)).collect();
+        let handles: Vec<&str> = ids.iter().map(|(_, id)| id.as_str()).collect();
+        let (sa, sb) = (sshd(&a)?, sshd(&b)?);
+        let far = Proxy::to(sb.port)?;
+        let route = |l: &Lab, s: &Sshd, port: u16| {
+            serde_json::json!({
+                "address": format!("127.0.0.1:{port}"), "user": s.user, "key_file": s.key_file,
+                "host_key": s.host_key.trim(), "command": relay_command(l),
+            })
+        };
+        let machines = a.d.join("machines");
+        let routes = [route(&a, &sa, sa.port), route(&b, &sb, far.port)];
+        fs::write(&machines, serde_json::to_vec(&routes)?)?;
+        let log = a.d.join("work.log");
+        let mut launch = Command::new("xcrun")
+            .args([
+                "simctl",
+                "launch",
+                "--console",
+                "--terminate-running-process",
+            ])
+            .args([phone, "app.kajo.phone", "--work-probe"])
+            .args([&machines, &a.d])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&log)?)
+            .spawn()?;
+        let check = (|| -> R<()> {
+            let said = || fs::read_to_string(&log).unwrap_or_default();
+            let mut until = |word: &str| -> R<serde_json::Value> {
+                let start = format!("work: {word} ");
+                let line = || {
+                    let said = said();
+                    let at = said.find(&start)? + start.len();
+                    let (line, _) = said[at..].split_once('\n')?;
+                    Some(line.to_owned())
+                };
+                wait_up_to(word, Duration::from_secs(60), || {
+                    line().is_some() || matches!(launch.try_wait(), Ok(Some(_)))
+                })?;
+                let line = line().ok_or_else(|| format!("expected {word}: {}", said()))?;
+                Ok(serde_json::from_str(&line)?)
+            };
+            let known = |v: &serde_json::Value, host: usize| -> Vec<String> {
+                let handles = v["hosts"][host]["handles"].as_array().unwrap();
+                handles
+                    .iter()
+                    .map(|h| h.as_str().unwrap().to_owned())
+                    .collect()
+            };
+            let drawn = |v: &serde_json::Value| -> Vec<String> {
+                let rows = v["drawn"].as_array().unwrap();
+                rows.iter()
+                    .map(|r| r.as_str().unwrap().to_owned())
+                    .collect()
+            };
+            let running = |rows: &[String]| rows.iter().all(|r| r.ends_with(", running"));
+
+            let both = until("both")?;
+            assert_eq!(known(&both, 0), handles[..2], "{both}");
+            assert_eq!(known(&both, 1), handles[2..], "{both}");
+            let rows = drawn(&both);
+            assert!(rows.len() == 4 && running(&rows), "{both}");
+            // The folder tells two terminals of one name apart.
+            let folder = |l: &Lab| l.d.display().to_string();
+            assert!(
+                rows[0].starts_with(&format!("build, {}", folder(&a))),
+                "{both}"
+            );
+            assert!(
+                rows[2].starts_with(&format!("build, {}", folder(&b))),
+                "{both}"
+            );
+
+            far.refusing.store(true, Ordering::SeqCst);
+            fs::write(a.d.join("cut"), b"ok")?;
+            let cut = until("cut")?;
+            assert_eq!(cut["hosts"][0]["stale"], false, "{cut}");
+            assert_eq!(cut["hosts"][1]["stale"], true, "{cut}");
+            assert_eq!(
+                known(&cut, 1),
+                handles[2..],
+                "a silent host lost its terminals"
+            );
+            assert_ne!(cut["hosts"][1]["note"], "", "no reason: {cut}");
+            let rows = drawn(&cut);
+            assert!(rows.len() == 4 && running(&rows[..2]), "{cut}");
+            assert!(
+                rows[2..].iter().all(|r| r.contains(", last seen ")),
+                "{cut}"
+            );
+            assert!(
+                !rows[2..]
+                    .iter()
+                    .any(|r| r.contains("running") || r.contains("ended")),
+                "{cut}"
+            );
+
+            far.refusing.store(false, Ordering::SeqCst);
+            fs::write(a.d.join("back"), b"ok")?;
+            let back = until("back")?;
+            assert_eq!(
+                (known(&back, 0), known(&back, 1)),
+                (known(&both, 0), known(&both, 1))
+            );
+            assert!(running(&drawn(&back)), "{back}");
+
+            let visited = until("visited")?;
+            assert_eq!(visited["handles"], serde_json::json!(handles), "{visited}");
+            wait_up_to("the page", Duration::from_secs(10), || {
+                matches!(launch.try_wait(), Ok(Some(_)))
+            })?;
+            assert!(said().contains("work: passed"), "{}", said());
+            // It only looked: nothing was typed, and no size changed.
+            for (l, id) in &ids {
+                assert_eq!(submitted(l, id)?, 0, "something was typed");
+            }
+            println!(
+                "work: two hosts in one list, one out of reach ({}), both back, and through all four terminals",
+                cut["hosts"][1]["note"]
+            );
+            Ok(())
+        })();
+        if check.is_err() {
+            within(Command::new("xcrun").args(["simctl", "terminate", phone, "app.kajo.phone"]));
+            let _ = launch.kill();
+        }
+        let _ = launch.wait();
+        check
     }
 
     /// The app's own terminal screen while what it sends is held on the way: nothing it says

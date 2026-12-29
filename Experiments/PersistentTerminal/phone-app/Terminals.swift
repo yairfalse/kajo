@@ -3,7 +3,7 @@ import UIKit
 /// A machine's terminals, as the machine lists them.
 final class TerminalsController: Page {
     private let machine: Machine
-    private var rows: [Listing.Row] = []
+    private var rows: [Listed] = []
     private let list = UIStackView()
     private let count = Line()
     private let note = Note("", edge: Look.quiet)
@@ -83,10 +83,10 @@ final class TerminalsController: Page {
         again.isEnabled = true
         asked = Date()
         let read = Listing.read(reply)
-        rows = read.rows
+        rows = read.rows.sorted(by: Listed.before)
         list.arrangedSubviews.forEach { $0.removeFromSuperview() }
         for (at, row) in rows.enumerated() {
-            let line = Row(row.name, under: row.state)
+            let line = Row(row.name, under: [row.word, row.place(for: machine.user)].filter { !$0.isEmpty }.joined(separator: " · "))
             line.tag = at
             line.addTarget(self, action: #selector(open(_:)), for: .touchUpInside)
             list.addArrangedSubview(line)

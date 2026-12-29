@@ -1884,6 +1884,172 @@ enum PhoneLogicTests {
             check(storage.values[MachineStore.lastTerminalKey] == nil, "unreadable shortcut retained")
         }
 
+        // The page of all work.
+        let home = Machine(address: "home:22", user: "ada", hostKey: "k1")
+        let lab = Machine(address: "lab:22", user: "ada", hostKey: "k2")
+        let (noon, later) = (Date(timeIntervalSince1970: 43_200), Date(timeIntervalSince1970: 46_800))
+        func clock(_ date: Date) -> String { date == noon ? "12:00" : "13:00" }
+        func terminal(_ handle: String, _ name: String, _ state: String = "running", at folder: String = "/tmp") -> [String: Any] {
+            ["handle": handle, "name": name, "state": state, "cwd": folder]
+        }
+        func list(_ rows: [[String: Any]], partial: Bool = false) -> [String: Any] {
+            ["list": ["terminals": rows, "partial": partial, "warnings": []]]
+        }
+        func working(remembered: @escaping (Machine) -> Seen? = { _ in nil }) -> Work {
+            var work = Work()
+            work.know([home, lab], remembered: remembered)
+            return work
+        }
+
+        test("equal names on two machines stay two terminals") {
+            var work = working()
+            let (a, b) = (work.ask(home), work.ask(lab))
+            _ = work.answer(list([terminal("h:1:1", "build")]), to: a, at: noon)
+            _ = work.answer(list([terminal("l:1:1", "build")]), to: b, at: noon)
+            check(work.hosts.map { $0.seen!.rows.map(\.handle) } == [["h:1:1"], ["l:1:1"]], "\(work.hosts)")
+            check(work.count == (2, true), "\(work.count)")
+        }
+
+        test("a machine out of reach keeps its last list, as that, and the others keep theirs") {
+            var work = working()
+            for (machine, handle) in [(home, "h:1:1"), (lab, "l:1:1")] {
+                _ = work.answer(list([terminal(handle, "build")]), to: work.ask(machine), at: noon)
+            }
+            let question = work.ask(lab)
+            check(work.hosts[1].age(clock) == "asked 12:00" && !work.hosts[1].stale, "asking hides what was just said")
+            check(work.answer(["error": "the host did not answer in time"], to: question, at: later) == nil, "remembered an error")
+            let (near, far) = (work.hosts[0], work.hosts[1])
+            check(far.seen?.rows.map(\.handle) == ["l:1:1"] && far.stale, "\(far)")
+            check(far.age(clock) == "last seen 12:00" && far.note == "the host did not answer in time", "\(far)")
+            check(!near.stale && near.age(clock) == "asked 12:00" && near.note.isEmpty, "\(near)")
+            check(!work.isGone("l:1:1", on: lab) && !work.isGone("l:9:9", on: lab), "a silent machine proved an end")
+            check(work.count == (2, false), "\(work.count)")
+            // Back in reach, it is what the machine says now.
+            _ = work.answer(list([terminal("l:1:1", "build")]), to: work.ask(lab), at: later)
+            check(!work.hosts[1].stale && work.hosts[1].note.isEmpty && work.count == (2, true), "\(work.hosts[1])")
+        }
+
+        test("a list from an earlier day is last seen until its machine answers") {
+            let old = Seen(rows: [Listed(handle: "h:1:1", name: "build", state: "running")], whole: true, at: noon)
+            var work = working { $0 == home ? old : nil }
+            check(work.hosts[0].stale && work.hosts[0].age(clock) == "last seen 12:00", "\(work.hosts[0])")
+            check(!work.isGone("h:9:9", on: home), "an old list proved an end")
+            let question = work.ask(home)
+            check(work.hosts[0].age(clock) == "asking · last seen 12:00", work.hosts[0].age(clock))
+            check(work.hosts[1].age(clock) == "not reached", work.hosts[1].age(clock))
+            _ = work.answer(list([]), to: question, at: later)
+            check(!work.hosts[0].stale && work.isGone("h:1:1", on: home), "\(work.hosts[0])")
+        }
+
+        test("only a machine's whole list says a terminal is gone") {
+            var work = working()
+            _ = work.answer(list([terminal("h:1:1", "a")], partial: true), to: work.ask(home), at: noon)
+            check(!work.isGone("h:2:2", on: home), "a partial list proved an end")
+            check(!work.hosts[0].stale && work.hosts[0].note.contains("could not read all"), "\(work.hosts[0])")
+            _ = work.answer(list([terminal("h:1:1", "a")]), to: work.ask(home), at: noon)
+            check(work.isGone("h:2:2", on: home) && !work.isGone("h:1:1", on: home), "whole list")
+        }
+
+        test("an answer to an older question changes nothing") {
+            var work = working()
+            let (first, second) = (work.ask(home), work.ask(home))
+            check(work.answer(list([terminal("h:2:2", "new")]), to: second, at: later) != nil, "the newest was dropped")
+            check(work.answer(list([terminal("h:1:1", "old")]), to: first, at: later) == nil, "an old answer was taken")
+            check(work.answer(["error": "late"], to: first, at: later) == nil && !work.hosts[0].stale, "a late error")
+            check(work.hosts[0].seen?.rows.map(\.name) == ["new"], "\(work.hosts[0])")
+        }
+
+        test("a forgotten or replaced machine takes its list with it") {
+            var work = working()
+            _ = work.answer(list([terminal("h:1:1", "a")]), to: work.ask(home), at: noon)
+            let question = work.ask(home)
+            var other = home
+            other.hostKey = "k9"
+            work.know([other, lab], remembered: { _ in nil })
+            check(work.answer(list([terminal("h:1:1", "a")]), to: question, at: noon) == nil, "an answer from the old key")
+            check(work.hosts[0].seen == nil, "\(work.hosts[0])")
+        }
+
+        test("a swipe goes through every terminal in reach, in the page's order, and stops at the ends") {
+            var work = working()
+            _ = work.answer(list([terminal("h:1:1", "a"), terminal("h:2:1", "b", "child-exited"), terminal("h:3:1", "c", "stopped")]),
+                            to: work.ask(home), at: noon)
+            _ = work.answer(list([terminal("l:1:1", "a"), terminal("l:2:1", "z", "unknown")]), to: work.ask(lab), at: noon)
+            check(work.stops.map(\.handle) == ["h:1:1", "h:2:1", "l:1:1", "l:2:1"], "\(work.stops)")
+            check(work.stop(1, from: "h:2:1") == Work.Stop(machine: lab, handle: "l:1:1", name: "a"), "to the next machine")
+            check(work.stop(-1, from: "l:1:1")?.handle == "h:2:1", "and back")
+            check(work.stop(-1, from: "h:1:1") == nil && work.stop(1, from: "l:2:1") == nil, "past an end")
+            check(work.place(of: "l:1:1") == "3/4" && work.place(of: "x") == nil, "place")
+            // One that is not in the list, as the last terminal before any machine answered.
+            check(work.stop(1, from: "x")?.handle == "h:1:1" && work.stop(-1, from: "x") == nil, "from outside")
+            // A machine out of reach is passed over.
+            _ = work.answer(["error": "gone"], to: work.ask(home), at: later)
+            check(work.stops.map(\.handle) == ["l:1:1", "l:2:1"], "\(work.stops)")
+            check(working().stop(1, from: "x") == nil && working().place(of: "x") == nil, "nothing known")
+        }
+
+        test("the running come first and the order does not depend on the machine's") {
+            let rows = [
+                terminal("h:4:1", "b", "stopped"), terminal("h:3:1", "build", at: "/z"), terminal("h:9:1", "x", "unknown"),
+                terminal("h:2:1", "Build", at: "/a"), terminal("h:5:1", "a", "child-exited"), terminal("h:6:1", "build", at: "/a"),
+            ]
+            let orders = [rows, rows.reversed()].map { rows -> [String] in
+                var work = working()
+                _ = work.answer(list(rows), to: work.ask(home), at: noon)
+                return work.hosts[0].seen!.rows.map(\.handle)
+            }
+            check(orders[0] == ["h:2:1", "h:6:1", "h:3:1", "h:5:1", "h:9:1", "h:4:1"], "\(orders[0])")
+            check(orders[0] == orders[1], "\(orders[1])")
+        }
+
+        test("a terminal says where it works in few words, and never more than its state") {
+            func row(_ folder: String, _ project: String = "", _ state: String = "running") -> Listed {
+                Listed(handle: "h", name: "n", state: state, folder: folder, project: project)
+            }
+            check(row("/home/ada/kajo").place(for: "ada") == "~/kajo", "Linux home")
+            check(row("/Users/ada").place(for: "ada") == "~", "Mac home")
+            check(row("/home/adam/kajo").place(for: "ada") == "/home/adam/kajo", "someone else's home")
+            check(row("/home/ada/kajo", "kajo").place(for: "ada") == "~/kajo", "said twice")
+            check(row("/srv/x", "kajo").place(for: "ada") == "/srv/x · kajo", "project left out")
+            check(row("", "kajo").place(for: "ada") == "kajo" && row("").place(for: "ada").isEmpty, "no folder")
+            check(row("/", "", "unknown").word == "no answer", "unknown was given a meaning")
+            check(row("/", "", "child-exited").word == "ended" && row("/", "", "novel").word == "novel", "other states")
+        }
+
+        test("folders and projects are read as plain bounded text") {
+            let read = Listing.read(list([["handle": "h", "cwd": "/a\u{1b}[2J" + String(repeating: "x", count: 900), "project": 7]]))
+            check(read.rows[0].folder.hasPrefix("/a[2Jx") && read.rows[0].folder.count == 300, read.rows[0].folder)
+            check(read.rows[0].project.isEmpty, read.rows[0].project)
+        }
+
+        test("remembered lists survive a restart and go with their machine") {
+            let storage = MemoryMachineStorage()
+            let store = memoryMachineStore(storage)
+            let seen = Seen(rows: [Listed(handle: "h:1:1", name: "build", state: "running", folder: "/x")], whole: true, at: noon)
+            try! store.keepSeen(seen, of: home)
+            check(store.seen(home) == nil, "remembered a machine that is not saved")
+            try! store.pin(home)
+            try! store.pin(lab)
+            try! store.keepSeen(seen, of: home)
+            try! store.keepSeen(seen, of: lab)
+            check(memoryMachineStore(storage).seen(home) == seen, "lost at a restart")
+            // A failure is not hidden, and leaves the machine there to try again.
+            storage.failingKey = MachineStore.seenKey
+            check((try? store.forget(home)) == nil && (try! store.all()).contains(home), "failure was hidden")
+            storage.failingKey = nil
+            try! store.forget(home)
+            check(!String(decoding: storage.values[MachineStore.seenKey]!, as: UTF8.self).contains("home:22"), "names kept")
+            check(store.seen(lab) == seen, "another machine's list went too")
+            try! store.forget(lab)
+            check(storage.values[MachineStore.seenKey] == nil, "an empty memory kept")
+            // It is only a copy: a broken one is no list, not an error.
+            storage.values[MachineStore.seenKey] = Data("bad".utf8)
+            try! store.pin(home)
+            check(store.seen(home) == nil, "broken memory")
+            try! store.keepSeen(seen, of: home)
+            check(store.seen(home) == seen, "not written over")
+        }
+
         print(failures == 0 ? "phone logic: all passed" : "phone logic: \(failures) failed")
         exit(failures == 0 ? 0 : 1)
     }

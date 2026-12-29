@@ -328,9 +328,53 @@ final class Press: UIControl {
     }
 }
 
-/// A row to tap: a name, a mono line under it, and a state word at the right.
+/// The head of a machine's terminals: its address, how old its list is, and the way to
+/// the machine's own page.
+final class Head: UIControl {
+    init(_ name: String, right: String, attention: Bool) {
+        super.init(frame: .zero)
+        let title = Look.label(name, font: Look.mono(14, .semibold))
+        title.lineBreakMode = .byCharWrapping
+        let age = UILabel()
+        age.attributedText = Look.caps(right, color: Look.quiet)
+        let way = Look.label("→", font: Look.mono(14), color: Look.quiet)
+        for part in [age, way] {
+            part.setContentCompressionResistancePriority(.required, for: .horizontal)
+            part.setContentHuggingPriority(.required, for: .horizontal)
+        }
+        let block = Look.block()
+        block.isHidden = !attention
+        let row = UIStackView(arrangedSubviews: [block, title, age, way])
+        row.spacing = 10
+        row.alignment = .firstBaseline
+        row.isUserInteractionEnabled = false
+        row.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(row)
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: leadingAnchor), row.trailingAnchor.constraint(equalTo: trailingAnchor),
+            row.centerYAnchor.constraint(equalTo: centerYAnchor),
+            row.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 4),
+            heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+        ])
+        isAccessibilityElement = true
+        accessibilityTraits = [.button, .header]
+        accessibilityLabel = "\(name), \(right)"
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override var isHighlighted: Bool {
+        didSet { alpha = isHighlighted ? 0.55 : 1 }
+    }
+}
+
+/// A row to tap: a name, a mono line under it, and a state word at the right. A terminal
+/// has a cursor before its name: lit while it runs, an outline when it does not, and
+/// faint where nobody can say. The word says the same.
 final class Row: UIControl {
-    init(_ name: String, under: String, state: String = "→", machine: Bool = false) {
+    enum Mark { case none, lit, hollow, faint }
+
+    init(_ name: String, under: String, state: String = "→", machine: Bool = false, mark: Mark = .none) {
         super.init(frame: .zero)
         let title = Look.label(name, font: machine ? Look.mono(16, .medium) : Look.sans(18, .medium))
         title.lineBreakMode = .byCharWrapping
@@ -339,19 +383,34 @@ final class Row: UIControl {
         let words = UIStackView(arrangedSubviews: [title, detail])
         words.axis = .vertical
         words.spacing = 2
-        let mark = UILabel()
-        mark.attributedText = Look.caps(state)
-        mark.setContentCompressionResistancePriority(.required, for: .horizontal)
-        mark.setContentHuggingPriority(.required, for: .horizontal)
-        let row = UIStackView(arrangedSubviews: [words, mark])
+        let word = UILabel()
+        word.attributedText = Look.caps(state, color: mark == .lit || mark == .none ? Look.text : Look.quiet)
+        word.setContentCompressionResistancePriority(.required, for: .horizontal)
+        word.setContentHuggingPriority(.required, for: .horizontal)
+        word.isHidden = state.isEmpty
+        let cursor = UIView()
+        cursor.isHidden = mark == .none
+        cursor.backgroundColor = mark == .lit ? Look.sun : mark == .faint ? Look.faint : .clear
+        cursor.layer.borderWidth = mark == .hollow ? 1 : 0
+        cursor.layer.borderColor = Look.quiet.resolvedColor(with: UITraitCollection(userInterfaceStyle: .dark)).cgColor
+        cursor.widthAnchor.constraint(equalToConstant: 8).isActive = true
+        cursor.heightAnchor.constraint(equalToConstant: 15).isActive = true
+        if mark == .faint { title.textColor = Look.quiet }
+        let row = UIStackView(arrangedSubviews: [words, word])
         row.axis = .horizontal
         row.alignment = .firstBaseline
         row.spacing = 12
         row.isUserInteractionEnabled = false
-        row.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(row)
+        cursor.isUserInteractionEnabled = false
+        for part in [row, cursor] {
+            part.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(part)
+        }
         NSLayoutConstraint.activate([
-            row.leadingAnchor.constraint(equalTo: leadingAnchor), row.trailingAnchor.constraint(equalTo: trailingAnchor),
+            cursor.leadingAnchor.constraint(equalTo: leadingAnchor),
+            cursor.centerYAnchor.constraint(equalTo: title.topAnchor, constant: title.font.lineHeight / 2),
+            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: mark == .none ? 0 : 20),
+            row.trailingAnchor.constraint(equalTo: trailingAnchor),
             row.topAnchor.constraint(equalTo: topAnchor, constant: 4),
             row.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
             heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
@@ -382,6 +441,10 @@ final class StatusLine: UIView {
     private let mode = UILabel()
     private let block = Look.block()
     private let rest = UILabel()
+    /// What VoiceOver offers on the words over a terminal: the ways to the others.
+    var ways: [UIAccessibilityCustomAction] = [] {
+        didSet { rest.accessibilityCustomActions = ways }
+    }
     /// The text size to lay out for: the person's own, unless a check asks for another.
     private let traits: UITraitCollection?
 
