@@ -4517,12 +4517,13 @@ fn what_was_typed_before_control_was_lost_is_never_sent_after_it_comes_back() {
     assert!(!viewer.offer(Input::Paste(Vec::new())));
     viewer.input.lock().unwrap().paused = false;
     assert!(!viewer.update(|q| q.finish_paste(Some(b"old".to_vec()))));
-    assert!(viewer.offer(Input::Text(vec![b'y'])));
+    assert!(viewer.offer(Input::Paste(Vec::new())));
+    assert!(viewer.update(|q| q.finish_paste(Some(b"new".to_vec()))));
     let mut inbox = viewer.input.lock().unwrap();
     let first = inbox.pop(&mut worker).unwrap();
     assert!(matches!(first, Some(Input::Resize(90, 30))));
     let second = inbox.pop(&mut worker).unwrap();
-    assert!(matches!(second, Some(Input::Text(v)) if v == b"y"));
+    assert!(matches!(second, Some(Input::Paste(v)) if v == b"new"));
     assert!(inbox.pop(&mut worker).unwrap().is_none());
     assert!(inbox.check_detached().is_ok());
     drop(inbox);

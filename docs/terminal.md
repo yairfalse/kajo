@@ -388,7 +388,12 @@ from outside.
 `kajo-host` beside the app owns these shells, one process each, in the same
 catalogue as `kajo terminal`: every profile sees the same list. They do not
 survive a restart of the computer, and logging out may end them. One window
-controls a shell at a time.
+or device controls a shell at a time. Where another one has control, the tab
+shows the screen and says so, and Enter by itself takes control; the shell then
+has the size of this tab again. That Enter is not typed, nor is anything that
+was still on its way when control was lost. The phone app can take control in
+the same way. A shell that an older Kajo started can only be taken over once
+the other device has let go of it.
 
 A lasting tab keeps the name of the folder it started in. It does not follow
 the shell's directory or title, does not report a bell, and cannot scroll back

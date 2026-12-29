@@ -3501,7 +3501,17 @@ mod final_frames {
                     let (mut viewer, mut worker) = UnixStream::pair().unwrap();
                     assert!(pane.watching());
                     viewer.write_all(&[1]).unwrap();
-                    assert!(pane.wait_for_activity(worker.as_fd()).unwrap());
+                    thread::scope(|scope| {
+                        let (done, woke) = mpsc::channel();
+                        let (waiting, fd) = (&mut pane, worker.as_fd());
+                        scope.spawn(move || done.send(waiting.wait_for_activity(fd)).unwrap());
+                        let activity = woke.recv_timeout(Duration::from_secs(2));
+                        if activity.is_err() {
+                            // Closing is the other way to wake it, so that this can fail.
+                            viewer.shutdown(std::net::Shutdown::Both).unwrap();
+                        }
+                        assert!(activity.unwrap().unwrap());
+                    });
                     worker.read_exact(&mut [0]).unwrap();
                     thread::scope(|scope| {
                         let (done, woke) = mpsc::channel();
