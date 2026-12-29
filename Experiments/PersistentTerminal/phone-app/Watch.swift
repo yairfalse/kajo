@@ -504,7 +504,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         show(enter, writing && !composing.ended)
         // A draft outlives its terminal, so that it can be copied.
         show(typing, !composing.ended || !(draft.text ?? "").isEmpty)
-        hint.isHidden = writing
+        hint.isHidden = writing || !(draft.text ?? "").isEmpty
         show(retry, composing.again != nil)
         let warning = visit.error.map { "Could not save the last-terminal shortcut. \(machineStoreMessage($0))" }
         // Over a draft, what the terminal shows anyway would only push it about.
@@ -713,6 +713,11 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             event, draft: draft.text ?? "", inFront: UIApplication.shared.applicationState != .background,
             id: WatchController.freshID(), act: shared.act)
         if let left, left != draft.text { draft.text = left }
+        // The keys go with the terminal, and the way to stop listening is one of them.
+        if composing.ended, dictation.isListening {
+            dictation.stop()
+            composing.say("Stopped listening: the terminal ended.")
+        }
         // Opening a route is only an attempt. Remember the first usable
         // screen, not an unsuccessful visit or each automatic reattachment.
         if event.kind == .screen, composing.connected || composing.ended,
@@ -1010,6 +1015,11 @@ extension WatchController {
             }
             view.layoutIfNeeded()
         }
+        for (kept, words) in [(true, "kept"), (false, "")] {
+            draft.text = words
+            refresh()
+            guard hint.isHidden == kept else { throw Failure(why: "The hint and a kept draft: \(words)") }
+        }
         startWriting()
         try await wait("a refusal on opening the keyboard") {
             composing.outcome == "Another device has control. You can look, but not type."
@@ -1124,11 +1134,15 @@ extension WatchController {
         }
         draft.text = "not sent yet"
         textViewDidChange(draft)
+        dictation.pretendToListen()
         fputs("watch: final\n", stderr)
         try await wait("terminal end") { composing.status == "ended · Read only" }
         guard bar.accessibilityLabel == "Ended. Final screen · read only",
               terminal.alpha == 1, !composing.free, composing.again == nil else {
             throw Failure(why: "Final screen: \(bar.accessibilityLabel ?? "missing"), alpha \(terminal.alpha)")
+        }
+        guard !dictation.isListening, composing.outcome.hasPrefix("Stopped listening: the terminal ended.") else {
+            throw Failure(why: "Still listening after the end, with no way to stop it: \(composing.outcome)")
         }
         // What was not sent can still be read and copied; without it there is nothing to type into.
         func inSight() -> Bool { sequence(first: draft as UIView, next: \.superview).allSatisfy { !$0.isHidden } }
