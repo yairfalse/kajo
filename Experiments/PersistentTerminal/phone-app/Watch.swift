@@ -120,7 +120,7 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         let twice = UITapGestureRecognizer(target: self, action: #selector(closer(_:)))
         twice.numberOfTapsRequired = 2
         well.addGestureRecognizer(twice)
-        let once = UITapGestureRecognizer(target: self, action: #selector(startWriting))
+        let once = UITapGestureRecognizer(target: self, action: #selector(typeHere))
         once.require(toFail: twice)
         well.addGestureRecognizer(once)
         wellHeight = well.heightAnchor.constraint(equalToConstant: 120)
@@ -256,7 +256,12 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         if writing, draft.bounds.width > 0 {
             let tall = draft.sizeThatFits(CGSize(width: draft.bounds.width, height: .greatestFiniteMagnitude)).height
             let wanted = min(120, max(44, ceil(tall)))
-            if preferredHeight.constant != wanted { preferredHeight.constant = wanted }
+            if preferredHeight.constant != wanted {
+                preferredHeight.constant = wanted
+                // Applied now: the terminal's room below is what this leaves, and a request
+                // for another pass is lost inside this one.
+                view.layoutIfNeeded()
+            }
         }
         guard painted.width > 0, well.bounds.width > 0 else { return }
         // The hint must not depend on the zoom it leaves room for.
@@ -403,6 +408,10 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
         glide()
     }
 
+    @objc private func typeHere() {
+        if !composing.ended { startWriting() }
+    }
+
     @objc private func startWriting() {
         writing = true
         follows = true
@@ -492,7 +501,8 @@ final class WatchController: Page, UITextViewDelegate, UIScrollViewDelegate {
 
         let empty = (draft.text ?? "").isEmpty
         type.isEnabled = composing.free && !empty
-        enter.isEnabled = composing.free
+        // While a line is on its way, Return is held for the next one (`runLine`).
+        enter.isEnabled = composing.connected
         enter.said = empty ? "Press Return in the terminal" : "Run the draft"
         keyButtons.forEach { $0.isEnabled = composing.free }
         // Speaking only fills the draft, so it needs no connection and no control. Not
@@ -1043,8 +1053,21 @@ extension WatchController {
         try await wait("reconnect") { composing.connected }
         guard try store.last()?.last == recent else { throw Failure(why: "Reconnect rewrote the shortcut") }
         try await check(false)
-        ask(.enter)
-        try await wait("Return receipt") { composing.controller && composing.free }
+        // A pasted line break makes the draft taller, over no key, and runs nothing.
+        draft.insertText("two word")
+        UIPasteboard.general.string = "\n"
+        draft.paste(nil)
+        try await wait("the pasted line break") { self.draft.text == "two word\n" }
+        try await wait("room for the taller draft") {
+            self.keyRow.convert(self.keyRow.bounds, to: self.view).maxY
+                <= self.inputRow.convert(self.inputRow.bounds, to: self.view).minY + 1
+        }
+        try await check(false)
+        draft.deleteBackward()
+        draft.insertText("s")
+        // The keyboard's Return: the line, then Return once all of it is written.
+        draft.insertText("\n")
+        try await wait("Return receipt") { composing.controller && composing.free && self.draft.text.isEmpty }
         try await check(true, hidden: true)
         giveControlBack()
         try await check(false, hidden: true)

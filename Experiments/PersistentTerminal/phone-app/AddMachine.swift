@@ -167,7 +167,11 @@ final class AddMachineController: Page, UITextFieldDelegate {
     }
 
     @objc private func copyLine() {
-        guard !authorized.isEmpty else { return }
+        guard !authorized.isEmpty else {
+            let why = line.text
+            status.text = "Nothing to copy: \(why.isEmpty ? "this phone's key is not ready yet." : why)"
+            return refresh()
+        }
         UIPasteboard.general.string = authorized
         status.text = "Copied. It lets this phone reach Kajo on the machine and nothing else."
         refresh()
