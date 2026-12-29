@@ -289,6 +289,8 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         let side = traitCollection.verticalSizeClass == .compact
         typing.axis = side ? .horizontal : .vertical
         typing.alignment = side ? .bottom : .fill
+        // Not required: hidden, the row is to have no height at all.
+        keysTall.priority = .required - 1
         keysTall.isActive = true
         keysWide.priority = .defaultHigh
         keysWide.isActive = side
@@ -1047,6 +1049,10 @@ extension WatchController {
             draft.text = words
             refresh()
             guard hint.isHidden == kept else { throw Failure(why: "The hint and a kept draft: \(words)") }
+        }
+        view.layoutIfNeeded()
+        guard keyRow.isHidden, typing.bounds.height - inputRow.frame.height < 24 else {
+            throw Failure(why: "Hidden keys take room: \(typing.bounds.height) for a line of \(inputRow.frame.height)")
         }
         startWriting()
         try await wait("a refusal on opening the keyboard") {
