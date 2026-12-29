@@ -229,7 +229,7 @@ fn another_computer_cannot_ask_for_a_reader() -> R<()> {
     assert_eq!(phone.until(ACK)?, b"controller");
     phone.send(LOOK, b"\"Stay\"")?;
     assert_eq!(phone.until(ERR)?, b"operation denied for attachment");
-    phone.send(INPUT, b"echo -n on >> typed\r")?;
+    phone.send(INPUT, b"printf on >> typed\r")?;
     settles_to(&l, "typed", "on")
 }
 
