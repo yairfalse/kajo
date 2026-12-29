@@ -288,7 +288,7 @@ pub enum Mark {
 }
 
 /// Where a search stands. Zeros if it found nothing.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Matches {
     /// Which match is selected, counted from the newest.
     pub at: usize,
@@ -481,14 +481,43 @@ pub(crate) struct Reading {
 }
 
 impl Reading {
-    fn before_resize(&mut self, term: &Engine) -> Result<()> {
+    pub(crate) fn before_resize(&mut self, term: &Engine) -> Result<()> {
         // The engine begins its search again.
         self.sought.1 = false;
         self.surface.marks.end_if_changed(term)
     }
 
-    fn resized(&mut self, term: &Engine) -> Result<()> {
+    pub(crate) fn resized(&mut self, term: &Engine) -> Result<()> {
         self.surface.marks.resized(term)
+    }
+
+    /// Forget the searches without an answer, so that none moves the view later.
+    pub(crate) fn stop_finding(&mut self) {
+        self.finding.clear();
+    }
+
+    /// It sees the running screen as everybody does: it stands there, and has selected
+    /// nothing and looks for nothing.
+    pub(crate) fn rests(&self, term: &Engine) -> Result<bool> {
+        let marks = self.surface.marks.any();
+        Ok(!marks && self.sought.0.is_empty() && term.scrolled()?.0 == 0)
+    }
+
+    /// The number here of a view that was shown elsewhere, by its first row now.
+    pub(crate) fn adopt(&mut self, term: &Engine, first: (usize, usize)) -> Result<u32> {
+        self.surface.marks.adopt(term, first)
+    }
+
+    /// The text at two cells of a view.
+    pub(crate) fn text_at(&self, term: &Engine, view: u32, at: Found) -> Result<Option<String>> {
+        self.surface.marks.there(term, view, at)
+    }
+
+    /// The whole view, for a viewer that cannot be told of changes alone.
+    pub(crate) fn show(&mut self, term: &mut Engine) -> Result<Presentation<'_>> {
+        self.surface.valid = false;
+        self.surface.refresh(term)?;
+        Ok(self.surface.present())
     }
 
     /// Scroll the view by parts of a [`ROW`], up when negative. True if it
@@ -1098,7 +1127,7 @@ impl Direct {
 
     /// Forget the searches without an answer, so that none moves the view later.
     pub fn stop_finding(&mut self) {
-        self.reading.finding.clear();
+        self.reading.stop_finding();
     }
 
     /// Search for a moment. When that ends the search, the answer is where

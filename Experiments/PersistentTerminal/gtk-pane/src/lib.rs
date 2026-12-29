@@ -5,7 +5,7 @@ use kajo_client_core::protocol::LOCAL_PASTE;
 use kajo_client_core::reader::in_word;
 use kajo_client_core::view::PaintedRow;
 use kajo_client_core::wire::{HOSTED_LIMIT, LOCAL_LIMIT};
-use kajo_host::{Direct, Hosted, KAJO_ANSI, Key as Pressed, Mark, PaneFrame as Frame, ROW};
+use kajo_host::{Direct, Heard, Hosted, KAJO_ANSI, Key as Pressed, Mark, PaneFrame as Frame, ROW};
 pub use kajo_host::{Matches, Shape};
 mod bar;
 mod blink;
@@ -178,11 +178,12 @@ impl Pane {
     }
 
     /// Go to the next match of `text`, up or down, from the newest one. ASCII
-    /// letters match in either case. `found` hears where the search stands. False if this pane cannot
-    /// search: a host keeps the earlier output of its shells.
+    /// letters match in either case. `found` hears where the search stands. False if this pane
+    /// cannot search: a shell of a host that an older Kajo started.
     pub fn find(&self, text: &str, up: bool, found: impl Fn(Matches) + 'static) -> bool {
         let running = (self.watch.as_ref()).is_some_and(|watch| !watch.finished.get());
-        if self.hosted || !running || text.is_empty() {
+        let knows = !self.hosted || self.visible.borrow().frame.view != 0;
+        if !knows || !running || text.is_empty() {
             return false;
         }
         self.hears.found.replace(Some(Box::new(found)));
@@ -1012,6 +1013,7 @@ impl Viewer {
 }
 
 impl Inbox {
+    #[cfg(test)]
     fn pop(&mut self, socket: &mut UnixStream) -> Result<Option<Input>> {
         Ok(self.take(socket, false)?.1)
     }
@@ -1066,8 +1068,33 @@ thread_local!(static CUTS: Cell<usize> = const { Cell::new(0) });
 
 fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStream) -> Result<()> {
     let mut told = None;
+    // The copies that were asked for, and the last change to the selection.
+    let (mut copies, mut marks) = (VecDeque::new(), 0);
     while host.wait_for_activity(socket.as_fd())? {
-        if let Some(mut frame) = host.read_frame()? {
+        let frame = host.read_frame()?;
+        let mut report = false;
+        while let Some(heard) = host.heard() {
+            let mut inbox = rx.lock().unwrap();
+            match heard {
+                Heard::Found(matches) => report |= inbox.tell_found(matches),
+                Heard::Copied(text) => {
+                    let copy = copies.pop_front();
+                    if let (Some((primary, copy, marks)), Some(text)) = (copy, text) {
+                        let copied = Copied {
+                            primary,
+                            marks,
+                            copy,
+                            text,
+                        };
+                        report |= inbox.tell(|r| r.copied.push(copied));
+                    }
+                }
+            }
+        }
+        if frame.is_none() && report && !wake(&mut socket)? {
+            return Ok(());
+        }
+        if let Some(mut frame) = frame {
             if let Some(message) = frame.notice.take() {
                 eprintln!("{message}");
             }
@@ -1094,37 +1121,61 @@ fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStrea
             } else {
                 host.controls().then_some(Event::Hosted)
             };
-            let mut report = false;
             if let Some(state) = state.filter(|state| told.as_ref() != Some(state)) {
                 told = Some(state.clone());
-                report = rx.lock().unwrap().tell(|r| r.attached = Some(state));
+                report |= rx.lock().unwrap().tell(|r| r.attached = Some(state));
             }
             if !publish(&latest, &mut socket, frame, report)? || ended {
                 return Ok(());
             }
         }
-        if host.controls() {
-            let next = rx.lock().unwrap().pop(&mut socket)?;
-            match next {
-                Some(Input::Resize(w, h)) => host.resize(w, h)?,
-                Some(Input::Key(key)) => host.cursor_key(key)?,
-                Some(Input::Paste(text)) => host.paste(&text)?,
-                Some(Input::Text(text)) => host.text(&text)?,
-                // The host keeps the scrollback. Its view cannot move yet.
-                Some(Input::Scroll(_) | Input::Place(_) | Input::Keep(_) | Input::Theme(_))
-                | None => (),
-                // The pane does not offer these for a host yet.
-                Some(Input::Press(_) | Input::Mouse(_) | Input::Wheel(_) | Input::Find(..)) => (),
-                // Its frames have no number, so nothing asks.
-                Some(Input::Mark(..) | Input::Copy { .. }) => (),
-                // It has control already.
-                Some(Input::TakeOver) => (),
+        let controls = host.controls();
+        if !controls && !host.watching() {
+            continue;
+        }
+        let (home, next) = rx.lock().unwrap().take(&mut socket, !controls)?;
+        if home {
+            host.home();
+        }
+        match next {
+            // To look needs no control.
+            Some(Input::Scroll(rows)) => host.scroll(rows),
+            Some(Input::Place(up)) => host.scroll_to(up),
+            Some(Input::Find(text, up)) => host.find(text, up),
+            Some(Input::Mark(number, mark)) => {
+                marks = number;
+                host.mark(number, mark);
             }
-        } else if host.watching()
-            && let (_, Some(Input::TakeOver)) = rx.lock().unwrap().take(&mut socket, true)?
-        {
-            told = None;
-            host.take_over()?;
+            Some(Input::Copy { primary, copy }) => {
+                copies.push_back((primary, copy, marks));
+                host.copy();
+            }
+            Some(Input::TakeOver) if !controls => {
+                told = None;
+                host.take_over()?;
+            }
+            Some(Input::Resize(w, h)) if controls => host.resize(w, h)?,
+            Some(Input::Key(key)) if controls => host.cursor_key(key)?,
+            Some(Input::Paste(text)) if controls => host.paste(&text)?,
+            Some(Input::Text(text)) if controls => host.text(&text)?,
+            // Only who has control sends these, and only who has not takes it.
+            Some(
+                Input::Resize(..)
+                | Input::Key(_)
+                | Input::Paste(_)
+                | Input::Text(_)
+                | Input::TakeOver,
+            ) => (),
+            // A host has its own scrollback and colors, and does not take whole keys and the
+            // mouse yet.
+            Some(
+                Input::Keep(_)
+                | Input::Theme(_)
+                | Input::Press(_)
+                | Input::Mouse(_)
+                | Input::Wheel(_),
+            )
+            | None => (),
         }
     }
 
@@ -6541,8 +6592,8 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
     });
     let bar = Bar::new(&area, &visible, &tx);
     layers.add_overlay(&bar.widget);
+    area.add_controller(wheel(&tx, &visible, &cell));
     if !hosted {
-        area.add_controller(wheel(&tx, &visible, &cell));
         area.add_controller(pointer(&tx, &visible, &cell));
     }
     let sender = tx.clone();
@@ -6626,7 +6677,13 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
             return glib::Propagation::Stop;
         }
         // Also after the end.
-        if !hosted && let Some(rows) = scroll_rows(key, state, screen.borrow().frame.meta[1]) {
+        let (view, page) = {
+            let screen = screen.borrow();
+            (screen.frame.view, screen.frame.meta[1])
+        };
+        if (!hosted || view != 0)
+            && let Some(rows) = scroll_rows(key, state, page)
+        {
             match controller.widget() {
                 Some(area) if rows.abs_diff(0) < u32::from(u16::MAX) => {
                     glide(&area, &sender, |glide| glide.rest += f64::from(rows));

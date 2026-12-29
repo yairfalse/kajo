@@ -1,5 +1,6 @@
 use crate::{
     Rpc, bad, io, lease,
+    look::{Act, Looking},
     protocol::*,
     registry::{secret, send},
     rpc, rpc_frame, submit, view, wire,
@@ -34,6 +35,7 @@ pub struct Hosted {
     taking: bool,
     refusal: Option<String>,
     page: Option<std::result::Result<HistoryPage, HistoryError>>,
+    look: Looking,
     #[cfg(target_os = "macos")]
     previous: Vec<Arc<view::PaintedRow>>,
 }
@@ -98,6 +100,12 @@ impl Hosted {
             taking: false,
             refusal: None,
             page: None,
+            // The Mac app does not read this way yet.
+            look: if cfg!(target_os = "linux") {
+                Looking::new()
+            } else {
+                Looking::default()
+            },
             #[cfg(target_os = "macos")]
             previous: Vec::new(),
         })
@@ -149,10 +157,14 @@ impl Hosted {
             if k == ERR && !self.joined {
                 return Err(bad(&format!("Could not take control: {}", clean(&p))));
             }
+            if k == LOOK {
+                self.look.hear(&p);
+                continue;
+            }
             let event = self.core.frame(n, k, seq, &p);
             self.joined |= matches!(event, Event::Role(_));
             match event {
-                Event::Screen => changed = true,
+                Event::Screen => changed |= self.look.changed(),
                 Event::Features => changed = true,
                 Event::Page => {
                     if let Some(result) = self.core.history.receive(&p, None) {
@@ -163,7 +175,10 @@ impl Hosted {
                     self.taking = false;
                     changed = true;
                 }
-                Event::End => return Ok(true),
+                Event::End => {
+                    self.look.end();
+                    return Ok(true);
+                }
                 // An answer to what was typed before control was asked for again.
                 Event::Refusal(why)
                     if self.taking && (why == ControlRefusal::Lost || p == UNSENT) => {}
@@ -192,6 +207,10 @@ impl Hosted {
                 _ => (),
             }
         }
+        if self.joined {
+            self.look_on();
+        }
+        changed |= std::mem::take(&mut self.look.fresh);
         Ok(changed && self.joined)
     }
 }
@@ -266,24 +285,100 @@ impl Hosted {
             // A descendant can outlive the shell and keep writing indefinitely.
             let _ = self.core.intent(Intent::Release);
         }
-        Ok((changed || notice.is_some()).then(|| PaneFrame {
-            rows: self.core.replica.painted_rows(),
-            meta: self.core.replica.grid().meta,
+        if !changed && notice.is_none() {
+            return Ok(None);
+        }
+        let live = self.core.replica.grid().meta;
+        let view = self.look.view(self.core.replica.sequence(), &live);
+        let mut frame = PaneFrame {
+            meta: live,
             ended: matches!(self.core.replica.status(), view::Status::Ended { .. }),
-            scrolled: false,
-            part: 0,
-            place: (0, 0),
-            found: None,
-            finds: 0,
-            view: 0,
-            marks: 0,
-            marked: None,
-            shape: None,
+            place: (0, if view == 0 { 0 } else { live[8].into() }),
             blinks: true,
+            finds: self.look.finds,
+            view,
+            marks: self.look.marks,
             read_only: !self.controls(),
             notice,
             refusal: self.refusal.take(),
-        }))
+            ..PaneFrame::default()
+        };
+        match &self.look.sight {
+            Some(sight) => {
+                frame.rows = sight.rows.clone();
+                (frame.meta, frame.place, frame.part) = (sight.meta, sight.place, sight.part);
+                frame.scrolled = sight.place.0 > 0;
+                (frame.found, frame.marked) = (sight.found, sight.marked);
+                (frame.shape, frame.blinks) = (sight.shape, sight.blinks);
+            }
+            None => frame.rows = self.core.replica.painted_rows(),
+        }
+        Ok(Some(frame))
+    }
+
+    /// Send the next request about the view, unless one is on its way.
+    fn look_on(&mut self) {
+        let Some(ask) = self.look.next() else {
+            return;
+        };
+        let bytes = frame(LOOK, 0, &ask);
+        let link = self.link.as_mut().unwrap();
+        let written = link.w.as_mut().map_or(0, |writer| {
+            io::write_counted(writer, &bytes, Duration::from_millis(50)).0
+        });
+        if written < bytes.len() {
+            // It types nothing, so a full pipe alone is no reason to end the attachment. After
+            // a part of a frame nothing else can follow.
+            if written > 0 {
+                drop(link.w.take());
+            }
+            self.look.hear(&[]);
+        }
+    }
+
+    fn look(&mut self, act: Act) {
+        self.look.ask(act);
+        self.look_on();
+    }
+
+    /// Scroll the view by parts of a [`crate::ROW`], up when negative. This and what follows
+    /// needs no control. A terminal that an older Kajo started stays as it is.
+    pub fn scroll(&mut self, by: i32) {
+        self.look(Act::Scroll(by));
+    }
+
+    /// Move the view to a place above the running screen, in parts of a [`crate::ROW`].
+    pub fn scroll_to(&mut self, up: i64) {
+        self.look(Act::Place(up));
+    }
+
+    /// Something was typed: back to the running screen, whatever was looked for.
+    pub fn home(&mut self) {
+        if self.look.away() {
+            self.look(Act::Home);
+        }
+    }
+
+    /// Go to the next match of `text`, up or down. An empty text ends the search.
+    pub fn find(&mut self, text: String, up: bool) {
+        self.look.find(text, up);
+        self.look_on();
+    }
+
+    /// Change what is selected, as the change with this number.
+    pub fn mark(&mut self, number: u32, mark: crate::Mark) {
+        self.look.mark(number, mark);
+        self.look_on();
+    }
+
+    /// Ask for the selected text.
+    pub fn copy(&mut self) {
+        self.look(Act::Copy);
+    }
+
+    /// What was found or copied since.
+    pub fn heard(&mut self) -> Option<crate::Heard> {
+        self.look.heard.pop_front()
     }
 
     /// Whether another device has control, as far as is known, and nobody asked for it here.
@@ -488,6 +583,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
     let mut view_ended = false;
     let mut fenced = refused.is_some();
     let mut warned_unsent = false;
+    let mut look = None;
 
     let result = (|| {
         if token.is_some() {
@@ -509,7 +605,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
                     // reaches this queue. Never forward a key after that cut.
                     if view_ended
                         // What this relay can do is asked right at the start. It types nothing.
-                        || (fenced && !over && op != FEATURES)
+                        || (fenced && !over && op != FEATURES && op != LOOK)
                         || (pane && out.lock().map_err(|_| bad("output closed"))?.ended)
                     {
                         if pane && !warned_unsent && matches!(op, INPUT | KEY | MOUSE) {
@@ -579,6 +675,9 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
                                 let p = query(PAGE, [0; 32], b)?;
                                 emit(&out, PAGE, 0, &p)?
                             }
+                            LOOK => look
+                                .get_or_insert_with(|| Look::start(dir, inc, out.clone()))
+                                .ask(b)?,
                             RELEASE => {
                                 let reply = token.take().map(|t| query(RELEASE, t, vec![]));
                                 emit(&out, ACK, 0, b"observer")?;
@@ -706,6 +805,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
             }
         }
     })();
+    drop(look);
     if let Some(t) = token {
         // END means the owner already revoked every lease. Stop can
         // retire its socket before we even see that last frame.
@@ -724,6 +824,54 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
         }
     }
     result
+}
+/// Reads for this viewer, apart from the commands, so that neither waits for the other.
+struct Look {
+    asks: Option<mpsc::Sender<Vec<u8>>>,
+    left: mpsc::Receiver<()>,
+}
+impl Look {
+    fn start(dir: &Path, inc: [u8; 16], out: Sink) -> Self {
+        let (asks, asked) = mpsc::channel::<Vec<u8>>();
+        let (leaves, left) = mpsc::channel();
+        let dir = dir.to_owned();
+        thread::spawn(move || {
+            let name: [u8; crate::look::NAME] = io::random()?;
+            let ask = |act: &[u8]| Req {
+                op: LOOK,
+                key: [0; 32],
+                inc,
+                data: [&name, act].concat(),
+            };
+            for act in asked {
+                // An owner that does not know how, or does not answer, says nothing.
+                let answer = rpc(&dir, ask(&act)).unwrap_or_default();
+                emit(&out, LOOK, 0, &answer)?;
+            }
+            // It would keep the place until others need the room.
+            let bye = serde_json::to_vec(&Act::Leave)?;
+            let _ = crate::rpc_within(&dir, ask(&bye), Self::BYE);
+            let _ = leaves.send(());
+            Result::Ok(())
+        });
+        Self {
+            asks: Some(asks),
+            left,
+        }
+    }
+
+    const BYE: Duration = Duration::from_millis(100);
+
+    fn ask(&self, act: Vec<u8>) -> Result<()> {
+        let asks = self.asks.as_ref().ok_or_else(|| bad("output closed"))?;
+        asks.send(act).map_err(|_| bad("output closed"))
+    }
+}
+impl Drop for Look {
+    fn drop(&mut self) {
+        self.asks = None;
+        let _ = self.left.recv_timeout(Self::BYE * 2);
+    }
 }
 /// Whether the owner's status (its INSPECT reply) says its PTY has ended. A status
 /// the relay could not read is an error, not "still running": the relay would then
@@ -3480,6 +3628,7 @@ mod final_frames {
                 taking: false,
                 refusal: None,
                 page: None,
+                look: Looking::default(),
             };
             let mut push = |kind, seq, bytes| {
                 tx.send((generation, Ok((kind, seq, bytes)))).unwrap();
@@ -3597,6 +3746,7 @@ mod final_frames {
             taking: false,
             refusal: None,
             page: None,
+            look: Looking::default(),
         };
         let mut push = |kind, bytes: &[u8]| {
             tx.send((generation, Ok((kind, 0, bytes.to_vec()))))

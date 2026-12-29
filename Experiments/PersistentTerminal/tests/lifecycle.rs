@@ -207,6 +207,63 @@ fn a_desk_pane_takes_a_terminal_back_without_the_keys_it_had_on_the_way() -> R<(
     Ok(())
 }
 
+/// What stands before the rows in an answer to a reader.
+#[cfg(target_os = "linux")]
+fn look(pane: &mut Peer, act: serde_json::Value) -> R<serde_json::Value> {
+    use kajo_client_core::protocol::LOOK;
+    pane.send(LOOK, act.to_string().as_bytes())?;
+    let answer = pane.until(LOOK)?;
+    let (length, rest) = answer.split_first_chunk().ok_or("no answer")?;
+    let head = &rest[..u32::from_le_bytes(*length) as usize];
+    Ok(serde_json::from_slice(head)?)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_desk_pane_reads_back_while_another_device_types() -> R<()> {
+    use kajo_client_core::protocol::{ACK, ERR, INPUT};
+    use serde_json::json;
+    let l = lab("pfl")?;
+    let id = l.cli(&["create", "read", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut phone = l.attach(&id, "control")?;
+    phone.send(INPUT, b"seq -f 'line %g.' 300; echo -n one >> typed\r")?;
+    settles_to(&l, "typed", "one")?;
+    let mut desk = l.relay(&id, "control", "pane-rpc")?;
+    assert_eq!(desk.until(ACK)?, b"observer");
+    assert!(String::from_utf8(desk.until(ERR)?)?.contains("controller busy"));
+    // At the running screen there is nothing to read apart.
+    assert_eq!(look(&mut desk, json!("Stay"))?["reading"], false);
+    let up = look(&mut desk, json!({"Place": 50 * kajo_host::ROW}))?;
+    assert_eq!(
+        (&up["reading"], &up["place"][0]),
+        (&json!(true), &json!(50))
+    );
+    let mut found = look(&mut desk, json!({"Find": ["line 7.", true]}))?;
+    while found["searching"] == true {
+        found = look(&mut desk, json!("Stay"))?;
+    }
+    assert_eq!(found["matches"]["total"], 1, "{found}");
+    look(&mut desk, json!("All"))?;
+    let copied = look(&mut desk, json!("Copy"))?["copied"].clone();
+    let copied = copied.as_str().ok_or("nothing copied")?;
+    assert!(copied.contains("line 1.\nline 2.\n") && copied.contains("line 300."));
+    // The phone still has control, and its output does not move the desk.
+    let before = look(&mut desk, json!({"Place": 50 * kajo_host::ROW}))?;
+    phone.send(INPUT, b"seq 20; echo -n two >> typed\r")?;
+    settles_to(&l, "typed", "onetwo")?;
+    let after = look(&mut desk, json!("Stay"))?;
+    assert!(after["place"][0].as_u64() >= before["place"][0].as_u64().map(|up| up + 20));
+    assert_eq!(look(&mut desk, json!("Home"))?["place"][0], 0);
+    // Nothing selected and the search closed: the running screen again, as everybody has it.
+    look(&mut desk, json!("Clear"))?;
+    let rest = look(&mut desk, json!({"Find": ["", true]}))?;
+    assert_eq!(rest["reading"], false);
+    drop(desk.w.take());
+    assert!(desk.c.wait()?.success());
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn pane_relay_confirms_detach_when_pty_eof_already_revoked_control() -> R<()> {

@@ -10,7 +10,9 @@ use execution::resize_requires_retirement;
 pub use execution::{Direct, Mark, Matches, Presentation};
 pub use execution::{Found, ROW};
 mod io;
+mod look;
 mod marks;
+pub use look::Heard;
 pub use marks::Marked;
 mod registry;
 use engine::Engine;
@@ -431,6 +433,7 @@ struct Owner {
     overruns: u64,
     pty_bytes: u64,
     ledger: Ledger,
+    readers: look::Readers,
     /// Bytes written to the terminal for submissions, for `inspect`.
     submitted: u64,
 }
@@ -450,6 +453,7 @@ fn new_owner(exec: Execution, inc: [u8; 16], key: [u8; 32]) -> Owner {
         overruns: 0,
         pty_bytes: 0,
         ledger: Ledger::new(Ledger::IDS),
+        readers: look::Readers::default(),
         submitted: 0,
     }
 }
@@ -466,6 +470,7 @@ impl Owner {
         if b.len() > MAX {
             return Err(bad("projection exceeds frame limit"));
         }
+        self.readers.shown(&self.exec.term, self.seq)?;
         Ok(b)
     }
     fn event(&mut self, k: u8, p: &[u8]) {
@@ -781,6 +786,10 @@ impl Owner {
             }
             FEATURES => try_send(tx, frame(ACK, self.seq, RECEIPT_V1)),
             PAGE => self.page(&r, tx)?,
+            LOOK => {
+                let answer = self.readers.answer(&mut self.exec.term, &r.data, look::SEARCH)?;
+                try_send(tx, frame(ACK, self.seq, &answer));
+            }
             MOUSE => {
                 if r.data.len() != 6 {
                     return Err(bad("invalid pointer"));
@@ -944,7 +953,10 @@ impl Owner {
         }
         let c = u16::from_le_bytes(r.data[..2].try_into().unwrap());
         let rows = u16::from_le_bytes(r.data[2..].try_into().unwrap());
-        if let Err(e) = self.exec.resize(c, rows, wire::HOSTED_LIMIT) {
+        self.readers.before_resize(&self.exec.term);
+        let resized = self.exec.resize(c, rows, wire::HOSTED_LIMIT);
+        self.readers.resized(&self.exec.term);
+        if let Err(e) = resized {
             if !self.exec.retired {
                 return Err(e);
             }

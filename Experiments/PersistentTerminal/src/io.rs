@@ -551,11 +551,11 @@ pub fn peer_closed(s: &UnixStream) -> bool {
                 io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
             ))
 }
-/// Writes as much of `b` as the terminal accepts within `patience`, and says how much
-/// that was. The count is exact: these bytes entered the terminal driver. Any error
+/// Writes as much of `b` as a terminal or a pipe accepts within `patience`, and says how much
+/// that was. The count is exact: these bytes entered the driver. Any error
 /// comes with the count before it.
 pub fn write_counted(
-    mut f: &File,
+    mut f: impl Write + std::os::fd::AsFd,
     b: &[u8],
     patience: std::time::Duration,
 ) -> (usize, Option<io::Error>) {
@@ -572,7 +572,7 @@ pub fn write_counted(
                     break;
                 }
                 let mut p = libc::pollfd {
-                    fd: f.as_raw_fd(),
+                    fd: f.as_fd().as_raw_fd(),
                     events: libc::POLLOUT,
                     revents: 0,
                 };
