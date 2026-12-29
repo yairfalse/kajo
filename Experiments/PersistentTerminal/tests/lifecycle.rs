@@ -1452,11 +1452,12 @@ fn a_stopped_shell_saves_its_history_and_runs_nothing_more() -> R<()> {
 #[test]
 fn a_shell_that_does_not_go_when_told_still_runs_nothing_more() -> R<()> {
     let l = lab("ng")?;
-    // It ignores that its terminal closed, does something of its own, or is not waiting.
+    // It ignores that its terminal closed, does something of its own, or waits for nothing,
+    // and then is not told.
     for (n, line) in [
         "trap '' HUP; echo $$ > ready; sleep 300; echo ran > successor",
         "trap : HUP; echo $$ > ready; sleep 300; echo ran > successor",
-        "trap : HUP; echo $$ > ready; while [ ! -e successor ]; do [ -e go ] && echo ran > successor; done",
+        "trap 'echo ran > successor' HUP; echo $$ > ready; while :; do :; done",
     ]
     .into_iter()
     .enumerate()
@@ -1468,12 +1469,10 @@ fn a_shell_that_does_not_go_when_told_still_runs_nothing_more() -> R<()> {
         p.send(5, format!("{line}\n").as_bytes())?;
         let shell = l.file("ready")?.trim().parse::<i32>()?;
         assert!(l.cli(&["stop", &id])?.contains("reaped"));
-        fs::write(l.d.join("go"), "")?;
         wait_for("the shell to end", || gone(shell))?;
         assert!(!l.d.join("successor").exists(), "{line}");
         l.cli(&["remove", &id])?;
         fs::remove_file(l.d.join("ready"))?;
-        fs::remove_file(l.d.join("go"))?;
     }
     Ok(())
 }
