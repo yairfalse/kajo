@@ -3,7 +3,7 @@
 import Foundation
 
 enum SessionAction {
-    case control, release, key(String), submit(UInt64, String)
+    case control, release, key(String), submit(UInt64, String), resize(Int, Int)
 
     var request: [String: Any] {
         switch self {
@@ -11,6 +11,7 @@ enum SessionAction {
         case .release: return ["act": "release"]
         case .key(let name): return ["act": "key", "key": name]
         case .submit(let id, let text): return ["act": "submit", "id": id, "text": text]
+        case .resize(let columns, let rows): return ["act": "resize", "cols": columns, "rows": rows]
         }
     }
 }

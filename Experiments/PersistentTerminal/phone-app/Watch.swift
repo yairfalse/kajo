@@ -47,7 +47,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     private var inputRow = UIStackView()
     private let outcome = Note("", edge: Look.quiet)
     private var revealingOutcome = false
-    private let hint = Look.label("tap to type", font: Look.mono(14), color: Look.quiet)
+    private let hint = Look.label("tap to type", font: Look.mono(16), color: Look.quiet)
     private let type = Press("type", .key)
     private let retry = Press("Try now", .outline)
     private let enter = Press("Run", .go)
@@ -121,15 +121,15 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         add(span, bleed: true)
         add(stale)
 
-        let prompt = Look.label("›", font: Look.mono(16, .semibold), color: Look.sun)
+        let prompt = Look.label("›", font: Look.mono(18, .semibold), color: Look.sun)
         prompt.isAccessibilityElement = false
         hint.isAccessibilityElement = false
         hint.isUserInteractionEnabled = false
-        draft.font = Look.mono(14)
+        draft.font = Look.mono(16)
         draft.textColor = Look.text
         draft.tintColor = Look.signal
         draft.backgroundColor = .clear
-        draft.textContainerInset = UIEdgeInsets(top: 13, left: 0, bottom: 13, right: 8)
+        draft.textContainerInset = UIEdgeInsets(top: 12, left: 0, bottom: 12, right: 8)
         preferredHeight.priority = .defaultHigh
         preferredHeight.isActive = true
         draft.autocapitalizationType = .none
@@ -153,7 +153,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             prompt.leadingAnchor.constraint(equalTo: draftBox.leadingAnchor, constant: 16),
             prompt.firstBaselineAnchor.constraint(equalTo: hint.firstBaselineAnchor),
             hint.leadingAnchor.constraint(equalTo: draft.leadingAnchor, constant: 5),
-            hint.topAnchor.constraint(equalTo: draft.topAnchor, constant: 13),
+            hint.topAnchor.constraint(equalTo: draft.topAnchor, constant: 12),
             draft.leadingAnchor.constraint(equalTo: prompt.trailingAnchor, constant: 6),
             draft.trailingAnchor.constraint(equalTo: draftBox.trailingAnchor),
             draft.topAnchor.constraint(equalTo: draftBox.topAnchor),
@@ -254,6 +254,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
                 view.layoutIfNeeded()
             }
         }
+        defer { reshape() }
         guard painted.width > 0, well.bounds.width > 0 else { return }
         let room = max(writing ? 88 : 160, room(for: well))
         guard well.bounds.width != wellWidth || abs(room - wellRoom) > 0.5 else { return }
@@ -295,6 +296,36 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     private lazy var keysTall = keyRow.heightAnchor.constraint(equalToConstant: 44)
     private lazy var keysWide = keyRow.widthAnchor.constraint(equalTo: typing.widthAnchor, multiplier: 0.5)
 
+    /// While this phone types, the terminal has the phone's shape, as it has a desktop's
+    /// while that types: as many columns and rows as fill the room at the terminal's own
+    /// type. Asked for once the layout rests, since every size redraws a full-screen
+    /// program: a note and a taller draft cover rows for a while and change nothing.
+    private func reshape() {
+        guard composing.controller else { return asked = nil }
+        guard shaping == nil else { return }
+        shaping = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard let self else { return }
+            shaping = nil
+            guard composing.controller, composing.free, let shape, grid ?? (0, 0) != shape, asked ?? (0, 0) != shape
+            else { return }
+            // Not taken now, it is asked for with the next change of the screen.
+            if (try? shared.act(.resize(shape.columns, shape.rows))) != nil { asked = shape }
+        }
+    }
+    private var shaping: Task<Void, Never>?
+    /// The shape last asked for with the control there is.
+    private var asked: (columns: Int, rows: Int)?
+
+    /// The phone's own columns and rows, within what a host takes.
+    private var shape: (columns: Int, rows: Int)? {
+        let cell = terminal.model.painter.cell, margin = 2 * TerminalView.margin
+        let width = scroll.bounds.width - margin
+        let height = scroll.bounds.height + preferredHeight.constant - 44 - margin
+        guard cell.width > 0, cell.height > 0, width > 0, height > 0 else { return nil }
+        return (min(160, max(20, Int(width / cell.width))), min(60, max(5, Int(height / cell.height))))
+    }
+
     /// The well fills the room there is, so a tap anywhere in it types.
     private func settle() {
         guard painted.width > 0, wellRoom > 0 else { return }
@@ -317,7 +348,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         let width = painted.width * well.zoomScale
         guard width > 0 else { return }
         span.set(well.contentOffset.x / width, (well.contentOffset.x + well.bounds.width) / width)
-        span.alpha = width > well.bounds.width + 1 ? 1 : 0
+        show(span, width > well.bounds.width + 1)
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
@@ -393,7 +424,11 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     }
 
     @objc private func startWriting() {
-        guard !writing else { return _ = draft.becomeFirstResponder() }
+        composing.takeControl(act: shared.act)
+        guard !writing else {
+            refresh()
+            return _ = draft.becomeFirstResponder()
+        }
         writing = true
         follows = true
         refresh()
@@ -690,6 +725,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         refresh()
         if composing.outcome != previous { reportOutcome() }
         if composing.takeHeld() { runLine() }
+        reshape()
     }
 
     /// The session thread is about to attach again.

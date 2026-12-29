@@ -32,7 +32,7 @@ enum Look {
     /// Space between a screen's edge and its words.
     static let margin: CGFloat = 20
     /// The terminal's own font: never scaled, so a host's columns keep their width.
-    static let terminal = face("GeistMono-Regular", 13, .regular, else: .monospacedSystemFont(ofSize: 13, weight: .regular))
+    static let terminal = face("GeistMono-Regular", 14, .regular, else: .monospacedSystemFont(ofSize: 14, weight: .regular))
 
     /// One of the app's two faces at a weight; the system's, should the face be missing.
     private static func face(_ name: String, _ size: CGFloat, _ weight: UIFont.Weight, else other: UIFont) -> UIFont {
@@ -291,7 +291,7 @@ final class Press: UIControl {
         case .sun: (label.font, label.textColor) = (Look.mono(15, .semibold), Look.onSun)
         case .go: label.text = nil
         case .outline: (label.font, label.textColor) = (Look.mono(14, .medium), Look.text)
-        case .key: (label.font, label.textColor) = (Look.mono(14), Look.text)
+        case .key: (label.font, label.textColor) = (Look.mono(16), Look.text)
         case .link: (label.font, label.textColor) = (Look.mono(13), Look.quiet)
         case .back: (label.font, label.textColor) = (Look.mono(24), Look.text)
         }
@@ -377,6 +377,7 @@ final class Row: UIControl {
 final class StatusLine: UIView {
     let back = Press("‹", .back)
     private let top: Bool
+    private var size: CGFloat { top ? 12 : 11 }
     private let plate = UIView()
     private let mode = UILabel()
     private let block = Look.block()
@@ -487,10 +488,10 @@ final class StatusLine: UIView {
         let words = choices.first(where: fits) ?? choices.last ?? ""
         let text = NSMutableAttributedString(
             string: words,
-            attributes: [.font: Look.mono(11, for: traits), .kern: 0.4, .foregroundColor: strong.isEmpty ? Look.text : Look.quiet])
+            attributes: [.font: Look.mono(size, for: traits), .kern: 0.4, .foregroundColor: strong.isEmpty ? Look.text : Look.quiet])
         // Both weights of the face are as wide, so what fits does not depend on it.
         if let name = words.range(of: strong) {
-            text.addAttributes([.font: Look.mono(11, .semibold, for: traits), .foregroundColor: Look.text],
+            text.addAttributes([.font: Look.mono(size, .semibold, for: traits), .foregroundColor: Look.text],
                                range: NSRange(name, in: words))
         }
         // Setting it lays this line out again, so only when the words or their size change.
@@ -507,7 +508,7 @@ final class StatusLine: UIView {
     }
 
     private func fits(_ text: String) -> Bool {
-        let wide = NSAttributedString(string: text, attributes: [.font: Look.mono(11, for: traits), .kern: 0.4]).size().width
+        let wide = NSAttributedString(string: text, attributes: [.font: Look.mono(size, for: traits), .kern: 0.4]).size().width
         return ceil(wide) <= (top ? mode.frame.minX : safeAreaLayoutGuide.layoutFrame.maxX) - rest.frame.minX - 10
     }
 }

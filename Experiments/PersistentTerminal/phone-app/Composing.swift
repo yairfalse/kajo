@@ -59,8 +59,10 @@ final class ActionLane: @unchecked Sendable {
             switch (prior, action) {
             case (_, .release), (.release, .control): break
             // A confirmed grant can beat the worker's return from write.
-            case (.control, .key), (.control, .submit):
+            case (.control, .key), (.control, .submit), (.control, .resize):
                 guard control == nil else { throw Failure(why: "Waiting for control.") }
+            // Nothing answers a size: what is typed next follows it in order.
+            case (.resize, .key), (.resize, .submit): break
             // So can a receipt, and Return or Tab follows it.
             case (.submit, .key), (.submit, .submit):
                 guard receipt == nil else { throw Failure(why: "Previous action still pending.") }
@@ -173,6 +175,8 @@ struct Composing {
         case enter
         /// A key by the binding's name, and how it is said.
         case key(name: String, said: String)
+        /// Only control: the person is about to type.
+        case control
     }
 
     /// The keys a phone keyboard lacks: what the button shows, the binding's name, how
@@ -315,6 +319,27 @@ struct Composing {
         }
     }
 
+    /// The keyboard opened: control is asked for now, so that a refusal is not first heard
+    /// after a line was typed, and the terminal can take this phone's shape.
+    mutating func takeControl(act: Act) {
+        guard free, !controller else { return }
+        waiting = .control
+        held = false
+        going("Asking for control…")
+        do {
+            try act(.control)
+        } catch {
+            waiting = nil
+            message = Composing.why(error)
+        }
+    }
+
+    /// What waited for control will not be sent. Where that was nothing, nothing is said.
+    private mutating func drop(_ why: String) {
+        if waiting == .control { going("") } else if waiting != nil { message = why }
+        waiting = nil
+    }
+
     /// Return was pressed where nothing can be sent. While a line is on its way the next
     /// one runs after it (`takeHeld`); a Return without effect would look like a lost one.
     mutating func hold() {
@@ -348,6 +373,7 @@ struct Composing {
                 try act(.key(name))
                 // A key has no receipt: it was sent, nothing says it arrived.
                 going("\(said) key requested. Look at the terminal.")
+            case .control: break
             case .text, .enter:
                 let text: String
                 if case .text(let draft) = intent { text = draft } else { text = "\r" }
@@ -370,8 +396,7 @@ struct Composing {
     mutating func left(act: Act) {
         let waited = waiting != nil
         held = false
-        if waited { message = "Not sent: you left before control was granted." }
-        waiting = nil
+        drop("Not sent: you left before control was granted.")
         guard granted || waited else { return }
         cancelledRequest = waited
         try? act(.release)
@@ -392,10 +417,9 @@ struct Composing {
             if connected { tries = 0 }
             if connected || ended { offlineDraft = false }
             sayRole()
-            if !connected, waiting != nil {
-                waiting = nil
-                message = ended ? "Not sent: the terminal is no longer live."
-                    : "Not sent: the terminal went offline before control was granted."
+            if !connected {
+                drop(ended ? "Not sent: the terminal is no longer live."
+                    : "Not sent: the terminal went offline before control was granted.")
             }
         case .role:
             if cancelledRequest, event.controller {
@@ -407,14 +431,13 @@ struct Composing {
             guard granted else { break }
             if !inFront {
                 // Granted while the app is not in front: given straight back, nothing sent.
-                if waiting != nil { message = "Not sent: you left before control was granted." }
-                waiting = nil
+                drop("Not sent: you left before control was granted.")
                 try? act(.release)
                 granted = false
                 sayRole()
             } else if controller, let next = waiting {
                 waiting = nil
-                send(next, id: id, act: act)
+                if next == .control { going("") } else { send(next, id: id, act: act) }
             }
         case .refused:
             if event.reason == .previous && (waiting != nil || cancelledRequest) { break }
@@ -437,6 +460,7 @@ struct Composing {
                 event.reason == .busy ? "Another device has control." : "The host refused: \(why)."
             switch waiting {
             case .key: message = "\(reason) The key was not sent."
+            case .control: message = "\(reason) You can look, but not type."
             case .text, .enter: message = "\(reason) Your draft was not sent."
             case nil: message = reason
             }
@@ -503,8 +527,7 @@ struct Composing {
             cancelledRequest = false
             granted = false
             held = false
-            if waiting != nil { message = "Not sent: disconnected before control was granted." }
-            waiting = nil
+            drop("Not sent: disconnected before control was granted.")
             if ended {
                 sayRole()
                 again = nil

@@ -5,7 +5,7 @@ use super::*;
 use kajo_client_core::{
     protocol::{
         self, ACK, ACQUIRE, CAPS, END, ERR, FEATURES, INPUT, KEY, Outcome, PROFILE, RECEIPT,
-        RELEASE, RENEW, ROWS, Receipt, SUBMIT,
+        RELEASE, RENEW, ROWS, Receipt, SIZE, SUBMIT,
     },
     wire,
 };
@@ -521,6 +521,32 @@ fn bad_requests_get_an_error_and_never_crash() {
     kajo_client_close(s);
     kajo_client_close(s);
     assert_eq!(next(s)["error"], "no such session");
+}
+
+#[test]
+fn a_size_goes_as_columns_and_rows_and_a_senseless_one_is_not_sent() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"controller", Some(b"receipt-v1"));
+    assert_eq!(
+        act(s, json!({"act": "resize", "cols": 50, "rows": 300})),
+        json!({"ok": true})
+    );
+    assert_eq!(expect(&mut relay, SIZE), [50, 0, 44, 1]);
+    for (cols, rows) in [
+        (json!(0), json!(24)),
+        (json!(50), json!(0)),
+        (json!(70000), json!(24)),
+        (json!("50"), json!(24)),
+        (Value::Null, json!(24)),
+    ] {
+        assert_eq!(
+            act(s, json!({"act": "resize", "cols": cols, "rows": rows})),
+            json!({"error": "a size needs cols and rows"})
+        );
+    }
+    // The refused ones sent nothing: the next request is the one made now.
+    act(s, json!({"act": "key", "key": "tab"}));
+    assert_eq!(expect(&mut relay, INPUT), b"\t");
 }
 
 #[test]
