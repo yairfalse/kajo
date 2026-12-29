@@ -76,10 +76,11 @@ pub fn name_for(directory: &str) -> String {
     name[..end].into()
 }
 
-/// Start a shell and return its handle. A failure can leave one running, so
-/// never retry; `list` shows what is there.
-pub fn create(host: &Path, name: &str, directory: &str) -> Result<String> {
-    let output = ask(host, &["create", name, directory])?;
+/// Start a shell that keeps this many lines of earlier output, and return its handle. A
+/// failure can leave one running, so never retry; `list` shows what is there.
+pub fn create(host: &Path, name: &str, directory: &str, lines: u32) -> Result<String> {
+    let lines = lines.to_string();
+    let output = ask(host, &["create", name, directory, "--lines", &lines])?;
     let handle = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if !is_handle(&handle) {
         return Err(Error::new("kajo-host did not name the shell it started."));
@@ -258,14 +259,14 @@ mod tests {
     #[test]
     fn a_new_shell_needs_a_real_handle_and_is_started_once() {
         let fake = Fake::new("lasting-new", &format!("echo '{}'", handle('1')));
-        assert_eq!(create(&fake.host(), "a b", "/").unwrap(), handle('1'));
-        assert_eq!(fake.log(), "create a b /\n");
+        assert_eq!(create(&fake.host(), "a b", "/", 500).unwrap(), handle('1'));
+        assert_eq!(fake.log(), "create a b / --lines 500\n");
         let odd = Fake::new("lasting-odd", "echo started");
-        assert!(create(&odd.host(), "a", "/").is_err());
+        assert!(create(&odd.host(), "a", "/", 500).is_err());
         let busy = Fake::new("lasting-busy", "echo 'catalogue full' >&2; exit 1");
-        let error = create(&busy.host(), "a", "/").unwrap_err().to_string();
+        let error = create(&busy.host(), "a", "/", 500).unwrap_err().to_string();
         assert!(error.contains("catalogue full"), "{error}");
-        assert_eq!(busy.log(), "create a /\n");
+        assert_eq!(busy.log(), "create a / --lines 500\n");
     }
 
     #[test]

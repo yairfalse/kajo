@@ -1292,7 +1292,7 @@ fn unanswered(alias: &str, exit: Option<i32>, said: &[u8]) -> String {
         _ => format!("Kajo's helper on {alias} ended without an answer: {why}"),
     }
 }
-const HELP: &str = "kajo terminal [--ssh ALIAS] new NAME [HOST_DIRECTORY [PROJECT]] | create NAME [HOST_DIRECTORY [PROJECT]] | list | work | inspect HANDLE | attach HANDLE [--control|--observe] | watch HANDLE [--until SEQUENCE | --quiet MS] [--timeout MS] | send HANDLE TEXT [--timeout MS] | history HANDLE [START [LIMIT [SEQUENCE]]] | search HANDLE TEXT | result HANDLE FILE:LINE MESSAGE | stop HANDLE | remove HANDLE [--lost]\nAttached view: Ctrl-] d detach, Ctrl-] a take control, Ctrl-] r release, Ctrl-] h history, Ctrl-] s send a line with a receipt (Enter sends it once, Esc cancels; needs control). An observer never changes the PTY.";
+pub(super) const HELP: &str = "kajo terminal [--ssh ALIAS] new NAME [HOST_DIRECTORY [PROJECT]] [--lines N] | create NAME [HOST_DIRECTORY [PROJECT]] [--lines N] | list | work | inspect HANDLE | attach HANDLE [--control|--observe] | watch HANDLE [--until SEQUENCE | --quiet MS] [--timeout MS] | send HANDLE TEXT [--timeout MS] | history HANDLE [START [LIMIT [SEQUENCE]]] | search HANDLE TEXT | result HANDLE FILE:LINE MESSAGE | stop HANDLE | remove HANDLE [--lost]\nAttached view: Ctrl-] d detach, Ctrl-] a take control, Ctrl-] r release, Ctrl-] h history, Ctrl-] s send a line with a receipt (Enter sends it once, Esc cancels; needs control). An observer never changes the PTY.";
 pub(super) fn front(mut a: Vec<String>) -> Result<()> {
     if a.is_empty() || a == ["--help"] {
         println!("{HELP}");
@@ -3821,11 +3821,14 @@ mod final_frames {
                 .unwrap();
             let w = relay.stdin.take();
             let fd = w.as_ref().unwrap().as_raw_fd();
-            // As small as Linux makes them for somebody who has very many.
-            unsafe {
+            // Room for two pages of 4 KiB, as Linux gives somebody who has very many pipes.
+            // It rounds up to its own pages, so the rest is filled.
+            let size = unsafe {
                 assert_ne!(libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK), -1);
-                assert_eq!(libc::fcntl(fd, libc::F_SETPIPE_SZ, 8192), 8192);
-            }
+                libc::fcntl(fd, libc::F_SETPIPE_SZ, 8192)
+            };
+            let rest = vec![0; usize::try_from(size).unwrap() - 8192];
+            w.as_ref().unwrap().write_all(&rest).unwrap();
             let (mut pane, mut push) = hosted(Some(Link { child: relay, w }));
             push(ACK, 0, b"controller".to_vec());
             let signs = br#"{"title":"","bells":0,"shape":null,"steady":true,"hand":true}"#;

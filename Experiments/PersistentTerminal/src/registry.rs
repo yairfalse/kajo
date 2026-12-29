@@ -321,9 +321,23 @@ fn work(root: &Path, h: &str) -> Result<serde_json::Value> {
     }
     Ok(open)
 }
+/// `create … --lines N`: how many lines of earlier output to keep, from 0.
+fn lines(rest: &[String]) -> Result<(&[String], Option<u32>)> {
+    match rest {
+        [rest @ .., flag, lines] if flag == "--lines" => match lines.parse() {
+            Ok(lines) => Ok((rest, Some(lines))),
+            Err(_) => Err(bad("--lines needs a number of lines, from 0")),
+        },
+        _ => Ok((rest, None)),
+    }
+}
 fn manage(a: &[String], root: &Path, h: &str) -> Result<Vec<u8>> {
     match a {
-        [cmd, rest @ ..] if cmd == "create" && (1..=3).contains(&rest.len()) => {
+        [cmd, rest @ ..] if cmd == "create" && (1..=5).contains(&rest.len()) => {
+            let (rest, lines) = lines(rest)?;
+            if !(1..=3).contains(&rest.len()) {
+                return Err(bad(client::HELP));
+            }
             if !label(&rest[0]) || rest.get(2).is_some_and(|x| !label(x)) {
                 return Err(bad("invalid name or project"));
             }
@@ -406,8 +420,10 @@ fn manage(a: &[String], root: &Path, h: &str) -> Result<Vec<u8>> {
             // attach never take this lock.
             let _catalogue_lock = catalogue_lock;
             let mut c = Command::new(env::current_exe()?);
+            // Not in the record: an older Kajo refuses one with a field that it does not know.
             c.arg("serve")
                 .arg(&d)
+                .args(lines.map(|lines| lines.to_string()))
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::from(log));
@@ -662,7 +678,11 @@ fn endpoint(pane: bool) -> Result<()> {
 pub(super) fn entry() -> Result<()> {
     let a: Vec<_> = env::args().skip(1).collect();
     match a.as_slice() {
-        [v, d] if v == "serve" => serve(Path::new(d)),
+        [v, d, rest @ ..] if v == "serve" && rest.len() <= 1 => {
+            let lines = rest.first().map(|lines| lines.parse());
+            let lines = lines.transpose().map_err(|_| bad("invalid lines"))?;
+            serve(Path::new(d), lines)
+        }
         [v] if v == "rpc" || (cfg!(target_os = "linux") && v == "pane-rpc") => {
             if let Err(e) = endpoint(v == "pane-rpc") {
                 send(

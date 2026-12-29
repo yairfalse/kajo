@@ -996,7 +996,13 @@ impl Owner {
         Ok(Action::Continue)
     }
 }
-fn serve(dir: &Path) -> Result<()> {
+/// The most lines of earlier output that a terminal keeps, whatever was asked for. Viewers
+/// count them in 16 bits, and the engine keeps up to a page more: 4,800 lines of 10 columns.
+const MOST_LINES: u32 = 60_000;
+const _: () = assert!(MOST_LINES + 4800 <= u16::MAX as u32);
+
+/// Keeps 512 KiB of earlier output, unless it is told how many lines.
+fn serve(dir: &Path, lines: Option<u32>) -> Result<()> {
     io::validate_dir(dir)?;
     let dir = dir.canonicalize()?;
     if !dir
@@ -1020,6 +1026,9 @@ fn serve(dir: &Path) -> Result<()> {
     fs::set_permissions(dir.join("socket"), fs::Permissions::from_mode(0o600))?;
     io::create(&dir.join("writer"), hex(&key).as_bytes())?;
     let mut exec = Execution::spawn(io::shell(&dir)?)?;
+    if let Some(lines) = lines {
+        exec.term.keep_rows(lines.min(MOST_LINES) as usize)?;
+    }
     let read = match exec.master.try_clone() {
         Ok(p) => p,
         Err(e) => {

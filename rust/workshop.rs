@@ -704,11 +704,15 @@ impl Workshop {
         glib::spawn_future_local(async move {
             let directory = open.directory.clone();
             let name = lasting::name_for(&directory);
+            // It keeps these from now on, also for other windows and devices.
+            let lines = bench.deck.preferences().scrollback_lines;
             let started = {
                 let name = name.clone();
-                gio::spawn_blocking(move || lasting::create(&lasting::host()?, &name, &directory))
-                    .await
-                    .unwrap_or_else(|_| Err(kajo::Error::new("Could not start the shell.")))
+                gio::spawn_blocking(move || {
+                    lasting::create(&lasting::host()?, &name, &directory, lines)
+                })
+                .await
+                .unwrap_or_else(|_| Err(kajo::Error::new("Could not start the shell.")))
             };
             bench.open_lasting(started.map(|handle| (handle, name)), open);
         });
