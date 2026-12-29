@@ -2030,9 +2030,15 @@ enum PhoneLogicTests {
             check(work.machines == 2, "\(work.machines) machines")
             // Out of reach, one of them is named with its login; both are one machine.
             _ = work.answer(list([]), to: work.ask(lab), at: noon)
-            check(work.summary.words == ["ada@home out of reach", "1 out of reach"], "\(work.summary)")
+            check(work.summary.words == ["ada@home out of reach", "1 login out of reach"], "\(work.summary)")
             _ = work.answer(["error": "gone"], to: work.ask(other), at: later)
             check(work.summary.words == ["home out of reach", "1 out of reach"], "\(work.summary)")
+            // While a third login there answers, the machine is not out of reach.
+            var third = home
+            third.user = "cy"
+            work.know([home, other, third, lab], remembered: { _ in nil })
+            _ = work.answer(list([]), to: work.ask(third), at: later)
+            check(work.summary.words == ["2 logins on home out of reach", "2 logins out of reach"], "\(work.summary)")
             var (long, longer) = (home, home)
             long.user = String(repeating: "a", count: 40) + "1"
             longer.user = String(repeating: "a", count: 40) + "2"
