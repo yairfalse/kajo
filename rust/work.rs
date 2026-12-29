@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+const FOLDER_LIMIT: usize = 1024;
 const INTENT_LIMIT: usize = 200;
 const SHOWN: usize = 100;
 const REMARKS: usize = 100;
@@ -142,6 +143,19 @@ fn seats<'a>(
         });
     }
     (seats, idle)
+}
+
+/// A folder as it is named, spaces and all, without what could move a cursor.
+fn folder_name(text: &str) -> Option<String> {
+    let name: String = text
+        .chars()
+        .filter(|ch| crate::deck::is_plain(*ch))
+        .collect();
+    if name.chars().count() <= FOLDER_LIMIT {
+        return (!name.is_empty()).then_some(name);
+    }
+    let cut: String = name.chars().take(FOLDER_LIMIT - 1).collect();
+    Some(format!("{cut}…"))
 }
 
 /// Text that someone wrote, on one line and without anything that could draw elsewhere.
@@ -367,7 +381,7 @@ pub fn open() -> Result<Open> {
     let mut open = Open {
         home: std::env::var("HOME")
             .ok()
-            .and_then(|home| one_line(&home, 1024)),
+            .and_then(|home| folder_name(&home)),
         ..Open::default()
     };
     let sessions = sessions(where_toimija_runs(&processes, &mut open), &mut open);
@@ -375,7 +389,7 @@ pub fn open() -> Result<Open> {
     let asking = unsafe { libc::getpgrp() };
     let folder = |pid| {
         let path = system::directory(pid)?;
-        one_line(&path.to_string_lossy(), 1024)
+        folder_name(&path.to_string_lossy())
     };
     (open.work, open.idle) = put_together(&processes, asking, &sessions, folder);
     if open.work.len() > SHOWN {
@@ -419,7 +433,7 @@ pub fn open_on(host: &Path, machine: &str) -> Result<Open> {
         ));
     }
     let mut open: Open = serde_json::from_value(answer).map_err(unread)?;
-    open.home = open.home.and_then(|home| one_line(&home, 1024));
+    open.home = open.home.and_then(|home| folder_name(&home));
     for said in [&mut open.warnings, &mut open.remarks] {
         *said = said.iter().filter_map(|why| one_line(why, 400)).collect();
     }
@@ -429,7 +443,7 @@ pub fn open_on(host: &Path, machine: &str) -> Result<Open> {
             .take()
             .and_then(|it| one_line(&it, INTENT_LIMIT));
         work.program = work.program.take().and_then(|it| one_line(&it, 40));
-        work.directory = work.directory.take().and_then(|it| one_line(&it, 1024));
+        work.directory = work.directory.take().and_then(|it| folder_name(&it));
     }
     Ok(open)
 }
@@ -892,6 +906,15 @@ mod tests {
         let line = one_line(&long, INTENT_LIMIT).unwrap();
         assert!(line.chars().count() <= INTENT_LIMIT && line.ends_with('…'));
         assert_eq!(one_line("a\u{1b}[31mb\u{7}", 40).as_deref(), Some("a[31mb"));
+    }
+
+    #[test]
+    fn a_folder_keeps_the_spaces_that_tell_it_from_another() {
+        assert_eq!(folder_name("/a  b ").as_deref(), Some("/a  b "));
+        assert_eq!(folder_name("/a\u{1b}[2J\nb").as_deref(), Some("/a[2Jb"));
+        assert_eq!(folder_name(""), None);
+        let long = folder_name(&"x".repeat(5000)).unwrap();
+        assert!(long.chars().count() == FOLDER_LIMIT && long.ends_with('…'));
     }
 
     #[test]

@@ -717,8 +717,9 @@ enum Listing {
         return Array(written.suffix(most))
     }
 
-    /// The work a machine named: what runs in windows there, and what runs in terminals that
-    /// can be opened, by their handle. What another piece of work opened for itself, and what
+    /// The work a machine named: what runs in terminals that can be opened, by their handle,
+    /// and all the rest. Of two in one terminal the first is that terminal's, and the other
+    /// keeps the handle. What another piece of work opened for itself, and what
     /// says nothing of its own, is named with that one.
     private static func work(_ listed: [Any]) -> (windows: [Doing], within: [String: Doing]) {
         var named: [(doing: Doing, session: Int?, owner: Int?, handle: String?)] = []
@@ -730,7 +731,7 @@ enum Listing {
                 Doing(
                     intent: text("intent", most: 200), program: text("program", most: 40),
                     folder: text("directory", most: 300), since: since.map(Date.init(timeIntervalSince1970:)),
-                    key: "\(session ?? 0) \(pid ?? 0) \(Int(since ?? 0))"),
+                    key: "\(session ?? 0) \(pid ?? 0) \(Int(since ?? 0))", handle: entry["terminal"] as? String),
                 session, entry["within"] as? Int, entry["terminal"] as? String))
         }
         func owner(_ at: Int) -> Int? {
@@ -778,9 +779,16 @@ enum Listing {
                 folder: text("cwd", most: 300), project: text("project", most: 80),
                 doing: within.removeValue(forKey: handle))
         }
-        // Work in a terminal that is not among them is shown all the same.
+        // Work in a terminal that is not among them is shown all the same, without a way in.
         windows += within.values
+        for at in windows.indices where !rows.contains(where: { $0.handle == windows[at].handle }) {
+            windows[at].handle = nil
+        }
         var notes: [String] = []
+        let unread = (list["work"] as? [Any] ?? []).filter { !($0 is [String: Any]) }.count
+        if unread > 0 {
+            notes.append("\(unread) more \(unread == 1 ? "is" : "are") open there: the machine did not say what in a way this app reads.")
+        }
         let missing = listed.count - rows.count
         if missing > 0 {
             notes.append(

@@ -1986,7 +1986,8 @@ enum PhoneLogicTests {
             (host.seen?.items ?? []).map { item in
                 switch item {
                 case .terminal(let row): return "\(row.doing?.title ?? row.name) [\(row.handle)]"
-                case .window(let doing): return "\(doing.title) (\(doing.facts(for: "ada", now: noon)))"
+                case .window(let doing):
+                    return "\(doing.title) (\(doing.facts(for: "ada", now: noon)))" + (doing.handle.map { " [\($0)]" } ?? "")
                 }
             }
         }
@@ -2204,6 +2205,39 @@ enum PhoneLogicTests {
             check(work.hosts[0].note.isEmpty && work.count.shown == 5, "\(work.hosts[0].note), \(work.count)")
             // Only what can be opened is swiped through, in the page's order.
             check(work.round.stops.map(\.handle) == ["h:1:1", "h:3:1", "h:2:1"], "\(work.round.stops)")
+        }
+
+        test("two pieces of work in one terminal are both shown, and both open it") {
+            var work = working()
+            let told = [open("claude", 1, for: "Fix", in: "h:1:1"), open("claude", 2, for: "Review", in: "h:1:1")]
+            _ = work.answer(list([terminal("h:1:1", "a")], work: told), to: work.ask(home), at: noon)
+            check(lines(work.hosts[0]) == ["Fix [h:1:1]", "Review (claude · ~/kajo · 2h) [h:1:1]"], "\(lines(work.hosts[0]))")
+            check(work.round.stops.map(\.handle) == ["h:1:1"], "one terminal, one stop: \(work.round.stops)")
+        }
+
+        test("only a whole list says that a terminal is at its prompt") {
+            func word(_ row: [String: Any], work told: Any, partial: Bool) -> String {
+                let read = Listing.read(["list": ["terminals": [row], "work": told, "partial": partial, "warnings": []]])
+                let seen = Seen(rows: read.rows, whole: read.whole, at: noon, windows: read.windows)
+                return seen.word(seen.rows[0])
+            }
+            let row = terminal("h:1:1", "a")
+            check(word(row, work: [], partial: false) == "prompt", "whole")
+            check(word(row, work: [], partial: true) == "open", "its work may be what is missing")
+            check(word(row, work: ["x"], partial: false) == "open", "an entry that cannot be read may be its work")
+            check(word(row, work: NSNull(), partial: false) == "running", "the machine does not tell")
+            check(word(row, work: [["terminal": "h:1:1"]], partial: true) == "running", "work in it")
+        }
+
+        test("work that cannot be read is counted, and the machine is not called idle") {
+            var work = working()
+            _ = work.answer(list([]), to: work.ask(lab), at: noon)
+            for told in [["x"], [NSNull(), 7]] as [[Any]] {
+                _ = work.answer(list([], work: told), to: work.ask(home), at: noon)
+                let note = work.hosts[0].note
+                check(note.hasPrefix("\(told.count) more ") && !note.contains("Nothing is open"), note)
+                check(!work.count.whole, "\(work.count)")
+            }
         }
 
         test("work that no terminal in the list has is shown as work in a window") {

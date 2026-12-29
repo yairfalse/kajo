@@ -53,11 +53,15 @@ hub: the phone puts the lists together itself.
 - Work in one of Kajo's lasting terminals opens with a tap. Work in any other window
   is marked **window**: the phone can say that it is there, but only that window shows
   it. A lasting terminal in which nothing runs is marked **prompt** and is not counted
-  as running.
+  as running. Two pieces of work in one terminal have a line each, and both open it.
 - The newest work comes first, then the terminals at their prompt. What work opened
   for itself, such as an editor's shell, is named with it and has no line of its own.
 - A machine with an older Kajo lists its lasting terminals only, and the page says so.
   It is never shown as having nothing open.
+- A terminal without work is marked **prompt** only where the machine's list is whole.
+  Otherwise it is marked **open**: its work may be what is missing.
+- Remarks of Toimija, such as two sessions in one folder, are not shown here. They are
+  for whoever sits at that machine: `kajo work` there tells how many there are.
 
 - A machine that does not answer keeps its last list, in grey, with the time it
   was last seen and the reason. Its terminals show no state, because nobody can

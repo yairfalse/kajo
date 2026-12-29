@@ -17,6 +17,8 @@ struct Doing: Codable, Equatable {
     var opened: [String] = []
     /// Tells it from other work on the same machine, also from a later one in its place.
     var key = ""
+    /// The terminal that opens it, where that one's own line already names other work.
+    var handle: String?
 
     var title: String {
         intent.isEmpty ? (program.isEmpty ? "A program of another user" : program) : intent
@@ -94,14 +96,21 @@ struct Seen: Codable, Equatable {
     /// Whether these were all of its terminals.
     var whole: Bool
     var at: Date
-    /// The work that no terminal in `rows` shows: it runs in a window of its own there, and
-    /// only that window can show it. `nil` where the machine did not say what is open.
+    /// The work that no terminal in `rows` names. Most of it runs in a window of its own
+    /// there, and only that window can show it. `nil` where the machine did not say what is
+    /// open.
     var windows: [Doing]?
 
-    /// Whether something runs in this terminal. Where the machine says what is open, one
-    /// without work in it only waits at its prompt.
+    /// Whether something runs in this terminal. Where the machine says what is open, that
+    /// takes work in it.
     func runs(_ row: Listed) -> Bool {
         row.state == "running" && (windows == nil || row.doing != nil)
+    }
+
+    /// The state in a word. Only a whole list says that a terminal without work is at its
+    /// prompt: in any other, its work may be what is missing.
+    func word(_ row: Listed) -> String {
+        row.state != "running" || runs(row) ? row.word : whole ? "prompt" : "open"
     }
 
     /// One line of the page: a terminal, or work in a window.

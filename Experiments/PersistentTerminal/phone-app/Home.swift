@@ -176,7 +176,7 @@ final class HomeController: Page {
                 // Out of reach, a terminal has no state, only the time it was last seen. The
                 // lit cursor says that something runs; anything else is said in a word too.
                 let runs = host.seen?.runs(terminal) == true
-                let word = terminal.state == "running" && !runs ? "prompt" : terminal.word
+                let word = host.seen?.word(terminal) ?? terminal.word
                 line = Row(
                     title, under: under, state: host.stale || runs ? "" : word,
                     mark: host.stale ? .faint : runs ? .lit : .hollow, lines: terminal.doing == nil ? 0 : 3)
@@ -186,10 +186,14 @@ final class HomeController: Page {
                 }, for: .touchUpInside)
             case .window(let doing):
                 let under = doing.facts(for: host.machine.user, now: now)
-                line = Row(doing.title, under: under, state: "window", mark: host.stale ? .faint : .lit, lines: 3)
-                line.accessibilityLabel = [doing.title, under, host.stale ? host.age(Look.time) : "in a window there"]
-                    .joined(separator: ", ")
+                let (inWindow, there) = (doing.handle == nil, doing.handle == nil ? "in a window there" : "running")
+                line = Row(doing.title, under: under, state: inWindow ? "window" : "", mark: host.stale ? .faint : .lit, lines: 3)
+                line.accessibilityLabel = [doing.title, under, host.stale ? host.age(Look.time) : there].joined(separator: ", ")
                 line.addAction(UIAction { [weak self] _ in
+                    if let handle = doing.handle {
+                        self?.open(Stop(machine: host.machine, on: name, handle: handle, name: doing.title))
+                        return
+                    }
                     self?.bar.set("Work", firstOf: ["Only its own window on \(name) shows this", "Only its own window shows this"])
                 }, for: .touchUpInside)
             }
