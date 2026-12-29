@@ -217,28 +217,44 @@ fn optional(dir: &Path, k: &str, limit: usize) -> io::Result<Option<String>> {
         Err(e) => Err(e),
     }
 }
+/// These speak of the terminal or the connection from which a shell was asked for, which may
+/// be gone long before it. A pane's tokens would let it answer for another tab.
+const ELSEWHERE: [&str; 11] = [
+    "KAJO_ATTENTION_TOKEN",
+    "KAJO_PANE_TOKEN",
+    "SSH_CLIENT",
+    "SSH_CONNECTION",
+    "SSH_TTY",
+    "STY",
+    "TERM_PROGRAM_VERSION",
+    "TMUX",
+    "TMUX_PANE",
+    "VTE_VERSION",
+    "WINDOWID",
+];
+
+/// The shell of this terminal, with the environment of whoever asked for it, as in any other
+/// tab: without it Git finds no SSH agent, and nothing can open a window.
 pub fn shell(dir: &Path) -> io::Result<Command> {
     let cwd = PathBuf::from(optional(dir, "cwd", 4096)?.ok_or_else(|| bad("missing cwd"))?);
-    let home = std::env::var_os("HOME").ok_or_else(|| bad("no host home"))?;
+    std::env::var_os("HOME").ok_or_else(|| bad("no host home"))?;
     let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
     if !Path::new(&shell).is_absolute() || !cwd.is_absolute() {
         return Err(bad("expected absolute shell and cwd"));
     }
     let mut cmd = Command::new(&shell);
     cmd.arg("-i")
-        .env_clear()
-        .env("HOME", home)
         .env("SHELL", shell)
+        .env("PWD", &cwd)
         .env("TERM", "xterm-256color")
-        .env(
-            "PATH",
-            std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
-        )
+        .env("COLORTERM", "truecolor")
+        .env("TERM_PROGRAM", "Kajo")
         .current_dir(cwd);
-    for k in ["LANG", "LC_CTYPE", "USER", "LOGNAME", "TZ"] {
-        if let Some(v) = std::env::var_os(k) {
-            cmd.env(k, v);
-        }
+    if std::env::var_os("PATH").is_none() {
+        cmd.env("PATH", "/usr/bin:/bin");
+    }
+    for name in ELSEWHERE {
+        cmd.env_remove(name);
     }
     Ok(cmd)
 }
