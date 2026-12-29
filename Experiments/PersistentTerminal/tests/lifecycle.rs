@@ -5477,6 +5477,7 @@ mod ssh_route {
         l.file("quiet")?;
         let before = desk.settled(200)?;
         assert_eq!(before["cursor_visible"], true);
+        let typed = submitted(l, &id)?;
         let proxy = Proxy::to(ssh.port)?;
         let log = l.d.join("watch.log");
         let mut launch = Command::new("xcrun")
@@ -5542,6 +5543,11 @@ mod ssh_route {
             if desk.settled(100)?["sequence"] != before["sequence"] {
                 return Err("terminal output changed during the cursor probe".into());
             }
+            // Control says nothing about the key that asked for it: both have to be here
+            // before the connection goes.
+            wait_for("both Tabs", || {
+                submitted(l, &id).is_ok_and(|n| n == typed + 2)
+            })?;
             proxy.cut_connections();
             phase("watch: final")?;
             // Of the four Tabs asked for, one was refused and one was given up: two were typed.
