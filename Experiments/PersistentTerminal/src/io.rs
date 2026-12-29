@@ -592,32 +592,53 @@ pub const LINE: usize = if cfg!(target_os = "macos") {
     4096
 };
 
-/// Whether the program in front reads whole lines, as a shell does while it starts, and
-/// then whether Return ends one.
-pub fn reads_lines(master: &File) -> Option<bool> {
+/// The keys that finish a line or take it back, while the program in front reads whole
+/// lines, as a shell does while it starts. None when it reads keys.
+pub fn line_ends(master: &File) -> Option<Vec<u8>> {
+    /// What the system stores for a key that is switched off.
+    const OFF: u8 = if cfg!(target_os = "macos") { 0xff } else { 0 };
     // SAFETY: the descriptor is open, and the call only fills the structure.
     let mode = unsafe {
         let mut mode: libc::termios = std::mem::zeroed();
         (libc::tcgetattr(master.as_raw_fd(), &mut mode) == 0).then_some(mode)?
     };
-    (mode.c_lflag & libc::ICANON != 0).then_some(mode.c_iflag & libc::ICRNL != 0)
+    let (input, local) = (mode.c_iflag, mode.c_lflag);
+    if local & libc::ICANON == 0 {
+        return None;
+    }
+    let mut ends = Vec::new();
+    if input & libc::INLCR == 0 {
+        ends.push(b'\n');
+    }
+    if input & libc::ICRNL != 0 && input & libc::IGNCR == 0 {
+        ends.push(b'\r');
+    }
+    let mut keys = vec![libc::VEOF, libc::VEOL, libc::VKILL];
+    if local & libc::IEXTEN != 0 {
+        keys.push(libc::VEOL2);
+    }
+    if local & libc::ISIG != 0 && local & libc::NOFLSH == 0 {
+        keys.extend([libc::VINTR, libc::VQUIT, libc::VSUSP]);
+    }
+    ends.extend(
+        keys.iter()
+            .map(|&key| mode.c_cc[key])
+            .filter(|&key| key != OFF),
+    );
+    Some(ends)
 }
 
-/// Writes all of `b` to a non-blocking terminal, waiting up to `patience` in total for
-/// the program to read. The error says how much went in: the caller must not resend.
-pub fn write_within(f: &File, b: &[u8], patience: std::time::Duration) -> io::Result<()> {
-    match write_counted(f, b, patience) {
-        (done, None) if done == b.len() => Ok(()),
-        (done, None) => Err(bad(&format!(
-            "the program is not reading: {done} of {} bytes reached the terminal; do not retry",
-            b.len()
+/// What to tell the caller after `write_counted` took `done` of `all` bytes. The error says
+/// how much went in: the caller must not resend.
+pub fn all_written(done: usize, all: usize, error: Option<io::Error>) -> io::Result<()> {
+    match error {
+        None if done == all => Ok(()),
+        None => Err(bad(&format!(
+            "the program is not reading: {done} of {all} bytes reached the terminal; do not retry"
         ))),
-        (done, Some(e)) => Err(io::Error::new(
+        Some(e) => Err(io::Error::new(
             e.kind(),
-            format!(
-                "{done} of {} bytes reached the terminal, then: {e}; do not retry",
-                b.len()
-            ),
+            format!("{done} of {all} bytes reached the terminal, then: {e}; do not retry"),
         )),
     }
 }
@@ -940,20 +961,20 @@ mod writes {
             r.read_to_end(&mut got).unwrap();
             got.len()
         });
-        write_within(&w, &data, std::time::Duration::from_secs(5)).unwrap();
+        let (done, error) = write_counted(&w, &data, std::time::Duration::from_secs(5));
+        all_written(done, data.len(), error).unwrap();
         drop(w);
         assert_eq!(reader.join().unwrap(), data.len());
     }
     #[test]
     fn a_write_nobody_reads_reports_how_much_went_in() {
         let (_r, w) = pipe();
-        let e = write_within(
+        let (done, error) = write_counted(
             &w,
             &vec![7u8; 1 << 20],
             std::time::Duration::from_millis(30),
-        )
-        .unwrap_err()
-        .to_string();
+        );
+        let e = all_written(done, 1 << 20, error).unwrap_err().to_string();
         // "…: N of 1048576 bytes reached the terminal…": some went in, not all.
         let n: usize = e
             .split(": ")

@@ -117,34 +117,36 @@ impl Execution {
 
     pub fn input(&mut self, bytes: &[u8]) -> Result<()> {
         self.before_input().map_err(bad)?;
-        if self.too_long(bytes) {
+        let ends = io::line_ends(&self.master);
+        if self.too_long(bytes, ends.as_deref()) {
             return Err(bad(TOO_LONG));
         }
-        self.wrote(bytes);
-        io::write_within(&self.master, bytes, PTY_WRITE)
+        let (done, error) = io::write_counted(&self.master, bytes, PTY_WRITE);
+        self.wrote(&bytes[..done], ends.as_deref());
+        io::all_written(done, bytes.len(), error)
     }
 
     /// Whether the terminal would drop a part of `text`, together with what it has of an
-    /// unfinished line.
-    pub(super) fn too_long(&mut self, text: &[u8]) -> bool {
-        if self.line + text.len() < io::LINE {
-            return false;
-        }
-        let Some(returns) = io::reads_lines(&self.master) else {
-            // The program took what there was.
-            self.line = 0;
-            return false;
-        };
+    /// unfinished line. `ends` are its `io::line_ends`.
+    pub(super) fn too_long(&self, text: &[u8], ends: Option<&[u8]>) -> bool {
         let mut before = self.line;
-        text.split(|&byte| ends_line(byte) && (returns || byte != b'\r'))
-            .any(|line| std::mem::take(&mut before) + line.len() >= io::LINE)
+        ends.is_some_and(|ends| {
+            text.split(|byte| ends.contains(byte)).any(|line| {
+                let before = std::mem::take(&mut before);
+                // What only finishes a line always fits.
+                !line.is_empty() && before + line.len() >= io::LINE
+            })
+        })
     }
 
-    /// Counts what was written of a line that is not finished.
-    pub(super) fn wrote(&mut self, bytes: &[u8]) {
-        self.line = match bytes.iter().rposition(|&byte| ends_line(byte)) {
-            Some(end) => bytes.len() - end - 1,
-            None => self.line + bytes.len(),
+    /// Counts what was written of a line that is not finished, with the `ends` from before
+    /// the write. A program that reads keys takes everything.
+    pub(super) fn wrote(&mut self, bytes: &[u8], ends: Option<&[u8]>) {
+        let end = |ends: &[u8]| bytes.iter().rposition(|byte| ends.contains(byte));
+        self.line = match ends.map(end) {
+            None => 0,
+            Some(None) => self.line + bytes.len(),
+            Some(Some(end)) => bytes.len() - end - 1,
         };
     }
 
@@ -482,12 +484,6 @@ impl FrameClock {
         }
         normal
     }
-}
-
-/// Whether nothing is left of a line after this: Return, a new line, or one of Ctrl with
-/// C, D, U, Z and \\, which end it or take it back.
-fn ends_line(byte: u8) -> bool {
-    matches!(byte, b'\r' | b'\n' | 3 | 4 | 21 | 26 | 28)
 }
 
 /// How long a line that the terminal would cut waits for a shell to start. A program that
@@ -859,7 +855,9 @@ impl Direct {
         if remaining == 0 && !e.input_ready().map_err(bad)? {
             return Ok(0);
         }
-        if remaining == 0 && e.too_long(bytes) {
+        let ends = io::line_ends(&e.master);
+        // A line that is too long already has waited once.
+        if remaining == 0 && e.line < io::LINE && e.too_long(bytes, ends.as_deref()) {
             let since = *self.long.get_or_insert_with(Instant::now);
             if since.elapsed() < LINE_PATIENCE {
                 return Ok(0);
@@ -875,7 +873,7 @@ impl Direct {
         if written == bytes.len() {
             e.flush_replies();
         }
-        e.wrote(&bytes[..written]);
+        e.wrote(&bytes[..written], ends.as_deref());
         self.remaining = bytes.len() - written;
         // Not before: the terminal can be full, and the wait does not begin again.
         self.long = None;
@@ -2428,15 +2426,67 @@ fn a_host_refuses_a_line_that_the_terminal_would_cut() -> Result<()> {
     e.input(b"\r")?;
     // Where Return is a character like others, it ends nothing.
     let two = [line(most / 2), line(most / 2)].concat();
-    assert!(!e.too_long(&two));
+    e.input(&two)?;
     mode(&e, |mode| mode.c_iflag &= !libc::ICRNL)?;
-    assert!(e.too_long(&two));
-    // A program that reads keys takes everything, and has taken what there was.
+    assert!(e.input(&two).is_err());
+    e.input(&line(most / 2))?;
+    assert!(e.input(&line(most / 2)).is_err());
+    e.input(b"\n")?;
+    // So does Ctrl-U once another key takes a line back.
+    mode(&e, |mode| mode.c_cc[libc::VKILL] = 24)?;
+    e.input(&vec![b'a'; most / 2])?;
+    e.input(b"\x15")?;
+    assert!(e.input(&vec![b'a'; most / 2]).is_err());
+    e.input(b"\x18")?;
+    // A program that reads keys takes everything, and nothing of it counts later.
     e.input(&vec![b'a'; most / 2])?;
     mode(&e, |mode| mode.c_lflag &= !libc::ICANON)?;
-    assert!(!e.too_long(&line(most)));
+    e.input(&line(most))?;
+    e.input(&vec![b'a'; most])?;
     mode(&e, |mode| mode.c_lflag |= libc::ICANON)?;
-    assert!(!e.too_long(&vec![b'a'; most / 2]));
+    e.input(&vec![b'a'; most / 2])?;
+    // What only finishes a line is never refused.
+    e.line = most;
+    e.input(b"\x03")?;
+    Ok(())
+}
+
+#[test]
+fn what_did_not_reach_the_terminal_does_not_count() -> Result<()> {
+    let mut e = Execution::spawn({
+        let mut sleep = Command::new("/bin/sleep");
+        sleep.arg("9");
+        sleep
+    })?;
+    // Finished lines that nobody reads.
+    while e.input(b"\n").is_ok() {}
+    e.line = 100;
+    assert!(e.input(&[b'a'; 10]).is_err());
+    assert_eq!(e.line, 100);
+    assert!(e.input(b"\n").is_err());
+    assert_eq!(e.line, 100);
+    Ok(())
+}
+
+#[test]
+fn a_line_that_waited_once_does_not_hold_up_the_next_keys() -> Result<()> {
+    let mut d = Direct::spawn({
+        let mut sh = Command::new("/bin/sh");
+        sh.args(["-c", "exec cat > /dev/null"]);
+        sh
+    })?;
+    d.long = Instant::now().checked_sub(LINE_PATIENCE);
+    let (long, mut sent) = ([b'a'; 6000], 0);
+    let start = Instant::now();
+    while sent < long.len() {
+        assert!(start.elapsed() < LINE_PATIENCE, "{sent} went");
+        match d.try_input(&long[sent..])? {
+            0 => assert!(d.long.is_none() || sent == 0, "it waits again"),
+            n => sent += n,
+        }
+        d.pump(Duration::from_millis(1))?;
+    }
+    assert_eq!(d.try_input(b"a")?, 1);
     Ok(())
 }
 

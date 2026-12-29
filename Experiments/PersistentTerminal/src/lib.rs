@@ -658,6 +658,7 @@ impl Owner {
         {
             self.lease = None;
         }
+        let ends = io::line_ends(&self.exec.master);
         let receipt = if self.exec.eof {
             answer(Outcome::Refused, 0, "terminal stream ended")
         } else if !self.lease.as_ref().is_some_and(|x| io::same(&x.0, &r.key)) {
@@ -678,7 +679,7 @@ impl Owner {
             )
         } else if let Err(why) = self.exec.before_input() {
             answer(Outcome::Refused, 0, why)
-        } else if self.exec.too_long(text) {
+        } else if self.exec.too_long(text, ends.as_deref()) {
             answer(Outcome::Refused, 0, TOO_LONG)
         } else if !caller.load(Ordering::Acquire) || peer.is_some_and(io::peer_closed) {
             // The caller gave up waiting (a relay says "may have been sent" after its
@@ -693,7 +694,7 @@ impl Owner {
         } else {
             let (done, error) = io::write_counted(&self.exec.master, text, PTY_WRITE);
             self.submitted += done as u64;
-            self.exec.wrote(&text[..done]);
+            self.exec.wrote(&text[..done], ends.as_deref());
             let why = match &error {
                 Some(e) => format!("{done} of {total} bytes reached the terminal, then: {e}"),
                 None if done < text.len() => {
