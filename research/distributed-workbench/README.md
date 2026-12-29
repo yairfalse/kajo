@@ -22,7 +22,8 @@ request is called open.
    needs you, and reading a result without the terminal around it.
 3. **Two things are worse than they should be.** One frozen terminal holds up its host's
    whole list for 3 seconds, and a host that cannot be reached is explained to the person as
-   "failed to fill whole buffer".
+   "failed to fill whole buffer". Both were fixed the same day (#258); the evidence is under
+   "Lists" in [validation.md](../../docs/persistent-v0/validation.md).
 4. **Against Rex, a list with status is catching up.** What Rex's pages do not offer is a
    stated answer to "did my input arrive?" and results tied to the execution they came from.
 
@@ -101,8 +102,8 @@ years of trust.
 | Gap | Why it matters | Size |
 |---|---|---|
 | No list across machines in any client | It is the first thing a person wants on a phone | Small on the host, a page in the app |
-| A frozen terminal delays the list by 3 s, and several add up | The list must be the most dependable part | Small |
-| "Failed to fill whole buffer" for every unreachable host | A person cannot tell a wrong key from a sleeping machine | Small; the phone's own SSH client already gives reasons |
+| A frozen terminal delays the list by 3 s, and several add up | The list must be the most dependable part | Fixed in #258: 0.4 s |
+| "Failed to fill whole buffer" for every unreachable host | A person cannot tell a wrong key from a sleeping machine | Fixed in #258 for the CLI; the phone's own SSH client already gave reasons |
 | Nothing says "needs you" | Without it the list is a longer list of terminals | Medium: read, bound and carry the status |
 | Slow links disconnect the viewer | This is the train | Medium, in the relay |
 | Results stay on their machine and do not name their commit | "Tests passed" means little without "of what" | Medium, and a protocol change |
@@ -192,7 +193,7 @@ Each step ships by itself and is proven before the next begins.
 | Step | What a person gets | Proof |
 |---|---|---|
 | 1. Finish the phone's terminal (#255, #256) | Large type, Return, no lost drafts | Its live check; the owner's hands |
-| 2. Honest lists | A list in under half a second beside a frozen terminal; a reason for every unreachable host | A stopped owner process, a wrong key, a missing helper, a closed port |
+| 2. Honest lists (done, #258) | A list in under half a second beside a frozen terminal; a reason for every unreachable host | A stopped owner process, a wrong key, a missing helper, a closed port |
 | 3. All work on one page | Every terminal of every machine, with folder and project, and swiping between them | Experiment A from the app: equal names, one host cut, the same processes after |
 | 4. Needs you | Blocked, failed and finished on top, each marked as reported | Experiment G: real programs, hostile and oversized reports, a program that dies while "working" |
 | 5. Bad networks | The newest screen instead of a disconnect; scrolling back | Experiment D beside tmux and Mosh, then a train |
