@@ -1557,7 +1557,7 @@ enum PhoneLogicTests {
             let busy = Bench.live()
             busy.composing.takeControl(act: busy.act)
             busy.composing.say(mic)
-            busy.take(["event": "refused", "reason": "busy", "why": "held"])
+            busy.take(["event": "refused", "reason": "control-busy", "why": "held"])
             check(busy.composing.outcome == mic + " Another device has control. You can look, but not type.", busy.composing.outcome)
             let quiet = Bench.live()
             quiet.composing.takeControl(act: quiet.act)
