@@ -32,6 +32,39 @@ pub struct Deck {
     on_exit: PaneExit,
     on_appearance: Appearance,
     preferences: Rc<RefCell<Preferences>>,
+    notices: Rc<RefCell<Notices>>,
+}
+
+/// What the status line says about one pane, for as long as that is the open one. Whatever
+/// else the line says stays.
+#[derive(Default)]
+struct Notices {
+    line: glib::WeakRef<gtk::Label>,
+    of: HashMap<PaneId, String>,
+    shown: String,
+}
+
+impl Notices {
+    #[cfg(any(test, feature = "ghostty-pane"))]
+    fn set(&mut self, id: PaneId, line: &gtk::Label, text: &str, open: bool) {
+        self.line = line.downgrade();
+        self.of.insert(id, text.into());
+        if open {
+            self.show(id);
+        }
+    }
+
+    /// This pane is the open one now.
+    fn show(&mut self, id: PaneId) {
+        let own = self.of.get(&id).cloned().unwrap_or_default();
+        let was = std::mem::replace(&mut self.shown, own);
+        let Some(line) = self.line.upgrade() else {
+            return;
+        };
+        if !self.shown.is_empty() || (!was.is_empty() && line.text() == was) {
+            line.set_text(&self.shown);
+        }
+    }
 }
 
 type Panes = Rc<RefCell<Vec<Pane>>>;
@@ -181,6 +214,7 @@ impl Deck {
             on_exit: Rc::default(),
             on_appearance: Rc::default(),
             preferences: Rc::new(RefCell::new(preferences)),
+            notices: Rc::default(),
         };
         // Showing a tab focuses the pane last focused in it, once it is drawn.
         deck.widget.connect_switch_page({
@@ -235,6 +269,7 @@ impl Deck {
             on_exit: Rc::downgrade(&self.on_exit),
             on_appearance: Rc::downgrade(&self.on_appearance),
             preferences: Rc::downgrade(&self.preferences),
+            notices: Rc::downgrade(&self.notices),
         }
     }
 
@@ -1017,34 +1052,34 @@ impl Deck {
         use kajo_gtk_pane::{Event, Pane, Source};
         let deck = self.downgrade();
         let id = run.id;
-        let (connected, watching) = (Cell::new(false), Cell::new(false));
+        let connected = Cell::new(false);
         let source = Source::Attached(handle.clone());
         let look = terminal_settings::look(&self.preferences.borrow());
         let pane = Pane::open(source, look, move |event| {
             let Some(deck) = deck.upgrade() else {
                 return;
             };
-            let say = |text: &str| {
+            // Who has control, while this tab is the open one.
+            let notice = |text: &str| {
                 if let Some(status) = run.status.upgrade() {
-                    status.set_text(text);
+                    let open = deck.active_id() == Some(id);
+                    (deck.notices.borrow_mut()).set(id, &status, text, open);
                 }
             };
             match event {
                 Event::Hosted => {
                     connected.set(true);
-                    if watching.replace(false) {
-                        say("");
-                    }
+                    notice("");
                 }
                 Event::ReadOnly => {
                     connected.set(true);
-                    watching.set(true);
-                    say("Another device or window has control. Press Enter twice to take over.");
+                    notice("Another device or window has control. Press Enter twice to take over.");
                 }
-                Event::Again => say("Press Enter once more to take over."),
-                Event::Refused(why) => say(&format!("Could not take over: {why}.")),
+                Event::Again => notice("Press Enter once more to take over."),
+                Event::Refused(why) => notice(&format!("Could not take over: {why}.")),
                 Event::Ended => {
                     connected.set(true);
+                    notice("");
                     deck.exited(id, &run.workspace, None);
                     // The tab keeps the last screen, so the host need not.
                     let handle = handle.clone();
@@ -1062,14 +1097,17 @@ impl Deck {
                         let model = deck.model.borrow();
                         model.pane(id).is_some_and(|pane| !pane.finished)
                     };
+                    notice("");
                     if live {
                         deck.model.borrow_mut().failed(id);
                         deck.render();
-                        say(if connected.get() {
-                            "Lost the lasting shell. It may still be running: try Open Lasting Shell."
-                        } else {
-                            "Could not open the lasting shell."
-                        });
+                        if let Some(status) = run.status.upgrade() {
+                            status.set_text(if connected.get() {
+                                "Lost the lasting shell. It may still be running: try Open Lasting Shell."
+                            } else {
+                                "Could not open the lasting shell."
+                            });
+                        }
                     }
                 }
                 Event::Title(title) => deck.titled(id, &title),
@@ -1137,6 +1175,7 @@ impl Deck {
     fn focused(&self, id: PaneId, terminal: &gtk::Widget) {
         self.model.borrow_mut().activate(id);
         self.render();
+        self.notices.borrow_mut().show(id);
         if let Some(callback) = self.on_focus.borrow().as_ref() {
             callback(terminal);
         };
@@ -1719,6 +1758,7 @@ struct WeakDeck {
     on_exit: std::rc::Weak<Slot<ExitFn>>,
     on_appearance: std::rc::Weak<Slot<AppearanceFn>>,
     preferences: std::rc::Weak<RefCell<Preferences>>,
+    notices: std::rc::Weak<RefCell<Notices>>,
 }
 
 impl WeakDeck {
@@ -1732,6 +1772,7 @@ impl WeakDeck {
             on_exit: self.on_exit.upgrade()?,
             on_appearance: self.on_appearance.upgrade()?,
             preferences: self.preferences.upgrade()?,
+            notices: self.notices.upgrade()?,
         })
     }
 }
@@ -2072,6 +2113,44 @@ mod tests {
             }
             assert!(deck.source_route(&terminal).is_none());
             window.close();
+        });
+    }
+
+    #[test]
+    fn the_status_line_says_who_has_control_only_while_that_tab_is_open() {
+        gtk::test_synced(|| {
+            let (line, mut notices) = (gtk::Label::new(None), Notices::default());
+            let mut ids = model::Deck::default();
+            let (shell, lasting) = {
+                let mut open = || {
+                    let directory = "/".into();
+                    ids.open(Open {
+                        directory,
+                        ..Open::default()
+                    })
+                    .unwrap()
+                };
+                (open(), open())
+            };
+            notices.set(lasting, &line, "Another device has control.", true);
+            assert_eq!(line.text(), "Another device has control.");
+            notices.show(shell);
+            assert_eq!(line.text(), "");
+            // It changed in the background.
+            notices.set(lasting, &line, "Could not take over.", false);
+            assert_eq!(line.text(), "");
+            notices.show(lasting);
+            assert_eq!(line.text(), "Could not take over.");
+            notices.set(lasting, &line, "", true);
+            assert_eq!(line.text(), "");
+            // What others say stays, whichever tab is open.
+            notices.set(lasting, &line, "Another device has control.", true);
+            line.set_text("Workspace saved.");
+            notices.show(shell);
+            assert_eq!(line.text(), "Workspace saved.");
+            notices.set(lasting, &line, "", false);
+            notices.show(lasting);
+            assert_eq!(line.text(), "Workspace saved.");
         });
     }
 
