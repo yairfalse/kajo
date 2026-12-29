@@ -1970,8 +1970,25 @@ enum PhoneLogicTests {
         func terminal(_ handle: String, _ name: String, _ state: String = "running", at folder: String = "/tmp") -> [String: Any] {
             ["handle": handle, "name": name, "state": state, "cwd": folder]
         }
-        func list(_ rows: [[String: Any]], partial: Bool = false) -> [String: Any] {
-            ["list": ["terminals": rows, "partial": partial, "warnings": []]]
+        func list(_ rows: [[String: Any]], work: Any = [Any](), partial: Bool = false) -> [String: Any] {
+            ["list": ["terminals": rows, "work": work, "partial": partial, "warnings": []]]
+        }
+        /// Work as its machine tells it, `hours` before noon.
+        func open(
+            _ program: String, _ hours: Double, for intent: String? = nil, session: Int = 1, within: Int? = nil,
+            in handle: String? = nil
+        ) -> [String: Any] {
+            ["program": program, "intent": intent ?? NSNull(), "directory": "/home/ada/kajo", "since": 43_200 - 3600 * hours,
+             "pid": session * 10, "session": session, "within": within ?? NSNull(), "terminal": handle ?? NSNull()]
+        }
+        /// The lines of a machine's part of the page, in words.
+        func lines(_ host: Work.Host) -> [String] {
+            (host.seen?.items ?? []).map { item in
+                switch item {
+                case .terminal(let row): return "\(row.doing?.title ?? row.name) [\(row.handle)]"
+                case .window(let doing): return "\(doing.title) (\(doing.facts(for: "ada", now: noon)))"
+                }
+            }
         }
         func working(remembered: @escaping (Machine) -> Seen? = { _ in nil }) -> Work {
             var work = Work()
@@ -2023,7 +2040,7 @@ enum PhoneLogicTests {
             var work = working()
             _ = work.answer(list([terminal("h:1:1", "a")], partial: true), to: work.ask(home), at: noon)
             check(!work.isGone("h:2:2", on: home), "a partial list proved an end")
-            check(!work.hosts[0].stale && work.hosts[0].note.contains("could not read all"), "\(work.hosts[0])")
+            check(!work.hosts[0].stale && work.hosts[0].note.contains("could not read everything"), "\(work.hosts[0])")
             _ = work.answer(list([terminal("h:1:1", "a")]), to: work.ask(home), at: noon)
             check(work.isGone("h:2:2", on: home) && !work.isGone("h:1:1", on: home), "whole list")
         }
@@ -2087,7 +2104,9 @@ enum PhoneLogicTests {
             away.address = "away:22"
             work.know([home, away, lab], remembered: { _ in nil })
             for machine in [home, away] {
-                _ = work.answer(list([terminal("h:1:1", "a"), terminal("h:2:1", "b")]), to: work.ask(machine), at: noon)
+                _ = work.answer(
+                    list([terminal("h:1:1", "a"), terminal("h:2:1", "b")], work: [open("make", 1, in: "h:1:1"), open("vim", 2, session: 2)]),
+                    to: work.ask(machine), at: noon)
             }
             _ = work.answer(list([terminal("l:1:1", "c")]), to: work.ask(lab), at: noon)
             for machine in [home, away] {
@@ -2098,8 +2117,8 @@ enum PhoneLogicTests {
                 }
                 check(seen == ["h:1:1", "h:2:1", "l:1:1"], "\(seen)")
             }
-            check(work.count == (3, true) && work.machines == 2, "\(work.count), \(work.machines) machines")
-            check(work.summary.words == ["3 terminals on 2 machines"], "\(work.summary)")
+            check(work.count == (4, true) && work.machines == 2, "\(work.count), \(work.machines) machines")
+            check(work.summary.words == ["2 running on 2 machines"], "\(work.summary)")
         }
 
         test("a machine cannot take the place of another's terminal by naming its handle") {
@@ -2159,12 +2178,91 @@ enum PhoneLogicTests {
             var work = working()
             let (a, b) = (work.ask(home), work.ask(lab))
             check(work.summary == (["asking 2 machines"], false), "\(work.summary)")
-            _ = work.answer(list([terminal("h:1:1", "a")]), to: a, at: noon)
+            _ = work.answer(list([terminal("h:1:1", "a")], work: [open("make", 1, in: "h:1:1")]), to: a, at: noon)
             check(work.summary == (["asking 2 machines"], false), "\(work.summary)")
             _ = work.answer(list([]), to: b, at: noon)
-            check(work.summary == (["1 terminal on 2 machines"], false), "\(work.summary)")
-            _ = work.answer(list([], partial: true), to: work.ask(lab), at: noon)
-            check(work.summary == (["1 terminal, not the whole list"], false), "\(work.summary)")
+            check(work.summary == (["1 running on 2 machines"], false), "\(work.summary)")
+            // A terminal at its prompt is no work.
+            _ = work.answer(list([terminal("h:1:1", "a")]), to: work.ask(home), at: noon)
+            check(work.summary == (["nothing is running on 2 machines"], false), "\(work.summary)")
+            _ = work.answer(list([], work: [open("make", 1)], partial: true), to: work.ask(lab), at: noon)
+            check(work.summary == (["1 running, not the whole list"], false), "\(work.summary)")
+        }
+
+        test("all open work is on the page, what can be opened among what cannot, the newest first") {
+            var work = working()
+            let told = [
+                open("claude", 11, for: "Fix the redirect", session: 1), open("make", 1, session: 2, in: "h:1:1"),
+                open("codex", 5, session: 3), open("vim", 8, for: "Notes", session: 4, in: "h:3:1"),
+            ]
+            _ = work.answer(
+                list([terminal("h:2:1", "idle"), terminal("h:1:1", "build"), terminal("h:3:1", "a")], work: told),
+                to: work.ask(home), at: noon)
+            check(lines(work.hosts[0]) == [
+                "make [h:1:1]", "codex (~/kajo · 5h)", "Notes [h:3:1]", "Fix the redirect (claude · ~/kajo · 11h)", "idle [h:2:1]",
+            ], "\(lines(work.hosts[0]))")
+            check(work.hosts[0].note.isEmpty && work.count.shown == 5, "\(work.hosts[0].note), \(work.count)")
+            // Only what can be opened is swiped through, in the page's order.
+            check(work.round.stops.map(\.handle) == ["h:1:1", "h:3:1", "h:2:1"], "\(work.round.stops)")
+        }
+
+        test("work that no terminal in the list has is shown as work in a window") {
+            var work = working()
+            _ = work.answer(list([], work: [open("make", 1, in: "h:9:9")]), to: work.ask(home), at: noon)
+            check(lines(work.hosts[0]) == ["make (~/kajo · 1h)"], "\(lines(work.hosts[0]))")
+        }
+
+        test("what work opened for itself is named with the one on the page, and nothing is lost") {
+            let shown = { @MainActor (told: [[String: Any]]) -> [String] in
+                var work = working()
+                _ = work.answer(list([], work: told), to: work.ask(home), at: noon)
+                return lines(work.hosts[0])
+            }
+            let nested = [open("make", 0, session: 3, within: 2), open("nvim", 1, session: 2, within: 1), open("xterm", 2, session: 1)]
+            check(shown(nested) == ["xterm (~/kajo · 2h · opened make, nvim)"], "\(shown(nested))")
+            let own = shown([open("codex", 1, for: "Review", session: 2, within: 1), open("claude", 2, session: 1)])
+            check(own == ["Review (codex · ~/kajo · 1h)", "claude (~/kajo · 2h)"], "\(own)")
+            check(shown([open("make", 1, session: 2, within: 7)]) == ["make (~/kajo · 1h)"], "its opener has ended")
+            check(shown([open("a", 1, session: 1, within: 2), open("b", 2, session: 2, within: 1)]).count == 2, "a circle")
+        }
+
+        test("a machine that does not say what is open is not called idle, and one that does can be") {
+            var work = working()
+            _ = work.answer(list([]), to: work.ask(lab), at: noon)
+            var old = list([terminal("h:1:1", "build")])
+            var said = old["list"] as! [String: Any]
+            for silent in [nil, NSNull()] as [Any?] {
+                said["work"] = silent
+                old["list"] = said
+                _ = work.answer(old, to: work.ask(home), at: noon)
+                let host = work.hosts[0]
+                check(host.seen?.windows == nil && host.note.contains("Update Kajo there"), "\(host)")
+                check(host.seen?.rows.count == 1 && !work.count.whole, "\(work.count)")
+            }
+            _ = work.answer(list([]), to: work.ask(home), at: noon)
+            check(work.hosts[0].note == "Nothing is open on this machine." && work.count.whole, "\(work.hosts[0])")
+            _ = work.answer(list([], work: [open("make", 1)]), to: work.ask(home), at: noon)
+            check(work.hosts[0].note.isEmpty, work.hosts[0].note)
+        }
+
+        test("work of which its machine knows little is shown with what it knows") {
+            var work = working()
+            let hidden: [String: Any] = ["program": NSNull(), "intent": NSNull(), "directory": "/srv", "since": NSNull(), "session": 4]
+            let odd: [String: Any] = ["program": "a\u{1b}[2J\u{202e}b", "intent": 7, "since": "x", "session": 5]
+            _ = work.answer(list([], work: [hidden, odd, "x", open("make", 1)]), to: work.ask(home), at: noon)
+            let drawn = lines(work.hosts[0])
+            check(drawn == ["make (~/kajo · 1h)", "A program of another user (/srv)", "a[2Jb ()"], "\(drawn)")
+            func age(_ seconds: Double) -> String { Doing(since: noon).age(noon.addingTimeInterval(seconds)) }
+            check([-5, 59, 60, 7200, 86_400].map(age) == ["just now", "just now", "1m", "2h", "1d"], "ages")
+        }
+
+        test("work is remembered with its machine, and a list from before this is still read") {
+            let seen = Seen(rows: [], whole: true, at: noon, windows: [Doing(intent: "Fix it", program: "claude", since: noon, key: "1")])
+            let back = try! JSONDecoder().decode(Seen.self, from: JSONEncoder().encode(seen))
+            check(back == seen, "\(back)")
+            let before = #"{"rows":[{"handle":"h:1:1","name":"a","state":"running","folder":"","project":""}],"whole":true,"at":0}"#
+            let old = try? JSONDecoder().decode(Seen.self, from: Data(before.utf8))
+            check(old?.rows.count == 1 && old?.windows == nil, "\(String(describing: old))")
         }
 
         test("the running come first and the order does not depend on the machine's") {

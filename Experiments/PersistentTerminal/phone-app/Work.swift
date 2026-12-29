@@ -11,7 +11,10 @@ struct Doing: Codable, Equatable {
     /// Empty where the machine may not see it: another user's program.
     var program = ""
     var folder = ""
-    var since: Date
+    /// `nil` where the machine may not see it.
+    var since: Date?
+    /// What runs in terminals that it opened for itself, as an agent does for its commands.
+    var opened: [String] = []
     /// Tells it from other work on the same machine, also from a later one in its place.
     var key = ""
 
@@ -19,17 +22,18 @@ struct Doing: Codable, Equatable {
         intent.isEmpty ? (program.isEmpty ? "A program of another user" : program) : intent
     }
 
-    /// Which program where it is not the title, where, and for how long.
+    /// Which program where it is not the title, where, for how long, and what it opened.
     func facts(for user: String, now: Date) -> String {
-        [intent.isEmpty ? "" : program, short(folder, for: user), age(now)]
+        [intent.isEmpty ? "" : program, short(folder, for: user), age(now),
+         opened.isEmpty ? "" : "opened \(opened.joined(separator: ", "))"]
             .filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     func age(_ now: Date) -> String {
+        guard let since else { return "" }
         let seconds = Int(max(0, min(now.timeIntervalSince(since), 1e9)))
-        let (count, unit) = seconds < 60 ? (0, "") : seconds < 3600 ? (seconds / 60, "minute")
-            : seconds < 86400 ? (seconds / 3600, "hour") : (seconds / 86400, "day")
-        return count == 0 ? "just now" : "\(count) \(unit)\(count == 1 ? "" : "s")"
+        return seconds < 60 ? "just now" : seconds < 3600 ? "\(seconds / 60)m"
+            : seconds < 86400 ? "\(seconds / 3600)h" : "\(seconds / 86400)d"
     }
 }
 
@@ -51,6 +55,8 @@ struct Listed: Codable, Equatable {
     var project = ""
     /// The work in it, unless it is at its prompt or its machine did not say.
     var doing: Doing?
+    /// When that started. Long ago where there is none or nobody knows.
+    var began: Date { doing?.since ?? .distantPast }
 
     /// The state in a word for a person. A word this app does not know is shown as it is.
     var word: String {
@@ -77,8 +83,7 @@ struct Listed: Codable, Equatable {
             ["running": 0, "child-exited": 1, "unknown": 2, "stopped": 4][row.state] ?? 3
         }
         if rank(a) != rank(b) { return rank(a) < rank(b) }
-        let (one, other) = (a.doing?.since ?? .distantPast, b.doing?.since ?? .distantPast)
-        if one != other { return one > other }
+        if a.began != b.began { return a.began > b.began }
         return (a.name.lowercased(), a.folder, a.handle) < (b.name.lowercased(), b.folder, b.handle)
     }
 }
@@ -93,6 +98,12 @@ struct Seen: Codable, Equatable {
     /// only that window can show it. `nil` where the machine did not say what is open.
     var windows: [Doing]?
 
+    /// Whether something runs in this terminal. Where the machine says what is open, one
+    /// without work in it only waits at its prompt.
+    func runs(_ row: Listed) -> Bool {
+        row.state == "running" && (windows == nil || row.doing != nil)
+    }
+
     /// One line of the page: a terminal, or work in a window.
     enum Item: Equatable { case terminal(Listed), window(Doing) }
 
@@ -101,8 +112,9 @@ struct Seen: Codable, Equatable {
     var items: [Item] {
         var (items, windows) = ([Item](), windows ?? [])
         for row in rows {
-            let since = row.doing?.since ?? .distantPast
-            while let next = windows.first, next.since >= since {
+            // Asked with "<": ">=" of two dates brings in code that can load a library, which
+            // this app may not have (docs/platform-boundary.md).
+            while let next = windows.first, row.doing == nil || !((next.since ?? .distantPast) < row.began) {
                 items.append(.window(next))
                 windows.removeFirst()
             }
@@ -215,7 +227,10 @@ struct Work {
         guard read.listed else { return nil }
         let seen = Seen(
             rows: read.rows.sorted(by: Listed.before), whole: read.whole, at: now,
-            windows: read.windows?.sorted { ($0.since, $1.key) > ($1.since, $0.key) })
+            windows: read.windows?.sorted { a, b in
+                let (one, other) = (a.since ?? .distantPast, b.since ?? .distantPast)
+                return one == other ? a.key < b.key : one > other
+            })
         hosts[at].seen = seen
         return (hosts[at].machine, seen)
     }
@@ -262,10 +277,19 @@ struct Work {
             return ((one + ["\(silent.count) did not answer"]).map { (keys + [$0]).joined(separator: ", ") }, true)
         }
         if !keys.isEmpty { return (keys, true) }
-        let (shown, all) = count
-        if all { return (["\(shown) open on \(many(machines, "machine"))"], false) }
+        let (at, running) = (many(machines, "machine"), running)
+        if count.whole { return (["\(running == 0 ? "nothing is" : "\(running)") running on \(at)"], false) }
         if hosts.contains(where: { $0.asked != nil }) { return (["asking \(many(machines, "machine"))"], false) }
-        return (["\(shown) open, not the whole list"], false)
+        return (["\(running) running, not the whole list"], false)
+    }
+
+    /// How many pieces of work run, each counted once.
+    private var running: Int {
+        Set(hosts.flatMap { host -> [[String]] in
+            guard let seen = host.seen else { return [] }
+            return seen.rows.filter(seen.runs).map { [host.machine.hostKey, $0.handle] }
+                + (seen.windows ?? []).map { [host.machine.hostKey, "", $0.key] }
+        }).count
     }
 
     /// How many terminals and other pieces of work there are, each counted once, and whether

@@ -387,7 +387,7 @@ final class Row: UIControl {
         title.lineBreakMode = lines > 0 ? .byTruncatingTail : .byCharWrapping
         title.numberOfLines = lines
         let detail = Look.label(under, font: Look.mono(12), color: Look.quiet)
-        detail.lineBreakMode = .byCharWrapping
+        detail.lineBreakMode = lines > 0 ? .byWordWrapping : .byCharWrapping
         let words = UIStackView(arrangedSubviews: [title, detail])
         words.axis = .vertical
         words.spacing = 2

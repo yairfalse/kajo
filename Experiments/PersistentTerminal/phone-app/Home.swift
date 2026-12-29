@@ -167,7 +167,6 @@ final class HomeController: Page {
         }
         // An age is from when the machine said it: out of reach, nobody knows it to be longer.
         let now = host.seen?.at ?? Date()
-        let told = host.seen?.windows != nil
         for item in host.seen?.items ?? [] {
             let line: Row
             switch item {
@@ -176,9 +175,8 @@ final class HomeController: Page {
                 let under = terminal.doing?.facts(for: host.machine.user, now: now) ?? terminal.place(for: host.machine.user)
                 // Out of reach, a terminal has no state, only the time it was last seen. The
                 // lit cursor says that something runs; anything else is said in a word too.
-                let waits = told && terminal.doing == nil && terminal.state == "running"
-                let runs = terminal.state == "running" && !waits
-                let word = waits ? "prompt" : terminal.word
+                let runs = host.seen?.runs(terminal) == true
+                let word = terminal.state == "running" && !runs ? "prompt" : terminal.word
                 line = Row(
                     title, under: under, state: host.stale || runs ? "" : word,
                     mark: host.stale ? .faint : runs ? .lit : .hollow, lines: terminal.doing == nil ? 0 : 3)
@@ -308,7 +306,8 @@ extension HomeController {
         func tell(_ word: String) {
             let drawn = list.arrangedSubviews.compactMap { ($0 as? Row)?.accessibilityLabel }
             let hosts = work.hosts.map { host in
-                ["stale": host.stale, "note": host.note, "handles": (host.seen?.rows ?? []).map(\.handle)] as [String: Any]
+                ["stale": host.stale, "note": host.note, "handles": (host.seen?.rows ?? []).map(\.handle),
+                 "seen": host.seen.map { Look.time($0.at) } ?? ""] as [String: Any]
             }
             fputs("work: \(word) \(json(["hosts": hosts, "drawn": drawn]))\n", stderr)
         }
@@ -324,7 +323,16 @@ extension HomeController {
         tell("back")
 
         // From the first to the last, on both machines, and no further.
-        guard let first = list.arrangedSubviews.compactMap({ $0 as? Row }).first else { throw Failure(why: "no row") }
+        let rows = list.arrangedSubviews.compactMap { $0 as? Row }
+        let inWindow = { (row: Row) in row.accessibilityLabel?.hasSuffix("in a window there") == true }
+        // Work in a window opens nothing, and the page says why.
+        guard let window = rows.first(where: inWindow), let first = rows.first(where: { !inWindow($0) }) else {
+            throw Failure(why: "no work in a window, or no terminal")
+        }
+        window.sendActions(for: .touchUpInside)
+        guard navigation.topViewController === self, bar.accessibilityLabel?.contains("own window") == true else {
+            throw Failure(why: "work in a window: \(bar.accessibilityLabel ?? "")")
+        }
         first.sendActions(for: .touchUpInside)
         try await goThrough(navigation, "visited", depth: 2, wait)
         let left = Date()

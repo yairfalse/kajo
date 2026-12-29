@@ -44,16 +44,26 @@ physical handoff, dictation or accessibility acceptance run.
 
 ### All work on one page
 
-The app's first page lists every terminal of every saved machine, with its folder
-and project. It asks all machines at the same time and shows each answer as it
+The app's first page lists the work that is open on every saved machine, in any
+terminal there: what it is for where somebody said so, the program, the folder and
+for how long. It asks all machines at the same time and shows each answer as it
 comes, so one that is out of reach does not hold up the others. There is no
 hub: the phone puts the lists together itself.
+
+- Work in one of Kajo's lasting terminals opens with a tap. Work in any other window
+  is marked **window**: the phone can say that it is there, but only that window shows
+  it. A lasting terminal in which nothing runs is marked **prompt** and is not counted
+  as running.
+- The newest work comes first, then the terminals at their prompt. What work opened
+  for itself, such as an editor's shell, is named with it and has no line of its own.
+- A machine with an older Kajo lists its lasting terminals only, and the page says so.
+  It is never shown as having nothing open.
 
 - A machine that does not answer keeps its last list, in grey, with the time it
   was last seen and the reason. Its terminals show no state, because nobody can
   say. Only the whole list of its own machine says that a terminal is gone.
-- The last lists (names, folders and projects of terminals, never their
-  contents) stay in the app's settings beside the list of machines, not in the
+- The last lists (names, folders and projects of terminals, and of work its
+  purpose, program, folder and start; never contents or a program's arguments) stay in the app's settings beside the list of machines, not in the
   Keychain. Forgetting a machine removes its list, and a machine that comes back
   with another key starts without one.
 - Two logins on one address are named with their login. A machine whose saved keys
@@ -66,7 +76,8 @@ hub: the phone puts the lists together itself.
   the next one opens read-only, and a draft is never left behind.
 
 The simulator check runs two SSH hosts whose terminals have the same names, one of
-them saved under two addresses. It takes one out of reach and brings it back, and
+them saved under two addresses. Each runs a program that the other can only show as
+work in a window. It takes one host out of reach and brings it back, and
 then goes through all four terminals, each once. It does not cover a real phone or a slow network.
 
 ## Portable behavior, native interaction

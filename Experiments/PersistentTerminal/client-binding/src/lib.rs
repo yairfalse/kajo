@@ -290,9 +290,10 @@ fn request(route: &kajo_client_ssh::Route, question: &[u8]) -> Result<Value, Str
 /// How long a connected relay may take to answer with its list.
 #[cfg(feature = "ssh")]
 const LIST_WAIT: Duration = Duration::from_secs(5);
-/// The most a host's list of terminals may take.
+/// The most a host's list of its work and terminals may take. The host sends at most 100
+/// pieces of work and as many warnings, each with a reason or a folder of up to 4 KiB.
 #[cfg(feature = "ssh")]
-const LIST_MAX: usize = 256 * 1024;
+const LIST_MAX: usize = 1024 * 1024;
 
 /// What an app asks before it has a route: see include/kajo_client.h.
 #[cfg(feature = "ssh")]

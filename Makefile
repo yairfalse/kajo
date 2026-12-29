@@ -204,6 +204,7 @@ phone-device: phone-logic-test
 .PHONY: phone-test
 phone-test: phone-app
 	@test -n "$(KAJO_VT_LIB_DIR)" || { echo 'Provision .build/persistent-vt with the verified engine first.' >&2; exit 2; }
+	$(CARGO) build --locked --bin kajo
 	$(CARGO) test --locked --manifest-path Experiments/PersistentTerminal/Cargo.toml --test lifecycle -- --ignored --nocapture the_phone_app
 
 # The client core (docs/platform-boundary.md): its tests pass, it builds for iOS, and it

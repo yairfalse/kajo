@@ -1621,6 +1621,15 @@ fn relay_answering(kind: u8, body: &str) -> String {
     format!("head -c 25 >/dev/null; printf '{frame}%s' '{body}'")
 }
 
+/// A relay from before `work`: it refuses that request as it did, and answers `list`.
+#[cfg(feature = "ssh")]
+fn older_relay(list: &str) -> String {
+    let refusal = "expected create, list, inspect, attach, stop, remove, history or result";
+    let say = |kind, body| relay_answering(kind, body).replace("head -c 25 >/dev/null; ", "");
+    let (refuse, answer) = (say(0, refusal), say(10, list));
+    format!("case $(head -c 25 | tail -c 8) in *work*) {refuse};; *list*) {answer};; esac")
+}
+
 #[cfg(feature = "ssh")]
 #[test]
 fn a_hosts_terminals_are_asked_over_ipv6_with_the_seed_key_and_a_refusal_is_said() {
@@ -1652,6 +1661,25 @@ fn a_hosts_terminals_are_asked_over_ipv6_with_the_seed_key_and_a_refusal_is_said
     assert_eq!(v["list"]["partial"], false);
     let v = ask(json!({"ask": "terminals", "ssh": route(relay_answering(0, "no store"))}));
     assert_eq!(v["error"], "the host refused: no store");
+    // An older host is asked for its terminals alone, and does not seem to have no work.
+    let v = ask(json!({"ask": "terminals", "ssh": route(older_relay(list))}));
+    assert_eq!(v["list"]["terminals"][0]["name"], "demo", "{v}");
+    assert!(v["list"].get("work").is_none(), "{v}");
+    // A hundred pieces of work with long reasons and folders, and a hundred warnings, fit.
+    let long = "x".repeat(6000);
+    let work = vec![json!({"intent": long, "directory": long}); 60];
+    let full = json!({"work": work, "terminals": []}).to_string();
+    let file = s.dir.join("full");
+    std::fs::write(&file, &full).unwrap();
+    let head = relay_answering(10, &full).replace(&format!("'{full}'"), "''");
+    let v = ask(json!({"ask": "terminals",
+        "ssh": route(format!("{head}; cat {}", file.display()))}));
+    assert_eq!(
+        v["list"]["work"].as_array().map(Vec::len),
+        Some(60),
+        "{}",
+        v["error"]
+    );
     // The host's words are shown without control characters and cut at 256.
     let noisy = format!("no\tst\u{7f}ore{}", "x".repeat(300));
     let v = ask(json!({"ask": "terminals", "ssh": route(relay_answering(0, &noisy))}));
