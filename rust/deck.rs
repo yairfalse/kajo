@@ -23,19 +23,22 @@ const TITLE_LIMIT: usize = 80;
 
 pub type PaneId = u64;
 
+/// Whether a character only stands for itself: no control and no bidi character.
+pub(crate) fn is_plain(ch: char) -> bool {
+    !ch.is_control()
+        && !matches!(
+            ch,
+            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
 /// Title text from a program or the user: no control or bidi characters,
 /// trimmed, at most 80 characters. `None` means no title.
 pub fn clean_title(title: &str) -> Option<String> {
     let text: String = title
         .chars()
         .take(256)
-        .filter(|ch| {
-            !ch.is_control()
-                && !matches!(
-                    ch,
-                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-                )
-        })
+        .filter(|ch| is_plain(*ch))
         .collect::<String>()
         .trim()
         .chars()

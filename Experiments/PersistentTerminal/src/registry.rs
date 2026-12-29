@@ -255,6 +255,72 @@ fn inspect(d: &Path, r: &Record, h: &str, patience: Duration) -> serde_json::Val
     };
     serde_json::json!({"handle":f,"name":r.name,"cwd":r.cwd,"project":r.project,"kajo_context_at_creation":r.context,"state":state,"observed":data})
 }
+/// Every terminal in the catalogue, and what could not be read of it.
+fn listing(root: &Path, h: &str) -> Result<(Vec<serde_json::Value>, Vec<String>)> {
+    let mut found = vec![];
+    let mut warnings = vec![];
+    for e in fs::read_dir(root)? {
+        let d = e?.path();
+        if let Some(name) = d
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| staging(s))
+        {
+            warnings.push(format!("{name}: incomplete creation"));
+            continue;
+        }
+        if d.file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| io::unhex::<16>(s).is_ok())
+        {
+            match rec(&d) {
+                Ok(r) => found.push((d, r)),
+                Err(e) => {
+                    warnings.push(format!("{}: {e}", d.file_name().unwrap().to_string_lossy()))
+                }
+            }
+        }
+    }
+    Ok((inspect_all(&found, h), warnings))
+}
+/// What is open on this machine, in any terminal: the Kajo core beside this program finds
+/// it. Work in a terminal of this catalogue gets its handle, so that it can be opened.
+/// Where the core cannot say, `work` is null and the terminals are still there.
+fn work(root: &Path, h: &str) -> Result<serde_json::Value> {
+    let core = Command::new(cli_path(&env::current_exe()?))
+        .args(["work", "--json"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    let mut open = core
+        .ok()
+        .and_then(|out| serde_json::from_slice::<serde_json::Value>(&out.stdout).ok())
+        .map(|mut answer| answer["machines"][0]["open"].take())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| {
+            let why =
+                "the Kajo beside this machine's helper does not say what is open; update both";
+            serde_json::json!({"work": null, "partial": true, "warnings": [why]})
+        });
+    let (rows, warnings) = listing(root, h)?;
+    for work in open["work"].as_array_mut().into_iter().flatten() {
+        let shell = work["session"].as_i64().map(|pid| format!("pid={pid}"));
+        let row = rows.iter().find(|row| {
+            let seen = row["observed"].as_str().unwrap_or_default();
+            row["state"] == "running" && seen.split(' ').any(|word| shell.as_deref() == Some(word))
+        });
+        work["terminal"] = row.map_or(serde_json::Value::Null, |row| row["handle"].clone());
+    }
+    open["host"] = h.into();
+    open["terminals"] = rows.into();
+    if !warnings.is_empty() {
+        open["partial"] = true.into();
+        if let Some(said) = open["warnings"].as_array_mut() {
+            said.extend(warnings.into_iter().map(Into::into));
+        }
+    }
+    Ok(open)
+}
 fn manage(a: &[String], root: &Path, h: &str) -> Result<Vec<u8>> {
     match a {
         [cmd, rest @ ..] if cmd == "create" && (1..=3).contains(&rest.len()) => {
@@ -374,34 +440,12 @@ fn manage(a: &[String], root: &Path, h: &str) -> Result<Vec<u8>> {
             ))
         }
         [cmd] if cmd == "list" => {
-            let mut found = vec![];
-            let mut warnings = vec![];
-            for e in fs::read_dir(root)? {
-                let d = e?.path();
-                if let Some(name) = d
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .filter(|s| staging(s))
-                {
-                    warnings.push(format!("{name}: incomplete creation"));
-                    continue;
-                }
-                if d.file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|s| io::unhex::<16>(s).is_ok())
-                {
-                    match rec(&d) {
-                        Ok(r) => found.push((d, r)),
-                        Err(e) => warnings
-                            .push(format!("{}: {e}", d.file_name().unwrap().to_string_lossy())),
-                    }
-                }
-            }
-            let rows = inspect_all(&found, h);
+            let (rows, warnings) = listing(root, h)?;
             Ok(serde_json::to_vec(
                 &serde_json::json!({"host":h,"terminals":rows,"partial":!warnings.is_empty(),"warnings":warnings}),
             )?)
         }
+        [cmd] if cmd == "work" => Ok(serde_json::to_vec(&work(root, h)?)?),
         [cmd, handle, rest @ ..] => {
             let (d, i, r) = target(root, h, handle)?;
             match (cmd.as_str(), rest) {

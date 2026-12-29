@@ -15,6 +15,7 @@ pub mod repositories;
 pub mod side;
 pub mod theme;
 pub mod transport;
+pub mod work;
 pub mod workbench;
 pub mod workflow;
 mod workflow_views;

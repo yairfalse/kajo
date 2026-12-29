@@ -717,23 +717,82 @@ enum Listing {
         return Array(written.suffix(most))
     }
 
+    /// The work a machine named: what runs in terminals that can be opened, by their handle,
+    /// and all the rest. Of two in one terminal the first is that terminal's, and the other
+    /// keeps the handle. What another piece of work opened for itself, and what
+    /// says nothing of its own, is named with that one.
+    private static func work(_ listed: [Any]) -> (windows: [Doing], within: [String: Doing]) {
+        var named: [(doing: Doing, session: Int?, owner: Int?, handle: String?)] = []
+        for case let entry as [String: Any] in listed {
+            func text(_ key: String, most: Int) -> String { plain(entry[key] as? String ?? "", most: most) }
+            let since = (entry["since"] as? NSNumber).map { max(0, min($0.doubleValue, 1e12)) }
+            let (pid, session) = (entry["pid"] as? Int, entry["session"] as? Int)
+            named.append((
+                Doing(
+                    intent: text("intent", most: 200), program: text("program", most: 40),
+                    folder: text("directory", most: 300), since: since.map(Date.init(timeIntervalSince1970:)),
+                    key: "\(session ?? 0) \(pid ?? 0) \(Int(since ?? 0))", handle: entry["terminal"] as? String),
+                session, entry["within"] as? Int, entry["terminal"] as? String))
+        }
+        func owner(_ at: Int) -> Int? {
+            guard let session = named[at].owner, named[at].doing.intent.isEmpty, named[at].handle == nil else { return nil }
+            return named.firstIndex { $0.session == session }
+        }
+        /// The one that is shown: what opened this can itself be named with another.
+        func partOf(_ at: Int) -> Int? {
+            guard var found = owner(at) else { return nil }
+            for _ in named {
+                guard let next = owner(found) else { return found }
+                found = next
+            }
+            return nil
+        }
+        var (windows, within) = ([Doing](), [String: Doing]())
+        let shown = named.indices.map(partOf)
+        for (at, it) in named.enumerated() where shown[at] == nil {
+            var doing = it.doing
+            doing.opened = named.indices.filter { shown[$0] == at }.map { named[$0].doing.title }
+            if let handle = it.handle, within[handle] == nil { within[handle] = doing } else { windows.append(doing) }
+        }
+        return (windows, within)
+    }
+
     /// `whole` only where the machine read all of its terminals, warned of nothing and
     /// every entry is among the rows: only then is the number of rows a count. `listed`
     /// where it gave a list at all.
-    static func read(_ reply: [String: Any]) -> (rows: [Listed], note: String, whole: Bool, listed: Bool) {
-        if let why = reply["error"] { return ([], plain("\(why)", most: 300), false, false) }
+    /// `windows` is the work that none of the rows shows, or `nil` where the machine did not
+    /// say what is open.
+    static func read(_ reply: [String: Any])
+        -> (rows: [Listed], note: String, whole: Bool, listed: Bool, windows: [Doing]?) {
+        if let why = reply["error"] { return ([], plain("\(why)", most: 300), false, false, nil) }
         guard let list = reply["list"] as? [String: Any], let listed = list["terminals"] as? [Any] else {
-            return ([], "The machine's answer was not a list of terminals.", false, false)
+            return ([], "The machine's answer was not a list of terminals.", false, false, nil)
         }
+        let told = list["work"] is [Any]
+        let open = list["work"] as? [Any] ?? []
+        // A machine names at most a hundred. Each is compared with the others, so an answer
+        // with thousands must not hold the page up.
+        let taken = open.prefix(200)
+        var (windows, within) = work(Array(taken))
         let rows: [Listed] = listed.compactMap { entry in
             guard let entry = entry as? [String: Any], let handle = entry["handle"] as? String else { return nil }
             func text(_ key: String, most: Int) -> String { plain(entry[key] as? String ?? "", most: most) }
             return Listed(
                 handle: handle, name: entry["name"] is String ? text("name", most: 80) : "(no name)",
                 state: entry["state"] is String ? text("state", most: 80) : "unknown",
-                folder: text("cwd", most: 300), project: text("project", most: 80))
+                folder: text("cwd", most: 300), project: text("project", most: 80),
+                doing: within.removeValue(forKey: handle))
+        }
+        // Work in a terminal that is not among them is shown all the same, without a way in.
+        windows += within.values
+        for at in windows.indices where !rows.contains(where: { $0.handle == windows[at].handle }) {
+            windows[at].handle = nil
         }
         var notes: [String] = []
+        let unread = open.count - taken.filter { $0 is [String: Any] }.count
+        if unread > 0 {
+            notes.append("\(unread) more \(unread == 1 ? "is" : "are") open there: the machine did not say what in a way this app reads.")
+        }
         let missing = listed.count - rows.count
         if missing > 0 {
             notes.append(
@@ -746,7 +805,7 @@ enum Listing {
             CFGetTypeID($0) == CFBooleanGetTypeID() ? $0.boolValue : nil
         }
         if partial == true {
-            notes.append("The machine could not read all of its terminals.")
+            notes.append(told ? "The machine could not read everything that is open." : "The machine could not read all of its terminals.")
         }
         // The machine's own warnings, with or without the partial mark.
         let warnings = (list["warnings"] as? [Any] ?? []).map { plain("\($0)", most: 200) }
@@ -760,7 +819,9 @@ enum Listing {
             notes.append("The machine did not confirm that its list is complete.")
         }
         let whole = notes.isEmpty
-        if listed.isEmpty, notes.isEmpty { notes.append("This machine has no terminals.") }
-        return (rows, notes.joined(separator: "\n"), whole, true)
+        if listed.isEmpty, windows.isEmpty, notes.isEmpty {
+            notes.append(told ? "Nothing is open on this machine." : "This machine has no terminals.")
+        }
+        return (rows, notes.joined(separator: "\n"), whole, true, told ? windows : nil)
     }
 }

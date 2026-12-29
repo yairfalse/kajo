@@ -52,9 +52,13 @@ char *kajo_client_open(const char *request);
 //   fingerprint to the person before pinning host_key. Blocks for up to about 10 s.
 //   {"ask": "terminals", "ssh": {...}} with the route of kajo_client_open and no
 //   handle answers {"list": {"host", "terminals": [{...}], "partial", "warnings"}}:
-//   the host's own list, as `kajo-host list` prints it. Text in it comes from the
+//   the host's own list, as `kajo-host work` prints it. Its "work" is everything open
+//   there, in any terminal: {"intent", "program", "directory", "since", "pid", "session",
+//   "terminal"}, the last a handle where it can be opened and null where only its own
+//   window shows it. "work" is absent where the host's Kajo is too old to say, and null
+//   where it could not; neither means that nothing is open. Text in it comes from the
 //   host: show it as text, never act on it. Blocks for up to about 17 s: 10 to
-//   connect, 5 for the answer, 2 to hang up.
+//   connect, 5 for the answer, 2 to hang up; twice that for a host with an older Kajo.
 // Answers {"error": "..."} otherwise.
 char *kajo_client_ssh(const char *request);
 

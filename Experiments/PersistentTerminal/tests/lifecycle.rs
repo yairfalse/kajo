@@ -753,6 +753,95 @@ fn existing_project_and_selected_return_result_when_integrated() -> R<()> {
     check
 }
 
+#[test]
+fn a_helper_without_its_kajo_still_lists_its_terminals_and_does_not_call_the_rest_empty() -> R<()> {
+    let l = lab("alone")?;
+    let bin = l.d.join("kajo-host");
+    fs::copy(&l.bin, &bin)?;
+    let ask = |args: &[&str]| -> R<(Option<i32>, String)> {
+        let cmd = l.cmd();
+        let out = Command::new(&bin)
+            .env_clear()
+            .envs(cmd.get_envs().filter_map(|(k, v)| Some((k, v?))))
+            .args(args)
+            .output()?;
+        Ok((
+            out.status.code(),
+            String::from_utf8(out.stdout)?.trim().into(),
+        ))
+    };
+    let (_, id) = ask(&["create", "alone", l.d.to_str().unwrap()])?;
+    let answer = ask(&["work"]);
+    let _ = ask(&["stop", &id]);
+    let _ = ask(&["remove", &id]);
+    let (code, answer) = answer?;
+    let open: serde_json::Value = serde_json::from_str(&answer)?;
+    assert_eq!(code, Some(4), "{open}");
+    assert!(open["work"].is_null() && open["partial"] == true, "{open}");
+    assert_eq!(open["terminals"][0]["handle"], id.as_str(), "{open}");
+    assert!(
+        open["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("update both")
+    );
+    Ok(())
+}
+
+#[test]
+fn open_work_names_the_terminal_that_shows_it_and_leaves_out_one_at_its_prompt() -> R<()> {
+    // Like the test above, it needs the Kajo core beside the helper.
+    if std::env::var_os("KPT_PROVE_PROJECT").is_none() {
+        return Ok(());
+    }
+    let l = lab("work")?;
+    let folder = l.d.join("project");
+    fs::create_dir(&folder)?;
+    let ask = |args: &[&str]| -> R<String> {
+        let out = l.cmd().args(args).output()?;
+        if !matches!(out.status.code(), Some(0 | 4)) {
+            return Err(String::from_utf8_lossy(&out.stderr).into_owned().into());
+        }
+        Ok(String::from_utf8(out.stdout)?.trim().into())
+    };
+    let busy = ask(&["create", "busy", folder.to_str().unwrap()])?;
+    let _busy = Cleanup(&l, &busy);
+    let idle = ask(&["create", "idle", folder.to_str().unwrap()])?;
+    let _idle = Cleanup(&l, &idle);
+    // In a folder of its own, so that nothing else on this machine looks like it.
+    ask(&["send", &busy, "mkdir deep && cd deep && exec sleep 600\n"])?;
+    let deep = folder.join("deep");
+    let until = Instant::now() + Duration::from_secs(20);
+    let (open, row) = loop {
+        let open: serde_json::Value = serde_json::from_str(&ask(&["work"])?)?;
+        let rows = open["work"].as_array().ok_or("no work")?;
+        let row = rows
+            .iter()
+            .find(|row| row["directory"] == deep.to_str().unwrap());
+        // `exec` replaces the shell: before that the shell itself is there.
+        if let Some(row) = row.filter(|row| row["program"] == "sleep").cloned() {
+            break (open, row);
+        }
+        if Instant::now() > until {
+            return Err(format!("never listed: {open}").into());
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(row["terminal"], busy.as_str());
+    assert!(
+        !open.to_string().contains("sleep 600"),
+        "an argument was told"
+    );
+    let rows = open["work"].as_array().unwrap();
+    assert!(rows.iter().all(|row| row["terminal"] != idle.as_str()));
+    let terminals = open["terminals"].as_array().ok_or("no terminals")?;
+    for handle in [&busy, &idle] {
+        assert!(terminals.iter().any(|row| row["handle"] == handle.as_str()));
+    }
+    assert_eq!(open["host"], busy.split(':').next().unwrap());
+    Ok(())
+}
+
 // ---- Review of pull request 46: each test below failed before its fix. ----
 
 fn lab(tag: &str) -> R<Lab> {
@@ -5354,8 +5443,10 @@ mod ssh_route {
     }
 
     /// The app's first page with two hosts whose terminals have the same names, the first
-    /// of them saved under two addresses: one list of all, what is left of it while one host is out of reach, the same terminals when it
-    /// is back, and the way through all of them.
+    /// of them saved under two addresses: one list of all, what is left of it while one host
+    /// is out of reach, the same terminals when it is back, and the way through all of them.
+    /// Both hosts are this Mac, so each also sees what runs in the other's terminals: as work
+    /// in a window that it cannot open.
     #[cfg(target_os = "macos")]
     fn all_work(phone: &str) -> R<()> {
         let (a, b) = (lab("wa")?, lab("wb")?);
@@ -5367,6 +5458,24 @@ mod ssh_route {
         }
         let _cleanup: Vec<_> = ids.iter().map(|(l, id)| Cleanup(l, id)).collect();
         let handles: Vec<&str> = ids.iter().map(|(_, id)| id.as_str()).collect();
+        // Whatever Toimija runs on this Mac, each host's list is whole: only then does the
+        // page say that a terminal is at its prompt.
+        for l in [&a, &b] {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = l.d.join(".local/bin");
+            fs::create_dir_all(&bin)?;
+            let none = r#"{"sessions":[],"coverage":{"status":"available"}}"#;
+            fs::write(bin.join("toimija"), format!("#!/bin/sh\necho '{none}'\n"))?;
+            fs::set_permissions(bin.join("toimija"), fs::Permissions::from_mode(0o755))?;
+        }
+        // "build" builds on each, in a folder of its own; "shell" stays at its prompt.
+        for (l, id) in [(&a, handles[0]), (&b, handles[2])] {
+            l.cli(&["send", id, "mkdir deep && cd deep && exec sleep 900\n"])?;
+        }
+        let typed = ids
+            .iter()
+            .map(|(l, id)| submitted(l, id))
+            .collect::<R<Vec<_>>>()?;
         let (sa, sb) = (sshd(&a)?, sshd(&b)?);
         let far = Proxy::to(sb.port)?;
         // The first host once more, under another address, as one at home and one away.
@@ -5421,30 +5530,53 @@ mod ssh_route {
                     .map(|h| h.as_str().unwrap().to_owned())
                     .collect()
             };
+            // Only this test's own: the page has everything else that is open on this Mac too.
+            let folder = |l: &Lab| l.d.display().to_string();
             let drawn = |v: &serde_json::Value| -> Vec<String> {
                 let rows = v["drawn"].as_array().unwrap();
-                rows.iter()
-                    .map(|r| r.as_str().unwrap().to_owned())
+                let rows = rows.iter().map(|r| r.as_str().unwrap().to_owned());
+                rows.filter(|r| r.contains(&folder(&a)) || r.contains(&folder(&b)))
                     .collect()
             };
-            let running = |rows: &[String]| rows.iter().all(|r| r.ends_with(", running"));
+            // The three parts of the page, each with what runs, here and in the other's
+            // terminal, and with the terminal at its prompt.
+            let parts = |v: &serde_json::Value, silent: bool| {
+                let rows = drawn(v);
+                assert_eq!(rows.len(), 9, "{v}");
+                for (part, own, other) in [(0, &a, &b), (1, &b, &a), (2, &a, &b)] {
+                    let rows = &rows[part * 3..][..3];
+                    let state = |word: &str| {
+                        let seen =
+                            format!(", last seen {}", v["hosts"][part]["seen"].as_str().unwrap());
+                        if silent && part == 1 {
+                            seen
+                        } else {
+                            format!(", {word}")
+                        }
+                    };
+                    let one = |start: String, end: &str| {
+                        let fits = |r: &&String| r.starts_with(&start) && r.ends_with(&state(end));
+                        assert_eq!(rows.iter().filter(fits).count(), 1, "{start} … {end}: {v}");
+                    };
+                    one(format!("sleep, {}/deep · ", folder(own)), "running");
+                    one(
+                        format!("sleep, {}/deep · ", folder(other)),
+                        "in a window there",
+                    );
+                    one(
+                        format!("shell, {}, ", folder(own))
+                            .trim_end_matches(", ")
+                            .into(),
+                        "prompt",
+                    );
+                }
+            };
 
             let both = until("both")?;
             assert_eq!(known(&both, 0), handles[..2], "{both}");
             assert_eq!(known(&both, 1), handles[2..], "{both}");
-            let rows = drawn(&both);
             assert_eq!(known(&both, 2), handles[..2], "{both}");
-            assert!(rows.len() == 6 && running(&rows), "{both}");
-            // The folder tells two terminals of one name apart.
-            let folder = |l: &Lab| l.d.display().to_string();
-            assert!(
-                rows[0].starts_with(&format!("build, {}", folder(&a))),
-                "{both}"
-            );
-            assert!(
-                rows[2].starts_with(&format!("build, {}", folder(&b))),
-                "{both}"
-            );
+            parts(&both, false);
 
             far.refusing.store(true, Ordering::SeqCst);
             fs::write(a.d.join("cut"), b"ok")?;
@@ -5457,19 +5589,7 @@ mod ssh_route {
                 "a silent host lost its terminals"
             );
             assert_ne!(cut["hosts"][1]["note"], "", "no reason: {cut}");
-            let rows = drawn(&cut);
-            assert!(rows.len() == 6 && running(&rows[..2]), "{cut}");
-            assert!(running(&rows[4..]), "{cut}");
-            assert!(
-                rows[2..4].iter().all(|r| r.contains(", last seen ")),
-                "{cut}"
-            );
-            assert!(
-                !rows[2..4]
-                    .iter()
-                    .any(|r| r.contains("running") || r.contains("ended")),
-                "{cut}"
-            );
+            parts(&cut, true);
 
             far.refusing.store(false, Ordering::SeqCst);
             fs::write(a.d.join("back"), b"ok")?;
@@ -5478,7 +5598,7 @@ mod ssh_route {
                 (known(&back, 0), known(&back, 1)),
                 (known(&both, 0), known(&both, 1))
             );
-            assert!(running(&drawn(&back)), "{back}");
+            parts(&back, false);
 
             let visited = until("visited")?;
             // The first was left with control, which its host has back at once: a lease that
@@ -5492,9 +5612,9 @@ mod ssh_route {
                 matches!(launch.try_wait(), Ok(Some(_)))
             })?;
             assert!(said().contains("work: passed"), "{}", said());
-            // Nothing was submitted, also not where it had control.
-            for (l, id) in &ids {
-                assert_eq!(submitted(l, id)?, 0, "something was submitted");
+            // Nothing more was submitted, also not where it had control.
+            for ((l, id), before) in ids.iter().zip(&typed) {
+                assert_eq!(submitted(l, id)?, *before, "something was submitted");
             }
             println!(
                 "work: two hosts in one list, one out of reach ({}), both back, through all four terminals, and through one host's two",
