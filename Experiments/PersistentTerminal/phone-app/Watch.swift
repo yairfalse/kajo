@@ -500,9 +500,10 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         }
         stale.text = said.joined(separator: " ")
         show(stale, trouble || old)
-        show(keyRow, writing)
-        show(enter, writing)
-        show(typing, !composing.ended)
+        show(keyRow, writing && !composing.ended)
+        show(enter, writing && !composing.ended)
+        // A draft outlives its terminal, so that it can be copied.
+        show(typing, !composing.ended || !(draft.text ?? "").isEmpty)
         hint.isHidden = writing
         show(retry, composing.again != nil)
         let warning = visit.error.map { "Could not save the last-terminal shortcut. \(machineStoreMessage($0))" }
@@ -985,6 +986,12 @@ extension WatchController {
                   composing.controller == control, composing.free else {
                 throw Failure(why: "\(expected): \(composing.status)")
             }
+            // VoiceOver stops at the way back and at the words, which say the mode too. While it
+            // is off UIKit does not count a label as a stop; while it is on, every label is one.
+            for case let label as UILabel in bar.subviews { label.isAccessibilityElement = true }
+            refresh()
+            let stops = bar.subviews.filter(\.isAccessibilityElement).count
+            guard stops == 2 else { throw Failure(why: "VoiceOver stops \(stops) times in the bar") }
             // The mode is never shortened, so over a draft it says who has control.
             guard bar.shown.mode == (control ? "WRITE" : "READ ONLY") else {
                 throw Failure(why: "Over a draft, \(role), the status bar says \(bar.shown)")
@@ -1115,12 +1122,20 @@ extension WatchController {
         guard announcements == [grant, release, grant, "Control lost. Read only.", grant, release] else {
             throw Failure(why: "Unexpected control announcements: \(announcements)")
         }
+        draft.text = "not sent yet"
+        textViewDidChange(draft)
         fputs("watch: final\n", stderr)
         try await wait("terminal end") { composing.status == "ended · Read only" }
         guard bar.accessibilityLabel == "Ended. Final screen · read only",
               terminal.alpha == 1, !composing.free, composing.again == nil else {
             throw Failure(why: "Final screen: \(bar.accessibilityLabel ?? "missing"), alpha \(terminal.alpha)")
         }
+        // What was not sent can still be read and copied; without it there is nothing to type into.
+        func inSight() -> Bool { sequence(first: draft as UIView, next: \.superview).allSatisfy { !$0.isHidden } }
+        guard inSight(), draft.text == "not sent yet" else { throw Failure(why: "The end took the draft out of sight") }
+        draft.text = ""
+        textViewDidChange(draft)
+        guard !inSight() else { throw Failure(why: "An ended terminal still offers a command line") }
     }
 
     /// The status bar never hides which terminal a draft goes to, whatever text size the

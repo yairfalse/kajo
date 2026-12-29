@@ -463,7 +463,8 @@ final class StatusLine: UIView {
             isAccessibilityElement = false
             rest.isAccessibilityElement = true
             rest.accessibilityLabel = said
-            mode.isAccessibilityElement = false
+            // `self`: the words given are named the same, and Swift would take the setting for them.
+            self.mode.isAccessibilityElement = false
         } else {
             block.isHidden = !attention
             alone?.isActive = !attention
