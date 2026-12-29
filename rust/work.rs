@@ -11,10 +11,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const INTENT_LIMIT: usize = 200;
-const SHOWN: usize = 256;
+const SHOWN: usize = 100;
+const REMARKS: usize = 32;
 /// Folders in which toimija is asked, and how long all of them may take.
 const ASKED: usize = 32;
-const PATIENCE: Duration = Duration::from_secs(3);
+const PATIENCE: Duration = Duration::from_secs(2);
 /// Longer than `kajo-host` waits for a machine.
 const ANSWER: Duration = Duration::from_secs(40);
 const SHELLS: &[&str] = &[
@@ -28,12 +29,17 @@ pub struct Work {
     /// `None` for a program of another user, such as one under `sudo` on a Mac.
     pub program: Option<String>,
     pub directory: Option<String>,
-    /// When it started, in seconds since 1970.
-    pub since: u64,
-    pub pid: i32,
+    /// When it started, in seconds since 1970. Neither this nor `pid` is known of a program
+    /// that this user may not see.
+    pub since: Option<u64>,
+    pub pid: Option<i32>,
     /// The system's number for the terminal's session: its first process, usually the shell.
     /// `None` when it runs outside any terminal.
     pub session: Option<i32>,
+    /// The `session` of the work that opened this terminal, as an agent does for its commands
+    /// and a terminal app for its tabs.
+    #[serde(default)]
+    pub within: Option<i32>,
 }
 
 /// One machine's answer.
@@ -46,6 +52,9 @@ pub struct Open {
     /// Something may be missing; `warnings` says what.
     pub partial: bool,
     pub warnings: Vec<String>,
+    /// What toimija remarks on its sessions, as where two of them overlap.
+    #[serde(default)]
+    pub remarks: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,6 +73,7 @@ struct Process {
 /// One terminal with something in front that is not a shell at its prompt.
 struct Seat<'a> {
     session: i32,
+    within: Option<i32>,
     /// The process that leads the group in front, if this user may see it.
     front: Option<&'a Process>,
     /// Everything in the terminal, the oldest first.
@@ -76,27 +86,30 @@ fn is_shell(name: &str) -> bool {
     name.is_some_and(|name| SHELLS.contains(&name))
 }
 
-/// Whether `process` was started, directly or not, from another terminal. An agent opens
-/// terminals of its own for its commands: they are part of its work.
-fn is_within(process: &Process, processes: &HashMap<i32, &Process>) -> bool {
+/// The session of the work that opened the terminal of `process`: of its nearest forebear
+/// that is in front in another terminal and not just a shell there.
+fn opened_by(process: &Process, processes: &HashMap<i32, &Process>) -> Option<i32> {
     let mut at = process;
     // Longer chains do not occur; a list taken while processes come and go could loop.
     for _ in 0..64 {
-        let Some(parent) = processes.get(&at.parent) else {
-            return false;
-        };
-        if (parent.terminal).is_some_and(|(it, _)| process.terminal.is_none_or(|(at, _)| at != it))
-        {
-            return true;
+        at = processes.get(&at.parent)?;
+        if let Some((terminal, front)) = at.terminal {
+            let own = process.terminal.is_some_and(|(own, _)| own == terminal);
+            if !own && at.group == front && !is_shell(&at.name) {
+                return Some(at.session);
+            }
         }
-        at = parent;
     }
-    false
+    None
 }
 
 /// The terminals of this user with work in them, and how many are at a prompt. The one in
 /// which `asking`, a process group, is in front is neither: it only asks.
-fn seats(processes: &[Process], asking: i32) -> (Vec<Seat<'_>>, usize) {
+fn seats<'a>(
+    processes: &'a [Process],
+    asking: i32,
+    by_pid: &HashMap<i32, &Process>,
+) -> (Vec<Seat<'a>>, usize) {
     let mut terminals = BTreeMap::<u64, (i32, Vec<&Process>)>::new();
     for process in processes {
         if let Some((terminal, front)) = process.terminal {
@@ -104,7 +117,6 @@ fn seats(processes: &[Process], asking: i32) -> (Vec<Seat<'_>>, usize) {
             seat.1.push(process);
         }
     }
-    let by_pid: HashMap<_, _> = processes.iter().map(|it| (it.pid, it)).collect();
     let mut idle = 0;
     let mut seats = Vec::new();
     for (front, mut all) in terminals.into_values() {
@@ -112,9 +124,6 @@ fn seats(processes: &[Process], asking: i32) -> (Vec<Seat<'_>>, usize) {
             continue;
         }
         all.sort_by_key(|process| (process.since, process.pid));
-        if is_within(all[0], &by_pid) {
-            continue;
-        }
         let mut before = all.iter().filter(|process| process.group == front);
         let nothing = before.clone().next().is_none();
         if !nothing && before.all(|process| is_shell(&process.name)) {
@@ -123,6 +132,7 @@ fn seats(processes: &[Process], asking: i32) -> (Vec<Seat<'_>>, usize) {
         }
         seats.push(Seat {
             session: all[0].session,
+            within: opened_by(all[0], by_pid),
             front: all
                 .iter()
                 .find(|process| process.pid == front)
@@ -172,7 +182,8 @@ fn put_together(
     sessions: &[WorkSession],
     folder: impl Fn(i32) -> Option<String>,
 ) -> (Vec<Work>, usize) {
-    let (seats, idle) = seats(processes, asking);
+    let by_pid: HashMap<_, _> = processes.iter().map(|it| (it.pid, it)).collect();
+    let (seats, idle) = seats(processes, asking, &by_pid);
     let mut told = HashSet::new();
     let mut work = Vec::new();
     for seat in &seats {
@@ -194,9 +205,10 @@ fn put_together(
             directory: front
                 .and_then(|front| folder(front.pid))
                 .or_else(|| shell.and_then(|shell| folder(shell.pid))),
-            since: front.or(shell.copied()).map_or(0, |process| process.since),
-            pid: front.or(shell.copied()).map_or(0, |process| process.pid),
+            since: front.map(|front| front.since),
+            pid: front.map(|front| front.pid),
             session: Some(seat.session),
+            within: seat.within,
         });
     }
     for session in sessions {
@@ -210,9 +222,10 @@ fn put_together(
             intent: intent(session),
             program: agent(session),
             directory: folder(process.pid),
-            since: process.since,
-            pid: process.pid,
+            since: Some(process.since),
+            pid: Some(process.pid),
             session: process.terminal.map(|_| process.session),
+            within: opened_by(process, &by_pid),
         });
     }
     // The newest first.
@@ -225,7 +238,14 @@ struct Report {
     sessions: Vec<WorkSession>,
     #[serde(default)]
     elsewhere: Vec<WorkSession>,
+    #[serde(default)]
+    warnings: Vec<Remark>,
     coverage: Coverage,
+}
+
+#[derive(Deserialize)]
+struct Remark {
+    message: String,
 }
 
 #[derive(Deserialize)]
@@ -253,7 +273,7 @@ fn ask_toimija(toimija: &Path, directory: &Path, deadline: Instant) -> Result<(R
 }
 
 /// Toimija's sessions in every folder where one runs. Without a running one it is not asked.
-fn sessions(folders: Vec<PathBuf>, open: &mut Open) -> Vec<WorkSession> {
+fn sessions(folders: BTreeMap<PathBuf, Vec<i32>>, open: &mut Open) -> Vec<WorkSession> {
     let mut found = Vec::new();
     if folders.is_empty() {
         return found;
@@ -270,8 +290,9 @@ fn sessions(folders: Vec<PathBuf>, open: &mut Open) -> Vec<WorkSession> {
         unclear("Toimija runs in too many folders to ask about all of them.".into());
     }
     let deadline = Instant::now() + PATIENCE;
+    let mut remarks = Vec::new();
     let mut seen = HashSet::new();
-    for folder in folders.iter().take(ASKED) {
+    for (folder, asked) in folders.iter().take(ASKED) {
         match ask_toimija(&toimija, folder, deadline) {
             Ok((report, partial)) => {
                 if partial {
@@ -279,13 +300,58 @@ fn sessions(folders: Vec<PathBuf>, open: &mut Open) -> Vec<WorkSession> {
                     let why = why.and_then(|why| one_line(&why, INTENT_LIMIT));
                     unclear(why.unwrap_or_else(|| "Toimija could not see everything.".into()));
                 }
+                for remark in report.warnings {
+                    let remark = one_line(&remark.message, 400);
+                    remarks.extend(remark.filter(|remark| !remarks.contains(remark)));
+                }
                 let rows = report.sessions.into_iter().chain(report.elsewhere);
                 found.extend(rows.filter(|session| seen.insert(session.id.clone())));
             }
-            Err(error) => unclear(format!("What some work is for is not known: {error}.")),
+            // One that ended since the list was taken has nothing left to say.
+            Err(_) if !asked.iter().any(|pid| runs(*pid)) => {}
+            Err(error) => {
+                let folder = one_line(&folder.to_string_lossy(), 300).unwrap_or_default();
+                unclear(format!(
+                    "What the work in {folder} is for is not known: {error}."
+                ));
+            }
         }
     }
+    if remarks.len() > REMARKS {
+        let more = remarks.len() - REMARKS;
+        remarks.truncate(REMARKS);
+        remarks.push(format!("and {more} more"));
+    }
+    open.remarks = remarks;
     found
+}
+
+/// Whether a process still runs, whoever's it is.
+fn runs(pid: i32) -> bool {
+    // SAFETY: signal 0 is never sent; the call only says whether it could be.
+    let answer = unsafe { libc::kill(pid, 0) };
+    answer == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// The folders in which this user's sessions of toimija run, and the processes in each.
+fn where_toimija_runs(processes: &[Process], open: &mut Open) -> BTreeMap<PathBuf, Vec<i32>> {
+    let mut folders = BTreeMap::<_, Vec<i32>>::new();
+    let mut lost = 0;
+    for process in processes {
+        if process.mine && process.name == "toimija" {
+            match system::directory(process.pid) {
+                Some(folder) => folders.entry(folder).or_default().push(process.pid),
+                None if runs(process.pid) => lost += 1,
+                None => {}
+            }
+        }
+    }
+    if lost > 0 {
+        open.partial = true;
+        let why = "of toimija's sessions could not be asked what they are for: their folder is not known.";
+        open.warnings.push(format!("{lost} {why}"));
+    }
+    folders
 }
 
 /// Everything open on this machine now.
@@ -297,14 +363,7 @@ pub fn open() -> Result<Open> {
             .and_then(|home| one_line(&home, 1024)),
         ..Open::default()
     };
-    let mut folders: Vec<PathBuf> = processes
-        .iter()
-        .filter(|process| process.mine && process.name == "toimija")
-        .filter_map(|process| system::directory(process.pid))
-        .collect();
-    folders.sort();
-    folders.dedup();
-    let sessions = sessions(folders, &mut open);
+    let sessions = sessions(where_toimija_runs(&processes, &mut open), &mut open);
     // SAFETY: getpgrp has no failure and touches no memory.
     let asking = unsafe { libc::getpgrp() };
     let folder = |pid| {
@@ -343,12 +402,20 @@ pub fn open_on(host: &Path, machine: &str) -> Result<Open> {
         let said = one_line(said, 400).unwrap_or_else(|| "it gave no reason".into());
         return Err(Error::new(said));
     }
-    let mut open: Open = serde_json::from_slice(&output.stdout)
-        .map_err(|error| Error::new(format!("its answer could not be read: {error}")))?;
+    let unread = |error| Error::new(format!("its answer could not be read: {error}"));
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(unread)?;
+    if answer["work"].is_null() {
+        let why = answer["warnings"][0].as_str();
+        let why = why.and_then(|why| one_line(why, 400));
+        return Err(Error::new(
+            why.unwrap_or_else(|| "it did not say what is open".into()),
+        ));
+    }
+    let mut open: Open = serde_json::from_value(answer).map_err(unread)?;
     open.home = open.home.and_then(|home| one_line(&home, 1024));
-    open.warnings = (open.warnings.iter())
-        .filter_map(|why| one_line(why, 400))
-        .collect();
+    for said in [&mut open.warnings, &mut open.remarks] {
+        *said = said.iter().filter_map(|why| one_line(why, 400)).collect();
+    }
     for work in &mut open.work {
         work.intent = work
             .intent
@@ -376,11 +443,22 @@ impl Open {
     /// The list as lines of text, for a person.
     pub fn lines(&self, now: u64) -> Vec<String> {
         let mut lines = Vec::new();
+        // What a listed piece of work opened for itself is named with it, unless it says
+        // itself what it is for.
+        let listed: HashSet<i32> = self.work.iter().filter_map(|it| it.session).collect();
+        let part_of = |it: &Work| {
+            let owner = it.within.filter(|_| it.intent.is_none());
+            owner.filter(|owner| listed.contains(owner))
+        };
+        let name = |it: &Work| {
+            let name = it.program.as_deref();
+            name.unwrap_or("a program of another user").to_string()
+        };
         for work in &self.work {
-            let program = work
-                .program
-                .as_deref()
-                .unwrap_or("a program of another user");
+            if part_of(work).is_some() {
+                continue;
+            }
+            let program = name(work);
             let folder = work.directory.as_deref().map(|path| {
                 let home = self.home.as_deref().filter(|home| *home != "/");
                 match home.and_then(|home| path.strip_prefix(home)) {
@@ -388,13 +466,20 @@ impl Open {
                     _ => path.to_string(),
                 }
             });
-            let mut facts = vec![age(work.since, now)];
-            facts.splice(0..0, folder);
+            let mut facts: Vec<String> = folder.into_iter().collect();
+            facts.extend(work.since.map(|since| age(since, now)));
             if let Some(intent) = &work.intent {
                 lines.push(intent.clone());
-                facts.insert(0, program.into());
+                facts.insert(0, program);
             } else {
-                lines.push(program.into());
+                lines.push(program);
+            }
+            let opened: Vec<String> = (self.work.iter())
+                .filter(|it| work.session.is_some() && part_of(it) == work.session)
+                .map(name)
+                .collect();
+            if !opened.is_empty() {
+                facts.push(format!("opened {}", opened.join(", ")));
             }
             lines.push(format!("  {}", facts.join(" · ")));
         }
@@ -411,6 +496,11 @@ impl Open {
                 .iter()
                 .map(|why| format!("Not complete: {why}")),
         );
+        match self.remarks.len() {
+            0 => {}
+            1 => lines.push(format!("Toimija remarks: {}", self.remarks[0])),
+            many => lines.push(format!("Toimija has {many} remarks. --json shows them.")),
+        }
         lines
     }
 }
@@ -611,7 +701,7 @@ mod tests {
         assert_eq!((work.len(), idle), (1, 0));
         assert_eq!(work[0].program.as_deref(), Some("make"));
         assert_eq!(work[0].directory.as_deref(), Some("/folder/of/20"));
-        assert_eq!((work[0].since, work[0].session), (20, Some(10)));
+        assert_eq!((work[0].since, work[0].session), (Some(20), Some(10)));
         // A script is run by a shell, and is work while it runs something.
         let script = [
             process(10, 1, 10, 20, "zsh"),
@@ -664,7 +754,7 @@ mod tests {
     }
 
     #[test]
-    fn what_an_agent_opens_for_itself_is_part_of_its_work() {
+    fn what_a_piece_of_work_opens_is_listed_as_opened_by_it() {
         let processes = [
             process(10, 1, 10, 20, "zsh"),
             process(20, 10, 20, 20, "claude"),
@@ -678,7 +768,34 @@ mod tests {
             elsewhere(process(35, 20, 35, 35, "zsh"), 3, 35),
         ];
         let (work, idle) = put_together(&processes, 0, &[], folder);
-        assert_eq!((work.len(), work[0].pid, idle), (1, 20, 0));
+        let told: Vec<_> = work.iter().map(|it| (it.pid, it.within)).collect();
+        assert_eq!(told, [(Some(31), Some(10)), (Some(20), None)]);
+        assert_eq!(idle, 1);
+        let mut open = Open {
+            work,
+            ..Open::default()
+        };
+        let facts = "  /folder/of/20 · just now · opened make";
+        assert_eq!(open.lines(20), ["claude", facts]);
+        // With words of its own, or without the one that opened it, it stands for itself.
+        open.work[0].intent = Some("Review".into());
+        assert_eq!(open.lines(20).len(), 4);
+        open.work[0].intent = None;
+        open.work.pop();
+        assert_eq!(open.lines(31)[0], "make");
+    }
+
+    #[test]
+    fn a_terminal_app_started_from_a_shell_does_not_take_its_terminals_along() {
+        let processes = [
+            process(10, 1, 10, 10, "zsh"),
+            process(20, 10, 20, 10, "xterm"),
+            elsewhere(process(30, 20, 30, 31, "zsh"), 2, 30),
+            elsewhere(process(31, 30, 31, 31, "vim"), 2, 30),
+        ];
+        let (work, idle) = put_together(&processes, 0, &[], folder);
+        assert_eq!((work.len(), work[0].within, idle), (1, None, 1));
+        assert_eq!(work[0].program.as_deref(), Some("vim"));
     }
 
     #[test]
@@ -701,6 +818,8 @@ mod tests {
         assert_eq!((work.len(), idle), (1, 0));
         assert_eq!(work[0].program, None);
         assert_eq!(work[0].directory.as_deref(), Some("/folder/of/10"));
+        // Its shell's age and number are not its own.
+        assert_eq!((work[0].since, work[0].pid), (None, None));
         // On Linux it is, but its folder is not.
         let mut sudo = process(99, 10, 99, 99, "sudo");
         sudo.mine = false;
@@ -723,9 +842,10 @@ mod tests {
             intent: Some("Fix it".into()),
             program: Some("claude".into()),
             directory: Some("/home/me/project".into()),
-            since: 1000,
-            pid: 1,
+            since: Some(1000),
+            pid: Some(1),
             session: Some(1),
+            within: None,
         };
         let open = Open {
             work: vec![
@@ -734,6 +854,7 @@ mod tests {
                     intent: None,
                     program: None,
                     directory: Some("/home/menu".into()),
+                    since: None,
                     ..work
                 },
             ],
@@ -741,6 +862,7 @@ mod tests {
             home: Some("/home/me".into()),
             partial: true,
             warnings: vec!["one could not be read".into()],
+            remarks: vec!["two share a folder".into()],
         };
         assert_eq!(
             open.lines(1000 + 7200),
@@ -748,9 +870,10 @@ mod tests {
                 "Fix it",
                 "  claude · ~/project · 2 hours",
                 "a program of another user",
-                "  /home/menu · 2 hours",
+                "  /home/menu",
                 "1 terminal waits at its prompt.",
                 "Not complete: one could not be read",
+                "Toimija remarks: two share a folder",
             ]
         );
         assert_eq!(
@@ -759,6 +882,26 @@ mod tests {
         );
         assert_eq!(age(100, 90), "just now");
         assert_eq!(age(0, 86400), "1 day");
+    }
+
+    #[test]
+    fn a_session_that_cannot_be_asked_is_missed_aloud_and_one_that_ended_is_not() {
+        // The system's first process runs, and its folder is nobody else's to know.
+        let hidden = process(1, 0, 1, 1, "toimija");
+        // No process has the first number.
+        let both = [process(i32::MAX, 1, 1, 1, "toimija"), hidden];
+        let mut open = Open::default();
+        assert!(where_toimija_runs(&both[..1], &mut open).is_empty());
+        assert_eq!(open, Open::default());
+        // SAFETY: getuid only reads.
+        if unsafe { libc::getuid() } != 0 {
+            assert!(where_toimija_runs(&both, &mut open).is_empty());
+            assert!(open.partial && open.warnings[0].starts_with("1 of toimija's"));
+        }
+        let me = std::process::id() as i32;
+        assert!(runs(me) && runs(1) && !runs(i32::MAX));
+        let mine = where_toimija_runs(&[process(me, 1, 1, 1, "toimija")], &mut open);
+        assert_eq!(mine.into_values().collect::<Vec<_>>(), [[me]]);
     }
 
     #[test]
@@ -800,7 +943,7 @@ mod tests {
             let one = serde_json::to_string(&session(20, "claude", Some("Fix it"))).unwrap();
             let two = serde_json::to_string(&session(30, "codex", None)).unwrap();
             format!(
-                r#"[ "$*" = "sessions --json" ] || exit 1; echo '{{"sessions":[{one}],"elsewhere":[{two}],"warnings":[],"coverage":{{"status":"{status}","reason":null}}}}'"#
+                r#"[ "$*" = "sessions --json" ] || exit 1; echo '{{"sessions":[{one}],"elsewhere":[{two}],"warnings":[{{"message":"both"}}],"coverage":{{"status":"{status}","reason":null}}}}'"#
             )
         };
         let deadline = || Instant::now() + Duration::from_secs(20);
@@ -808,7 +951,10 @@ mod tests {
             let path = stand_in("toimija", &script);
             let answer = ask_toimija(&path, path.parent().unwrap(), deadline());
             std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
-            answer.map(|(report, partial)| (report.sessions.len(), report.elsewhere.len(), partial))
+            answer.map(|(report, partial)| {
+                assert_eq!(report.warnings[0].message, "both");
+                (report.sessions.len(), report.elsewhere.len(), partial)
+            })
         };
         assert_eq!(ask(answer("available")).unwrap(), (1, 1, false));
         assert_eq!(ask(answer("partial")).unwrap(), (1, 1, true));
@@ -845,6 +991,9 @@ exit 4"#,
             ask("echo '{}'").is_err(),
             "an empty answer is not an empty machine"
         );
+        let alone = r#"echo '{"work":null,"terminals":[],"partial":true,"warnings":["no Kajo beside it"]}'; exit 4"#;
+        let said = ask(alone).unwrap_err().to_string();
+        assert_eq!(said, "no Kajo beside it");
     }
 
     #[cfg(target_os = "linux")]

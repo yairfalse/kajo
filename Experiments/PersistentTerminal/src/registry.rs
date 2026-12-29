@@ -285,19 +285,23 @@ fn listing(root: &Path, h: &str) -> Result<(Vec<serde_json::Value>, Vec<String>)
 }
 /// What is open on this machine, in any terminal: the Kajo core beside this program finds
 /// it. Work in a terminal of this catalogue gets its handle, so that it can be opened.
+/// Where the core cannot say, `work` is null and the terminals are still there.
 fn work(root: &Path, h: &str) -> Result<serde_json::Value> {
-    let out = Command::new(cli_path(&env::current_exe()?))
+    let core = Command::new(cli_path(&env::current_exe()?))
         .args(["work", "--json"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .output()
-        .map_err(|e| bad(&format!("no Kajo beside this helper to ask: {e}")))?;
-    let mut answer: serde_json::Value = serde_json::from_slice(&out.stdout)
-        .map_err(|_| bad("the Kajo beside this helper does not say what is open"))?;
-    let mut open = answer["machines"][0]["open"].take();
-    if !open.is_object() {
-        return Err(bad("the Kajo beside this helper does not say what is open"));
-    }
+        .output();
+    let mut open = core
+        .ok()
+        .and_then(|out| serde_json::from_slice::<serde_json::Value>(&out.stdout).ok())
+        .map(|mut answer| answer["machines"][0]["open"].take())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| {
+            let why =
+                "the Kajo beside this machine's helper does not say what is open; update both";
+            serde_json::json!({"work": null, "partial": true, "warnings": [why]})
+        });
     let (rows, warnings) = listing(root, h)?;
     for work in open["work"].as_array_mut().into_iter().flatten() {
         let shell = work["session"].as_i64().map(|pid| format!("pid={pid}"));

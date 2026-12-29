@@ -57,10 +57,10 @@ kajo work --ssh desk --ssh server  # and these two, over your own SSH
 kajo work --json                   # the same for a program
 ```
 
-Where Toimija sessions run, the list says what each one
-is for, in the words of its `--intent` or of `toimija intent`. Without Toimija you see the
-program and its folder. Terminals that an agent opens for its own commands are part of its
-work and not listed.
+Where Toimija sessions run, the list says what each one is for, in the words of its
+`--intent` or of `toimija intent`. Without Toimija you see the program and its folder. What
+runs in terminals that a piece of work opened, as an agent does for its commands, is named
+with that work.
 
 Another machine needs `kajo` and `kajo-host` of the same version, and an SSH login that asks
 nothing. One that cannot be reached, or whose Kajo is older, is listed as **Not known** and
@@ -70,7 +70,7 @@ is incomplete.
 The list holds names of programs, folders, start times and stated intents. It never holds
 arguments, because these can contain secrets. It does not say whether work goes well, is
 finished or waits for you. On a Mac, a program of another user, such as one under `sudo`,
-has no name in it.
+has no name and no age in it.
 
 `kajo-host rpc` answers the same request, `work`, for a client such as the phone app. There a
 piece of work in a [lasting terminal](terminal.md#lasting-shells-in-the-linux-app) carries the
