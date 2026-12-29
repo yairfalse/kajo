@@ -1157,10 +1157,16 @@ fn rpc_frame(dir: &Path, r: Req) -> std::result::Result<(u8, u64, Vec<u8>), Rpc>
     r.write(&mut s).map_err(Rpc::NotSent)?;
     protocol::read(&mut s).map_err(Rpc::Lost)
 }
+/// How long one call waits for its owner.
+const PATIENCE: Duration = Duration::from_secs(3);
 fn rpc(dir: &Path, r: Req) -> Result<Vec<u8>> {
+    rpc_within(dir, r, PATIENCE)
+}
+/// `rpc` that waits no longer than `patience` for the owner to answer.
+fn rpc_within(dir: &Path, r: Req, patience: Duration) -> Result<Vec<u8>> {
     let mut s = UnixStream::connect(dir.join("socket"))?;
     io::peer(&s)?;
-    s.set_read_timeout(Some(Duration::from_secs(3)))?;
+    s.set_read_timeout(Some(patience))?;
     s.set_write_timeout(Some(Duration::from_secs(2)))?;
     r.write(&mut s)?;
     let (k, _, p) = protocol::read(&mut s)?;

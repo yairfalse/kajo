@@ -7,10 +7,10 @@ use crate::{
 use kajo_client_core::session::{Event, Intent, Reason, Session};
 use std::{
     env,
-    io::{IsTerminal, Read, Result, Write},
+    io::{ErrorKind, IsTerminal, Read, Result, Write},
     os::unix::net::UnixStream,
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
@@ -792,7 +792,9 @@ fn inert(s: &str) -> bool {
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         })
 }
-fn start(alias: Option<&str>) -> Result<Child> {
+/// Starts the relay, on the host over `ssh` or on this machine, with its errors going
+/// to `errors`.
+fn start(alias: Option<&str>, errors: Stdio) -> Result<Child> {
     let mut cmd = if let Some(alias) = alias {
         if alias.is_empty()
             || alias.starts_with('-')
@@ -826,6 +828,9 @@ fn start(alias: Option<&str>) -> Result<Child> {
             "ServerAliveInterval=10",
             "-o",
             "ServerAliveCountMax=3",
+            // Also for a host that takes the connection and then says nothing.
+            "-o",
+            "ConnectTimeout=10",
             "--",
             alias,
         ]);
@@ -833,7 +838,7 @@ fn start(alias: Option<&str>) -> Result<Child> {
         if bin != "kajo-host" && !inert(&bin) {
             return Err(bad("unsafe remote helper path"));
         }
-        c.arg(bin).stderr(Stdio::null());
+        c.arg(bin);
         c
     } else {
         Command::new(env::current_exe()?)
@@ -841,7 +846,105 @@ fn start(alias: Option<&str>) -> Result<Child> {
     cmd.arg("rpc")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(errors)
         .spawn()
+}
+/// Where a relay that stays open says its errors: `ssh` says nothing over the view it
+/// carries.
+fn quiet(alias: Option<&str>) -> Stdio {
+    alias.map_or_else(Stdio::inherit, |_| Stdio::null())
+}
+/// Sends one request over a connection of its own. Returns the host's answer, and
+/// whether the connection then ended as it should: without that the answer still
+/// holds, such as the handle of a terminal that was created.
+fn ask(alias: Option<&str>, request: &[String]) -> Result<(Vec<u8>, bool)> {
+    let mut c = start(alias, alias.map_or_else(Stdio::inherit, |_| Stdio::piped()))?;
+    let said = c.stderr.take().map(last_words);
+    let mut w = c.stdin.take().unwrap();
+    let answer = send(&mut w, CAPS, 0, &serde_json::to_vec(request)?)
+        .and_then(|()| super::protocol::read(&mut c.stdout.take().unwrap()));
+    drop(w);
+    let exit = match &answer {
+        Ok(_) => c.wait()?,
+        // What answered was not Kajo, or it is gone. Neither may keep the caller.
+        Err(_) => end(&mut c, Duration::from_secs(3))?,
+    };
+    match (answer, alias) {
+        (Ok((ACK, _, b)), _) => Ok((b, exit.success())),
+        (Ok((_, _, b)), _) => Err(bad(&clean(&b))),
+        // Nothing came back: `ssh` or the shell on the host knows why.
+        (Err(e), Some(alias))
+            if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::BrokenPipe) =>
+        {
+            let said = said.map_or_else(Vec::new, |said| said());
+            Err(bad(&unanswered(alias, exit.code(), &said)))
+        }
+        (Err(e), Some(alias)) => Err(bad(&format!(
+            "{alias} did not answer as Kajo does ({e}); a login script there may print text"
+        ))),
+        (Err(e), None) => Err(e),
+    }
+}
+/// Waits for the relay to end, and kills it if it has not within `patience`.
+fn end(c: &mut Child, patience: Duration) -> Result<ExitStatus> {
+    let last = Instant::now() + patience;
+    loop {
+        if let Some(exit) = c.try_wait()? {
+            return Ok(exit);
+        }
+        if Instant::now() > last {
+            let _ = c.kill();
+            return c.wait();
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+/// Follows what `ssh` says, so it can never block on it, and keeps the end of it. The
+/// returned call gives that end. It waits only briefly, because a program that `ssh`
+/// started for the connection can hold the pipe open after `ssh` has exited.
+fn last_words(mut from: impl Read + Send + 'static) -> impl FnOnce() -> Vec<u8> {
+    const KEPT: usize = 4096;
+    let kept = Arc::new(Mutex::new(vec![]));
+    let into = kept.clone();
+    let reading = thread::spawn(move || {
+        let mut b = [0; KEPT];
+        while let Ok(n @ 1..) = from.read(&mut b) {
+            let mut kept = into.lock().unwrap();
+            kept.extend_from_slice(&b[..n]);
+            let over = kept.len().saturating_sub(KEPT);
+            kept.drain(..over);
+        }
+    });
+    move || {
+        let end = Instant::now() + Duration::from_millis(500);
+        while !reading.is_finished() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
+        }
+        kept.lock().unwrap().clone()
+    }
+}
+/// Why a host gave no answer, in one line. `ssh` exits with 255 for a failure of its
+/// own and explains it last; 126 and 127 come from the shell on the host, for a helper
+/// it cannot start.
+fn unanswered(alias: &str, exit: Option<i32>, said: &[u8]) -> String {
+    let lines: Vec<_> = said
+        .split(|b| *b == b'\n')
+        .map(clean)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let why = match lines.as_slice() {
+        [] => "ssh gave no reason".into(),
+        // The line before this one says which key, and whether it is new or changed.
+        [.., detail, last] if last.starts_with("Host key verification failed") => detail.clone(),
+        [.., last] => last.clone(),
+    };
+    match exit {
+        Some(255) => format!("no connection to {alias}: {why}"),
+        Some(126 | 127) => format!(
+            "{alias} cannot run Kajo's helper: {why}. Install Kajo there, or put the helper's full path in KAJO_REMOTE_HOST_BIN"
+        ),
+        _ => format!("Kajo's helper on {alias} ended without an answer: {why}"),
+    }
 }
 const HELP: &str = "kajo terminal [--ssh ALIAS] new NAME [HOST_DIRECTORY [PROJECT]] | create NAME [HOST_DIRECTORY [PROJECT]] | list | inspect HANDLE | attach HANDLE [--control|--observe] | watch HANDLE [--until SEQUENCE | --quiet MS] [--timeout MS] | send HANDLE TEXT [--timeout MS] | history HANDLE [START [LIMIT [SEQUENCE]]] | search HANDLE TEXT | result HANDLE FILE:LINE MESSAGE | stop HANDLE | remove HANDLE [--lost]\nAttached view: Ctrl-] d detach, Ctrl-] a take control, Ctrl-] r release, Ctrl-] h history, Ctrl-] s send a line with a receipt (Enter sends it once, Esc cancels; needs control). An observer never changes the PTY.";
 pub(super) fn front(mut a: Vec<String>) -> Result<()> {
@@ -865,16 +968,11 @@ pub(super) fn front(mut a: Vec<String>) -> Result<()> {
             return Err(bad("new needs a terminal; use create for scripting"));
         }
         a[0] = "create".into();
-        let mut c = start(alias.as_deref())?;
-        let mut w = c.stdin.take().unwrap();
-        send(&mut w, CAPS, 0, &serde_json::to_vec(&a)?)?;
-        drop(w);
-        let (k, _, b) = super::protocol::read(&mut c.stdout.take().unwrap())?;
-        let exit = c.wait()?;
-        if k != ACK || !exit.success() {
-            return Err(bad(&clean(&b)));
+        let (answer, confirmed) = ask(alias.as_deref(), &a)?;
+        let id = clean(&answer);
+        if !confirmed {
+            return Err(bad(&format!("connection ended after creating {id}")));
         }
-        let id = clean(&b);
         if id.len() != 98 || !id.split(':').all(|i| io::unhex::<16>(i).is_ok()) {
             return Err(bad("malformed created handle"));
         }
@@ -912,27 +1010,13 @@ pub(super) fn front(mut a: Vec<String>) -> Result<()> {
         }
         return Ok(());
     }
-    let mut c = start(alias.as_deref())?;
-    let mut w = c.stdin.take().unwrap();
-    let mut r = c.stdout.take().unwrap();
-    send(&mut w, CAPS, 0, &serde_json::to_vec(&a)?)?;
-    let res = {
-        let (k, _, b) = super::protocol::read(&mut r)?;
-        if k == ACK {
-            let (out, partial) = management_output(&a[0], &b)?;
-            println!("{out}");
-            if partial {
-                std::process::exit(4)
-            }
-            Ok(())
-        } else {
-            Err(bad(&clean(&b)))
-        }
-    };
-    drop(w);
-    let x = c.wait()?;
-    res?;
-    if !x.success() {
+    let (answer, confirmed) = ask(alias.as_deref(), &a)?;
+    let (out, partial) = management_output(&a[0], &answer)?;
+    println!("{out}");
+    if partial {
+        std::process::exit(4)
+    }
+    if !confirmed {
         return Err(bad("connection ended without confirmation"));
     }
     Ok(())
@@ -952,7 +1036,7 @@ fn send_command(alias: Option<&str>, args: &[String]) -> Result<()> {
         }
         _ => return Err(bad(HELP)),
     };
-    let mut c = start(alias)?;
+    let mut c = start(alias, quiet(alias))?;
     let mut w = c.stdin.take().unwrap();
     let r = c.stdout.take().unwrap();
     send(
@@ -968,15 +1052,7 @@ fn send_command(alias: Option<&str>, args: &[String]) -> Result<()> {
     // Closing the request side ends the relay, which releases control. Kill it only
     // if it does not end: a killed relay leaves its lease to expire.
     drop(w);
-    let end = Instant::now() + Duration::from_secs(3);
-    while c.try_wait()?.is_none() {
-        if Instant::now() > end {
-            let _ = c.kill();
-            break;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    let _ = c.wait();
+    end(&mut c, Duration::from_secs(3))?;
     println!("{}", submit_json(&composer, sequence, problem.as_deref()));
     send_verdict(composer.shown())
 }
@@ -1135,7 +1211,7 @@ fn watch_command(alias: Option<&str>, args: &[String]) -> Result<()> {
             _ => return Err(bad(HELP)),
         }
     }
-    let mut c = start(alias)?;
+    let mut c = start(alias, quiet(alias))?;
     let mut w = c.stdin.take().unwrap();
     let r = c.stdout.take().unwrap();
     send(
@@ -1860,7 +1936,14 @@ fn link(
     tx: &mpsc::SyncSender<Tagged>,
     notify: &UnixStream,
 ) -> Result<Link> {
-    link_child(start(alias)?, handle, policy, number, tx, notify)
+    link_child(
+        start(alias, quiet(alias))?,
+        handle,
+        policy,
+        number,
+        tx,
+        notify,
+    )
 }
 
 fn link_child(

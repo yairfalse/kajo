@@ -252,6 +252,16 @@ A receipt's "written" means the terminal driver took the bytes. In line mode (a 
 
 Not tested: paging history while a submission is outstanding; an old relay or owner against a real host; the relay's own handling of a refused `FEATURES` (only the client's is unit-tested). Limits by design: a busy owner at `FEATURES` turns Send off for that attachment until it reattaches; an observer is told `receipt-v1` although it cannot submit until it takes control; a repeated id with different text gets the original submission's receipt when the lengths match, and "unknown" from the relay when they do not; nothing is written either way.
 
+## Lists
+
+| Result | Evidence | Does not show |
+|---|---|---|
+| Measured: with 2 of 6 terminals frozen, a list took 0.41 s, named those two `unknown`, kept its order and the state of the other four, and named all six running once they were let go on. It took 6.0 s before | `frozen_terminals_do_not_hold_up_the_list_…` | More than 16 frozen terminals; each further 16 add another 400 ms. |
+| Measured: over SSH, a closed port, a host that takes the connection and stays silent, an unknown host key, a changed host key, a refused key and a missing helper each get one line that names the cause. The silent one got no answer in ten minutes before, and now ends after 10 s | `a_list_over_ssh_says_why_the_host_gave_none` | A real network that goes silent; the server is on the same machine. |
+| Measured: the handle of a terminal that was made is printed although the connection then ends badly, and a host that answers with something else is let go within 3 s | `what_a_host_answers_is_kept_or_refused_…` | A helper that starts and never answers: that still waits. |
+
+Times are from one run on a busy Mac, debug build, 29 December 2026.
+
 ## Client core
 
 Step 3 of [Salomoniko](../salomoniko.md), as decided in [the platform boundary](../platform-boundary.md). The replica, the composer, the frame codec and the cell codec are a crate of their own, [`client-core`](../../Experiments/PersistentTerminal/client-core), which `kajo-host` uses by path; their 23 unit tests moved with them, and the host's 29 unit and 29 lifecycle tests pass unchanged on top of it.

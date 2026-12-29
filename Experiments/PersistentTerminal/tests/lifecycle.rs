@@ -461,9 +461,82 @@ fn owner_crash_is_unknown_not_exit_and_stale_handle_cannot_remove_live_resource(
     l.cli(&["remove", &id, "--lost"])?;
     let new = l.cli(&["create", "crash", l.d.to_str().unwrap()])?;
     assert_ne!(new, id);
-    assert!(l.cli(&["inspect", &id]).is_err());
+    let removed = l.cli(&["inspect", &id]).unwrap_err().to_string();
+    assert!(
+        removed.contains("no terminal with this handle"),
+        "{removed}"
+    );
     l.cli(&["stop", &new])?;
     l.cli(&["remove", &new])?;
+    Ok(())
+}
+/// A stopped process, let go on when this is dropped.
+struct Frozen(i32);
+impl Frozen {
+    fn new(pid: i32) -> Self {
+        // SAFETY: a signal to an owner this test started.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+        Self(pid)
+    }
+}
+impl Drop for Frozen {
+    fn drop(&mut self) {
+        // SAFETY: as above.
+        unsafe { libc::kill(self.0, libc::SIGCONT) };
+    }
+}
+/// Name, state and what the owner said of each terminal, in the order of the list.
+fn listed(l: &Lab) -> R<Vec<(String, String, String)>> {
+    let list: serde_json::Value = serde_json::from_str(&l.cli(&["list"])?)?;
+    let word = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_owned();
+    Ok(list["terminals"]
+        .as_array()
+        .ok_or("no terminals")?
+        .iter()
+        .map(|t| (word(&t["name"]), word(&t["state"]), word(&t["observed"])))
+        .collect())
+}
+#[test]
+fn frozen_terminals_do_not_hold_up_the_list_or_change_what_it_says_of_the_rest() -> R<()> {
+    let l = lab("fz")?;
+    let dir = l.d.display().to_string();
+    let names = ["one", "two", "three", "four", "five", "six"];
+    let ids = names
+        .iter()
+        .map(|n| l.cli(&["create", n, &dir]))
+        .collect::<R<Vec<_>>>()?;
+    let _cleanup: Vec<_> = ids.iter().map(|id| Cleanup(&l, id)).collect();
+    let before = listed(&l)?;
+    assert!(before.iter().all(|t| t.1 == "running"), "{before:?}");
+    let owner = |name: &str| -> R<i32> {
+        let seen = &before.iter().find(|t| t.0 == name).ok_or("not listed")?.2;
+        let pid = seen.split(' ').find_map(|w| w.strip_prefix("owner_pid="));
+        Ok(pid.ok_or("no owner")?.parse()?)
+    };
+    let frozen = [Frozen::new(owner("two")?), Frozen::new(owner("five")?)];
+    let asked = Instant::now();
+    let during = listed(&l)?;
+    let took = asked.elapsed();
+    // Each frozen owner used to hold the list for three seconds, one after the other.
+    assert!(took < Duration::from_secs(2), "the list took {took:?}");
+    for (name, state, observed) in &during {
+        if ["two", "five"].contains(&name.as_str()) {
+            assert_eq!(
+                (state.as_str(), observed.as_str()),
+                ("unknown", ""),
+                "{name}"
+            );
+        } else {
+            assert_eq!(state, "running", "{name}");
+        }
+    }
+    let order = |t: &[(String, String, String)]| t.iter().map(|t| t.0.clone()).collect::<Vec<_>>();
+    assert_eq!(order(&during), order(&before), "the list changed its order");
+    drop(frozen);
+    wait_for("both to answer again", || {
+        listed(&l).is_ok_and(|t| t.iter().all(|t| t.1 == "running"))
+    })?;
+    println!("a list with 2 of 6 terminals frozen took {took:?}");
     Ok(())
 }
 #[test]
@@ -5600,18 +5673,10 @@ mod ssh_route {
         Ok(())
     }
 
-    /// The view attached to `watched` over the system `ssh`, run by the viewer's
-    /// shell, through `port`. Its SSH configuration pins this lab's host key and
-    /// client key; the helper it starts on the host runs the lab's relay.
-    fn view_over_ssh(
-        l: &Lab,
-        s: &Sshd,
-        port: u16,
-        watched: &str,
-        viewer: &str,
-        v: &mut Peer,
-        policy: &str,
-    ) -> R<()> {
+    /// What the system `ssh` needs to reach this lab through `port` as `kajo-test`:
+    /// a configuration that pins the lab's host key and client key, and the helper to
+    /// start on the host, which runs the lab's relay.
+    fn ssh_files(l: &Lab, s: &Sshd, port: u16) -> R<(PathBuf, PathBuf)> {
         let d = l.d.join("ssh");
         let known = d.join("known_hosts");
         fs::write(&known, format!("[127.0.0.1]:{port} {}", s.host_key))?;
@@ -5636,6 +5701,170 @@ mod ssh_route {
         )?;
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o755))?;
+        Ok((config, helper))
+    }
+
+    #[test]
+    fn a_list_over_ssh_says_why_the_host_gave_none() -> R<()> {
+        let l = lab("lw")?;
+        let id = l.cli(&["create", "far", l.d.to_str().unwrap()])?;
+        let _cleanup = Cleanup(&l, &id);
+        let s = sshd(&l)?;
+        let (config, helper) = ssh_files(&l, &s, s.port)?;
+        keygen(&l.d.join("ssh/stranger"))?;
+        let good = fs::read_to_string(&config)?;
+        let (port, key) = (format!("Port {}", s.port), s.key_file.clone());
+        let ssh = |file: &str| l.d.join("ssh").join(file).display().to_string();
+        // Nobody listens on the first; the second takes connections and says nothing.
+        let closed = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+        let silent = TcpListener::bind("127.0.0.1:0")?;
+        let silent_port = format!("Port {}", silent.local_addr()?.port());
+        fs::write(ssh("nobody"), "")?;
+        let other = fs::read_to_string(ssh("client.pub"))?;
+        fs::write(ssh("changed"), format!("[127.0.0.1]:{} {other}", s.port))?;
+        let known = ssh("known_hosts");
+        let helper = helper.display().to_string();
+        let cases = [
+            ("good", good.clone(), helper.clone(), ""),
+            (
+                "closed",
+                good.replace(&port, &format!("Port {closed}")),
+                helper.clone(),
+                "no connection to kajo-test: ssh: connect to host 127.0.0.1",
+            ),
+            (
+                "silent",
+                good.replace(&port, &silent_port),
+                helper.clone(),
+                "timed out",
+            ),
+            (
+                "unknown key",
+                good.replace(&known, &ssh("nobody")),
+                helper.clone(),
+                "host key is known for",
+            ),
+            (
+                "changed key",
+                good.replace(&known, &ssh("changed")),
+                helper.clone(),
+                "has changed",
+            ),
+            (
+                "refused",
+                good.replace(&key, &ssh("stranger")),
+                helper.clone(),
+                "Permission denied",
+            ),
+            (
+                "no helper",
+                good.clone(),
+                ssh("missing-helper"),
+                "kajo-test cannot run Kajo's helper",
+            ),
+        ];
+        thread::scope(|scope| -> R<()> {
+            let runs: Vec<_> = cases
+                .iter()
+                .enumerate()
+                .map(|(i, (name, config, helper, why))| {
+                    let (l, file) = (&l, ssh(&format!("config-{i}")));
+                    let run = scope.spawn(move || {
+                        fs::write(&file, config).map_err(|e| e.to_string())?;
+                        l.cmd()
+                            .env("KAJO_SSH_CONFIG", &file)
+                            .env("KAJO_REMOTE_HOST_BIN", helper)
+                            .args(["--ssh", "kajo-test", "list"])
+                            .output()
+                            .map_err(|e| e.to_string())
+                    });
+                    (name, why, run)
+                })
+                .collect();
+            for (name, why, run) in runs {
+                let o = run.join().map_err(|_| "a run panicked")??;
+                let said = String::from_utf8_lossy(&o.stderr).trim().to_owned();
+                if why.is_empty() {
+                    assert!(o.status.success(), "{name}: {said}");
+                    assert!(String::from_utf8_lossy(&o.stdout).contains(&id), "{name}");
+                } else {
+                    assert_eq!(o.status.code(), Some(1), "{name}: {said}");
+                    assert!(o.stdout.is_empty(), "{name} printed a list");
+                    assert!(said.contains(why), "{name}: {said}");
+                    assert_eq!(said.lines().count(), 1, "{name}: {said}");
+                    println!("{name}: {said}");
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn what_a_host_answers_is_kept_or_refused_whatever_its_connection_does_next() -> R<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let l = lab("la")?;
+        let s = sshd(&l)?;
+        let (config, helper) = ssh_files(&l, &s, s.port)?;
+        let run = |name: &str, script: &str, args: &[&str]| -> R<std::process::Output> {
+            let path = l.d.join("ssh").join(name);
+            fs::write(&path, format!("#!/bin/sh\n{script}\n"))?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+            Ok(l.cmd()
+                .env("KAJO_SSH_CONFIG", &config)
+                .env("KAJO_REMOTE_HOST_BIN", &path)
+                .args(["--ssh", "kajo-test"])
+                .args(args)
+                .output()?)
+        };
+        // The terminal was made, then the connection ended badly: its handle is shown,
+        // or nobody could find it again.
+        let real = helper.display();
+        let dir = l.d.display().to_string();
+        let made = run(
+            "cut-late",
+            &format!("'{real}' \"$@\"; exit 3"),
+            &["create", "kept", &dir],
+        )?;
+        let id = String::from_utf8(made.stdout)?.trim().to_owned();
+        let _cleanup = Cleanup(&l, &id);
+        let said = String::from_utf8_lossy(&made.stderr).into_owned();
+        assert_eq!(made.status.code(), Some(1), "{said}");
+        assert!(said.contains("ended without confirmation"), "{said}");
+        assert!(l.cli(&["inspect", &id])?.contains("\"state\":\"running\""));
+        // Something else answers, and stays.
+        let asked = Instant::now();
+        let other = run(
+            "not-kajo",
+            "echo 'Welcome to this machine, please read the notice'; exec sleep 30",
+            &["list"],
+        )?;
+        let said = String::from_utf8_lossy(&other.stderr).into_owned();
+        assert!(
+            asked.elapsed() < Duration::from_secs(15),
+            "it waited for {said}"
+        );
+        assert_eq!(other.status.code(), Some(1), "{said}");
+        assert!(other.stdout.is_empty());
+        println!("a made terminal was kept; something else: {}", said.trim());
+        assert!(
+            said.contains("kajo-test did not answer as Kajo does"),
+            "{said}"
+        );
+        Ok(())
+    }
+
+    /// The view attached to `watched` over the system `ssh`, run by the viewer's
+    /// shell, through `port`.
+    fn view_over_ssh(
+        l: &Lab,
+        s: &Sshd,
+        port: u16,
+        watched: &str,
+        viewer: &str,
+        v: &mut Peer,
+        policy: &str,
+    ) -> R<()> {
+        let (config, helper) = ssh_files(l, s, port)?;
         hold(v)?;
         v.send(
             5,
