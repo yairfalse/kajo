@@ -513,14 +513,17 @@ fn frozen_terminals_do_not_hold_up_the_list_or_change_what_it_says_of_the_rest()
         let pid = seen.split(' ').find_map(|w| w.strip_prefix("owner_pid="));
         Ok(pid.ok_or("no owner")?.parse()?)
     };
-    let frozen = [Frozen::new(owner("two")?), Frozen::new(owner("five")?)];
+    // All but one: asked one after another they would take two seconds together.
+    let frozen = names[1..]
+        .iter()
+        .map(|name| Ok(Frozen::new(owner(name)?)))
+        .collect::<R<Vec<_>>>()?;
     let asked = Instant::now();
     let during = listed(&l)?;
     let took = asked.elapsed();
-    // Each frozen owner used to hold the list for three seconds, one after the other.
-    assert!(took < Duration::from_secs(2), "the list took {took:?}");
+    assert!(took < Duration::from_millis(1500), "the list took {took:?}");
     for (name, state, observed) in &during {
-        if ["two", "five"].contains(&name.as_str()) {
+        if name != "one" {
             assert_eq!(
                 (state.as_str(), observed.as_str()),
                 ("unknown", ""),
@@ -533,10 +536,10 @@ fn frozen_terminals_do_not_hold_up_the_list_or_change_what_it_says_of_the_rest()
     let order = |t: &[(String, String, String)]| t.iter().map(|t| t.0.clone()).collect::<Vec<_>>();
     assert_eq!(order(&during), order(&before), "the list changed its order");
     drop(frozen);
-    wait_for("both to answer again", || {
+    wait_for("all to answer again", || {
         listed(&l).is_ok_and(|t| t.iter().all(|t| t.1 == "running"))
     })?;
-    println!("a list with 2 of 6 terminals frozen took {took:?}");
+    println!("a list with 5 of 6 terminals frozen took {took:?}");
     Ok(())
 }
 #[test]
@@ -5831,6 +5834,19 @@ mod ssh_route {
         assert_eq!(made.status.code(), Some(1), "{said}");
         assert!(said.contains("ended without confirmation"), "{said}");
         assert!(l.cli(&["inspect", &id])?.contains("\"state\":\"running\""));
+        // The answer came, and the connection stays: the answer is not kept back.
+        let asked = Instant::now();
+        let stays = run(
+            "stays",
+            &format!("'{real}' \"$@\"; exec sleep 30"),
+            &["list"],
+        )?;
+        assert!(
+            asked.elapsed() < Duration::from_secs(15),
+            "the list was kept back"
+        );
+        assert!(String::from_utf8_lossy(&stays.stdout).contains(&id));
+        assert_eq!(stays.status.code(), Some(1));
         // Something else answers, and stays.
         let asked = Instant::now();
         let other = run(

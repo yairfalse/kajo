@@ -864,11 +864,9 @@ fn ask(alias: Option<&str>, request: &[String]) -> Result<(Vec<u8>, bool)> {
     let answer = send(&mut w, CAPS, 0, &serde_json::to_vec(request)?)
         .and_then(|()| super::protocol::read(&mut c.stdout.take().unwrap()));
     drop(w);
-    let exit = match &answer {
-        Ok(_) => c.wait()?,
-        // What answered was not Kajo, or it is gone. Neither may keep the caller.
-        Err(_) => end(&mut c, Duration::from_secs(3))?,
-    };
+    // A connection that stays open must not keep the answer from the caller, nor
+    // something that is not Kajo keep the caller.
+    let exit = end(&mut c, Duration::from_secs(5))?;
     match (answer, alias) {
         (Ok((ACK, _, b)), _) => Ok((b, exit.success())),
         (Ok((_, _, b)), _) => Err(bad(&clean(&b))),

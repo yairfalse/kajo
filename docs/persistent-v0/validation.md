@@ -256,11 +256,12 @@ Not tested: paging history while a submission is outstanding; an old relay or ow
 
 | Result | Evidence | Does not show |
 |---|---|---|
-| Measured: with 2 of 6 terminals frozen, a list took 0.41 s, named those two `unknown`, kept its order and the state of the other four, and named all six running once they were let go on. It took 6.0 s before | `frozen_terminals_do_not_hold_up_the_list_…` | More than 16 frozen terminals; each further 16 add another 400 ms. |
+| Measured, macOS and Linux: with 5 of 6 terminals frozen, a list took 0.41 s, named those five `unknown`, kept its order and the state of the sixth, and named all six running once they were let go on. Before, two frozen ones took 6.0 s | `frozen_terminals_do_not_hold_up_the_list_…` | More than 16 frozen terminals; each further 16 add another 400 ms. |
+| Measured, Linux: connecting to a stopped process whose queue is full ends in time. Without the bound it hung until the run was ended after 15 s. macOS refuses such a connection by itself | `connecting_to_a_stopped_process_…` | A view attaching to such a terminal still connects without a bound. |
 | Measured: over SSH, a closed port, a host that takes the connection and stays silent, an unknown host key, a changed host key, a refused key and a missing helper each get one line that names the cause. The silent one got no answer in ten minutes before, and now ends after 10 s | `a_list_over_ssh_says_why_the_host_gave_none` | A real network that goes silent; the server is on the same machine. |
-| Measured: the handle of a terminal that was made is printed although the connection then ends badly, and a host that answers with something else is let go within 3 s | `what_a_host_answers_is_kept_or_refused_…` | A helper that starts and never answers: that still waits. |
+| Measured, macOS and Linux: an answer is printed although the connection then ends badly or stays open, such as the handle of a terminal that was made; a host that answers with something else is let go within 5 s | `what_a_host_answers_is_kept_or_refused_…` | A helper that starts and never answers: that still waits. |
 
-Times are from one run on a busy Mac, debug build, 29 December 2026.
+Times are from single runs, debug builds, on a busy Mac and a virtual machine on it, 29 December 2026.
 
 ## Client core
 
