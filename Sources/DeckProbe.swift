@@ -416,13 +416,16 @@ extension KajoApp {
         let before = names.map { ProcessInfo.processInfo.environment[$0] }
         defer { for (name, value) in zip(names, before) { value.map { _ = setenv(name, $0, 1) } ?? { _ = unsetenv(name) }() } }
         for pane in [left, right] { deck.close(pane) } // the deck holds a limited number
-        for (said, characters) in [(nil, "UTF-8"), ("C", "US-ASCII")] as [(String?, String)] {
+        for chosen in [nil] + names {
             for name in names { unsetenv(name) }
-            if let said { setenv("LC_ALL", said, 1) }
-            let shell = try openShell(try folder("characters-\(characters)"), workspace: "characters")
+            if let chosen { setenv(chosen, "C", 1) }
+            let characters = chosen == nil ? "UTF-8" : "US-ASCII"
+            let shell = try openShell(try folder("characters-\(chosen ?? "none")"), workspace: "characters")
             try await started(shell)
             shell.probeType("echo \"<$(locale charmap)>\"\r")
-            try await waitFor("a shell that counts in \(characters)") { output(shell).contains("<\(characters)>") }
+            try await waitFor("a shell that counts in \(characters) with \(chosen ?? "nothing") set") {
+                output(shell).contains("<\(characters)>")
+            }
             deck.close(shell)
         }
         print("PASS Kajo.app: a shell counts in UTF-8 when nothing says which characters, and keeps the person's choice.")
