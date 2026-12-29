@@ -13,6 +13,7 @@ mod io;
 mod look;
 mod marks;
 pub use look::Heard;
+mod signs;
 pub use marks::Marked;
 mod registry;
 use engine::Engine;
@@ -434,6 +435,7 @@ struct Owner {
     pty_bytes: u64,
     ledger: Ledger,
     readers: look::Readers,
+    teller: signs::Teller,
     /// Bytes written to the terminal for submissions, for `inspect`.
     submitted: u64,
 }
@@ -454,6 +456,7 @@ fn new_owner(exec: Execution, inc: [u8; 16], key: [u8; 32]) -> Owner {
         pty_bytes: 0,
         ledger: Ledger::new(Ledger::IDS),
         readers: look::Readers::default(),
+        teller: signs::Teller::default(),
         submitted: 0,
     }
 }
@@ -531,7 +534,8 @@ impl Owner {
             E::Bytes(v) => {
                 self.exec.feed(&v);
                 self.pty_bytes += v.len() as u64;
-                self.event(VT, &v)
+                self.event(VT, &v);
+                self.teller.tell(&mut self.exec.term)?
             }
             E::ReadFailure => return Err(bad("PTY read failure; outcome unknown")),
             E::Eof => {
@@ -786,6 +790,7 @@ impl Owner {
             }
             FEATURES => try_send(tx, frame(ACK, self.seq, RECEIPT_V1)),
             PAGE => self.page(&r, tx)?,
+            SIGNS => self.teller.begin(&mut self.exec.term, tx, alive)?,
             LOOK => {
                 let answer = self
                     .readers

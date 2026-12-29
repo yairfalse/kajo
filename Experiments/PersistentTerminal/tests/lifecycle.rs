@@ -218,6 +218,46 @@ fn look(pane: &mut Peer, act: serde_json::Value) -> R<serde_json::Value> {
     Ok(serde_json::from_slice(head)?)
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_desk_pane_hears_the_title_the_bell_and_the_cursor() -> R<()> {
+    use kajo_client_core::protocol::{END, INPUT, SIGNS};
+    let l = lab("pfh")?;
+    let id = l.cli(&["create", "signs", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut desk = l.relay(&id, "control", "pane-rpc")?;
+    // Beside the screens, and beside the notice that somebody else has control.
+    let hear = |desk: &mut Peer| -> R<serde_json::Value> {
+        loop {
+            if let (SIGNS, said) = desk.get()? {
+                return Ok(serde_json::from_slice(&said)?);
+            }
+        }
+    };
+    let first = hear(&mut desk)?;
+    assert_eq!((&first["title"], &first["bells"]), (&"".into(), &0.into()));
+    desk.send(INPUT, b"printf '\\033]2;building\\007\\007\\033[5 q'\r")?;
+    let mut said = hear(&mut desk)?;
+    while said["bells"] == 0 || said["title"] != "building" || said["shape"] != "Bar" {
+        said = hear(&mut desk)?;
+    }
+    assert_eq!(
+        (&said["bells"], &said["steady"]),
+        (&1.into(), &false.into())
+    );
+    // One that comes later learns how it stands, though it has no control.
+    let mut late = l.relay(&id, "control", "pane-rpc")?;
+    assert_eq!(hear(&mut late)?, said);
+    // It is no part of the screens' order, so both still end as they should.
+    desk.send(INPUT, b"exit\r")?;
+    for pane in [&mut desk, &mut late] {
+        pane.until(END)?;
+        drop(pane.w.take());
+        assert!(pane.c.wait()?.success());
+    }
+    Ok(())
+}
+
 /// Reading apart is between a pane and its owner. A phone may not rely on it.
 #[test]
 fn another_computer_cannot_ask_for_a_reader() -> R<()> {

@@ -103,6 +103,9 @@ pub const SUBMIT: u8 = 24;
 /// Reads a terminal away from its running screen, with a selection and a search (op, and the
 /// frame kind of each answer). Only between parts of Kajo on the same computer.
 pub const LOOK: u8 = 26;
+/// Tells what a program says to its tab apart from the screen, now and whenever it changes (op,
+/// and the kind of each frame). As local as `LOOK`.
+pub const SIGNS: u8 = 27;
 /// What happened to one submission (frame kind).
 pub const RECEIPT: u8 = 25;
 /// The capability that `SUBMIT` and `RECEIPT` are carried end to end.

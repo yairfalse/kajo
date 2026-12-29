@@ -40,13 +40,14 @@ A dash means it is missing.
 | Option or Alt as Meta | Yes | Yes, except where Option types an ASCII character | Yes | Yes | Yes |
 | Font, theme, text zoom | Yes | Yes | Yes | Yes | Yes |
 | Tells programs that ask the theme's text, ground and cursor | Not tested | Yes, but not in a hosted shell | Not tested | Yes | — |
-| Cursor shape, from the settings and from programs | Yes | Yes; a hosted shell from the settings only | Yes | Yes | From the settings |
-| Cursor blinks, unless a program wants it steady | Only with the System cursor (#157) | Yes; a hosted shell always blinks | Yes | Yes | By the desktop's setting only |
+| Cursor shape, from the settings and from programs | Yes | Yes | Yes | Yes | Yes |
+| Cursor blinks, unless a program wants it steady | Only with the System cursor (#157) | Yes; a hosted shell always blinks | Yes | Yes | Yes |
 | Line spacing and history size from the settings | Yes | Yes, but a host decides how much history it keeps | Yes | Yes | Line spacing |
 | Commands on selected text | Yes | Yes, but not in a hosted shell | Yes | Yes | Not tested |
 | Splits of the same kind | Yes | Yes | Yes | Yes | —, adds a shell of the usual kind |
 | Reopened with a saved workspace | Yes | Yes | Yes | Yes | As a shell of the usual kind |
-| Follows directory and title | Yes | Yes | Yes | Yes | — |
+| Follows directory and title | Yes | Yes | Yes | Yes | The title |
+| The bell marks the tab | Yes | Yes | Yes | Yes | Yes |
 | Screen reader | SwiftTerm's | Text and ranges, by probe only | VTE's | Text, words, lines, caret, selection and what changed, by a test only | Not tested |
 | Agent panes | Yes | Yes | Yes | Yes | — |
 | Shift+Return and other keys that programs can ask for | Yes | Yes, but not in a hosted shell | Not checked | Yes, but not Ctrl with a digit | — |
@@ -400,8 +401,10 @@ another window or device has control. Its place in the output is its own: nobody
 screen moves. It keeps 512 KiB, whatever the settings say, and after its shell ends only
 the last screen. A shell that an older Kajo started shows its running screen only.
 
-A lasting tab keeps the name of the folder it started in. It does not follow
-the shell's directory or title and does not report a bell yet. Its shell starts with a clean environment, so `kajo attention` and
+A lasting tab has the name of the folder it started in until a program sets a title, and a
+bell marks it, like any other tab. Its cursor looks as the program asks. All three also while
+another window or device has control. A bell from before the tab was opened does not count.
+It does not follow the shell's directory yet. Its shell starts with a clean environment, so `kajo attention` and
 `kajo review` do not work in it. A saved workspace reopens it as a shell of the usual kind.
 
 `rust/lasting.rs` starts, lists and forgets lasting shells for either desktop.

@@ -103,6 +103,17 @@ asks again until it ends. An owner keeps eight readers, and the one it heard of 
 gives way. An owner from before this refuses the operation. The relay then sends an empty answer,
 and the pane shows the running screen only, as before.
 
+### What a program tells its tab
+
+Titles, the bell and the cursor's shape are not on the screen. A desktop pane's relay asks the
+owner for them on a connection of their own (`SIGNS`, op and frame kind 27), and the owner
+answers with how they stand and then again whenever one changes: JSON with the title, a
+count that goes up when the bell rang, and the cursor's shape and whether it is steady. The
+count lets a pane that missed something see that the bell rang. These frames have sequence zero
+and are no part of the order of screens. As with `LOOK`, this is between parts of one build on
+one computer: the relay for other computers does not ask, and an owner from before this refuses.
+Then the tab keeps its folder's name, and no bell marks it.
+
 ### Native history pages (#97)
 
 The owner owns retention, the sequence and the VT row wrap flags. A relay

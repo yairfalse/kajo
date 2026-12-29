@@ -36,6 +36,7 @@ pub struct Hosted {
     refusal: Option<String>,
     page: Option<std::result::Result<HistoryPage, HistoryError>>,
     look: Looking,
+    signs: crate::signs::Heeded,
     #[cfg(target_os = "macos")]
     previous: Vec<Arc<view::PaintedRow>>,
 }
@@ -106,6 +107,7 @@ impl Hosted {
             } else {
                 Looking::default()
             },
+            signs: Default::default(),
             #[cfg(target_os = "macos")]
             previous: Vec::new(),
         })
@@ -159,6 +161,10 @@ impl Hosted {
             }
             if k == LOOK {
                 self.look.hear(&p);
+                continue;
+            }
+            if k == SIGNS {
+                changed |= self.signs.hear(&p);
                 continue;
             }
             let event = self.core.frame(n, k, seq, &p);
@@ -290,11 +296,13 @@ impl Hosted {
         }
         let live = self.core.replica.grid().meta;
         let view = self.look.view(self.core.replica.sequence(), &live);
+        let (shape, blinks) = self.signs.cursor();
         let mut frame = PaneFrame {
             meta: live,
             ended: matches!(self.core.replica.status(), view::Status::Ended { .. }),
             place: (0, if view == 0 { 0 } else { live[8].into() }),
-            blinks: true,
+            shape,
+            blinks,
             finds: self.look.finds,
             view,
             marks: self.look.marks,
@@ -374,6 +382,16 @@ impl Hosted {
     /// Ask for the selected text.
     pub fn copy(&mut self) {
         self.look(Act::Copy);
+    }
+
+    /// The title that the program set, if it changed since the last call.
+    pub fn take_title(&mut self) -> Option<String> {
+        self.signs.take_title()
+    }
+
+    /// Whether the terminal bell rang since the last call.
+    pub fn take_bell(&mut self) -> bool {
+        self.signs.take_bell()
     }
 
     /// What was found or copied since.
@@ -584,6 +602,10 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
     let mut fenced = refused.is_some();
     let mut warned_unsent = false;
     let mut look = None;
+    if pane {
+        let (dir, out) = (dir.to_owned(), out.clone());
+        thread::spawn(move || relay_signs(&dir, inc, &out));
+    }
 
     let result = (|| {
         if token.is_some() {
@@ -824,6 +846,29 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
         }
     }
     result
+}
+/// Passes on what the program tells its tab, for as long as both ends are there. An owner that
+/// an older Kajo started refuses to say, and then the tab shows what it did before.
+fn relay_signs(dir: &Path, inc: [u8; 16], out: &Sink) -> Result<()> {
+    loop {
+        let mut owner = UnixStream::connect(dir.join("socket"))?;
+        io::peer(&owner)?;
+        Req {
+            op: SIGNS,
+            key: [0; 32],
+            inc,
+            data: vec![],
+        }
+        .write(&mut owner)?;
+        while let Ok((kind, _, b)) = super::protocol::read(&mut owner) {
+            if kind != SIGNS {
+                return Ok(());
+            }
+            emit(out, SIGNS, 0, &b)?;
+        }
+        // It could not keep up, or the terminal ended. Then there is no socket soon.
+        thread::sleep(Duration::from_millis(500));
+    }
 }
 /// Reads for this viewer, apart from the commands, so that neither waits for the other.
 struct Look {
@@ -3629,6 +3674,7 @@ mod final_frames {
                 refusal: None,
                 page: None,
                 look: Looking::default(),
+                signs: Default::default(),
             };
             let mut push = |kind, seq, bytes| {
                 tx.send((generation, Ok((kind, seq, bytes)))).unwrap();
@@ -3747,6 +3793,7 @@ mod final_frames {
             refusal: None,
             page: None,
             look: Looking::default(),
+            signs: Default::default(),
         };
         let mut push = |kind, bytes: &[u8]| {
             tx.send((generation, Ok((kind, 0, bytes.to_vec()))))
