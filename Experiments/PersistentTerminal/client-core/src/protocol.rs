@@ -97,6 +97,15 @@ pub const PROFILE: &[u8] =
 pub const FEATURES: u8 = 23;
 /// Submits drafted text under a request id; answered by exactly one `RECEIPT`.
 pub const SUBMIT: u8 = 24;
+/// From a viewer: it has every update up to this sequence. From the relay: it listens to
+/// that, and lets only so much be on the way unseen.
+pub const SEEN: u8 = 29;
+/// Several updates in one (frame kind): the first of their sequences, then as `ROWS`. The
+/// frame itself has the last.
+pub const JOINED: u8 = 30;
+/// As the sequence of a `RENEW`: this viewer can say what it has seen. Older relays ignore
+/// it there; one that knows it answers `SEEN`.
+pub const ASK_SEEN: u64 = 1;
 /// What happened to one submission (frame kind).
 pub const RECEIPT: u8 = 25;
 /// The capability that `SUBMIT` and `RECEIPT` are carried end to end.

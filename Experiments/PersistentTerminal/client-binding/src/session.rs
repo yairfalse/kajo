@@ -151,11 +151,9 @@ impl Session {
             }),
         };
         session.send(CAPS, &attach)?;
-        session.send_frames(&protocol::frame(
-            FEATURES,
-            protocol::ASK_HISTORY,
-            protocol::REPEAT_TOTAL_V1,
-        ))?;
+        let mut asks = protocol::frame(FEATURES, protocol::ASK_HISTORY, protocol::REPEAT_TOTAL_V1);
+        asks.extend(protocol::frame(RENEW, protocol::ASK_SEEN, &[]));
+        session.send_frames(&asks)?;
         let shared = session.shared.clone();
         let writer = session.writer.clone();
         let spawned = |e: std::io::Error| format!("could not start a thread: {e}");
@@ -174,6 +172,16 @@ impl Session {
                         // Fence requests (including renewals) already queued behind a
                         // write. Never wait for another read or for the writer lock.
                         writer.closing.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    let seen = st.core.seen();
+                    drop(st);
+                    if let Some(seq) = seen
+                        && let Err(why) =
+                            write_frames(&writer, &protocol::frame(protocol::SEEN, seq, &[]))
+                    {
+                        lock(m).broken(&why);
+                        cv.notify_all();
                         break;
                     }
                 }
