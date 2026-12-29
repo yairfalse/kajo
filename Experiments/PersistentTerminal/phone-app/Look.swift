@@ -380,10 +380,12 @@ final class Head: UIControl {
 final class Row: UIControl {
     enum Mark { case none, lit, hollow, faint }
 
-    init(_ name: String, under: String, state: String = "→", machine: Bool = false, mark: Mark = .none) {
+    /// `lines` is for a title that is a sentence: it wraps between words and is cut after so many.
+    init(_ name: String, under: String, state: String = "→", machine: Bool = false, mark: Mark = .none, lines: Int = 0) {
         super.init(frame: .zero)
         let title = Look.label(name, font: machine ? Look.mono(16, .medium) : Look.sans(18, .medium))
-        title.lineBreakMode = .byCharWrapping
+        title.lineBreakMode = lines > 0 ? .byTruncatingTail : .byCharWrapping
+        title.numberOfLines = lines
         let detail = Look.label(under, font: Look.mono(12), color: Look.quiet)
         detail.lineBreakMode = .byCharWrapping
         let words = UIStackView(arrangedSubviews: [title, detail])

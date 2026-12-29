@@ -97,7 +97,11 @@ final class TerminalsController: Page {
         rows = read.rows.sorted(by: Listed.before)
         list.arrangedSubviews.forEach { $0.removeFromSuperview() }
         for (at, row) in rows.enumerated() {
-            let line = Row(row.name, under: [row.word, row.place(for: machine.user)].filter { !$0.isEmpty }.joined(separator: " · "))
+            let line = Row(
+                row.doing?.title ?? row.name,
+                under: [row.word, row.doing?.facts(for: machine.user, now: Date()) ?? row.place(for: machine.user)]
+                    .filter { !$0.isEmpty }.joined(separator: " · "),
+                lines: row.doing == nil ? 0 : 3)
             line.tag = at
             line.addTarget(self, action: #selector(open(_:)), for: .touchUpInside)
             list.addArrangedSubview(line)

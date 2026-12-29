@@ -720,10 +720,23 @@ enum Listing {
     /// `whole` only where the machine read all of its terminals, warned of nothing and
     /// every entry is among the rows: only then is the number of rows a count. `listed`
     /// where it gave a list at all.
-    static func read(_ reply: [String: Any]) -> (rows: [Listed], note: String, whole: Bool, listed: Bool) {
-        if let why = reply["error"] { return ([], plain("\(why)", most: 300), false, false) }
+    /// `windows` is the work that none of the rows shows, or `nil` where the machine did not
+    /// say what is open.
+    static func read(_ reply: [String: Any])
+        -> (rows: [Listed], note: String, whole: Bool, listed: Bool, windows: [Doing]?) {
+        if let why = reply["error"] { return ([], plain("\(why)", most: 300), false, false, nil) }
         guard let list = reply["list"] as? [String: Any], let listed = list["terminals"] as? [Any] else {
-            return ([], "The machine's answer was not a list of terminals.", false, false)
+            return ([], "The machine's answer was not a list of terminals.", false, false, nil)
+        }
+        var (windows, within) = ([Doing](), [String: Doing]())
+        for case let entry as [String: Any] in list["work"] as? [Any] ?? [] {
+            func text(_ key: String, most: Int) -> String { plain(entry[key] as? String ?? "", most: most) }
+            let since = (entry["since"] as? NSNumber)?.doubleValue ?? 0
+            let doing = Doing(
+                intent: text("intent", most: 200), program: text("program", most: 40),
+                folder: text("directory", most: 300), since: Date(timeIntervalSince1970: since),
+                key: "\(entry["pid"] as? Int ?? 0) \(Int(max(0, min(since, 1e12))))")
+            if let handle = entry["terminal"] as? String { within[handle] = doing } else { windows.append(doing) }
         }
         let rows: [Listed] = listed.compactMap { entry in
             guard let entry = entry as? [String: Any], let handle = entry["handle"] as? String else { return nil }
@@ -731,8 +744,12 @@ enum Listing {
             return Listed(
                 handle: handle, name: entry["name"] is String ? text("name", most: 80) : "(no name)",
                 state: entry["state"] is String ? text("state", most: 80) : "unknown",
-                folder: text("cwd", most: 300), project: text("project", most: 80))
+                folder: text("cwd", most: 300), project: text("project", most: 80),
+                doing: within.removeValue(forKey: handle))
         }
+        // Work in a terminal that is not among them is shown all the same.
+        windows += within.values
+        let told = list["work"] is [Any]
         var notes: [String] = []
         let missing = listed.count - rows.count
         if missing > 0 {
@@ -760,7 +777,9 @@ enum Listing {
             notes.append("The machine did not confirm that its list is complete.")
         }
         let whole = notes.isEmpty
-        if listed.isEmpty, notes.isEmpty { notes.append("This machine has no terminals.") }
-        return (rows, notes.joined(separator: "\n"), whole, true)
+        if listed.isEmpty, windows.isEmpty, notes.isEmpty {
+            notes.append(told ? "Nothing is open on this machine." : "This machine has no terminals.")
+        }
+        return (rows, notes.joined(separator: "\n"), whole, true, told ? windows : nil)
     }
 }

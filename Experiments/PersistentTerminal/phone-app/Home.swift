@@ -119,7 +119,7 @@ final class HomeController: Page {
             list.addArrangedSubview(Note(storageError, edge: Look.signal))
         } else {
             if none {
-                list.addArrangedSubview(Note("No machines yet. Add one by its address to see and use its terminals."))
+                list.addArrangedSubview(Note("No machines yet. Add one by its address to see the work on it."))
             }
             list.addArrangedSubview(Look.rule())
             let new = Press("Add a machine", none ? .sun : .outline)
@@ -165,19 +165,36 @@ final class HomeController: Page {
         if !host.note.isEmpty {
             list.addArrangedSubview(Note(host.note, edge: silent ? Look.signal : Look.quiet))
         }
-        for terminal in host.seen?.rows ?? [] {
-            // Out of reach, a terminal has no state, only the time it was last seen. The
-            // lit cursor says that one runs; anything else is said in a word too.
-            let line = Row(
-                terminal.name, under: terminal.place(for: host.machine.user),
-                state: host.stale || terminal.state == "running" ? "" : terminal.word,
-                mark: host.stale ? .faint : terminal.state == "running" ? .lit : .hollow)
-            line.accessibilityLabel = [
-                terminal.name, terminal.place(for: host.machine.user), host.stale ? host.age(Look.time) : terminal.word,
-            ].joined(separator: ", ")
-            line.addAction(UIAction { [weak self] _ in
-                self?.open(Stop(machine: host.machine, on: name, handle: terminal.handle, name: terminal.name))
-            }, for: .touchUpInside)
+        // An age is from when the machine said it: out of reach, nobody knows it to be longer.
+        let now = host.seen?.at ?? Date()
+        let told = host.seen?.windows != nil
+        for item in host.seen?.items ?? [] {
+            let line: Row
+            switch item {
+            case .terminal(let terminal):
+                let title = terminal.doing?.title ?? terminal.name
+                let under = terminal.doing?.facts(for: host.machine.user, now: now) ?? terminal.place(for: host.machine.user)
+                // Out of reach, a terminal has no state, only the time it was last seen. The
+                // lit cursor says that something runs; anything else is said in a word too.
+                let waits = told && terminal.doing == nil && terminal.state == "running"
+                let runs = terminal.state == "running" && !waits
+                let word = waits ? "prompt" : terminal.word
+                line = Row(
+                    title, under: under, state: host.stale || runs ? "" : word,
+                    mark: host.stale ? .faint : runs ? .lit : .hollow, lines: terminal.doing == nil ? 0 : 3)
+                line.accessibilityLabel = [title, under, host.stale ? host.age(Look.time) : word].joined(separator: ", ")
+                line.addAction(UIAction { [weak self] _ in
+                    self?.open(Stop(machine: host.machine, on: name, handle: terminal.handle, name: terminal.name))
+                }, for: .touchUpInside)
+            case .window(let doing):
+                let under = doing.facts(for: host.machine.user, now: now)
+                line = Row(doing.title, under: under, state: "window", mark: host.stale ? .faint : .lit, lines: 3)
+                line.accessibilityLabel = [doing.title, under, host.stale ? host.age(Look.time) : "in a window there"]
+                    .joined(separator: ", ")
+                line.addAction(UIAction { [weak self] _ in
+                    self?.bar.set("Work", firstOf: ["Only its own window on \(name) shows this", "Only its own window shows this"])
+                }, for: .touchUpInside)
+            }
             list.addArrangedSubview(line)
         }
     }

@@ -230,10 +230,19 @@ fn route(ssh: &Value) -> Result<kajo_client_ssh::Route, String> {
     })
 }
 
-/// The host's own list of its terminals, asked of the relay over `route`: one request,
-/// one answer, and the connection ends.
+/// The host's own list of its terminals and of all work that is open there. A host whose
+/// Kajo does not know that question yet is asked for its terminals alone.
 #[cfg(feature = "ssh")]
 fn terminals(route: &kajo_client_ssh::Route) -> Result<Value, String> {
+    match request(route, br#"["work"]"#) {
+        Err(why) if why.contains("expected create, list") => request(route, br#"["list"]"#),
+        answer => answer,
+    }
+}
+
+/// One request to the relay over `route`, one answer, and the connection ends.
+#[cfg(feature = "ssh")]
+fn request(route: &kajo_client_ssh::Route, question: &[u8]) -> Result<Value, String> {
     use kajo_client_core::protocol::{ACK, CAPS, ERR, frame, read_max};
     use std::io::Write;
     // SAFETY: signal() with a valid signal number and SIG_IGN.
@@ -252,7 +261,7 @@ fn terminals(route: &kajo_client_ssh::Route) -> Result<Value, String> {
     });
     let asked = connection
         .input
-        .write_all(&frame(CAPS, 0, br#"["list"]"#))
+        .write_all(&frame(CAPS, 0, question))
         .map_err(|e| format!("could not ask the host: {e}"))
         .and_then(|()| {
             read_max(&mut connection.output, LIST_MAX)
