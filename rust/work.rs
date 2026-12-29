@@ -888,14 +888,14 @@ mod tests {
     fn a_session_that_cannot_be_asked_is_missed_aloud_and_one_that_ended_is_not() {
         // The system's first process runs, and its folder is nobody else's to know.
         let hidden = process(1, 0, 1, 1, "toimija");
-        // No process has this number.
-        let gone = process(i32::MAX, 1, 1, 1, "toimija");
+        // No process has the first number.
+        let both = [process(i32::MAX, 1, 1, 1, "toimija"), hidden];
         let mut open = Open::default();
-        assert!(where_toimija_runs(&[gone.clone()], &mut open).is_empty());
+        assert!(where_toimija_runs(&both[..1], &mut open).is_empty());
         assert_eq!(open, Open::default());
         // SAFETY: getuid only reads.
         if unsafe { libc::getuid() } != 0 {
-            assert!(where_toimija_runs(&[hidden, gone], &mut open).is_empty());
+            assert!(where_toimija_runs(&both, &mut open).is_empty());
             assert!(open.partial && open.warnings[0].starts_with("1 of toimija's"));
         }
         let me = std::process::id() as i32;
