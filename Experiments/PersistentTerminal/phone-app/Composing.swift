@@ -224,6 +224,9 @@ struct Composing {
     /// the person to come back to the app. Attaching again only observes: nothing waits
     /// and nothing is ever sent again.
     private(set) var again: TimeInterval?
+    /// The connection failed for a reason that trying again does not change, such as another
+    /// key than the pinned one. The person has to read it.
+    private(set) var gaveUp = false
     /// Tries since the last live screen.
     private var tries = 0
     /// The screen's state in the host's word, "Live" for the live one; nil until a
@@ -290,6 +293,7 @@ struct Composing {
     mutating func trying() {
         displayLost = false
         again = nil
+        gaveUp = false
         status = "Reconnecting…"
     }
 
@@ -343,8 +347,14 @@ struct Composing {
 
     /// What waited for control will not be sent. Where that was nothing, nothing is said.
     private mutating func drop(_ why: String) {
-        if waiting == .control { going("") } else if waiting != nil { message = why }
+        if waiting == .control { answered() } else if waiting != nil { message = why }
         waiting = nil
+    }
+
+    /// Asking for control needs no words any more. What was said since, as why there is no
+    /// microphone, stays.
+    private mutating func answered() {
+        if message == progress { going("") }
     }
 
     /// Return was pressed where nothing can be sent. While a line is on its way the next
@@ -444,7 +454,7 @@ struct Composing {
                 sayRole()
             } else if controller, let next = waiting {
                 waiting = nil
-                if next == .control { going("") } else { send(next, id: id, act: act) }
+                if next == .control { answered() } else { send(next, id: id, act: act) }
             }
         case .refused:
             if event.reason == .previous && (waiting != nil || cancelledRequest) { break }
@@ -541,6 +551,7 @@ struct Composing {
             } else {
                 status = "Disconnected: \(Listing.said(event.why, or: "the connection ended"))"
                 if event.retry == .backoff { tryAgain() }
+                gaveUp = event.retry == .stop
             }
             if let sent = sending {
                 sending = nil
@@ -558,6 +569,7 @@ struct Composing {
             case .backoff: tryAgain()
             case .stop: again = nil
             }
+            gaveUp = event.retry == .stop
         case .none:
             break
         }
