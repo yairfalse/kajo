@@ -1,3 +1,4 @@
+import Network
 import UIKit
 
 /// One terminal: the host's screen as it is, read only until the person writes
@@ -18,6 +19,8 @@ import UIKit
 /// is made again by itself, to observe only.
 final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UIScrollViewDelegate {
     private let machine: Machine
+    private let network = NWPathMonitor()
+    private var path: NWPath?
     private let store: MachineStore
     private var visit = ShortcutVisit()
     private let handle: String
@@ -231,6 +234,10 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         NotificationCenter.default.addObserver(
             self, selector: #selector(cameBack), name: UIApplication.willEnterForegroundNotification,
             object: nil)
+        network.pathUpdateHandler = { [weak self] path in
+            DispatchQueue.main.async { self?.moved(to: path) }
+        }
+        network.start(queue: .main)
         NotificationCenter.default.addObserver(
             self, selector: #selector(bringDraftUp), name: UIResponder.keyboardDidShowNotification, object: nil)
         refresh()
@@ -239,6 +246,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
 
     /// However the screen goes, its session thread ends with it.
     deinit {
+        network.cancel()
         shared.leave()
     }
 
@@ -510,7 +518,14 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
 
     /// Back in front, or "Try now": a wait before the next try to connect ends now.
     @objc private func cameBack() {
-        shared.turn.hurry()
+        shared.hurry()
+    }
+
+    /// Another Wi-Fi, or none and the mobile network: a connection seldom outlives that,
+    /// and nothing tells it so. The first path is only the one there is.
+    private func moved(to path: NWPath) {
+        defer { self.path = path }
+        if let before = self.path, before != path { shared.hurry() }
     }
 
     /// Closing the app or locking the phone: control goes back and listening stops. A
@@ -1191,6 +1206,17 @@ extension WatchController {
             throw Failure(why: "stale cursor or control")
         }
         try await wait("reconnect") { composing.connected }
+        // The network goes silent while the app is away. Back in front, it does not take
+        // the old screen for a live one until the connection gives up by itself.
+        fputs("watch: silent\n", stderr)
+        try await wait("the silence") { FileManager.default.fileExists(atPath: released + ".silent") }
+        guard composing.connected else { throw Failure(why: "The silence was no silence") }
+        let back = ContinuousClock.now
+        NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        try await wait("the silence to be noticed") { !composing.connected }
+        guard ContinuousClock.now - back < .seconds(6) else { throw Failure(why: "Noticed the silence late") }
+        fputs("watch: noticed\n", stderr)
+        try await wait("reconnect after the silence") { composing.connected }
         guard try store.last()?.last == recent else { throw Failure(why: "Reconnect rewrote the shortcut") }
         try await check(false)
         // A pasted line break makes the draft taller, over no key, and runs nothing.

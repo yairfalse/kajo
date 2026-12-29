@@ -35,6 +35,7 @@ private final class RefreshGroup: @unchecked Sendable {
 final class Shared: @unchecked Sendable {
     private let lock = NSLock()
     private var lane: ActionLane?
+    private var session: UInt64?
     /// Whether and when the session thread attaches again.
     let turn = Turn()
 
@@ -45,10 +46,18 @@ final class Shared: @unchecked Sendable {
         open(nil)
     }
 
-    func open(_ next: ActionLane?) {
+    /// The person is back, or the network changed: a wait before the next try ends now, and
+    /// a connection that looks alive has to show that it is.
+    func hurry() {
+        turn.hurry()
+        if let session = lock.withLock({ self.session }) { kajo_client_check(session) }
+    }
+
+    func open(_ next: ActionLane?, session: UInt64? = nil) {
         lock.lock()
         let old = lane
         lane = isGone ? nil : next
+        self.session = session
         lock.unlock()
         old?.retire()
         if isGone { next?.retire() }
@@ -86,7 +95,7 @@ final class Shared: @unchecked Sendable {
                                                   "retry": (failure?.retry ?? .stop).rawValue]))
                     }
                     let lane = ActionLane(write: session.act, close: { kajo_client_cancel(session.id) })
-                    open(lane)
+                    open(lane, session: session.id)
                     defer { open(nil) }
                     var refresh: RefreshGroup?
                     var lostDisplay = false
