@@ -1122,6 +1122,36 @@ fn a_relay_that_listens_hears_what_the_viewer_has_and_may_join_updates() {
 }
 
 #[test]
+fn what_arrived_is_shown_even_if_the_relay_no_longer_hears() {
+    let (ours, mut relay) = UnixStream::pair().unwrap();
+    // The attach request and the questions arrive, and nothing after them.
+    let s = Session::open("h", ours, FailsAfter(2)).unwrap();
+    say(&mut relay, CAPS, 0, PROFILE);
+    say(&mut relay, ROWS, 5, &first_screen());
+    say(&mut relay, ACK, 0, b"observer");
+    say(&mut relay, protocol::SEEN, 0, &[]);
+    // Each of these would be answered. Then it ends, as after an exit.
+    for (seq, top) in [(6, "xy"), (7, "zz")] {
+        say(&mut relay, ROWS, seq, &viewport(top, "gh"));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    say(&mut relay, END, 8, b"PTY ended");
+    std::thread::sleep(Duration::from_millis(100));
+    drop(relay);
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    let last = loop {
+        assert!(std::time::Instant::now() < until, "no end");
+        let e = s.next(Duration::from_millis(500));
+        assert_ne!(e["status"], "last-seen", "{e}");
+        if e["status"] == "ended" {
+            break e;
+        }
+    };
+    assert_eq!(last["text"], json!(["zz", "gh"]), "{last}");
+    s.close();
+}
+
+#[test]
 fn a_submission_whose_write_fails_is_accepted_and_may_have_been_sent() {
     let (ours, mut relay) = UnixStream::pair().unwrap();
     let s = Session::open("h", ours, FailsAfter(2)).unwrap();

@@ -176,13 +176,10 @@ impl Session {
                     }
                     let seen = st.core.seen();
                     drop(st);
-                    if let Some(seq) = seen
-                        && let Err(why) =
-                            write_frames(&writer, &protocol::frame(protocol::SEEN, seq, &[]))
-                    {
-                        lock(m).broken(&why);
-                        cv.notify_all();
-                        break;
+                    if let Some(seq) = seen {
+                        // A relay that no longer hears this can have sent its last
+                        // screen and the end already: go on reading, which tells.
+                        let _ = write_frames(&writer, &protocol::frame(protocol::SEEN, seq, &[]));
                     }
                 }
             })
