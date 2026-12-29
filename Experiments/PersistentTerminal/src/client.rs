@@ -854,6 +854,9 @@ fn start(alias: Option<&str>, errors: Stdio) -> Result<Child> {
 fn quiet(alias: Option<&str>) -> Stdio {
     alias.map_or_else(Stdio::inherit, |_| Stdio::null())
 }
+/// Longer than any request takes on a host, stop included. A helper that stalls in the
+/// middle of its answer must not keep the caller for good.
+const ANSWER: Duration = Duration::from_secs(20);
 /// Sends one request over a connection of its own. Returns the host's answer, and
 /// whether the connection then ended as it should: without that the answer still
 /// holds, such as the handle of a terminal that was created.
@@ -861,8 +864,14 @@ fn ask(alias: Option<&str>, request: &[String]) -> Result<(Vec<u8>, bool)> {
     let mut c = start(alias, alias.map_or_else(Stdio::inherit, |_| Stdio::piped()))?;
     let said = c.stderr.take().map(last_words);
     let mut w = c.stdin.take().unwrap();
-    let answer = send(&mut w, CAPS, 0, &serde_json::to_vec(request)?)
-        .and_then(|()| super::protocol::read(&mut c.stdout.take().unwrap()));
+    let mut out = c.stdout.take().unwrap();
+    let (tx, answered) = mpsc::channel();
+    thread::spawn(move || tx.send(super::protocol::read(&mut out)));
+    let answer = send(&mut w, CAPS, 0, &serde_json::to_vec(request)?).and_then(|()| {
+        answered
+            .recv_timeout(ANSWER)
+            .unwrap_or_else(|_| Err(ErrorKind::TimedOut.into()))
+    });
     drop(w);
     // A connection that stays open must not keep the answer from the caller, nor
     // something that is not Kajo keep the caller.
@@ -877,6 +886,11 @@ fn ask(alias: Option<&str>, request: &[String]) -> Result<(Vec<u8>, bool)> {
             let said = said.map_or_else(Vec::new, |said| said());
             Err(bad(&unanswered(alias, exit.code(), &said)))
         }
+        (Err(e), _) if e.kind() == ErrorKind::TimedOut => Err(bad(&format!(
+            "{} gave no answer in {} s; what was asked may still have been done",
+            alias.unwrap_or("the host"),
+            ANSWER.as_secs()
+        ))),
         (Err(e), Some(alias)) => Err(bad(&format!(
             "{alias} did not answer as Kajo does ({e}); a login script there may print text"
         ))),

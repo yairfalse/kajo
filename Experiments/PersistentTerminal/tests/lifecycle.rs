@@ -5803,6 +5803,33 @@ mod ssh_route {
     }
 
     #[test]
+    fn a_helper_that_stalls_in_its_answer_is_given_up_on() -> R<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let l = lab("lz")?;
+        let s = sshd(&l)?;
+        let (config, _) = ssh_files(&l, &s, s.port)?;
+        let path = l.d.join("ssh/stalls");
+        // Fewer bytes than the head of an answer.
+        fs::write(&path, "#!/bin/sh\nprintf Kajo; exec sleep 60\n")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        let asked = Instant::now();
+        let o = l
+            .cmd()
+            .env("KAJO_SSH_CONFIG", &config)
+            .env("KAJO_REMOTE_HOST_BIN", &path)
+            .args(["--ssh", "kajo-test", "list"])
+            .output()?;
+        let said = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(
+            asked.elapsed() < Duration::from_secs(40),
+            "it waited: {said}"
+        );
+        assert_eq!(o.status.code(), Some(1), "{said}");
+        assert!(said.contains("kajo-test gave no answer in 20 s"), "{said}");
+        Ok(())
+    }
+
+    #[test]
     fn what_a_host_answers_is_kept_or_refused_whatever_its_connection_does_next() -> R<()> {
         use std::os::unix::fs::PermissionsExt;
         let l = lab("la")?;
