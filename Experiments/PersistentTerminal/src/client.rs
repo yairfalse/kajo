@@ -118,8 +118,12 @@ impl Hosted {
         }
         let link = self.link.as_mut().unwrap();
         let writer = link.w.as_mut().ok_or_else(|| bad("relay input closed"))?;
-        if send(writer, op, 0, bytes).is_err() {
-            // A nonblocking write may have sent just a frame prefix. Never
+        let mut frame = Vec::with_capacity(17 + bytes.len());
+        send(&mut frame, op, 0, bytes)?;
+        // Not without an end: the relay may be waiting for this pane to read.
+        let (done, error) = io::write_counted(&mut *writer, &frame, RELAY_WRITE);
+        if error.is_some() || done < frame.len() {
+            // The write may have sent just a frame prefix. Never
             // append RELEASE (or any other frame) to that unfinished payload.
             drop(link.w.take());
             #[cfg(target_os = "linux")]
@@ -267,6 +271,9 @@ pub struct PaneFrame {
     /// Why control could not be taken from another device.
     pub refusal: Option<String>,
 }
+
+/// How long a frame may wait for a relay that is behind.
+const RELAY_WRITE: Duration = Duration::from_millis(250);
 
 impl Hosted {
     pub fn controls(&self) -> bool {
@@ -3798,6 +3805,41 @@ mod final_frames {
         }
         assert!(pane.controls() && pane.notice.is_none());
         pane.link.as_mut().unwrap().child.kill().unwrap();
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_paste_waits_for_a_relay_that_is_behind_and_not_forever() {
+        use std::os::fd::AsRawFd;
+        for (relay, reads) in [
+            ("sleep .1; exec cat > /dev/null", true),
+            ("sleep 30", false),
+        ] {
+            let mut relay = Command::new("/bin/sh")
+                .args(["-c", relay])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let w = relay.stdin.take();
+            let fd = w.as_ref().unwrap().as_raw_fd();
+            // As small as Linux makes them for somebody who has very many.
+            unsafe {
+                assert_ne!(libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK), -1);
+                assert_eq!(libc::fcntl(fd, libc::F_SETPIPE_SZ, 8192), 8192);
+            }
+            let (mut pane, mut push) = hosted(Some(Link { child: relay, w }));
+            push(ACK, 0, b"controller".to_vec());
+            let signs = br#"{"title":"","bells":0,"shape":null,"steady":true,"hand":true}"#;
+            push(SIGNS, 0, signs.to_vec());
+            pane.read_frame().unwrap();
+            for n in 0..100 {
+                pane.pointer(35, false, 1 + n % 80, 1).unwrap();
+            }
+            let start = Instant::now();
+            pane.paste(&[b'a'; 8192 - b"paste:".len()]).unwrap();
+            assert_eq!(pane.controls(), reads);
+            assert!(start.elapsed() < Duration::from_secs(2));
+            pane.link.as_mut().unwrap().child.kill().unwrap();
+        }
     }
     #[test]
     #[cfg(target_os = "linux")]
