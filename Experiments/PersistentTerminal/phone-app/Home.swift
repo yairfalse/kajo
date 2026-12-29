@@ -209,10 +209,11 @@ final class HomeController: Page {
         guard work.hosts.indices.contains(head.tag) else { return }
         let machine = work.hosts[head.tag].machine
         let page = TerminalsController(machine: machine, called: work.name(of: machine), store: store, route: route)
-        // What the machine says on its own page is the newest there is, here too.
-        page.answered = { [weak self] reply in
-            guard let self else { return }
-            take(reply, to: work.ask(machine))
+        // What the machine says on its own page is the newest there is, here too. Its place
+        // among the questions is from when it was asked, not from when the answer came.
+        page.asks = { [weak self] in
+            guard let question = self?.work.ask(machine) else { return { _ in } }
+            return { [weak self] reply in self?.take(reply, to: question) }
         }
         navigationController?.pushViewController(page, animated: true)
     }
@@ -231,7 +232,9 @@ extension HomeController {
         let suite = "kajo.work.\(UUID().uuidString)"
         guard let defaults = UserDefaults(suiteName: suite) else { exit(2) }
         let store = machineStore(defaults: defaults)
+        let hold = Hold()
         let page = HomeController(store: store) { machine in
+            hold.pass()
             guard let route = routes.first(where: { $0["address"] == machine.address }) else {
                 throw Failure(why: "no route to \(machine.address)")
             }
@@ -246,7 +249,7 @@ extension HomeController {
                     try store.pin(Machine(address: route["address"]!, user: route["user"]!, hostKey: route["host_key"]!))
                 }
                 window.rootViewController = navigation
-                try await page.check(navigation, answers: a[3])
+                try await page.check(navigation, answers: a[3], hold)
                 fputs("work: passed\n", stderr)
                 exit(0)
             } catch {
@@ -256,7 +259,24 @@ extension HomeController {
         }
     }
 
-    private func check(_ navigation: UINavigationController, answers: String) async throws {
+    /// Keeps the next question from leaving until it is let go.
+    private final class Hold: @unchecked Sendable {
+        private let (lock, gate) = (NSLock(), DispatchSemaphore(value: 0))
+        private var next = false
+        private(set) var holding = false
+        func theNext() { lock.withLock { next = true } }
+        func letGo() { gate.signal() }
+        func pass() {
+            let mine = lock.withLock {
+                defer { next = false }
+                holding = holding || next
+                return next
+            }
+            if mine { gate.wait() }
+        }
+    }
+
+    private func check(_ navigation: UINavigationController, answers: String, _ hold: Hold) async throws {
         func wait(_ what: String, _ ready: () -> Bool) async throws {
             let deadline = ContinuousClock.now.advanced(by: .seconds(25))
             while !ready() {
@@ -313,6 +333,27 @@ extension HomeController {
         try await goThrough(navigation, "alone", depth: 3, wait)
         navigation.popViewController(animated: false)
         guard navigation.topViewController is TerminalsController else { throw Failure(why: "the way back is not the machine") }
+
+        // An answer that was asked for on a machine's page, and comes after a newer one here.
+        navigation.popViewController(animated: false)
+        let back = Date()
+        func answered(after time: Date) -> Bool {
+            work.hosts.allSatisfy { !$0.stale && $0.asked == nil && ($0.seen?.at ?? .distantPast) > time }
+        }
+        try await wait("this page's answers again") { answered(after: back) }
+        guard let last = list.arrangedSubviews.compactMap({ $0 as? Head }).first else { throw Failure(why: "no machine") }
+        hold.theNext()
+        last.sendActions(for: .touchUpInside)
+        try await wait("a question to wait") { hold.holding }
+        let gone = Date()
+        navigation.popViewController(animated: false)
+        try await wait("the newer answers") { answered(after: gone) }
+        let newest = store.seen(machine)
+        hold.letGo()
+        try await Task.sleep(for: .seconds(1))
+        guard store.seen(machine) == newest, work.hosts[last.tag].seen == newest else {
+            throw Failure(why: "an older answer took the place of a newer one")
+        }
     }
 
     /// From the terminal that opens to the last one, by the same step a swipe takes.
@@ -344,7 +385,15 @@ extension HomeController {
                 page.draftForCheck = ""
                 guard !page.turn(to: -1) else { throw Failure(why: "went before the first") }
             }
+            // The first one is left while this phone types in it, the others while it looks.
+            if visited.count == 1, depth == 2 {
+                page.writeForCheck()
+                try await wait("control") { page.hasControl }
+            }
             guard page.turn(to: 1) else { break }
+            guard let next = navigation.topViewController as? WatchController, !next.hasControl else {
+                throw Failure(why: "control went along with a swipe")
+            }
         }
         fputs("work: \(word) \(json(["handles": visited]))\n", stderr)
     }

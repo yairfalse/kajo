@@ -5481,6 +5481,9 @@ mod ssh_route {
             assert!(running(&drawn(&back)), "{back}");
 
             let visited = until("visited")?;
+            // The first was left with control, which its host has back at once: a lease that
+            // was only left to run out would still be there.
+            assert_eq!(observed(&a, handles[0], "controller_active")?, "false");
             // Each terminal once, though the first host is there twice.
             assert_eq!(visited["handles"], serde_json::json!(handles), "{visited}");
             let alone = until("alone")?;
@@ -5489,7 +5492,7 @@ mod ssh_route {
                 matches!(launch.try_wait(), Ok(Some(_)))
             })?;
             assert!(said().contains("work: passed"), "{}", said());
-            // It only looked: nothing was typed, and no size changed.
+            // Nothing was typed, also not where it had control.
             for (l, id) in &ids {
                 assert_eq!(submitted(l, id)?, 0, "something was typed");
             }

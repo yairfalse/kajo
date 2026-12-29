@@ -846,6 +846,8 @@ private final class CommandLineView: UITextView {
 extension WatchController {
     /// For the check of the page of all work (Home.swift).
     var isLive: Bool { composing.connected }
+    var hasControl: Bool { composing.controller }
+    func writeForCheck() { startWriting() }
     var waysOffered: [String] { bar.ways.map(\.name) }
     var opened: String { handle }
     var draftForCheck: String {

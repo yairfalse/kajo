@@ -2063,6 +2063,19 @@ enum PhoneLogicTests {
             check(Round().next(1, from: at(lab, "x")) == nil && Round().place(of: at(lab, "x")) == nil, "nothing known")
         }
 
+        test("a list that was not whole is still not whole when its machine is out of reach") {
+            var work = working()
+            _ = work.answer(list([terminal("h:1:1", "a")], partial: true), to: work.ask(home), at: noon)
+            check(!work.hosts[0].note.contains("last seen"), "of a list that is new: \(work.hosts[0].note)")
+            _ = work.answer(["error": "gone"], to: work.ask(home), at: later)
+            check(work.hosts[0].note == "gone\nWhat was last seen was not the whole list.", work.hosts[0].note)
+            // Also after a start of the app, and only for a list that was not whole.
+            for whole in [false, true] {
+                let kept = working(remembered: { _ in Seen(rows: [], whole: whole, at: noon) })
+                check(kept.hosts[0].note.isEmpty == whole, "whole \(whole): “\(kept.hosts[0].note)”")
+            }
+        }
+
         test("a machine saved under two addresses is gone through once, from either of them") {
             var work = Work()
             var away = home

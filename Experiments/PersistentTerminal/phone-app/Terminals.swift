@@ -7,8 +7,9 @@ final class TerminalsController: Page {
     private let called: String
     private let store: MachineStore
     private let route: @Sendable (Machine) throws -> [String: Any]
-    /// Hears every answer of the machine, a failure as well.
-    var answered: ([String: Any]) -> Void = { _ in }
+    /// Told when the machine is asked; what it gives back hears the answer, a failure as
+    /// well, also when this page was left meanwhile.
+    var asks: () -> ([String: Any]) -> Void = { { _ in } }
     private var rows: [Listed] = []
     private let list = UIStackView()
     private let count = Line()
@@ -72,7 +73,7 @@ final class TerminalsController: Page {
         // is still in flight. Only the newest answer belongs to this page.
         let request = UUID()
         currentRequest = request
-        let (machine, route) = (self.machine, self.route)
+        let (machine, route, answered) = (self.machine, self.route, asks())
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let reply: [String: Any]
             do {
@@ -81,9 +82,9 @@ final class TerminalsController: Page {
                 reply = ["error": (error as? Failure)?.why ?? "\(error)"]
             }
             DispatchQueue.main.async { [weak self] in
+                answered(reply)
                 guard let self, self.currentRequest == request else { return }
                 self.currentRequest = nil
-                self.answered(reply)
                 self.fill(reply)
             }
         }

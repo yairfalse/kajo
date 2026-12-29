@@ -100,7 +100,12 @@ struct Work {
         /// The list is from an answer to this page, not from an earlier day.
         fileprivate(set) var current = false
         /// What the machine said about its list, or why it gave none.
-        fileprivate(set) var note = ""
+        fileprivate var said = ""
+        /// That, and what an older list lacks: nobody says it again while no newer one comes.
+        var note: String {
+            [said, stale && seen?.whole == false ? "What was last seen was not the whole list." : ""]
+                .filter { !$0.isEmpty }.joined(separator: "\n")
+        }
         /// The question that is out, if one is. Only its answer counts.
         fileprivate(set) var asked: Int?
 
@@ -142,7 +147,7 @@ struct Work {
         guard let at = hosts.firstIndex(where: { $0.asked == question }) else { return nil }
         hosts[at].asked = nil
         let read = Listing.read(reply)
-        hosts[at].note = read.note
+        hosts[at].said = read.note
         hosts[at].current = read.listed
         // No list is not an empty list: what was seen last stays, as that.
         guard read.listed else { return nil }
