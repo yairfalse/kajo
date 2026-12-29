@@ -5471,7 +5471,7 @@ mod ssh_route {
         assert_eq!(desk.until("role")?["role"], "observer");
         desk.act(serde_json::json!({"act":"control"}))?;
         assert_eq!(desk.until("role")?["role"], "controller");
-        let text = "stty -echo; printf '\\033[2J\\033[3;4H\\033[?25h'; echo ok > quiet; read line; echo \"$line\" > ran; stty size > size; printf '\\033[?25l'; sleep 60\n";
+        let text = "stty -echo; printf '\\033[2J\\033[3;4H\\033[?25h'; echo ok > quiet; IFS= read -r line; printf '%s\\n' \"$line\" > ran; stty size > size; printf '\\033[?25l'; sleep 60\n";
         desk.act(serde_json::json!({"act":"submit","id":11,"text":text}))?;
         assert_eq!(desk.until("receipt")?["state"], "written");
         l.file("quiet")?;
@@ -5544,7 +5544,8 @@ mod ssh_route {
             }
             proxy.cut_connections();
             phase("watch: final")?;
-            assert_eq!(l.file("ran")?, "two words\n");
+            // Of the four Tabs asked for, one was refused and one was given up: two were typed.
+            assert_eq!(l.file("ran")?, "\t\ttwo words\n");
             // The program in the terminal was told, and the shape outlived the control.
             assert_eq!(shape()?, phones);
             let (cols, rows) = phones.split_once(" x ").unwrap_or_default();

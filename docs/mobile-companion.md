@@ -15,7 +15,8 @@ The desktop command palette, a touch action and a hardware keyboard can invoke t
 ## Simulator implementation
 
 The watch screen admits actions to one serial writer per attachment. A
-stalled writer cannot accumulate keystrokes or drafts. Release and a later
+stalled writer cannot accumulate keystrokes or drafts: behind a key it takes one
+line, and nothing after that. Release and a later
 control request can be ordered behind a pending grant (three actions at
 most). A second release that would exceed this bound closes the attachment
 and discards the queued reacquire. Leaving retires the writer and closes its route separately. Release
