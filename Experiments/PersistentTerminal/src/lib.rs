@@ -581,6 +581,10 @@ impl Owner {
         }
         Ok(())
     }
+    fn tell_shell(&mut self) -> Result<()> {
+        let shell = self.exec.shell();
+        self.teller.shell(&mut self.exec.term, shell)
+    }
     /// Keep the signalling outcome across retries. The reply is sent only
     /// after reaping and publishing the stop marker, never on a timeout.
     fn begin_stop(&mut self) -> Result<&'static [u8]> {
@@ -821,10 +825,7 @@ impl Owner {
             }
             FEATURES => try_send(tx, frame(ACK, self.seq, RECEIPT_V1)),
             PAGE => self.page(&r, tx)?,
-            SIGNS => {
-                self.teller.shell = self.exec.shell();
-                self.teller.begin(&mut self.exec.term, tx, alive)?
-            }
+            SIGNS => self.teller.begin(&mut self.exec.term, tx, alive)?,
             LOOK => {
                 let answer = self
                     .readers
@@ -1181,6 +1182,7 @@ fn run_owner(
             );
             break 'serve;
         }
+        owner.tell_shell()?;
         // A program can silently start reading again. Retry only while
         // there is a suffix, still waking immediately for calls and output.
         let wait = if owner.exec.term.pending_replies().is_empty() {

@@ -1045,7 +1045,8 @@ impl Deck {
                     }
                 }
                 // Only `lasting_pane` gets these.
-                Event::Hosted
+                Event::Shell(_)
+                | Event::Hosted
                 | Event::ReadOnly
                 | Event::Again
                 | Event::Refused(_)
@@ -1129,8 +1130,10 @@ impl Deck {
                 Event::Title(title) => deck.titled(id, &title),
                 Event::Bell => deck.rang(id),
                 // For its directory. The host owns it, and nothing here ends it.
-                Event::Started(pid) => run.child_pid.set(i32::try_from(pid).ok()),
-                Event::Exited(_) => (),
+                Event::Shell(pid) => {
+                    run.child_pid.set(pid.and_then(|pid| i32::try_from(pid).ok()));
+                }
+                Event::Started(_) | Event::Exited(_) => (),
             }
         })
         .map_err(|error| Error::new(format!("Could not open a lasting shell: {error}")))?;

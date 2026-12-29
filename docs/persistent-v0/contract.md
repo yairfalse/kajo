@@ -132,7 +132,8 @@ key as `INPUT` or `KEY`, and nothing of the mouse. The relay for other computers
 
 The signs also have the process ID of the shell (`shell`) while it runs, for a pane on the same
 computer. The desktop reads the shell's directory from the system with it, as it does for its
-own shells: never from what a program prints. It is null once the shell has ended, and a pane
+own shells: never from what a program prints. It is null once the shell has ended, also
+while something it left behind holds the terminal open: the owner says so within ten seconds. A pane
 that lost its owner forgets it, because the system may give the number to another program. It
 grants nothing: only the owner signals the shell. The relay for other computers never asks for the
 signs, so the number stays on this one.

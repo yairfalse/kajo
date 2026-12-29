@@ -472,8 +472,8 @@ impl Hosted {
         self.signs.take_title()
     }
 
-    /// The process ID of the shell, once, if its owner says it.
-    pub fn take_shell(&mut self) -> Option<u32> {
+    /// The process ID of the shell, or none once it ended, if that changed since the last call.
+    pub fn take_shell(&mut self) -> Option<Option<u32>> {
         self.signs.take_shell()
     }
 
