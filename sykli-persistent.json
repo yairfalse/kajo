@@ -120,6 +120,7 @@
         "rust/theme.rs",
         "rust/transport.rs",
         "rust/ui.rs",
+        "rust/work.rs",
         "rust/workbench.rs",
         "rust/workflow.rs",
         "rust/workflow_plugin_main.rs",
