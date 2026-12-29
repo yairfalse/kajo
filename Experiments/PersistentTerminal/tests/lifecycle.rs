@@ -5458,6 +5458,16 @@ mod ssh_route {
         }
         let _cleanup: Vec<_> = ids.iter().map(|(l, id)| Cleanup(l, id)).collect();
         let handles: Vec<&str> = ids.iter().map(|(_, id)| id.as_str()).collect();
+        // Whatever Toimija runs on this Mac, each host's list is whole: only then does the
+        // page say that a terminal is at its prompt.
+        for l in [&a, &b] {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = l.d.join(".local/bin");
+            fs::create_dir_all(&bin)?;
+            let none = r#"{"sessions":[],"coverage":{"status":"available"}}"#;
+            fs::write(bin.join("toimija"), format!("#!/bin/sh\necho '{none}'\n"))?;
+            fs::set_permissions(bin.join("toimija"), fs::Permissions::from_mode(0o755))?;
+        }
         // "build" builds on each, in a folder of its own; "shell" stays at its prompt.
         for (l, id) in [(&a, handles[0]), (&b, handles[2])] {
             l.cli(&["send", id, "mkdir deep && cd deep && exec sleep 900\n"])?;
