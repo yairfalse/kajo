@@ -3,7 +3,14 @@ import UIKit
 /// A machine's terminals, as the machine lists them.
 final class TerminalsController: Page {
     private let machine: Machine
-    private var rows: [Listing.Row] = []
+    /// What the page before this one calls the machine.
+    private let called: String
+    private let store: MachineStore
+    private let route: @Sendable (Machine) throws -> [String: Any]
+    /// Told when the machine is asked; what it gives back hears the answer, a failure as
+    /// well, also when this page was left meanwhile.
+    var asks: () -> ([String: Any]) -> Void = { { _ in } }
+    private var rows: [Listed] = []
     private let list = UIStackView()
     private let count = Line()
     private let note = Note("", edge: Look.quiet)
@@ -19,8 +26,11 @@ final class TerminalsController: Page {
 
     override var name: String { "Terminals" }
 
-    init(machine: Machine) {
-        self.machine = machine
+    init(
+        machine: Machine, called: String, store: MachineStore = machineStore(),
+        route: @escaping @Sendable (Machine) throws -> [String: Any] = { try $0.route() }
+    ) {
+        (self.machine, self.called, self.store, self.route) = (machine, called, store, route)
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -63,15 +73,16 @@ final class TerminalsController: Page {
         // is still in flight. Only the newest answer belongs to this page.
         let request = UUID()
         currentRequest = request
-        let machine = self.machine
+        let (machine, route, answered) = (self.machine, self.route, asks())
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let reply: [String: Any]
             do {
-                reply = askSSH(["ask": "terminals", "ssh": try machine.route()])
+                reply = askSSH(["ask": "terminals", "ssh": try route(machine)])
             } catch {
                 reply = ["error": (error as? Failure)?.why ?? "\(error)"]
             }
             DispatchQueue.main.async { [weak self] in
+                answered(reply)
                 guard let self, self.currentRequest == request else { return }
                 self.currentRequest = nil
                 self.fill(reply)
@@ -83,10 +94,10 @@ final class TerminalsController: Page {
         again.isEnabled = true
         asked = Date()
         let read = Listing.read(reply)
-        rows = read.rows
+        rows = read.rows.sorted(by: Listed.before)
         list.arrangedSubviews.forEach { $0.removeFromSuperview() }
         for (at, row) in rows.enumerated() {
-            let line = Row(row.name, under: row.state)
+            let line = Row(row.name, under: [row.word, row.place(for: machine.user)].filter { !$0.isEmpty }.joined(separator: " · "))
             line.tag = at
             line.addTarget(self, action: #selector(open(_:)), for: .touchUpInside)
             list.addArrangedSubview(line)
@@ -113,7 +124,6 @@ final class TerminalsController: Page {
 
     @objc private func forgetForGood() {
         guard !sure.isHidden else { return }
-        let store = machineStore()
         do {
             try store.forget(machine)
             currentRequest = nil
@@ -151,8 +161,23 @@ final class TerminalsController: Page {
 
     @objc private func open(_ row: UIControl) {
         guard rows.indices.contains(row.tag) else { return }
-        let chosen = rows[row.tag]
-        navigationController?.pushViewController(
-            WatchController(machine: machine, handle: chosen.handle, name: chosen.name), animated: true)
+        let page = WatchController(stop(rows[row.tag]), store: store, route: route, round: { [weak self] in
+            guard let self else { return Round() }
+            return Round(rows.map { (self.stop($0), $0.state) })
+        })
+        navigationController?.pushViewController(page, animated: true)
+    }
+
+#if targetEnvironment(simulator)
+    /// For the check of the page of all work (Home.swift).
+    func openFirst() -> Bool {
+        guard currentRequest == nil, let first = list.arrangedSubviews.first as? Row else { return false }
+        first.sendActions(for: .touchUpInside)
+        return true
+    }
+#endif
+
+    private func stop(_ row: Listed) -> Stop {
+        Stop(machine: machine, on: called, handle: row.handle, name: row.name)
     }
 }

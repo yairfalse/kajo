@@ -697,6 +697,7 @@
         "Experiments/PersistentTerminal/phone-app/MachineStore.swift",
         "Experiments/PersistentTerminal/phone-app/SSH.swift",
         "Experiments/PersistentTerminal/phone-app/Home.swift",
+        "Experiments/PersistentTerminal/phone-app/Work.swift",
         "Experiments/PersistentTerminal/phone-app/AddMachine.swift",
         "Experiments/PersistentTerminal/phone-app/Terminals.swift",
         "Experiments/PersistentTerminal/phone-app/Attachment.swift",

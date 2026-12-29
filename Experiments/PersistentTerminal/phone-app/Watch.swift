@@ -22,6 +22,12 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     private var visit = ShortcutVisit()
     private let handle: String
     private let called: String
+    private let on: String
+    /// The way to a machine. A check gives its own.
+    private let route: @Sendable (Machine) throws -> [String: Any]
+    /// The terminals of the page this one was opened from, for a swipe to the next.
+    private let round: () -> Round
+    private var here: Stop { Stop(machine: machine, on: on, handle: handle, name: called) }
     private let well = UIScrollView()
     private let terminal = TerminalView(
         frame: CGRect(x: 0, y: 0, width: 10, height: 10), font: Look.terminal as CTFont, scale: UIScreen.main.scale)
@@ -59,9 +65,6 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     private var announceControl: (String) -> Void = {
         UIAccessibility.post(notification: .announcement, argument: $0)
     }
-#if targetEnvironment(simulator)
-    private var probeRoute: [String: String]?
-#endif
     /// Every decision about sending; this screen only shows what it says.
     private var composing = Composing()
     private var keyButtons: [Press] = []
@@ -87,11 +90,13 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     /// and lose the draft, where the way back on the screen only closes the draft.
     override var swipesBack: Bool { !writing }
 
-    init(machine: Machine, handle: String, name: String, store: MachineStore = machineStore()) {
-        self.machine = machine
-        self.store = store
-        self.handle = handle
-        called = name
+    init(
+        _ stop: Stop, store: MachineStore = machineStore(),
+        route: @escaping @Sendable (Machine) throws -> [String: Any] = { try $0.route() },
+        round: @escaping () -> Round = { Round() }
+    ) {
+        (machine, on, handle, called) = (stop.machine, stop.on, stop.handle, stop.name)
+        (self.store, self.route, self.round) = (store, route, round)
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -141,7 +146,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         draft.smartDashesType = .no
         draft.delegate = self
         draft.textStorage.delegate = self
-        draft.accessibilityLabel = "Draft for \(called) on \(machine.address)"
+        draft.accessibilityLabel = "Draft for \(called) on \(on)"
         draft.accessibilityHint = "Return sends the draft and presses Return in the terminal. Stopping speech never sends."
         draft.run = { [weak self] in self?.runLine() }
         draft.nothingToDelete = { [weak self] in self?.ask(Composing.backspace) }
@@ -210,6 +215,14 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         let roomForBack = scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
         roomForBack.priority = UILayoutPriority(999)
         roomForBack.isActive = true
+
+        // Over the bar a swipe goes to the terminal beside this one. Over the screen it
+        // moves the screen, whose columns can be wider than the phone.
+        for direction in [UISwipeGestureRecognizer.Direction.left, .right] {
+            let swipe = UISwipeGestureRecognizer(target: self, action: #selector(swiped(_:)))
+            swipe.direction = direction
+            bar.addGestureRecognizer(swipe)
+        }
 
         terminal.resized = { [weak self] size in self?.fit(size) }
         NotificationCenter.default.addObserver(
@@ -421,6 +434,44 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         glide()
     }
 
+    /// The page this terminal was opened from has other terminals now: which one this is,
+    /// and where a swipe leads, may have changed.
+    func roundChanged() {
+        if isViewLoaded { refresh() }
+    }
+
+    @objc private func swiped(_ swipe: UISwipeGestureRecognizer) {
+        turn(to: swipe.direction == .left ? 1 : -1)
+    }
+
+    /// Goes to the terminal `step` places on. This one is left as by its way back, so
+    /// control goes back; a draft or a line on its way is not left by a swipe.
+    @discardableResult
+    func turn(to step: Int) -> Bool {
+        guard let navigation = navigationController, navigation.transitionCoordinator == nil,
+              navigation.topViewController === self
+        else { return false }
+        guard (draft.text ?? "").isEmpty, composing.sending == nil, !composing.needsDeliveryReview else {
+            composing.say("Finish with this line before you go to another terminal.")
+            refresh()
+            return false
+        }
+        guard let stop = round().next(step, from: here) else { return false }
+        let next = WatchController(stop, store: store, route: route, round: round)
+        let slide = CATransition()
+        slide.duration = 0.28
+        slide.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        if UIAccessibility.isReduceMotionEnabled {
+            slide.type = .fade
+        } else {
+            (slide.type, slide.subtype) = (.push, step > 0 ? .fromRight : .fromLeft)
+        }
+        navigation.view.layer.add(slide, forKey: nil)
+        navigation.setViewControllers(navigation.viewControllers.dropLast() + [next], animated: false)
+        UISelectionFeedbackGenerator().selectionChanged()
+        return true
+    }
+
     @objc private func typeHere() {
         if !composing.ended { startWriting() }
     }
@@ -540,9 +591,13 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         let uncertain = composing.needsDeliveryReview
         let mode = composing.ended ? "Ended" : old ? "Not live" : composing.gaveUp ? "Failed" : !live ? "Wait"
             : composing.controller ? "Write" : writing ? "Read only" : "Live"
+        let round = self.round()
+        bar.ways = [("Next terminal", 1), ("Previous terminal", -1)].filter { round.next($0.1, from: here) != nil }.map { name, step in
+            UIAccessibilityCustomAction(name: name) { [weak self] _ in self?.turn(to: step) ?? false }
+        }
         let words: [String]
         if live || (writing && uncertain) {
-            words = Self.targets(called, on: machine.address,
+            words = Self.targets(called, on: on, place: round.place(of: here),
                                  warning: uncertain ? "Uncertain · " : composing.ready ? "" : "Sending · ")
         } else if uncertain {
             words = Self.uncertainWords
@@ -557,13 +612,15 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
 
     /// Ways to say where the draft goes, from the fullest to the shortest. The
     /// terminal's name is never left out, nor is a warning before it.
-    private static func targets(_ name: String, on address: String, warning: String = "") -> [String] {
+    private static func targets(_ name: String, on address: String, place: String? = nil, warning: String = "") -> [String] {
         func short(_ text: String, _ most: Int) -> String {
             let whole = Listing.plain(text, most: most + 1)
             return whole.count > most ? whole.prefix(most - 1) + "…" : whole
         }
-        var found = ["\(warning)\(short(name, 24)) on \(short(address, 28))"]
-        found.append("\(warning)\(short(name, 14)) on \(short(address, 18))")
+        var found = ["\(warning)\(short(name, 24)) on \(Listing.ends(address, most: 28))"]
+        found.append("\(warning)\(short(name, 14)) on \(Listing.ends(address, most: 18))")
+        // Which one of several it is, while there is room: where a swipe leads is seen there.
+        if let place { found = found.map { "\($0) · \(place)" } + found }
         found += [14, 10, 7].map { "\(warning)\(short(name, $0))" }
         // The largest text on the narrowest phone: a warning takes a line of its own.
         found += [14, 10, 7, 4, 2].map { "\(warning)\(warning.isEmpty ? "" : "\n")\(short(name, $0))" }
@@ -752,18 +809,9 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     /// Watches the terminal until this screen is left. The session thread holds the screen
     /// only weakly, so it never keeps one alive that was left.
     private func watch(_ model: ScreenModel) {
-        let machine = self.machine
-#if targetEnvironment(simulator)
-        let probeRoute = self.probeRoute
-#endif
-        @Sendable func route() throws -> [String: Any] {
-#if targetEnvironment(simulator)
-            if let probeRoute { return probeRoute }
-#endif
-            return try machine.route()
-        }
+        let (route, machine) = (self.route, self.machine)
         shared.watch(
-            handle, route: route, model: model, drawing: drawing,
+            handle, route: { try route(machine) }, model: model, drawing: drawing,
             take: { [weak self] in self?.take($0) },
             saw: { [weak self] screen, lines in
                 self?.saw(
@@ -798,6 +846,17 @@ private final class CommandLineView: UITextView {
 // The live regression drives this controller, not the self-test's separate
 // event loop. The host presents a blank, non-echoing PTY with one cursor.
 extension WatchController {
+    /// For the check of the page of all work (Home.swift).
+    var isLive: Bool { composing.connected }
+    var hasControl: Bool { composing.controller }
+    func writeForCheck() { startWriting() }
+    var waysOffered: [String] { bar.ways.map(\.name) }
+    var opened: String { handle }
+    var draftForCheck: String {
+        get { draft.text ?? "" }
+        set { draft.text = newValue }
+    }
+
     static func probe(in window: UIWindow, arguments a: [String]) {
         guard a.count == 8 else { exit(2) }
         let machine = Machine(address: a[3], user: a[4], hostKey: a[6])
@@ -805,8 +864,9 @@ extension WatchController {
         guard let defaults = UserDefaults(suiteName: suite) else { exit(2) }
         let store = machineStore(defaults: defaults)
         func terminal(key: String) -> WatchController {
-            let page = WatchController(machine: machine, handle: a[2], name: "Cursor", store: store)
-            page.probeRoute = ["address": a[3], "user": a[4], "key_file": a[5], "host_key": key, "command": a[7]]
+            let route = ["address": a[3], "user": a[4], "key_file": a[5], "host_key": key, "command": a[7]]
+            let stop = Stop(machine: machine, on: Listing.machine(machine.address), handle: a[2], name: "Cursor")
+            let page = WatchController(stop, store: store, route: { _ in route })
             return page
         }
         func terminal() -> WatchController { terminal(key: a[6]) }

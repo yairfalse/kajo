@@ -42,6 +42,33 @@ Paint timings are collected only by the self-test. The simulator journey
 also checks 44-point key targets with the editor open. This is not a
 physical handoff, dictation or accessibility acceptance run.
 
+### All work on one page
+
+The app's first page lists every terminal of every saved machine, with its folder
+and project. It asks all machines at the same time and shows each answer as it
+comes, so one that is out of reach does not hold up the others. There is no
+hub: the phone puts the lists together itself.
+
+- A machine that does not answer keeps its last list, in grey, with the time it
+  was last seen and the reason. Its terminals show no state, because nobody can
+  say. Only the whole list of its own machine says that a terminal is gone.
+- The last lists (names, folders and projects of terminals, never their
+  contents) stay in the app's settings beside the list of machines, not in the
+  Keychain. Forgetting a machine removes its list, and a machine that comes back
+  with another key starts without one.
+- Two logins on one address are named with their login. A machine whose saved keys
+  disagree is not asked, but it is counted and named.
+- A swipe over the bar goes to the next terminal, on any machine that answered.
+  A machine saved under two addresses is gone through once; its pinned key says
+  that it is one machine. From a machine's own page, a swipe stays on that machine.
+  It is optional: the way back and the page lead there too, and VoiceOver has
+  both directions as actions. Leaving a terminal this way gives control back,
+  the next one opens read-only, and a draft is never left behind.
+
+The simulator check runs two SSH hosts whose terminals have the same names, one of
+them saved under two addresses. It takes one out of reach and brings it back, and
+then goes through all four terminals, each once. It does not cover a real phone or a slow network.
+
 ## Portable behavior, native interaction
 
 The reusable unit is a **session with explicit actions and outcomes**, not a screen class. Do not put iOS types in the client API or choose a cross-platform renderer just for visual parity.
