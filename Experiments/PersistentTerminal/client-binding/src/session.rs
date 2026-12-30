@@ -174,36 +174,50 @@ impl Session {
                         writer.closing.store(true, Ordering::SeqCst);
                         break;
                     }
-                    let seen = st.core.seen();
-                    drop(st);
-                    if let Some(seq) = seen {
-                        // A relay that no longer hears this can have sent its last
-                        // screen and the end already: go on reading, which tells.
-                        let _ = write_frames(&writer, &protocol::frame(protocol::SEEN, seq, &[]));
-                    }
                 }
             })
             .map_err(spawned)?;
         let (shared, writer) = (session.shared.clone(), session.writer.clone());
-        let renewing = thread::Builder::new().spawn(move || {
+        // Never on the thread that reads: a write waits while a long text is on its way,
+        // and what has arrived is shown meanwhile.
+        let telling = thread::Builder::new().spawn(move || {
+            let (m, cv) = &*shared;
+            let mut renewed = Instant::now();
             loop {
-                thread::sleep(RENEW_EVERY);
-                let (controller, gone) = {
-                    let st = lock(&shared.0);
-                    (st.core.controls(), st.gone.is_some())
+                let mut st = lock(m);
+                let (seen, renew) = loop {
+                    if st.gone.is_some() {
+                        return;
+                    }
+                    let seen = st.core.seen();
+                    let left = RENEW_EVERY.saturating_sub(renewed.elapsed());
+                    if seen.is_some() || left.is_zero() {
+                        break (seen, left.is_zero());
+                    }
+                    st = (cv.wait_timeout(st, left))
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .0;
                 };
-                if gone {
-                    break;
+                let controller = st.core.controls();
+                drop(st);
+                if let Some(seq) = seen {
+                    // A relay that no longer hears this can have sent its last screen
+                    // and the end already: the reader goes on, and that tells.
+                    let _ = write_frames(&writer, &protocol::frame(protocol::SEEN, seq, &[]));
                 }
+                if !renew {
+                    continue;
+                }
+                renewed = Instant::now();
                 if controller && let Err(why) = write(&writer, RENEW, &[]) {
                     // Control cannot be kept: never let the app go on showing it.
-                    lock(&shared.0).broken(&why);
-                    shared.1.notify_all();
+                    lock(m).broken(&why);
+                    cv.notify_all();
                     break;
                 }
             }
         });
-        if let Err(e) = renewing {
+        if let Err(e) = telling {
             // The reader is running: end it too (the caller shuts the socket down).
             session.close();
             return Err(spawned(e));

@@ -1989,14 +1989,16 @@ fn link(
     tx: &mpsc::SyncSender<Tagged>,
     notify: &UnixStream,
 ) -> Result<Link> {
-    link_child(
-        start(alias, quiet(alias))?,
-        handle,
-        policy,
-        number,
-        tx,
-        notify,
-    )
+    let child = start(alias, quiet(alias))?;
+    listened_to(link_child(child, handle, policy, number, tx, notify)?)
+}
+
+/// A relay that knows this holds back what goes too far beyond what the viewer has seen.
+fn listened_to(mut link: Link) -> Result<Link> {
+    // Right behind the attachment, not after the first screen: what a busy terminal wrote
+    // meanwhile would be on its way already. If it cannot be sent, reading says why.
+    let _ = send(link.writer(), RENEW, ASK_SEEN, &[]);
+    Ok(link)
 }
 
 fn link_child(
@@ -2751,8 +2753,7 @@ const OTHER_REFUSAL: &[u8] = b"\x1f\x04";
 
 fn probe_features(link: &mut Link, session: &mut Session) -> Result<()> {
     session.asking_features();
-    send(link.writer(), FEATURES, ASK_CLI_REFUSALS, REPEAT_TOTAL_V1)?;
-    send(link.writer(), RENEW, ASK_SEEN, &[])
+    send(link.writer(), FEATURES, ASK_CLI_REFUSALS, REPEAT_TOTAL_V1)
 }
 
 /// State needed to apply one decoded key. The interactive loop keeps the connection
@@ -4425,6 +4426,27 @@ mod renewal {
 #[cfg(test)]
 mod phase_tests {
     use super::*;
+
+    #[test]
+    fn a_view_asks_to_be_told_before_the_first_screen_is_there() -> Result<()> {
+        let (tx, rx) = mpsc::sync_channel::<Tagged>(8);
+        let (notify, _wake) = UnixStream::pair()?;
+        // It says what it is told, and never shows a screen.
+        let mut cat = Command::new("/bin/cat");
+        cat.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let link = link_child(cat.spawn()?, "h", "observe", 0, &tx, &notify)?;
+        let mut link = listened_to(link)?;
+        for wanted in [(CAPS, 0), (RENEW, ASK_SEEN)] {
+            let (_, frame) = rx
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| bad("nothing"))?;
+            let (kind, seq, _) = frame?;
+            assert_eq!((kind, seq), wanted);
+        }
+        link.w = None;
+        link.child.wait()?;
+        Ok(())
+    }
 
     fn reattaching(profile: bool, delay: Duration) -> Phase {
         Phase::Reattaching {

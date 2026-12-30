@@ -1121,6 +1121,49 @@ fn a_relay_that_listens_hears_what_the_viewer_has_and_may_join_updates() {
     kajo_client_close(s);
 }
 
+/// A request side that takes so many writes, and then none for as long as the other end
+/// of its channel is there.
+struct StuckAfter(usize, std::sync::mpsc::Receiver<()>);
+impl Write for StuckAfter {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.0 == 0 {
+            let _ = self.1.recv();
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        self.0 -= 1;
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn what_arrives_is_shown_while_a_request_is_still_on_its_way() {
+    let (ours, mut relay) = UnixStream::pair().unwrap();
+    let (stuck, until) = std::sync::mpsc::channel();
+    let s = Session::open("h", ours, StuckAfter(2, until)).unwrap();
+    say(&mut relay, CAPS, 0, PROFILE);
+    say(&mut relay, ROWS, 5, &first_screen());
+    say(&mut relay, ACK, 0, b"observer");
+    say(&mut relay, protocol::SEEN, 0, &[]);
+    for (seq, top) in [(6, "xy"), (7, "zz")] {
+        // What it has seen of the one before waits, and this one is shown.
+        std::thread::sleep(Duration::from_millis(50));
+        say(&mut relay, ROWS, seq, &viewport(top, "gh"));
+        let begun = std::time::Instant::now();
+        while s.next(Duration::from_millis(100))["text"] != json!([top, "gh"]) {
+            assert!(begun.elapsed() < Duration::from_secs(3), "{top} never came");
+        }
+    }
+    say(&mut relay, END, 8, b"PTY ended");
+    let begun = std::time::Instant::now();
+    while s.next(Duration::from_millis(100))["status"] != "ended" {
+        assert!(begun.elapsed() < Duration::from_secs(3), "no end");
+    }
+    drop(stuck);
+}
+
 #[test]
 fn what_arrived_is_shown_even_if_the_relay_no_longer_hears() {
     let (ours, mut relay) = UnixStream::pair().unwrap();
