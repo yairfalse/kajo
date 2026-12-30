@@ -98,6 +98,11 @@ fn every_machine_in_the_list_is_asked_and_one_that_sleeps_is_remembered() {
         "{there}"
     );
     assert!(there.contains("\n    fix the shop\n"), "{there}");
+
+    // A reason that brings its own full stop gets no second one.
+    fs::remove_file(kajo.0.join("kajo-host")).unwrap();
+    let text = String::from_utf8(kajo.run(&["work", "--all"]).stdout).unwrap();
+    assert!(text.contains("has no kajo-host.\n"), "{text}");
 }
 
 #[test]

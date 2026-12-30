@@ -423,7 +423,8 @@ fn sessions(folders: BTreeMap<PathBuf, Vec<i32>>, open: &mut Open) -> Vec<WorkSe
             Err(error) => {
                 let folder = one_line(&folder.to_string_lossy(), 300).unwrap_or_default();
                 unclear(format!(
-                    "What the work in {folder} is for is not known: {error}."
+                    "What the work in {folder} is for is not known: {}",
+                    error.sentence()
                 ));
             }
         }

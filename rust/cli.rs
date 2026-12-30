@@ -166,7 +166,7 @@ fn show_work(args: &[String]) -> Result<()> {
             match &it.open {
                 Ok(open) => open.lines(now).iter().for_each(|line| println!("  {line}")),
                 Err(error) => {
-                    println!("  Not known: {error}.");
+                    println!("  Not known: {}", error.sentence());
                     if let (Some(seen), Some(before)) = (it.last_seen(now), &it.before) {
                         println!("  When it was {seen}:");
                         let lines = before.open.lines(before.at);
