@@ -223,12 +223,12 @@ struct Composing {
     private var replaced = false
     private(set) var status = "Connecting…"
     /// After the connection was lost or could not be made: how many seconds to wait
-    /// before attaching again, or nil where it is not tried again; `.infinity` waits for
-    /// the person to come back to the app. Attaching again only observes: nothing waits
-    /// and nothing is ever sent again.
+    /// before attaching again, or nil once the terminal has ended; `.infinity` waits for
+    /// the person to come back to the app or to ask for it. Attaching again only observes:
+    /// nothing waits and nothing is ever sent again.
     private(set) var again: TimeInterval?
-    /// The connection failed for a reason that trying again does not change, such as another
-    /// key than the pinned one. The person has to read it.
+    /// The connection failed for a reason that trying again does not change by itself, such
+    /// as another key than the pinned one, or no Kajo there. The person has to read it.
     private(set) var gaveUp = false
     /// Tries since the last live screen.
     private var tries = 0
@@ -555,7 +555,7 @@ struct Composing {
                 again = nil
             } else {
                 status = "Disconnected: \(Listing.said(event.why, or: "the connection ended"))"
-                if event.retry == .backoff { tryAgain() }
+                if event.retry == .backoff { tryAgain() } else { again = .infinity }
                 gaveUp = event.retry == .stop
             }
             if let sent = sending {
@@ -570,9 +570,10 @@ struct Composing {
             let why = Listing.said(event.why, or: "Could not connect.")
             status = why
             switch event.retry {
-            case .foreground: again = .infinity
             case .backoff: tryAgain()
-            case .stop: again = nil
+            // Trying again by itself would not help. When the person comes back, or asks for
+            // it, something may have changed: a key added there, or Kajo installed.
+            case .foreground, .stop: again = .infinity
             }
             gaveUp = event.retry == .stop
         case .none:
@@ -596,6 +597,7 @@ final class Turn: @unchecked Sendable {
     /// try, `.infinity` until the person is back; nil until the screen has decided.
     private var decided: TimeInterval??
     private var hurried = false
+    private var moved = false
 
     var isGone: Bool {
         lock.lock()
@@ -627,6 +629,15 @@ final class Turn: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// The phone is on another network: a wait for a time ends at once, now or the next
+    /// one. A wait for the person does not; what it waits for has nothing to do with it.
+    func move() {
+        lock.lock()
+        moved = true
+        lock.broadcast()
+        lock.unlock()
+    }
+
     /// Called by the session thread once its session has ended: waits for the screen's
     /// word, then for the time it named, and answers whether to attach again.
     func waitToTryAgain() -> Bool {
@@ -640,8 +651,8 @@ final class Turn: @unchecked Sendable {
         decided = nil
         // A return to the front that came while the screen was still deciding counts.
         let until = wait.isFinite ? Date().addingTimeInterval(wait) : Date.distantFuture
-        while !gone, !hurried, lock.wait(until: until) {}
-        hurried = false
+        while !gone, !hurried, !(moved && wait.isFinite), lock.wait(until: until) {}
+        (hurried, moved) = (false, false)
         return !gone
     }
 }

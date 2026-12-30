@@ -1,3 +1,4 @@
+import Network
 import UIKit
 
 /// One terminal: the host's screen as it is, read only until the person writes
@@ -19,6 +20,8 @@ import UIKit
 /// is made again by itself, to observe only.
 final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UIScrollViewDelegate {
     private let machine: Machine
+    private let network = NWPathMonitor()
+    private var path: NWPath?
     private let store: MachineStore
     private var visit = ShortcutVisit()
     private let handle: String
@@ -247,6 +250,10 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         NotificationCenter.default.addObserver(
             self, selector: #selector(cameBack), name: UIApplication.willEnterForegroundNotification,
             object: nil)
+        network.pathUpdateHandler = { [weak self] path in
+            DispatchQueue.main.async { self?.moved(to: path) }
+        }
+        network.start(queue: .main)
         NotificationCenter.default.addObserver(
             self, selector: #selector(bringDraftUp), name: UIResponder.keyboardDidShowNotification, object: nil)
         refresh()
@@ -255,6 +262,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
 
     /// However the screen goes, its session thread ends with it.
     deinit {
+        network.cancel()
         shared.leave()
     }
 
@@ -557,7 +565,14 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
 
     /// Back in front, or "Try now": a wait before the next try to connect ends now.
     @objc private func cameBack() {
-        shared.turn.hurry()
+        shared.hurry()
+    }
+
+    /// Another Wi-Fi, or none and the mobile network: a connection seldom outlives that,
+    /// and nothing tells it so. The first path is only the one there is.
+    private func moved(to path: NWPath) {
+        defer { self.path = path }
+        if let before = self.path, before != path { shared.move() }
     }
 
     /// Closing the app or locking the phone: control goes back and listening stops. A
@@ -1112,8 +1127,9 @@ extension WatchController {
                 + "\(ms(longest)) ms, \(Int(before)) MiB before and \(Int(after)) after\n", stderr)
     }
 
-    /// A machine that shows another key than the pinned one is final, and the whole reason
-    /// is on the screen: nobody should have to guess it from the start of a line.
+    /// A machine that shows another key than the pinned one is not tried again by itself.
+    /// The whole reason is on the screen, as nobody should have to guess it from the start
+    /// of a line, and so is the way to try again.
     private func checkRefusedKey(in window: UIWindow) async throws {
         window.rootViewController = self
         loadViewIfNeeded()
@@ -1125,7 +1141,8 @@ extension WatchController {
         view.layoutIfNeeded()
         let note = stale.convert(stale.bounds, to: view)
         guard composing.status.contains("key"), stale.text == "\(composing.status).", stale.superview?.isHidden == false,
-              view.bounds.contains(note), note.height > 0, bar.shown.mode == "FAILED", composing.again == nil
+              view.bounds.contains(note), note.height > 0, bar.shown.mode == "FAILED", composing.again == .infinity,
+              retry.superview?.isHidden == false, view.bounds.contains(retry.convert(retry.bounds, to: view))
         else { throw Failure(why: "Another key: \(bar.shown), the note at \(note) says “\(stale.text)”") }
     }
 
@@ -1284,6 +1301,24 @@ extension WatchController {
             throw Failure(why: "The text of an old screen does not say so: \(textPage(at: nil).when)")
         }
         try await wait("reconnect") { composing.connected }
+        // The network goes silent while the app is away, then because it is another one.
+        // The app does not take the old screen for a live one until the connection gives
+        // up by itself. What the system says of a new network cannot be made here.
+        for reason in ["away", "moved"] {
+            fputs("watch: silent \(reason)\n", stderr)
+            try await wait("the silence") { FileManager.default.fileExists(atPath: "\(released).\(reason)") }
+            guard composing.connected else { throw Failure(why: "The silence was no silence") }
+            let doubt = ContinuousClock.now
+            if reason == "away" {
+                NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+            } else {
+                shared.move()
+            }
+            try await wait("the silence to be noticed, \(reason)") { !composing.connected }
+            guard ContinuousClock.now - doubt < .seconds(6) else { throw Failure(why: "Noticed late, \(reason)") }
+            fputs("watch: noticed \(reason)\n", stderr)
+            try await wait("reconnect after the silence") { composing.connected }
+        }
         guard try store.last()?.last == recent else { throw Failure(why: "Reconnect rewrote the shortcut") }
         try await check(false)
         // A pasted line break makes the draft taller, over no key, and runs nothing.

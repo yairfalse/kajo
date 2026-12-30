@@ -223,6 +223,9 @@ pub struct Session {
     role: Option<Role>,
     released: bool,
     closed: bool,
+    /// The relay listens to what this viewer has seen, and what it was last told.
+    listens: bool,
+    told: u64,
 }
 
 impl Session {
@@ -236,7 +239,19 @@ impl Session {
         self.closed = false;
         self.role = None;
         self.released = false;
+        (self.listens, self.told) = (false, 0);
         self.generation
+    }
+
+    /// The newest update, to tell a relay that listens to it: once each.
+    pub fn seen(&mut self) -> Option<u64> {
+        let Status::Live { seq } = self.replica.status() else {
+            return None;
+        };
+        (self.listens && seq > self.told).then(|| {
+            self.told = seq;
+            seq
+        })
     }
 
     /// Send this probe before any other command: legacy relays reply with
@@ -367,6 +382,10 @@ impl Session {
                 }
             }
             PAGE => Event::Page,
+            SEEN => {
+                self.listens = true;
+                Event::Ignore
+            }
             _ => match self.replica.frame(generation, kind, seq, p) {
                 Err(Refused::Lost(why)) => self.lost(generation, Reason::InvalidStream, &why),
                 _ if kind == ERR && seq == 0 => {

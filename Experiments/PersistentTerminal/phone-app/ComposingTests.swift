@@ -839,7 +839,7 @@ enum PhoneLogicTests {
             check(b.composing.outcome.contains("Another device"), b.composing.outcome)
             let c = Bench()
             c.take(["event":"failed", "retry":"stop", "why":"open: changed"])
-            check(c.composing.again == nil, "retried a permanent failure")
+            check(c.composing.again == .infinity && c.composing.gaveUp, "a permanent failure is retried by itself")
         }
         test("nothing is sent before the terminal is shown") {
             let b = Bench()
@@ -1532,11 +1532,11 @@ enum PhoneLogicTests {
             check(b.composing.status == "open: could not connect: No route to host", b.composing.status)
         }
 
-        test("a machine that is not the pinned one, or refuses the key, is not tried again") {
-            for why in ["open: the host's key is not the pinned one", "open: the host refused the key"] {
+        test("a machine that is not the pinned one, or refuses the key, is tried again only by the person") {
+            for why in ["open: the host's key is not the pinned one", "open: the host refused the key", "Kajo is not installed there, or its helper cannot run: not found"] {
                 let b = Bench()
                 b.take(["event": "failed", "retry": "stop", "why": why])
-                check(b.composing.again == nil, "\(why): tried again")
+                check(b.composing.again == .infinity, "\(why): \(String(describing: b.composing.again))")
                 check(b.composing.status == why, b.composing.status)
                 check(b.composing.gaveUp, "\(why): not said to be final")
                 b.composing.trying()
@@ -1544,7 +1544,7 @@ enum PhoneLogicTests {
             }
             let b = Bench.live()
             b.take(["event": "disconnected", "retry": "stop", "why": "changed"])
-            check(b.composing.gaveUp && b.composing.again == nil, "a lost connection that is final")
+            check(b.composing.gaveUp && b.composing.again == .infinity, "a lost connection that is final")
             for (event, retry) in [("disconnected", "backoff"), ("failed", "backoff"), ("failed", "foreground")] {
                 let b = Bench()
                 b.take(["event": event, "retry": retry, "why": "x"])
@@ -1732,6 +1732,30 @@ enum PhoneLogicTests {
             // Without anyone coming back it does wait.
             let still = waited(turn, limit: 0.6) { turn.decide(.infinity) }
             check(still == nil, "an endless wait ended by itself: \(String(describing: still))")
+        }
+
+        test("another network ends a wait for a time, never a wait for the person") {
+            let turn = Turn()
+            let long = waited(turn, limit: 3) {
+                turn.decide(15)
+                Thread.sleep(forTimeInterval: 0.2)
+                turn.move()
+            }
+            check(long?.again == true && (long?.took ?? 9) < 2, "\(String(describing: long))")
+            let early = waited(turn, limit: 3) {
+                turn.move()
+                turn.decide(15)
+            }
+            check(early?.again == true && (early?.took ?? 9) < 2, "\(String(describing: early))")
+            // The phone may be locked: only the person ends this one.
+            let person = Turn()
+            let still = waited(person, limit: 3) {
+                person.decide(.infinity)
+                person.move()
+                Thread.sleep(forTimeInterval: 0.5)
+                person.hurry()
+            }
+            check(still?.again == true && (still?.took ?? 0) >= 0.45, "\(String(describing: still))")
         }
 
         test("coming back while the screen is still deciding is not lost") {

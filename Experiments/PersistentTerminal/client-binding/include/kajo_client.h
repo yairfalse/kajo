@@ -139,6 +139,12 @@ char *kajo_client_next_compact(uint64_t session, uint32_t timeout_ms);
 // An empty list updates metadata alone. A stale base gets a full cut.
 char *kajo_client_next_changes(uint64_t session, uint32_t timeout_ms, uint64_t base);
 
+// For when the app doubts the connection: it was away, or the network changed. Asks the
+// host for a sign of life and returns at once. If none comes within three seconds, and
+// nothing else does, the session ends as after any lost connection; otherwise nothing
+// changes. Only for an "ssh" route; does nothing for another one or an unknown session.
+void kajo_client_check(uint64_t session);
+
 // Cancel transport without forgetting unread events. Drain with next, then
 // close to free the session. Cannot withdraw input already written.
 void kajo_client_cancel(uint64_t session);
