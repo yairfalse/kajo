@@ -12,6 +12,15 @@ enum TerminalEnvironment {
         let path = (environment["PATH"] ?? "").split(separator: ":").map(String.init)
             + ["\(home)/.local/bin", "\(home)/.cargo/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
         environment["PATH"] = path.filter { seen.insert($0).inserted }.joined(separator: ":")
+        // The Dock starts Kajo without any of these, and then "ü" is two characters to a shell.
+        // The same rule as `characters` in Experiments/PersistentTerminal/src/io.rs.
+        if ["LC_ALL", "LC_CTYPE", "LANG"].allSatisfy({ (environment[$0] ?? "").isEmpty }) {
+            environment["LC_CTYPE"] = ["C.UTF-8", "en_US.UTF-8"].first {
+                guard let found = newlocale(LC_CTYPE_MASK, $0, nil) else { return false }
+                freelocale(found)
+                return true
+            }
+        }
         return environment
     }
 
