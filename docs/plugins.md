@@ -71,7 +71,7 @@ part.
 | `requires` (manifest or command) | Other tools the plugin reads, found the same way. A command is offered only when Kajo finds them all; one that is missing a tool stays a valid row-action target and says which tool is missing when run. A JSON plugin receives the paths in the request's `tools`. |
 | `environment` | Variables Kajo passes when they are set, besides `HOME`, `LANG`, `LC_ALL` and `TMPDIR`. `PATH` stays Kajo's fixed one, and a `KAJO_` name is refused. |
 | `commands[].context` | `none`, `worktree`, `selection` or `worktree_selection`: what Kajo sends. |
-| `commands[].pinned` | The command also gets a button in the title bar, like **Git Graph**. One per plugin; Kajo shows at most three, bundled first, and the rest stay in the palette. |
+| `commands[].pinned` | The command also gets a button in the title bar, like **Git Graph**. One per plugin; Kajo shows at most three: Git and Workflow, then yours, then Machines. The rest stay in the palette. |
 | `commands[].hidden`, `confirm`, `timeout_seconds` | Leave it out of the palette for row actions; ask before each run; stop it after 1–60 seconds (8 by default). |
 
 ## The request (JSON plugins)
@@ -157,7 +157,14 @@ plugin removed or changed since is not run under its old registration.
   Briefing, Vessa: Digest and Vessa: Token Usage, each requiring its tool and
   passed `TOIMIJA_STATE_DIR` and the XDG folders.
 
-Either could be written outside this repository with the same result.
+- **Machines** (`kajo.machines`, `kajo-workflow`): Open Work (pinned),
+  what [`kajo work --all`](workspaces.md#open-work-on-every-machine)
+  shows. It is passed `SSH_AUTH_SOCK`, `TOIMIJA_STATE_DIR` and the
+  XDG folders.
+
+Git and Workflow could be written outside this repository with the same result.
+Machines reads a list in Kajo's own data folder, so Kajo passes its bundled
+programs `KAJO_DATA_DIR` when that is set. No other plugin is told.
 
 ## Built in for now
 

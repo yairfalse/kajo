@@ -35,6 +35,11 @@ private final class RefreshGroup: @unchecked Sendable {
 final class Shared: @unchecked Sendable {
     private let lock = NSLock()
     private var lane: ActionLane?
+    private var session: UInt64?
+    /// Reads rows above the screen, off the main thread and past the lane: that carries
+    /// what is typed, and reading is not to hold it up.
+    private var read: (@Sendable (Int, Bool) -> Void)?
+    private let reader = DispatchQueue(label: "kajo.earlier")
     /// Whether and when the session thread attaches again.
     let turn = Turn()
 
@@ -45,10 +50,34 @@ final class Shared: @unchecked Sendable {
         open(nil)
     }
 
-    func open(_ next: ActionLane?) {
+    /// The person is back: a wait before the next try ends now, and a connection that looks
+    /// alive has to show that it is.
+    func hurry() {
+        turn.hurry()
+        check()
+    }
+
+    /// The phone is on another network: the same, but nothing that waits for the person.
+    func move() {
+        turn.move()
+        check()
+    }
+
+    private func check() {
+        if let session = lock.withLock({ self.session }) { kajo_client_check(session) }
+    }
+
+    func readAbove(from row: Int, anew: Bool) {
+        guard let read = lock.withLock({ self.read }) else { return }
+        reader.async { read(row, anew) }
+    }
+
+    func open(_ next: ActionLane?, session: UInt64? = nil, read: (@Sendable (Int, Bool) -> Void)? = nil) {
         lock.lock()
         let old = lane
         lane = isGone ? nil : next
+        self.session = session
+        self.read = isGone ? nil : read
         lock.unlock()
         old?.retire()
         if isGone { next?.retire() }
@@ -86,7 +115,11 @@ final class Shared: @unchecked Sendable {
                                                   "retry": (failure?.retry ?? .stop).rawValue]))
                     }
                     let lane = ActionLane(write: session.act, close: { kajo_client_cancel(session.id) })
-                    open(lane)
+                    let id = session.id
+                    open(lane, session: id, read: { row, anew in
+                        // Nothing to do about an answer: a session that is over says so itself.
+                        _ = json(SessionAction.earlier(row, anew: anew).request).withCString { answer(kajo_client_act(id, $0)) }
+                    })
                     defer { open(nil) }
                     var refresh: RefreshGroup?
                     var lostDisplay = false

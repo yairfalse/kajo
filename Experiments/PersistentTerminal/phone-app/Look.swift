@@ -727,8 +727,10 @@ class Page: UIViewController {
     /// The height left for one part of the words when everything else keeps its own:
     /// what a terminal's screen may fill.
     func room(for part: UIView) -> CGFloat {
-        // The words are laid out after the screen that holds them: asked for now.
+        // The words are laid out after the screen that holds them, and the parts after the
+        // words: asked for now, each on its own, as inside a pass one does not do the other.
         scroll.layoutIfNeeded()
+        body.layoutIfNeeded()
         return scroll.bounds.height - (body.bounds.height - part.bounds.height) - (isTerminal ? 0 : 8)
     }
 
