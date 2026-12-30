@@ -364,12 +364,21 @@ struct Surface {
     marks: super::marks::Marks,
     view: u32,
     marked: Option<super::Marked>,
+    /// What the engine looked at and `take` did not read yet: the state of the grid, and
+    /// of the row below it.
+    seen: Option<[[u16; 10]; 2]>,
 }
 
 impl Surface {
     fn refresh(&mut self, term: &mut Engine) -> Result<()> {
+        self.look(term)?;
+        self.take(term)
+    }
+
+    /// Keeps the view as it is now, to be read by `take` after more output. That costs a
+    /// program little that draws many more frames than anyone can see.
+    fn look(&mut self, term: &mut Engine) -> Result<()> {
         self.found = found(term)?;
-        let old = self.grid.meta;
         let mut meta = super::metadata(&term.screen()?);
         // The engine places the cursor on the running screen. Move it with a
         // view that is scrolled up, until it leaves the grid.
@@ -394,10 +403,26 @@ impl Surface {
                 next
             }
         };
+        term.look()?;
+        let shown = usize::from(meta[1]) + usize::from(self.part > 0);
+        (self.view, self.marked) = self.marks.show(term, shown, meta[0])?;
+        self.seen = Some([meta, next]);
+        if self.part > 0 {
+            // The row below is only there now.
+            self.take(term)?;
+        }
+        Ok(())
+    }
+
+    fn take(&mut self, term: &mut Engine) -> Result<()> {
+        let Some([meta, next]) = self.seen.take() else {
+            return Ok(());
+        };
+        let old = self.grid.meta;
         // Extracting rows consumes the engine's dirty flags. On any failure
         // rebuild from a full cut, never apply a delta to a stale base.
         let full = !std::mem::take(&mut self.valid) || old[..2] != meta[..2] || old[4] != meta[4];
-        let rows = term.rows(full, super::row_capacity(meta[0]), super::append_cell)?;
+        let rows = term.seen_rows(full, super::row_capacity(meta[0]), super::append_cell)?;
         if full && rows.len() != usize::from(meta[1]) {
             return Err(bad("incomplete viewport"));
         }
@@ -432,7 +457,6 @@ impl Surface {
                 self.below = Some(below);
             }
         }
-        (self.view, self.marked) = self.marks.show(term, &self.grid, self.below.as_ref())?;
         Ok(())
     }
 
@@ -486,6 +510,49 @@ impl FrameClock {
     }
 }
 
+/// How long a program can take for a frame that it wants shown only as a whole.
+pub(super) const WHOLE: Duration = Duration::from_secs(1);
+const FRAME_BEGINS: &[u8] = b"\x1b[?2026h";
+
+/// Where the last such frame begins in this output.
+pub(super) fn last_frame(output: &[u8]) -> Option<usize> {
+    let size = FRAME_BEGINS.len();
+    output
+        .windows(size)
+        .rposition(|bytes| bytes == FRAME_BEGINS)
+}
+
+/// A frame that the program has not finished.
+#[derive(Default)]
+struct Held {
+    since: Option<Instant>,
+    /// The surface has the screen from before it, which was not presented yet.
+    whole: bool,
+    /// The same, and the viewer was not told.
+    fresh: bool,
+    /// There is output that the viewer was not told of.
+    withheld: bool,
+    /// The end of the last block, as the mark can be cut in two.
+    tail: Vec<u8>,
+}
+
+impl Held {
+    /// Where to stop feeding this block to look at a whole screen.
+    fn begins(&mut self, block: &[u8]) -> Option<usize> {
+        let most = FRAME_BEGINS.len() - 1;
+        let head = &block[..block.len().min(most)];
+        self.tail.extend(head);
+        let cut = last_frame(&self.tail).map(|_| 0);
+        if block.len() >= most {
+            self.tail.clear();
+            self.tail.extend(&block[block.len() - most..]);
+        } else {
+            self.tail.drain(..self.tail.len().saturating_sub(most));
+        }
+        last_frame(block).or(cut)
+    }
+}
+
 /// How long a line that the terminal would cut waits for a shell to start. A program that
 /// reads whole lines for good then gets what the system leaves of it, as anywhere else.
 const LINE_PATIENCE: Duration = Duration::from_secs(3);
@@ -513,6 +580,7 @@ pub struct Direct {
     surface: Surface,
     clock: FrameClock,
     deferred: bool,
+    held: Held,
     /// Which ways to go, up or down, once the running search has seen enough.
     finding: Vec<bool>,
     /// What the search is for, and whether it has seen everything.
@@ -571,6 +639,7 @@ impl Direct {
             surface: Surface::default(),
             clock: FrameClock::default(),
             deferred: false,
+            held: Held::default(),
             finding: Vec::new(),
             sought: Default::default(),
             #[cfg(target_os = "macos")]
@@ -646,6 +715,7 @@ impl Direct {
         listen: bool,
     ) -> Result<bool> {
         let ended = self.ended();
+        let patience = self.patience(500);
         // The terminal takes bytes all the time, but the program is not ready for them.
         let waits = writing && self.line_waits();
         let e = self.inner.as_mut().unwrap();
@@ -653,9 +723,9 @@ impl Direct {
         // A descendant can hold the PTY open silently after leader exit.
         // Keep reaping bounded, but don't wake for queued keys behind a suffix.
         let timeout = if replies {
-            e.retry_delay.as_millis() as i32
+            patience.min(e.retry_delay.as_millis() as i32)
         } else {
-            500
+            patience
         };
         let timeout = self.clock.timeout(Instant::now(), self.deferred, timeout);
         let timeout = if waits {
@@ -773,9 +843,29 @@ impl Direct {
         )
         .inspect_err(|_| e.retired = true)?;
         match block {
-            Some(0) => e.end(),
-            Some(n) if self.remaining != 0 => e.term.feed(&buf[..n]),
-            Some(n) => e.feed(&buf[..n]),
+            Some(0) => {
+                e.end();
+                (self.held.whole, self.held.fresh) = (false, false);
+            }
+            Some(n) => {
+                let begins = self.held.begins(&buf[..n]);
+                let (seen, rest) = buf[..n].split_at(begins.unwrap_or(0));
+                e.term.feed(seen);
+                if begins.is_some() && !e.term.held()? {
+                    // One that draws without a rest is never seen between two frames.
+                    self.surface.look(&mut e.term)?;
+                    self.held.since = None;
+                    (self.held.whole, self.held.fresh) = (true, true);
+                }
+                e.term.feed(rest);
+                if self.held.whole && !e.term.held()? {
+                    // There is a newer whole one.
+                    (self.held.whole, self.held.fresh) = (false, false);
+                }
+                if self.remaining == 0 {
+                    e.flush_replies();
+                }
+            }
             None if self.remaining == 0 => e.flush_replies(),
             None => (),
         }
@@ -1118,6 +1208,39 @@ impl Direct {
         self.surface.refresh(&mut e.term)
     }
 
+    /// Whether there is something to present, after a read that brought `output` and with
+    /// `view` if the user moved or marked the view. Output waits for the end of its frame.
+    /// One that takes longer than `WHOLE` is shown as it is, as a program can forget to
+    /// end it.
+    pub fn shows(&mut self, output: bool, view: bool) -> Result<bool> {
+        self.held.withheld |= output;
+        let e = self.inner.as_mut().unwrap();
+        let mut held = !e.eof && !e.retired && e.term.held()?;
+        if held {
+            let since = self.held.since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= WHOLE {
+                e.term.let_go()?;
+                held = false;
+            }
+        }
+        if held && !view {
+            return Ok(std::mem::take(&mut self.held.fresh));
+        }
+        if !held {
+            self.held.since = None;
+        }
+        (self.held.whole, self.held.fresh) = (false, false);
+        Ok(std::mem::take(&mut self.held.withheld) || view)
+    }
+
+    /// How many milliseconds to wait, `normal` at most, if a frame is not finished.
+    pub(super) fn patience(&self, normal: i32) -> i32 {
+        self.held.since.map_or(normal, |since| {
+            let left = WHOLE.saturating_sub(since.elapsed()).as_nanos();
+            normal.min(left.div_ceil(1_000_000) as i32)
+        })
+    }
+
     /// For a viewer that drains before handling input. Flush on interaction and EOF;
     /// otherwise retain pending damage across turns, including dry polls.
     pub fn present_if_due(
@@ -1136,13 +1259,23 @@ impl Direct {
 
     /// One local painter consumes accumulated damage; no packet or grid copy.
     pub fn present(&mut self) -> Result<Presentation<'_>> {
-        self.refresh()?;
+        self.read()?;
+        self.held.whole = false;
         Ok(self.surface.present())
+    }
+
+    /// The whole screen from before an unfinished frame, if that was not presented yet.
+    fn read(&mut self) -> Result<()> {
+        if self.held.whole {
+            let e = self.inner.as_mut().unwrap();
+            return self.surface.take(&mut e.term);
+        }
+        self.refresh()
     }
 
     /// Independent owned snapshot. Reading it never consumes paint damage.
     pub fn snapshot(&mut self) -> Result<super::wire::View> {
-        self.refresh()?;
+        self.read()?;
         Ok(self.surface.grid.clone())
     }
 }
@@ -2328,6 +2461,68 @@ fn a_program_that_asks_hears_which_key_was_pressed() -> Result<()> {
     Ok(())
 }
 
+/// What a tab shows of `line`, as its first two rows, and how many turns that took.
+#[cfg(test)]
+fn turns(line: &str, typing: bool) -> Result<(Vec<[String; 2]>, usize)> {
+    use std::os::{fd::AsFd, unix::net::UnixStream};
+    let mut d = Direct::spawn({
+        let mut sh = Command::new("/bin/sh");
+        sh.args(["-c", line]);
+        sh
+    })?;
+    let (wake, _writer) = UnixStream::pair()?;
+    let (mut seen, mut turns) = (vec![], 0);
+    while !d.ended() {
+        turns += 1;
+        let output = d.drain_desktop()?;
+        let changed = d.shows(output, false)?;
+        if let Some(cut) = d.present_if_due(changed, typing)? {
+            let rows = super::view::text(cut.grid);
+            seen.push([rows[0].clone(), rows[1].clone()]);
+        }
+        // After the end it would wait for the viewer alone.
+        if !d.ended() {
+            assert!(d.wait_for_activity(wake.as_fd(), false, true)?);
+        }
+    }
+    Ok((seen, turns))
+}
+
+#[test]
+fn a_tab_shows_only_whole_frames_of_a_program_that_marks_them() -> Result<()> {
+    // With a rest after each frame, with the next one right behind it, and with a mark
+    // that comes in two parts. The user can type all the time.
+    for (rest, begin) in [
+        ("sleep .03", "'\\033[?2026h'"),
+        (":", "'\\033[?2026h'"),
+        (":", "'\\033[?20'; sleep .02; printf '26h'"),
+    ] {
+        for typing in [false, true] {
+            let (seen, turns) = turns(
+                &format!(
+                    "for n in 1 2 3 4 5 6; do printf {begin}; printf '\\033[HTOP%s\\n' $n; sleep .03; \
+                     printf 'END%s\\033[?2026l' $n; {rest}; done; sleep .03"
+                ),
+                typing,
+            )?;
+            let mut whole = String::new();
+            for [top, end] in seen {
+                if let Some(n) = top.strip_prefix("TOP") {
+                    assert_eq!(end, format!("END{n}"), "half of a frame: {rest} {begin}");
+                    if !whole.ends_with(n) {
+                        whole += n;
+                    }
+                }
+            }
+            // A busy machine can miss one, but never the last.
+            let enough = whole.len() >= 3 && whole.ends_with('6');
+            assert!(enough, "{whole}: {rest} {begin}");
+            assert!(turns < 150, "{turns} turns");
+        }
+    }
+    Ok(())
+}
+
 /// Sends `lines` one after another to `script` as a desktop does, and gives the first rows
 /// of the last screen, how long it took and in how many turns.
 #[cfg(test)]
@@ -2403,6 +2598,142 @@ fn mode(e: &Execution, change: impl Fn(&mut libc::termios)) -> Result<()> {
 }
 
 #[test]
+fn the_begin_of_a_frame_is_found_wherever_a_read_cuts_it() {
+    let output = b"\x1b[?2026hone\x1b[?2026l\x1b[?2026htwo";
+    assert_eq!(last_frame(output), Some(19));
+    for cut in 20..27 {
+        let mut held = Held::default();
+        assert_eq!(held.begins(&output[..cut]), Some(0), "{cut}");
+        assert_eq!(held.begins(&output[cut..]), Some(0), "{cut}");
+        assert_eq!(held.begins(b"three"), None, "{cut}");
+    }
+    let mut held = Held::default();
+    let found: Vec<_> = (output.chunks(1).enumerate())
+        .filter_map(|(at, byte)| held.begins(byte).map(|_| at))
+        .collect();
+    assert_eq!(found, [7, 26]);
+}
+
+#[test]
+fn a_view_that_is_read_later_is_the_one_that_was_looked_at() -> Result<()> {
+    let (mut term, mut reference) = (terminal()?, terminal()?);
+    let (mut kept, mut drawn) = (Surface::default(), super::wire::View::default());
+    let mut wanted = super::view::text(&drawn);
+    let mut number = 7u32;
+    let mut random = |below: u32| {
+        number = number.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        (number >> 16) % below
+    };
+    for step in 0..3000 {
+        let output = match random(8) {
+            0 => format!("\r\nline {step}"),
+            1 => "\x1b[2J".into(),
+            2 => format!("\x1b[?1049{}", if random(2) == 0 { 'h' } else { 'l' }),
+            3 => format!("\x1b[{};{}r", 1 + random(5), 8 + random(9)),
+            _ => format!("\x1b[{};{}Hat {step}\x1b[K", 1 + random(24), 1 + random(60)),
+        };
+        term.feed(output.as_bytes());
+        reference.feed(output.as_bytes());
+        // Some views are never read: a newer one takes their place.
+        if random(3) == 0 {
+            kept.look(&mut term)?;
+            let mut now = Surface::default();
+            now.refresh(&mut reference)?;
+            wanted = super::view::text(&now.grid);
+        }
+        if random(4) == 0 && kept.seen.is_some() {
+            kept.take(&mut term)?;
+            // What a viewer has that repaints only the damaged rows.
+            let cut = kept.present();
+            drawn.rows.resize(cut.grid.rows.len(), Default::default());
+            drawn.meta = cut.grid.meta;
+            for y in cut.repaint() {
+                drawn.rows[y] = cut.grid.rows[y].clone();
+            }
+            assert_eq!(super::view::text(&drawn), wanted, "step {step}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_finished_frame_is_presented_even_if_nobody_asked_whether_to() -> Result<()> {
+    // Also one that ends with its program.
+    for end in ["\\033[?2026l", ""] {
+        let mut d = Direct::spawn({
+            let mut sh = Command::new("/bin/sh");
+            let line = format!("printf '\\033[?2026hhalf'; sleep .2; printf ' and half{end}'");
+            sh.args(["-c", &line]);
+            sh
+        })?;
+        while !d.ended() {
+            d.pump(Duration::from_millis(10))?;
+        }
+        assert_eq!(super::view::text(d.present()?.grid)[0], "half and half");
+    }
+    // And one that begins and ends in a single read, while the program goes on.
+    use std::io::Write;
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    let (master, mut program) = std::os::unix::net::UnixStream::pair()?;
+    master.set_nonblocking(true)?;
+    let master = std::os::fd::OwnedFd::from(master).into();
+    let _real = std::mem::replace(&mut d.inner.as_mut().unwrap().master, master);
+    program.write_all(b"old\x1b[?2026h and new\x1b[?2026l")?;
+    assert!(d.pump(Duration::from_secs(1))?);
+    assert_eq!(super::view::text(d.present()?.grid)[0], "old and new");
+    // A snapshot leaves the whole screen from before a frame for whoever presents it.
+    program.write_all(b"\x1b[Hnext\x1b[K\x1b[?2026h\x1b[Hha")?;
+    assert!(d.pump(Duration::from_secs(1))? && d.shows(true, false)?);
+    assert_eq!(super::view::text(&d.snapshot()?)[0], "next");
+    let cut = d.present()?;
+    assert_eq!(super::view::text(cut.grid)[0], "next");
+    assert_eq!(cut.repaint().next(), Some(0));
+    Ok(())
+}
+
+#[test]
+fn the_last_of_many_quick_frames_is_shown_while_the_next_one_takes_its_time() -> Result<()> {
+    let quick: String = (100..160)
+        .map(|n| format!("\\033[?2026h\\033[HTOP{n}\\nEND{n}\\033[?2026l"))
+        .collect();
+    for _ in 0..5 {
+        let line = format!("sleep .05; printf '{quick}\\033[?2026h\\033[Hslow'; sleep .2");
+        let (seen, _) = turns(&line, false)?;
+        assert!(
+            seen.contains(&["TOP159", "END159"].map(String::from)),
+            "{seen:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_tab_shows_a_frame_that_never_ends_after_a_second() -> Result<()> {
+    let begun = Instant::now();
+    let (seen, turns) = turns(
+        "printf '\\033[?2026hstuck'; sleep 1.6; printf ' end'",
+        false,
+    )?;
+    assert!(begun.elapsed() > Duration::from_millis(1500));
+    assert!(seen.iter().any(|[top, _]| top == "stuck"), "{seen:?}");
+    assert!(turns < 50, "{turns} turns");
+    // At the end there is nothing to wait for.
+    let begun = Instant::now();
+    let mut d = Direct::spawn({
+        let mut sh = Command::new("/bin/sh");
+        sh.args(["-c", "printf '\\033[?2026hlast'"]);
+        sh
+    })?;
+    while !d.ended() {
+        d.pump(Duration::from_millis(10))?;
+    }
+    assert!(d.shows(true, false)?);
+    assert_eq!(super::view::text(d.present()?.grid)[0], "last");
+    assert!(begun.elapsed() < WHOLE);
+    Ok(())
+}
+
+#[test]
 fn a_host_refuses_a_line_that_the_terminal_would_cut() -> Result<()> {
     // It says nothing, as nobody reads that here.
     let mut e = Execution::spawn({
@@ -2448,6 +2779,26 @@ fn a_host_refuses_a_line_that_the_terminal_would_cut() -> Result<()> {
     // What only finishes a line is never refused.
     e.line = most;
     e.input(b"\x03")?;
+    Ok(())
+}
+
+#[test]
+fn moving_the_view_does_not_wait_for_a_frame() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.engine().feed(b"\x1b[?2026hhalf");
+    assert_eq!(d.patience(5000), 5000);
+    assert!(!d.shows(true, false)?);
+    // Nothing but time can end it, so the next look comes when that is up.
+    assert!((500..=1000).contains(&d.patience(5000)));
+    assert_eq!(d.patience(5), 5);
+    assert!(d.shows(false, true)?);
+    assert_eq!(super::view::text(d.present()?.grid)[0], "half");
+    // The rest comes with the end, and only once.
+    d.engine().feed(b" and half\x1b[?2026l");
+    assert!(d.shows(true, false)?);
+    assert_eq!(super::view::text(d.present()?.grid)[0], "half and half");
+    assert_eq!(d.patience(5000), 5000);
+    assert!(!d.shows(false, false)?);
     Ok(())
 }
 

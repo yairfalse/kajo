@@ -411,9 +411,26 @@ extension KajoApp {
         deck.close(agent)
         print("PASS Kajo.app: an agent's pane runs in the Ghostty engine, takes input and ends with its program.")
 #endif
+        // The Dock starts Kajo without any of these; a choice of the person's own stays.
+        let names = ["LC_ALL", "LC_CTYPE", "LANG"]
+        let before = names.map { ProcessInfo.processInfo.environment[$0] }
+        defer { for (name, value) in zip(names, before) { value.map { _ = setenv(name, $0, 1) } ?? { _ = unsetenv(name) }() } }
+        for pane in [left, right] { deck.close(pane) } // the deck holds a limited number
+        for chosen in [nil] + names {
+            for name in names { unsetenv(name) }
+            if let chosen { setenv(chosen, "C", 1) }
+            let characters = chosen == nil ? "UTF-8" : "US-ASCII"
+            let shell = try openShell(try folder("characters-\(chosen ?? "none")"), workspace: "characters")
+            try await started(shell)
+            shell.probeType("echo \"<$(locale charmap)>\"\r")
+            try await waitFor("a shell that counts in \(characters) with \(chosen ?? "nothing") set") {
+                output(shell).contains("<\(characters)>")
+            }
+            deck.close(shell)
+        }
+        print("PASS Kajo.app: a shell counts in UTF-8 when nothing says which characters, and keeps the person's choice.")
         // A small font in a large window: the shell gets every row and column the pane shows.
         // The command keeps running, because zsh clears the rows below a new prompt.
-        for pane in [left, right] { deck.close(pane) } // the deck holds a limited number
         try deck.openShell(worktree: try folder("large"), probe: true)
         guard let large = deck.active else { throw KajoError("The shell for the large grid did not open.") }
         try await started(large)

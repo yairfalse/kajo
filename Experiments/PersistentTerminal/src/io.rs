@@ -235,12 +235,71 @@ pub fn shell(dir: &Path) -> io::Result<Command> {
             std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
         )
         .current_dir(cwd);
-    for k in ["LANG", "LC_CTYPE", "USER", "LOGNAME", "TZ"] {
+    for k in ["LANG", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME", "TZ"] {
         if let Some(v) = std::env::var_os(k) {
             cmd.env(k, v);
         }
     }
+    if let Some(characters) = characters(|k| std::env::var_os(k), installed) {
+        cmd.env("LC_CTYPE", characters);
+    }
     Ok(cmd)
+}
+
+/// What `LC_CTYPE` a shell gets when nothing says which characters a terminal has, as in an
+/// app started from the Dock or a login over SSH. Without it "ü" is two characters to a
+/// shell, and it misplaces the cursor. Dates, sorting and messages stay as they are.
+/// `Sources/MacTerminals.swift` has the same rule for tabs of the Mac app.
+fn characters(
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    installed: impl Fn(&std::ffi::CStr) -> bool,
+) -> Option<&'static str> {
+    // An empty one counts as none, as for the system.
+    let said = |k| var(k).is_some_and(|v| !v.is_empty());
+    if ["LC_ALL", "LC_CTYPE", "LANG"].into_iter().any(said) {
+        return None;
+    }
+    // The first is of no country and on most machines, also those reached from here by an
+    // `ssh` that passes it on. A name that is not installed makes programs complain.
+    [c"C.UTF-8", c"en_US.UTF-8"]
+        .into_iter()
+        .find(|name| installed(name))
+        .and_then(|name| name.to_str().ok())
+}
+
+fn installed(locale: &std::ffi::CStr) -> bool {
+    let found =
+        unsafe { libc::newlocale(libc::LC_CTYPE_MASK, locale.as_ptr(), std::ptr::null_mut()) };
+    if found.is_null() {
+        return false;
+    }
+    unsafe { libc::freelocale(found) };
+    true
+}
+
+#[test]
+fn a_shell_is_told_of_utf_8_only_when_nothing_else_says_which_characters() {
+    let all = |_: &std::ffi::CStr| true;
+    let given = |set: &'static [(&str, &str)]| {
+        move |k: &str| {
+            set.iter()
+                .find(|(name, _)| *name == k)
+                .map(|(_, v)| v.into())
+        }
+    };
+    assert_eq!(characters(given(&[]), all), Some("C.UTF-8"));
+    assert_eq!(characters(given(&[("LANG", "")]), all), Some("C.UTF-8"));
+    for said in [
+        &[("LANG", "de_DE.UTF-8")] as &'static [_],
+        &[("LC_CTYPE", "C")],
+        &[("LC_ALL", "C"), ("LANG", "")],
+    ] {
+        assert_eq!(characters(given(said), all), None, "{said:?}");
+    }
+    let old = |name: &std::ffi::CStr| name == c"en_US.UTF-8";
+    assert_eq!(characters(given(&[]), old), Some("en_US.UTF-8"));
+    assert_eq!(characters(given(&[]), |_| false), None);
+    assert!(installed(c"C") && !installed(c"no_SUCH.UTF-8"));
 }
 
 /// macOS can refuse a new PTY when another program opens one at the same moment: a few
