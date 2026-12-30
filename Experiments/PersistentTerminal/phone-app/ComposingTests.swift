@@ -839,7 +839,7 @@ enum PhoneLogicTests {
             check(b.composing.outcome.contains("Another device"), b.composing.outcome)
             let c = Bench()
             c.take(["event":"failed", "retry":"stop", "why":"open: changed"])
-            check(c.composing.again == nil, "retried a permanent failure")
+            check(c.composing.again == .infinity && c.composing.gaveUp, "a permanent failure is retried by itself")
         }
         test("nothing is sent before the terminal is shown") {
             let b = Bench()
@@ -1532,11 +1532,11 @@ enum PhoneLogicTests {
             check(b.composing.status == "open: could not connect: No route to host", b.composing.status)
         }
 
-        test("a machine that is not the pinned one, or refuses the key, is not tried again") {
-            for why in ["open: the host's key is not the pinned one", "open: the host refused the key"] {
+        test("a machine that is not the pinned one, or refuses the key, is tried again only by the person") {
+            for why in ["open: the host's key is not the pinned one", "open: the host refused the key", "Kajo is not installed there, or its helper cannot run: not found"] {
                 let b = Bench()
                 b.take(["event": "failed", "retry": "stop", "why": why])
-                check(b.composing.again == nil, "\(why): tried again")
+                check(b.composing.again == .infinity, "\(why): \(String(describing: b.composing.again))")
                 check(b.composing.status == why, b.composing.status)
                 check(b.composing.gaveUp, "\(why): not said to be final")
                 b.composing.trying()
@@ -1544,7 +1544,7 @@ enum PhoneLogicTests {
             }
             let b = Bench.live()
             b.take(["event": "disconnected", "retry": "stop", "why": "changed"])
-            check(b.composing.gaveUp && b.composing.again == nil, "a lost connection that is final")
+            check(b.composing.gaveUp && b.composing.again == .infinity, "a lost connection that is final")
             for (event, retry) in [("disconnected", "backoff"), ("failed", "backoff"), ("failed", "foreground")] {
                 let b = Bench()
                 b.take(["event": event, "retry": retry, "why": "x"])

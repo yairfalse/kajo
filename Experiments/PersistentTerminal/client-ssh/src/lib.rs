@@ -34,6 +34,8 @@ use std::{
 /// channel is closed anyway: a command that ignores the end of its input must not keep
 /// the connection, its thread and the socket alive.
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
+/// After the end of a command's output, how long the host has to report how it ended.
+const LAST_WORD: Duration = Duration::from_millis(500);
 
 /// A network can go silent without an error. After this long without a byte from the host
 /// it is asked for a sign of life, and a connection on which nothing came after three of
@@ -299,6 +301,58 @@ pub struct Connection {
     pub input: PipeWriter,
     /// Ends the connection, gracefully if it can.
     pub hang_up: HangUp,
+    /// Why the command ended, once its output has.
+    pub ending: Ending,
+}
+
+/// What the host reported about a command that ended: its exit status, and the end of
+/// what it wrote to its error output.
+#[derive(Clone, Default)]
+pub struct Ending(Arc<Mutex<(Option<u32>, Vec<u8>)>>);
+
+/// Why a command ended without doing what it was asked.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Why {
+    /// The host has no such program, or may not run it: trying again changes nothing.
+    CannotRun(String),
+    Failed(String),
+}
+
+impl Ending {
+    /// The most of the error output that is kept.
+    const KEPT: usize = 4 * 1024;
+
+    /// Nothing if the host gave no reason: the connection was lost, or all went well.
+    pub fn why(&self) -> Option<Why> {
+        let ending = self.lock();
+        let exit = ending.0.filter(|exit| *exit != 0)?;
+        let said = String::from_utf8_lossy(&ending.1);
+        let last = said
+            .lines()
+            .map(|line| line.chars().filter(|c| !c.is_control()).take(256).collect())
+            .rfind(|line: &String| !line.trim().is_empty())
+            .unwrap_or_else(|| format!("exit status {exit}"));
+        // What every shell answers for a program it cannot run or cannot find.
+        Some(match exit {
+            126 | 127 => Why::CannotRun(last),
+            _ => Why::Failed(last),
+        })
+    }
+
+    fn said(&self, bytes: &[u8]) {
+        let said = &mut self.lock().1;
+        said.extend_from_slice(bytes);
+        let over = said.len().saturating_sub(Self::KEPT);
+        said.drain(..over);
+    }
+
+    fn exited(&self, status: u32) {
+        self.lock().0 = Some(status);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, (Option<u32>, Vec<u8>)> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 /// Gives the command `CLOSE_GRACE` to end; then the connection is given up, whatever
@@ -354,7 +408,11 @@ impl From<String> for ConnectError {
     }
 }
 
-fn relay_started(reply: Option<ChannelMsg>, early: &mut Vec<u8>) -> Result<bool, ConnectError> {
+fn relay_started(
+    reply: Option<ChannelMsg>,
+    early: &mut Vec<u8>,
+    ending: &Ending,
+) -> Result<bool, ConnectError> {
     match reply {
         Some(ChannelMsg::Success) => return Ok(true),
         Some(ChannelMsg::Failure) => {
@@ -363,6 +421,7 @@ fn relay_started(reply: Option<ChannelMsg>, early: &mut Vec<u8>) -> Result<bool,
             ));
         }
         Some(ChannelMsg::Data { data }) => early.extend_from_slice(&data),
+        Some(ChannelMsg::ExtendedData { data, .. }) => ending.said(&data),
         Some(ChannelMsg::Eof | ChannelMsg::Close) | None => {
             return Err(ConnectError::Transport(
                 "the connection ended before the relay started".into(),
@@ -397,7 +456,9 @@ pub fn connect_classified(route: &Route, timeout: Duration) -> Result<Connection
     let (from_app, input) = std::io::pipe().map_err(|e| e.to_string())?;
     let (ready, started) = mpsc::channel();
     let hang_up = HangUp(Arc::default());
-    let ending = hang_up.0.clone();
+    let asked = hang_up.0.clone();
+    let ending = Ending::default();
+    let reported = ending.clone();
     let setup = Setup {
         address: route.address.clone(),
         user: route.user.clone(),
@@ -416,7 +477,7 @@ pub fn connect_classified(route: &Route, timeout: Duration) -> Result<Connection
                 Ok(r) => r,
                 Err(e) => return drop(ready.send(Err(e.to_string().into()))),
             };
-            runtime.block_on(run(setup, ready, to_app, from_app, ending));
+            runtime.block_on(run(setup, ready, to_app, from_app, asked, reported));
         })
         .map_err(|e| format!("could not start a thread: {e}"))?;
     match started.recv_timeout(timeout + Duration::from_secs(1)) {
@@ -424,6 +485,7 @@ pub fn connect_classified(route: &Route, timeout: Duration) -> Result<Connection
             output,
             input,
             hang_up,
+            ending,
         }),
         Ok(Err(why)) => Err(why),
         Err(_) => Err(ConnectError::Transport(
@@ -447,6 +509,7 @@ async fn run(
     mut to_app: PipeWriter,
     mut from_app: PipeReader,
     asked: Arc<Asked>,
+    ending: Ending,
 ) {
     let refused = Arc::new(AtomicBool::new(false));
     let handler = Pinned {
@@ -488,7 +551,7 @@ async fn run(
         // Its first answer says whether the host runs it; output may come first.
         let mut early = Vec::new();
         loop {
-            if relay_started(channel.wait().await, &mut early)? {
+            if relay_started(channel.wait().await, &mut early, &ending)? {
                 break;
             }
         }
@@ -568,7 +631,14 @@ async fn run(
                     }
                     until = tokio::time::Instant::now() + ANSWER;
                 }
-                Some(ChannelMsg::Eof | ChannelMsg::Close) | None => break,
+                Some(ChannelMsg::ExtendedData { data, .. }) => ending.said(&data),
+                Some(ChannelMsg::ExitStatus { exit_status }) => ending.exited(exit_status),
+                // The exit status may come after the end of the output.
+                Some(ChannelMsg::Eof) => {
+                    let last = tokio::time::Instant::now() + LAST_WORD;
+                    deadline = Some(deadline.map_or(last, |d| d.min(last)));
+                }
+                Some(ChannelMsg::Close) | None => break,
                 Some(_) => {}
             },
             _ = give_up.notified() => break,

@@ -6,7 +6,7 @@ use std::{
     io::Read,
     net::{TcpListener, TcpStream},
     os::unix::fs::DirBuilderExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::Instant,
 };
@@ -52,22 +52,8 @@ fn secret() -> [u8; 32] {
     })
 }
 
-/// sshd as this user on `[::1]`, with its own host key, accepting only `authorized`.
-fn sshd(name: &str, authorized: &str) -> Sshd {
-    assert!(
-        !authorized.contains(SEED_LINE),
-        "a test server must not let in a key whose private half is public"
-    );
-    let dir = std::env::temp_dir().join(format!("kajo-ssh-{}-{name}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-    let made = Command::new("ssh-keygen")
-        .args(["-q", "-t", "ed25519", "-N", "", "-C", "kajo-test", "-f"])
-        .arg(dir.join("host"))
-        .status()
-        .unwrap();
-    assert!(made.success());
-    fs::write(dir.join("authorized_keys"), format!("{authorized}\n")).unwrap();
+/// Starts sshd on a port that was free, or nothing if another took it meanwhile.
+fn started(dir: &Path) -> Option<(u16, Child)> {
     let port = TcpListener::bind("[::1]:0")
         .unwrap()
         .local_addr()
@@ -104,16 +90,44 @@ fn sshd(name: &str, authorized: &str) -> Sshd {
         .spawn()
         .unwrap();
     let up = Instant::now();
-    while TcpStream::connect(("::1", port)).is_err() {
-        if child.try_wait().unwrap().is_some() || up.elapsed() > Duration::from_secs(5) {
+    // Its own word: a connection could reach whoever took the port first.
+    loop {
+        let log = fs::read_to_string(dir.join("sshd.log")).unwrap_or_default();
+        if log.contains("Server listening on") {
+            return Some((port, child));
+        }
+        let ended = child.try_wait().unwrap().is_some();
+        if ended && log.contains("Address already in use") {
+            return None;
+        }
+        if ended || up.elapsed() > Duration::from_secs(5) {
             let _ = child.kill();
-            panic!(
-                "sshd did not start: {}",
-                fs::read_to_string(dir.join("sshd.log")).unwrap_or_default()
-            );
+            panic!("sshd did not start: {log}");
         }
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// sshd as this user on `[::1]`, with its own host key, accepting only `authorized`.
+fn sshd(name: &str, authorized: &str) -> Sshd {
+    assert!(
+        !authorized.contains(SEED_LINE),
+        "a test server must not let in a key whose private half is public"
+    );
+    let dir = std::env::temp_dir().join(format!("kajo-ssh-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let made = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "kajo-test", "-f"])
+        .arg(dir.join("host"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    fs::write(dir.join("authorized_keys"), format!("{authorized}\n")).unwrap();
+    // The port is free only until someone else takes it. Then try another one.
+    let (port, child) = (0..5)
+        .find_map(|_| started(&dir))
+        .expect("sshd found no free port");
     let user = String::from_utf8(Command::new("id").arg("-un").output().unwrap().stdout).unwrap();
     Sshd {
         dir,
@@ -171,7 +185,11 @@ fn over_ipv6_the_host_key_is_reported_and_a_seed_key_runs_the_command() {
 #[test]
 fn a_refusal_to_run_the_relay_is_not_a_transport_failure() {
     assert!(matches!(
-        relay_started(Some(ChannelMsg::Failure), &mut Vec::new()),
+        relay_started(
+            Some(ChannelMsg::Failure),
+            &mut Vec::new(),
+            &Ending::default()
+        ),
         Err(ConnectError::Configuration(_))
     ));
 }
@@ -405,4 +423,50 @@ fn on_a_slow_connection_the_answer_may_wait_behind_the_output() {
     let mut said = [0; 10];
     c.output.read_exact(&mut said).unwrap();
     assert_eq!(&said, b"still here");
+}
+
+#[test]
+fn a_command_that_ended_badly_says_why() {
+    let long = format!("printf %0{}d 7 >&2; echo; echo ' ' >&2; exit 3", 9000);
+    for (n, command, why) in [
+        // The shell's own words differ; that they name the program is what helps.
+        (0, "exec no-such-kajo-host rpc", None),
+        (
+            1,
+            "echo first >&2; printf 'no \\033[31mstore\\n\\n' >&2; exit 1",
+            Some(Why::Failed("no [31mstore".into())),
+        ),
+        (2, "exit 4", Some(Why::Failed("exit status 4".into()))),
+        (3, &long, Some(Why::Failed("0".repeat(256)))),
+    ] {
+        let (_s, _network, connection) = through(&format!("why{n}"), command, Duration::ZERO);
+        assert!(ends(connection.output).is_some(), "{command}: goes on");
+        let said = connection.ending.why();
+        assert!(connection.ending.lock().1.len() <= Ending::KEPT);
+        match (n, said) {
+            (0, Some(Why::CannotRun(said))) => {
+                assert!(said.contains("no-such-kajo-host"), "{said}")
+            }
+            (_, said) => assert_eq!(said, why, "{command}"),
+        }
+    }
+    let (_s, _network, connection) =
+        through("why-not", "echo a warning >&2; echo done", Duration::ZERO);
+    assert!(ends(connection.output).is_some());
+    assert_eq!(connection.ending.why(), None, "nothing went wrong");
+}
+
+#[test]
+fn the_reason_is_there_as_soon_as_the_output_has_ended() {
+    // The output closes first and the exit status comes a little later.
+    let (_s, _network, connection) = through(
+        "last-word",
+        "exec 1>&-; sleep 0.2; echo too late >&2; exit 9",
+        Duration::ZERO,
+    );
+    assert!(ends(connection.output).is_some());
+    assert_eq!(
+        connection.ending.why(),
+        Some(Why::Failed("too late".into()))
+    );
 }

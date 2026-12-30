@@ -1037,8 +1037,9 @@ extension WatchController {
                 + "\(ms(longest)) ms, \(Int(before)) MiB before and \(Int(after)) after\n", stderr)
     }
 
-    /// A machine that shows another key than the pinned one is final, and the whole reason
-    /// is on the screen: nobody should have to guess it from the start of a line.
+    /// A machine that shows another key than the pinned one is not tried again by itself.
+    /// The whole reason is on the screen, as nobody should have to guess it from the start
+    /// of a line, and so is the way to try again.
     private func checkRefusedKey(in window: UIWindow) async throws {
         window.rootViewController = self
         loadViewIfNeeded()
@@ -1050,7 +1051,8 @@ extension WatchController {
         view.layoutIfNeeded()
         let note = stale.convert(stale.bounds, to: view)
         guard composing.status.contains("key"), stale.text == "\(composing.status).", stale.superview?.isHidden == false,
-              view.bounds.contains(note), note.height > 0, bar.shown.mode == "FAILED", composing.again == nil
+              view.bounds.contains(note), note.height > 0, bar.shown.mode == "FAILED", composing.again == .infinity,
+              retry.superview?.isHidden == false, view.bounds.contains(retry.convert(retry.bounds, to: view))
         else { throw Failure(why: "Another key: \(bar.shown), the note at \(note) says “\(stale.text)”") }
     }
 
