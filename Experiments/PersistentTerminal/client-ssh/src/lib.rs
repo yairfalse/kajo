@@ -38,8 +38,8 @@ const CLOSE_GRACE: Duration = Duration::from_secs(2);
 const LAST_WORD: Duration = Duration::from_millis(500);
 
 /// A network can go silent without an error. After this long without a byte from the host
-/// it is asked for a sign of life, and a connection on which nothing came after three of
-/// them ends: 15 seconds in all.
+/// it is asked for a sign of life, and as long after that again. If nothing came by the
+/// third time the connection ends: 15 seconds in all.
 const QUIET: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5000 });
 /// How long the host has to answer [`HangUp::check`]. What still arrives before the answer
 /// starts it again: on a slow connection the answer waits behind it.
