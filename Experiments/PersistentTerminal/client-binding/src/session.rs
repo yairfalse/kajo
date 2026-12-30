@@ -603,7 +603,12 @@ impl State {
                 self.push(json!({"event": "role", "role": role}));
             }
             Event::Receipt => self.push(receipt(self.core.composer.shown(), Some(seq))),
-            Event::Screen | Event::End => self.screen = true,
+            Event::Screen | Event::End => {
+                let grid = self.core.replica.grid();
+                let first = grid.rows.first().map_or(&[][..], |row| row);
+                self.earlier.saw(&grid.meta, first);
+                self.screen = true;
+            }
             Event::Refusal(code) => {
                 let mut event = json!({"event":"refused", "why":clean(&p)});
                 match code {

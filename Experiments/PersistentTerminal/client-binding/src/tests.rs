@@ -133,7 +133,9 @@ fn rows_above_the_screen_are_read_page_by_page_and_told_once() {
     attached(s, &mut relay, b"observer", Some(b"receipt-v1,history-v1"));
     let screen = |relay: &mut UnixStream, seq, above: u16| {
         let meta = [2, 2, 0, 0, 0, 0, 0, 0, above, 0];
-        say(relay, ROWS, seq, &wire::delta(meta, &[]));
+        // Its first row is another each time, as when something is printed.
+        let first = vec![0, 0, 0, 1, 0, b'a' + seq as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        say(relay, ROWS, seq, &wire::delta(meta, &[(0, first)]));
         let screen = next(s);
         assert_eq!(
             (&screen["sequence"], &screen["above"]),
@@ -210,6 +212,22 @@ fn rows_above_the_screen_are_read_page_by_page_and_told_once() {
     let moved = page(&mut relay, 9, 44, 44, 'n');
     assert_eq!(
         (&moved["fresh"], &moved["start"]),
+        (&json!(true), &json!(12))
+    );
+    // As many rows, but the screen has moved: they are compared once, and stay if they fit.
+    screen(&mut relay, 10, 44);
+    ask(30);
+    let same = page(&mut relay, 10, 44, 44, 'n');
+    assert_eq!(
+        (&same["fresh"], &same["lines"]),
+        (&json!(false), &json!([]))
+    );
+    ask(30);
+    screen(&mut relay, 11, 44);
+    ask(30);
+    let others = page(&mut relay, 11, 44, 44, 'o');
+    assert_eq!(
+        (&others["fresh"], &others["start"]),
         (&json!(true), &json!(12))
     );
     assert_eq!(

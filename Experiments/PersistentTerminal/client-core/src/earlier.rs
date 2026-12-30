@@ -8,12 +8,16 @@ const OVERLAP: u32 = 4;
 
 /// One run of rows without a gap, counted as the host counts them: from the oldest it
 /// keeps. More output only adds rows at the end, so the numbers stay, until the host drops
-/// its oldest, the terminal is cleared or another width wraps the rows anew.
+/// its oldest (hundreds at once), the terminal is cleared or another width wraps them anew.
 #[derive(Default)]
 pub struct Earlier {
     columns: u16,
     start: u32,
     rows: Vec<(String, bool)>,
+    /// The last screen: how many rows were above it, and its own first one.
+    seen: (u32, Vec<u8>),
+    /// The numbers may have moved: a whole page of what is known is compared first.
+    doubt: bool,
 }
 
 /// What a page changed: these rows are known now, and after `fresh` only these.
@@ -34,6 +38,18 @@ impl Earlier {
         self.start + self.rows.len() as u32
     }
 
+    /// Each new screen passes here. Fewer rows above it, or as many above another first row,
+    /// can mean that the host dropped its oldest: it may have printed as many since.
+    pub fn saw(&mut self, meta: &[u16; 10], first: &[u8]) {
+        let total = above(meta);
+        let other = first != self.seen.1;
+        self.doubt |= total < self.seen.0 || total == self.seen.0 && other;
+        self.seen.0 = total;
+        if other {
+            self.seen.1 = first.to_vec();
+        }
+    }
+
     /// The page to ask for, as the row it ends before and its length, so that the rows from
     /// `top` to the screen with this `meta` become known; `None` if they are.
     pub fn next(&mut self, meta: &[u16; 10], top: u32) -> Option<(u32, u16)> {
@@ -46,6 +62,8 @@ impl Earlier {
         }
         let before = if self.rows.is_empty() {
             total
+        } else if self.doubt {
+            self.end()
         } else if self.end() < total {
             total.min(self.end() + PAGE - OVERLAP)
         } else if top < self.start {
@@ -59,6 +77,7 @@ impl Earlier {
     /// A page that `next` asked for. Rows that are not what was known at their place mean
     /// that the numbers have moved: what was known is forgotten, never joined to it.
     pub fn take(&mut self, page: &HistoryPage) -> Known {
+        self.doubt = false;
         let rows: Vec<_> = page
             .lines
             .iter()
@@ -215,6 +234,43 @@ mod tests {
         assert!(earlier.next(&host.meta(), 0).is_some());
         read(&mut earlier, &host, 0, &mut shown);
         assert_eq!(shown[..5], all(&host));
+    }
+
+    #[test]
+    fn rows_that_moved_without_a_change_in_their_number_are_noticed() {
+        let (mut earlier, mut host, mut shown) = (Earlier::default(), Host::printed(100), vec![]);
+        earlier.saw(&host.meta(), b"row 100");
+        read(&mut earlier, &host, 0, &mut shown);
+        // The same screen again, or one more row: nothing to doubt.
+        earlier.saw(&host.meta(), b"row 100");
+        assert_eq!(read(&mut earlier, &host, 0, &mut shown), 0);
+        host.rows.push("row 100".into());
+        earlier.saw(&host.meta(), b"row 101");
+        assert_eq!(read(&mut earlier, &host, 0, &mut shown), 1);
+        // A program paints over the first row in place: one look, and nothing is told twice.
+        earlier.saw(&host.meta(), b"12:00");
+        assert_eq!(read(&mut earlier, &host, 0, &mut shown), 1);
+        assert_eq!(shown, all(&host));
+        // As many rows were dropped as were printed.
+        host.rows.drain(..60);
+        host.rows.extend((101..161).map(|n| format!("row {n}")));
+        earlier.saw(&host.meta(), b"row 161");
+        read(&mut earlier, &host, 0, &mut shown);
+        assert_eq!(shown, all(&host));
+        // They were dropped and more were printed, with an end that is like the one before.
+        for row in &mut host.rows[97..] {
+            *row = String::new();
+        }
+        let mut earlier = Earlier::default();
+        read(&mut earlier, &host, 0, &mut shown);
+        earlier.saw(&host.meta(), b"");
+        host.rows.truncate(40);
+        earlier.saw(&host.meta(), b"");
+        host.rows.extend((200..257).map(|n| format!("row {n}")));
+        host.rows.extend(vec![String::new(); 20]);
+        earlier.saw(&host.meta(), b"");
+        read(&mut earlier, &host, 0, &mut shown);
+        assert_eq!(shown, all(&host));
     }
 
     #[test]

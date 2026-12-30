@@ -6279,7 +6279,7 @@ printf '\033[?1006l\033[?1000l\033[?1049l'; exec cat <&3 > left"#;
         let mut launch = probe(phone, "--above-probe", &id, l, ssh, ssh.port, &log)?;
         let said = || fs::read_to_string(&log).unwrap_or_default();
         let check = (|| -> R<()> {
-            for word in ["above: reading\n", "above: passed\n"] {
+            for word in ["above: reading\n", "above: full\n", "above: passed\n"] {
                 wait_up_to(word, Duration::from_secs(60), || {
                     said().contains(word) || matches!(launch.try_wait(), Ok(Some(_)))
                 })?;
@@ -6288,6 +6288,8 @@ printf '\033[?1006l\033[?1000l\033[?1049l'; exec cat <&3 > left"#;
                 }
                 if word.contains("reading") {
                     print(12, 301, 350)?;
+                } else if word.contains("full") {
+                    print(13, 351, 3000)?;
                     desk.act(serde_json::json!({"act":"release"}))?;
                 }
             }

@@ -83,6 +83,8 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     private var reading = false
     /// Where a page key is taking the well, until it has arrived.
     private var goal: CGFloat?
+    /// The first of the rows above in view.
+    private var firstAbove = 0
     private let read = Press("Read and copy the text", .outline)
     private let ending = UIStackView()
     private let shared = Shared()
@@ -580,6 +582,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             x: TerminalView.margin, y: TerminalView.margin + CGFloat(first - total) * cell.height,
             width: CGFloat(grid.columns) * cell.width, height: CGFloat(last - first) * cell.height)
         aboveView.show((first..<last).map(above.row), columns: grid.columns)
+        firstAbove = first
         readAbove(first)
     }
 
@@ -621,12 +624,21 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
 
     /// More output puts rows above the screen. Who reads there goes on with the same ones.
     private func sawAbove(_ count: Int, sameWidth: Bool) {
-        guard count != total || !sameWidth else { return }
+        guard count != total || !sameWidth else {
+            // As many rows need not be the same ones: that is known where they are read.
+            if reading, composing.connected { shared.readAbove(from: max(0, firstAbove - 48)) }
+            return
+        }
         let grown = count - total
         total = count
         if !sameWidth || grown < 0 {
+            // The host dropped its oldest rows, or the terminal was cleared: what was being
+            // read is somewhere else, or gone.
             above.forget()
-            if reading { (reading, follows) = (false, true) }
+            if reading {
+                follows = true
+                settle()
+            }
         }
         let at = well.contentOffset
         roomAbove()
@@ -1405,6 +1417,19 @@ extension WatchController {
         }
         guard !composing.controller, composing.waiting == nil, grid?.columns == shape else {
             throw Failure(why: "Reading took control")
+        }
+        // So much that the host drops its oldest rows, hundreds at once: what is above then
+        // still belongs there.
+        fputs("above: full\n", stderr)
+        try await wait("the last row") { drawing.withLock { terminal.model.rows }.contains("row 3000") }
+        try await Task.sleep(for: .milliseconds(300))
+        guard total < 2000, reading || abs(well.contentOffset.y) < 1 || follows else {
+            throw Failure(why: "Left at \(well.contentOffset.y) with \(total) rows, reading \(reading)")
+        }
+        for _ in 0..<2 { pressTurn(turnBeside[0]) }
+        try await wait("the rows of a full terminal") { goal == nil && whole() != nil && above.end == total }
+        guard let edge = above.row(total - 1)?.first?.text, let last = number(edge), onScreen() == last + 1 else {
+            throw Failure(why: "In a full terminal, \(above.rows.suffix(2)) is above \(onScreen() ?? 0)")
         }
         startWriting()
         try await wait("the screen again") { well.contentOffset.y >= -0.5 && aboveView.isHidden && !reading }
