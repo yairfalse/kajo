@@ -5253,7 +5253,6 @@ mod drafts {
 #[cfg(test)]
 mod host_tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     /// What the shell on a host finds, which SSH gives a short PATH.
     fn found(installed: &[&str], path: &str) -> std::process::Output {
@@ -5263,11 +5262,18 @@ mod host_tests {
             let folder = home.join(folder);
             std::fs::create_dir_all(&folder).unwrap();
             let helper = folder.join("kajo-host");
-            std::fs::write(&helper, "#!/bin/sh\necho \"$0 $*\"\n").unwrap();
-            std::fs::set_permissions(&helper, PermissionsExt::from_mode(0o755)).unwrap();
+            // Written by another process: a child that another test starts can hold a file
+            // this one writes, which then cannot be run yet.
+            let write = r#"printf '#!/bin/sh\necho "$0 $*"\n' > "$1" && /bin/chmod 755 "$1""#;
+            let written = Command::new("/bin/sh")
+                .args(["-c", write, "sh"])
+                .arg(&helper)
+                .status();
+            assert!(written.unwrap().success());
         }
         let path = path.replace('~', home.to_str().unwrap());
-        // This machine may have a Kajo of its own: look in the same folders under `home`.
+        // This machine may have a Kajo of its own, in any of these or in /usr/bin: look only in
+        // the same folders under `home`. The shell and the stand-in need no PATH.
         let helper = HELPER.replace(":/", ":$HOME/");
         let output = Command::new("/bin/sh")
             .args(["-c", &format!("{helper} rpc")])
@@ -5288,16 +5294,16 @@ mod host_tests {
         };
         let app = "Applications/Kajo.app/Contents/MacOS";
         for folder in [".local/bin", "usr/local/bin", "opt/homebrew/bin", app] {
-            let said = said(&[folder], "/usr/bin:/bin");
+            let said = said(&[folder], "~/none");
             assert!(
                 said.ends_with(&format!("/{folder}/kajo-host rpc\n")),
                 "{said}"
             );
         }
-        let said = said(&[".local/bin", "own"], "/usr/bin:/bin:~/own");
+        let said = said(&[".local/bin", "own"], "~/none:~/own");
         assert!(said.ends_with("/own/kajo-host rpc\n"), "{said}");
         // Said as "cannot run Kajo's helper", with the reason.
-        assert_eq!(found(&[], "/usr/bin:/bin").status.code(), Some(127));
+        assert_eq!(found(&[], "~/none").status.code(), Some(127));
     }
 
     #[test]
