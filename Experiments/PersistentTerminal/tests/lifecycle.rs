@@ -14,6 +14,8 @@ struct Peer {
     c: Child,
     w: Option<ChildStdin>,
     r: ChildStdout,
+    /// The sequence of the last frame.
+    seq: u64,
 }
 impl Drop for Peer {
     fn drop(&mut self) {
@@ -24,10 +26,13 @@ impl Drop for Peer {
 }
 impl Peer {
     fn send(&mut self, k: u8, b: &[u8]) -> R<()> {
+        self.say(k, 0, b)
+    }
+    fn say(&mut self, k: u8, seq: u64, b: &[u8]) -> R<()> {
         let w = self.w.as_mut().unwrap();
         w.write_all(b"KPT1")?;
         w.write_all(&[k])?;
-        w.write_all(&0u64.to_le_bytes())?;
+        w.write_all(&seq.to_le_bytes())?;
         w.write_all(&(b.len() as u32).to_le_bytes())?;
         w.write_all(b)?;
         w.flush()?;
@@ -52,6 +57,7 @@ impl Peer {
         let mut h = [0; 17];
         self.r.read_exact(&mut h)?;
         assert_eq!(&h[..4], b"KPT1");
+        self.seq = u64::from_le_bytes(h[5..13].try_into()?);
         let n = u32::from_le_bytes(h[13..].try_into()?) as usize;
         assert!(n <= 4194304);
         let mut b = vec![0; n];
@@ -114,6 +120,7 @@ impl Lab {
             .spawn()?;
         let mut p = Peer {
             initial_bytes: 0,
+            seq: 0,
             w: c.stdin.take(),
             r: c.stdout.take().unwrap(),
             c,
@@ -3314,6 +3321,96 @@ fn a_shell_is_told_of_utf_8_and_of_what_was_chosen_for_it() -> R<()> {
     assert_eq!(told("all", &[("LC_ALL", "C")])?, "||C|");
     assert_eq!(told("lang", &[("LANG", "C")])?, "C|||");
     Ok(())
+}
+
+#[test]
+fn a_viewer_that_falls_behind_gets_the_newest_screen_next_and_the_end() -> R<()> {
+    use kajo_client_core::protocol::{ACK, ASK_SEEN, CAPS, END, JOINED, RENEW, ROWS, SEEN};
+    use kajo_client_core::session::{Event, Session};
+    let l = lab("sl")?;
+    let id = l.cli(&["create", "slow", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.open(&id, "observe")?;
+    let mut s = Session::default();
+    let g = s.attach();
+    // Takes in what comes until nothing does, and says how many updates that were.
+    let take = |p: &mut Peer, s: &mut Session| -> R<(usize, Option<u8>)> {
+        let (mut updates, mut last) = (0, None);
+        while p.readable(400)? {
+            let (kind, b) = p.get()?;
+            let event = s.frame(g, kind, p.seq, &b);
+            assert!(!matches!(event, Event::Lost(..)), "{event:?}");
+            updates += usize::from(matches!(kind, ROWS | JOINED));
+            if !matches!(kind, CAPS | ACK) {
+                last = Some(kind);
+            }
+            if kind == END {
+                break;
+            }
+        }
+        Ok((updates, last))
+    };
+    take(&mut p, &mut s)?;
+    p.say(RENEW, ASK_SEEN, &[])?;
+    assert_eq!(take(&mut p, &mut s)?, (0, Some(SEEN)));
+    let shows = |s: &Session, text: &str| {
+        let rows = kajo_client_core::view::text(s.replica.grid());
+        rows.iter().any(|row| row.trim_end() == text)
+    };
+    // Many updates, and the viewer is silent about them.
+    let run = "stty -echo; i=0; while [ $i -lt 60 ]; do i=$((i+1)); echo line $i; sleep .01; done; echo y > ran\n";
+    l.cmd().args(["send", &id, run]).output()?;
+    l.file("ran")?;
+    let (updates, last) = take(&mut p, &mut s)?;
+    assert!((2..60).contains(&updates), "{updates}");
+    assert_eq!(last, Some(ROWS));
+    assert!(!shows(&s, "line 60"));
+    // It hears of the newest next, in one.
+    let seen = s.seen().unwrap();
+    p.say(SEEN, seen, &[])?;
+    assert_eq!(take(&mut p, &mut s)?, (1, Some(JOINED)));
+    assert!(shows(&s, "line 60"));
+    assert!(p.seq > seen + 1, "{} after {seen}", p.seq);
+    // The last screen and the end come even if it says nothing more.
+    let run = "i=0; while [ $i -lt 30 ]; do i=$((i+1)); echo last $i; sleep .01; done; exit\n";
+    l.cmd().args(["send", &id, run]).output()?;
+    let until = Instant::now() + Duration::from_secs(8);
+    while take(&mut p, &mut s)?.1 != Some(END) {
+        assert!(Instant::now() < until, "no end");
+    }
+    assert!(shows(&s, "last 30"));
+    Ok(())
+}
+
+#[test]
+fn an_attached_view_goes_on_as_long_as_the_program_writes() -> R<()> {
+    let l = lab("lv")?;
+    let dir = l.d.display().to_string();
+    let watched = l.cli(&["create", "watched", &dir])?;
+    let _watched = Cleanup(&l, &watched);
+    let viewer = l.cli(&["create", "viewer", &dir])?;
+    let _viewer = Cleanup(&l, &viewer);
+    let store = l.d.join("store").display().to_string();
+    let attach = format!(
+        "KAJO_HOST_HOME='{store}' '{}' attach {watched} --observe\n",
+        l.bin
+    );
+    l.cmd().args(["send", &viewer, &attach]).output()?;
+    wait_for("the status line", || {
+        cells_of(&l, &viewer).is_ok_and(|s| {
+            let rows = kajo_client_core::view::text(&s);
+            rows.iter().any(|row| row.starts_with("observer"))
+        })
+    })?;
+    // Far more than the relay lets go without an answer: 150 screens of several KiB.
+    let run = "i=0; while [ $i -lt 150 ]; do i=$((i+1)); echo line $i of a program that writes; sleep .01; done\n";
+    l.cmd().args(["send", &watched, run]).output()?;
+    wait_for("the last line", || {
+        cells_of(&l, &viewer).is_ok_and(|s| {
+            let rows = kajo_client_core::view::text(&s);
+            rows.iter().any(|row| row.starts_with("line 150 of"))
+        })
+    })
 }
 
 #[test]

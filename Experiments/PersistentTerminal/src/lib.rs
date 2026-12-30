@@ -2,6 +2,7 @@
 mod client;
 mod engine;
 mod execution;
+mod flow;
 pub use client::{Hosted, PaneFrame};
 pub use engine::{Key, Shape};
 use execution::Execution;
