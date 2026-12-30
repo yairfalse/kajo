@@ -830,16 +830,24 @@ fn inert(s: &str) -> bool {
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         })
 }
+/// A name from the SSH settings, or user@address: never an option or a command.
+fn one_machine(alias: &str) -> bool {
+    let plain = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with('-')
+            && (part.bytes()).all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    };
+    let (user, address) = alias.split_once('@').unwrap_or(("me", alias));
+    plain(user) && plain(address)
+}
+/// Runs the helper on a host, for the shell there. A command over SSH often gets a shorter
+/// PATH than a terminal does, so the folders where Kajo is installed come after it.
+const HELPER: &str = r#"/bin/sh -c 'PATH="$PATH:$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$HOME/Applications/Kajo.app/Contents/MacOS:/Applications/Kajo.app/Contents/MacOS"; exec kajo-host "$@"' kajo-host"#;
 /// Starts the relay, on the host over `ssh` or on this machine, with its errors going
 /// to `errors`.
 fn start(alias: Option<&str>, errors: Stdio) -> Result<Child> {
     let mut cmd = if let Some(alias) = alias {
-        if alias.is_empty()
-            || alias.starts_with('-')
-            || !alias
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-        {
+        if !one_machine(alias) {
             return Err(bad("invalid SSH alias"));
         }
         let mut c = Command::new("/usr/bin/ssh");
@@ -872,11 +880,17 @@ fn start(alias: Option<&str>, errors: Stdio) -> Result<Child> {
             "--",
             alias,
         ]);
-        let bin = env::var("KAJO_REMOTE_HOST_BIN").unwrap_or_else(|_| "kajo-host".into());
-        if bin != "kajo-host" && !inert(&bin) {
-            return Err(bad("unsafe remote helper path"));
+        match env::var("KAJO_REMOTE_HOST_BIN") {
+            Ok(bin) if bin != "kajo-host" => {
+                if !inert(&bin) {
+                    return Err(bad("unsafe remote helper path"));
+                }
+                c.arg(bin);
+            }
+            _ => {
+                c.arg(HELPER);
+            }
         }
-        c.arg(bin);
         c
     } else {
         Command::new(env::current_exe()?)
@@ -5303,5 +5317,74 @@ mod drafts {
         assert!(!state.is_open());
         assert_eq!(state.bytes(), None);
         assert!(state.status(true, 80, None).is_none());
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+
+    /// What the shell on a host finds, which SSH gives a short PATH.
+    fn found(installed: &[&str], path: &str) -> std::process::Output {
+        let at = crate::io::hex(&crate::io::random::<8>().unwrap());
+        let home = env::temp_dir().join(format!("kajo-helper-{at}"));
+        for folder in installed {
+            let folder = home.join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            let helper = folder.join("kajo-host");
+            // Written by another process: a child that another test starts can hold a file
+            // this one writes, which then cannot be run yet.
+            let write = r#"printf '#!/bin/sh\necho "$0 $*"\n' > "$1" && /bin/chmod 755 "$1""#;
+            let written = Command::new("/bin/sh")
+                .args(["-c", write, "sh"])
+                .arg(&helper)
+                .status();
+            assert!(written.unwrap().success());
+        }
+        let path = path.replace('~', home.to_str().unwrap());
+        // This machine may have a Kajo of its own, in any of these or in /usr/bin: look only in
+        // the same folders under `home`. The shell and the stand-in need no PATH.
+        let helper = HELPER.replace(":/", ":$HOME/");
+        let output = Command::new("/bin/sh")
+            .args(["-c", &format!("{helper} rpc")])
+            .env("HOME", &home)
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+        output
+    }
+
+    #[test]
+    fn the_helper_is_found_where_kajo_is_installed_and_the_path_of_the_host_comes_first() {
+        let said = |installed: &[&str], path: &str| {
+            let output = found(installed, path);
+            assert!(output.status.success(), "{installed:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let app = "Applications/Kajo.app/Contents/MacOS";
+        for folder in [".local/bin", "usr/local/bin", "opt/homebrew/bin", app] {
+            let said = said(&[folder], "~/none");
+            assert!(
+                said.ends_with(&format!("/{folder}/kajo-host rpc\n")),
+                "{said}"
+            );
+        }
+        let said = said(&[".local/bin", "own"], "~/none:~/own");
+        assert!(said.ends_with("/own/kajo-host rpc\n"), "{said}");
+        // Said as "cannot run Kajo's helper", with the reason.
+        assert_eq!(found(&[], "~/none").status.code(), Some(127));
+    }
+
+    #[test]
+    fn a_machine_is_never_an_option_or_a_command() {
+        for good in ["desk", "me@desk", "me@192.0.2.7", "a_b.c-d"] {
+            assert!(one_machine(good), "{good}");
+        }
+        for bad in [
+            "", "-oX", "me@-oX", "-me@desk", "@desk", "me@", "a@b@c", "a b", "a;b", "a\n",
+        ] {
+            assert!(!one_machine(bad), "{bad:?}");
+        }
     }
 }
