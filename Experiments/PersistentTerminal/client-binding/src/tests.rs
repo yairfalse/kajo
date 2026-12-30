@@ -683,32 +683,33 @@ fn a_program_that_scrolls_by_itself_gets_the_wheel_as_from_a_desktop() {
     assert_eq!(show(&mut relay, 1, 0), true);
     assert_eq!(scroll(-1, Value::Null), ok);
     assert_eq!(expect(&mut relay, MOUSE), [64, 0, 2, 0, 2, 0]);
-    // Each row can be refused. An app that is slow to read keeps the session all the same,
-    // though it has more refusals than it may leave unread.
-    for _ in 0..300 {
-        say(&mut relay, ERR, 0, b"no wheel");
-    }
-    say(&mut relay, ERR, 0, b"another");
-    std::thread::sleep(Duration::from_millis(300));
-    let refused = |why| json!({"event": "refused", "why": why, "reason": "previous-control"});
-    let last = loop {
-        let event = next(s);
-        if event != refused("no wheel") {
-            break event;
-        }
-    };
-    assert_eq!(last, refused("another"));
     for rows in [0, 61, -61, i64::MIN] {
         assert_eq!(
             scroll(rows, Value::Null),
             json!({"error": "a scroll needs a number of rows"})
         );
     }
-    // A shell: an arrow would bring back an old command, so nothing is sent.
-    assert_eq!(show(&mut relay, 0, 0), false);
+    // The program ends, and the host refuses each row it still gets: each is an event, also
+    // where two are alike. Both have been heard once the shell's screen, sent after them,
+    // has. Over a shell nothing is sent.
+    say(&mut relay, ERR, 0, b"no wheel");
+    say(&mut relay, ERR, 0, b"no wheel");
+    say(&mut relay, ROWS, 9, &program(0, 0));
+    let shell = json!({"error": "this program does not scroll by itself: ask for history"});
+    let mut sent = 0;
+    while scroll(-1, Value::Null) != shell {
+        (sent, _) = (sent + 1, std::thread::sleep(Duration::from_millis(1)));
+        assert!(sent < 5000, "the shell's screen never came");
+    }
+    for _ in 0..sent {
+        expect(&mut relay, MOUSE);
+    }
+    let refused = json!({"event": "refused", "why": "no wheel", "reason": "previous-control"});
+    assert_eq!([next(s), next(s)], [refused.clone(), refused]);
+    let screen = next(s);
     assert_eq!(
-        scroll(-1, Value::Null),
-        json!({"error": "this program does not scroll by itself: ask for history"})
+        (&screen["sequence"], &screen["scrolls"]),
+        (&json!(9), &json!(false))
     );
     // The refused ones sent nothing: the next request is the one made now.
     act(s, json!({"act": "key", "key": "tab"}));
