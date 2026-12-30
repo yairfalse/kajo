@@ -390,7 +390,6 @@ struct Composing {
     /// the person sees whether the screen moves.
     mutating func turn(_ turning: inout Turning, column: Int, row: Int, act: Act) {
         guard turning.owed != 0 else { return }
-        guard connected else { return turning.paid() }
         guard controller else {
             if waiting != nil || cancelledRequest { return }
             guard turning.asks, free else { return turning.paid() }
