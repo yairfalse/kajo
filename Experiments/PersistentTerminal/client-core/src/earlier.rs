@@ -9,15 +9,17 @@ const OVERLAP: u32 = 4;
 /// One run of rows without a gap, counted as the host counts them: from the oldest it
 /// keeps. More output only adds rows at the end, so the numbers stay, until the host drops
 /// its oldest (hundreds at once), the terminal is cleared or another width wraps them anew.
+/// Only this decides whether the rows an app was told are still right (`sure`, `fresh`).
 #[derive(Default)]
 pub struct Earlier {
-    columns: u16,
     start: u32,
     rows: Vec<(String, bool)>,
-    /// The last screen: how many rows were above it, and its own first one.
-    seen: (u32, Vec<u8>),
-    /// The numbers may have moved: a whole page of what is known is compared first.
-    doubt: bool,
+    /// The last screen: its width, how many rows were above it, and its own first one.
+    seen: (u16, u32, Vec<u8>),
+    /// The rows were compared with the host's, and no screen since has scrolled.
+    sure: bool,
+    /// A screen can have moved the rows since the last page was asked for.
+    moved: bool,
 }
 
 /// What a page changed: these rows are known now, and after `fresh` only these.
@@ -38,46 +40,57 @@ impl Earlier {
         self.start + self.rows.len() as u32
     }
 
-    /// Each new screen passes here. Fewer rows above it, or as many above another first row,
-    /// can mean that the host dropped its oldest: it may have printed as many since.
+    /// Each new screen passes here. As many rows above another first row can be others: the
+    /// host may have dropped its oldest and printed as many since.
     pub fn saw(&mut self, meta: &[u16; 10], first: &[u8]) {
-        let total = above(meta);
-        let other = first != self.seen.1;
-        self.doubt |= total < self.seen.0 || total == self.seen.0 && other;
-        self.seen.0 = total;
+        let (columns, total) = (meta[0], above(meta));
+        let other = first != self.seen.2;
+        let gone = columns != self.seen.0 || total < self.seen.1;
+        if gone {
+            self.rows.clear();
+        }
+        self.moved |= gone || total == self.seen.1 && other;
+        self.sure &= !gone && total == self.seen.1 && !other;
+        (self.seen.0, self.seen.1) = (columns, total);
         if other {
-            self.seen.1 = first.to_vec();
+            self.seen.2 = first.to_vec();
         }
     }
 
+    pub fn sure(&self) -> bool {
+        self.sure
+    }
+
     /// The page to ask for, as the row it ends before and its length, so that the rows from
-    /// `top` to the screen with this `meta` become known; `None` if they are.
-    pub fn next(&mut self, meta: &[u16; 10], top: u32) -> Option<(u32, u16)> {
-        let total = above(meta);
+    /// `top` to the last screen become known; `None` if they are.
+    pub fn next(&mut self, top: u32) -> Option<(u32, u16)> {
+        let total = self.seen.1;
         if total == 0 {
             return None;
         }
-        if self.columns != meta[0] || self.end() > total {
-            (self.columns, self.rows) = (meta[0], vec![]);
-        }
         let before = if self.rows.is_empty() {
             total
-        } else if self.doubt {
-            self.end()
         } else if self.end() < total {
             total.min(self.end() + PAGE - OVERLAP)
+        } else if !self.sure {
+            self.end()
         } else if top < self.start {
             self.end().min(self.start + OVERLAP)
         } else {
             return None;
         };
+        self.moved = false;
         Some((before, PAGE as u16))
     }
 
     /// A page that `next` asked for. Rows that are not what was known at their place mean
-    /// that the numbers have moved: what was known is forgotten, never joined to it.
-    pub fn take(&mut self, page: &HistoryPage) -> Known {
-        self.doubt = false;
+    /// that the numbers have moved: what was known is forgotten, never joined to it. `None`
+    /// where they can have moved since the page was asked for.
+    pub fn take(&mut self, page: &HistoryPage) -> Option<Known> {
+        if self.moved {
+            return None;
+        }
+        self.sure = true;
         let rows: Vec<_> = page
             .lines
             .iter()
@@ -91,11 +104,11 @@ impl Earlier {
                 == self.rows[(from - self.start) as usize..(to - self.start) as usize];
         if !fits {
             (self.start, self.rows) = (start, rows.clone());
-            return Known {
+            return Some(Known {
                 fresh: true,
                 start,
                 rows,
-            };
+            });
         }
         // The page reaches beyond what was known at one of its ends, never at both.
         let (start, new) = if start < self.start {
@@ -108,11 +121,11 @@ impl Earlier {
             self.rows.extend(new.iter().cloned());
             (at, new)
         };
-        Known {
+        Some(Known {
             fresh: false,
             start,
             rows: new,
-        }
+        })
     }
 }
 
@@ -125,6 +138,8 @@ mod tests {
         rows: Vec<String>,
         columns: u16,
         mouse: u16,
+        /// The first row of the screen itself.
+        first: &'static str,
     }
     impl Host {
         fn printed(n: usize) -> Self {
@@ -133,6 +148,7 @@ mod tests {
                 rows,
                 columns: 80,
                 mouse: 0,
+                first: "$",
             }
         }
         fn meta(&self) -> [u16; 10] {
@@ -164,8 +180,9 @@ mod tests {
         shown: &mut Vec<Option<String>>,
     ) -> usize {
         let mut pages = 0;
-        while let Some(ask) = earlier.next(&host.meta(), top) {
-            let known = earlier.take(&host.page(ask));
+        earlier.saw(&host.meta(), host.first.as_bytes());
+        while let Some(ask) = earlier.next(top) {
+            let known = earlier.take(&host.page(ask)).unwrap();
             if known.fresh {
                 shown.clear();
             }
@@ -178,6 +195,7 @@ mod tests {
             pages += 1;
             assert!(pages < 100, "it never ends");
         }
+        assert!(earlier.sure() || host.rows.is_empty());
         pages
     }
     fn all(host: &Host) -> Vec<Option<String>> {
@@ -197,7 +215,8 @@ mod tests {
         let (host, mut shown) = (Host::printed(3), vec![]);
         assert_eq!(read(&mut Earlier::default(), &host, 0, &mut shown), 1);
         assert_eq!(shown, all(&host));
-        assert_eq!(Earlier::default().next(&Host::printed(0).meta(), 0), None);
+        let mut none = Earlier::default();
+        assert_eq!(read(&mut none, &Host::printed(0), 0, &mut shown), 0);
     }
 
     #[test]
@@ -231,7 +250,6 @@ mod tests {
             columns: 2,
             ..host
         };
-        assert!(earlier.next(&host.meta(), 0).is_some());
         read(&mut earlier, &host, 0, &mut shown);
         assert_eq!(shown[..5], all(&host));
     }
@@ -239,38 +257,48 @@ mod tests {
     #[test]
     fn rows_that_moved_without_a_change_in_their_number_are_noticed() {
         let (mut earlier, mut host, mut shown) = (Earlier::default(), Host::printed(100), vec![]);
-        earlier.saw(&host.meta(), b"row 100");
         read(&mut earlier, &host, 0, &mut shown);
-        // The same screen again, or one more row: nothing to doubt.
-        earlier.saw(&host.meta(), b"row 100");
+        // The same screen again, or one more row: nothing is compared twice.
         assert_eq!(read(&mut earlier, &host, 0, &mut shown), 0);
         host.rows.push("row 100".into());
-        earlier.saw(&host.meta(), b"row 101");
         assert_eq!(read(&mut earlier, &host, 0, &mut shown), 1);
         // A program paints over the first row in place: one look, and nothing is told twice.
-        earlier.saw(&host.meta(), b"12:00");
+        host.first = "12:00";
+        earlier.saw(&host.meta(), host.first.as_bytes());
+        assert!(!earlier.sure());
         assert_eq!(read(&mut earlier, &host, 0, &mut shown), 1);
         assert_eq!(shown, all(&host));
         // As many rows were dropped as were printed.
         host.rows.drain(..60);
         host.rows.extend((101..161).map(|n| format!("row {n}")));
-        earlier.saw(&host.meta(), b"row 161");
+        host.first = "row 161";
         read(&mut earlier, &host, 0, &mut shown);
         assert_eq!(shown, all(&host));
-        // They were dropped and more were printed, with an end that is like the one before.
-        for row in &mut host.rows[96..] {
-            *row = String::new();
+    }
+
+    #[test]
+    fn after_fewer_rows_nothing_told_before_is_built_upon() {
+        let (mut earlier, mut host, mut shown) = (Earlier::default(), Host::printed(100), vec![]);
+        read(&mut earlier, &host, 0, &mut shown);
+        // `less` came and went. The app has dropped its rows too: all are told again.
+        let less = Host {
+            rows: vec![],
+            mouse: 3,
+            ..Host::printed(0)
+        };
+        earlier.saw(&less.meta(), b"");
+        assert!(!earlier.sure());
+        earlier.saw(&host.meta(), b"$");
+        let ask = earlier.next(0).unwrap();
+        assert!(earlier.take(&host.page(ask)).unwrap().fresh);
+        // A page that was on its way while rows can have moved is of no use.
+        for (rows, first) in [(100, "other"), (99, "other"), (100, "more")] {
+            let page = host.page(earlier.next(0).unwrap());
+            host.rows.resize(rows, "new".into());
+            earlier.saw(&host.meta(), first.as_bytes());
+            // More output alone moves none.
+            assert_eq!(earlier.take(&page).is_some(), first == "more", "{rows}");
         }
-        let mut earlier = Earlier::default();
-        read(&mut earlier, &host, 0, &mut shown);
-        earlier.saw(&host.meta(), b"");
-        host.rows.truncate(40);
-        earlier.saw(&host.meta(), b"");
-        host.rows.extend((200..256).map(|n| format!("row {n}")));
-        host.rows.extend(vec![String::new(); 40]);
-        earlier.saw(&host.meta(), b"");
-        read(&mut earlier, &host, 0, &mut shown);
-        assert_eq!(shown, all(&host));
     }
 
     #[test]
@@ -279,13 +307,9 @@ mod tests {
             mouse: 3,
             ..Host::printed(100)
         };
-        assert_eq!(
-            (
-                above(&host.meta()),
-                Earlier::default().next(&host.meta(), 0)
-            ),
-            (0, None)
-        );
+        let mut earlier = Earlier::default();
+        earlier.saw(&host.meta(), b"");
+        assert_eq!((above(&host.meta()), earlier.next(0)), (0, None));
         assert_eq!(above(&Host::printed(100).meta()), 100);
     }
 }

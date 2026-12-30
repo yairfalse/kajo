@@ -307,11 +307,10 @@ impl Session {
         if st.history.is_some() || st.core.history.waiting() {
             return Ok(());
         }
-        let meta = st.core.replica.grid().meta;
-        let Some((before, limit)) = st.earlier.next(&meta, top) else {
+        let Some((before, limit)) = st.earlier.next(top) else {
             return Ok(());
         };
-        let cut = (seq, earlier::above(&meta));
+        let cut = (seq, earlier::above(&st.core.replica.grid().meta));
         let request = st.core.history.above(cut, before, limit)?;
         (st.above, st.search) = (true, None);
         drop(st);
@@ -482,13 +481,16 @@ impl Session {
                     // the next update while we build the much larger JSON tree.
                     let state = st.core.replica.status();
                     let meta = st.core.replica.grid().meta;
+                    let sure = st.earlier.sure();
                     let mut rows = st.core.replica.painted_rows();
                     let delivery = match lines {
                         Lines::Changes(base) => Some(st.delivery.select(base, &mut rows)),
                         _ => None,
                     };
                     drop(st);
-                    return screen(state, meta, rows, lines, delivery);
+                    let mut screen = screen(state, meta, rows, lines, delivery);
+                    screen["above_sure"] = sure.into();
+                    return screen;
                 }
             }
             if let Some(why) = &st.gone {
@@ -640,9 +642,11 @@ impl State {
             }
             Ok(page) => page,
         };
-        let known = self.earlier.take(&page);
+        let Some(known) = self.earlier.take(&page) else {
+            return json!({"event":"earlier", "status":"expired"});
+        };
         let (lines, wraps): (Vec<_>, Vec<_>) = known.rows.into_iter().unzip();
-        json!({"event":"earlier", "status":"ready", "fresh":known.fresh, "start":known.start,
+        json!({"event":"earlier", "status":"ready", "sequence":page.sequence, "fresh":known.fresh, "start":known.start,
             "lines":lines, "wraps":wraps})
     }
 

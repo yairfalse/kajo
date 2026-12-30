@@ -552,7 +552,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     /// The rows above that can be reached: all, or without a connection those that were read
     /// where nothing is missing between them and the screen.
     private var reach: Int {
-        composing.connected ? total : above.end == total ? above.rows.count : 0
+        composing.connected ? total : above.shown && above.end == total ? above.rows.count : 0
     }
 
     private var rowHeight: CGFloat { terminal.model.painter.cell.height * well.zoomScale }
@@ -586,10 +586,11 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         readAbove(first)
     }
 
-    /// Asks for what is missing from this row on, and a little ahead of it.
+    /// Asks for what is missing from this row on, and a little ahead of it. Only a scroll
+    /// over rows that are all there and right asks nothing.
     private func readAbove(_ first: Int) {
-        guard composing.connected, total > 0, above.rows.isEmpty || above.end != total || first - 16 < above.start,
-              above.start > 0 || above.end != total else { return }
+        guard composing.connected, total > 0,
+              !above.sure || above.end != total || above.start > max(0, first - 16) else { return }
         shared.readAbove(from: max(0, first - 48))
     }
 
@@ -625,8 +626,8 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     /// More output puts rows above the screen. Who reads there goes on with the same ones.
     private func sawAbove(_ count: Int, sameWidth: Bool) {
         guard count != total || !sameWidth else {
-            // As many rows need not be the same ones: that is known where they are read.
-            if reading, composing.connected { shared.readAbove(from: max(0, firstAbove - 48)) }
+            // As many rows need not be the same ones.
+            if reading { readAbove(firstAbove) }
             return
         }
         let grown = count - total
@@ -634,7 +635,6 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         if !sameWidth || grown < 0 {
             // The host dropped its oldest rows, or the terminal was cleared: what was being
             // read is somewhere else, or gone.
-            above.forget()
             if reading {
                 follows = true
                 settle()
@@ -683,21 +683,22 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
 
     private func textPage(at place: GridText.Place?) -> TextController {
         let when = Reading.when(ended: composing.ended, old: isOld, time: (isOld ? lastLive : Date()).map(Look.time))
-        // With the rows above it that were read. A row that was pressed there has a number
-        // below zero.
-        let whole = above.over(drawing.withLock { terminal.model.screen }, of: total)
-        let place = place.map { GridText.Place(row: $0.row + whole.added, column: $0.column) }
-        return TextController(Reading(whole.screen, at: place),
+        // With the rows above it that were read.
+        let whole = above.over(drawing.withLock { terminal.model.screen }, pressed: place?.row, of: total)
+        let pressed = place.flatMap { place in whole.row.map { GridText.Place(row: $0, column: place.column) } }
+        return TextController(Reading(whole.screen, at: pressed),
                               of: called, when: when, old: isOld ? oldness : nil)
     }
 
     /// A screen from the session thread, on the main thread: its size and last lines.
     private func saw(
-        columns: Int, rows: Int, cursorRow: Int, lines: [String], live: Bool, scrolls: Bool, above: Int
+        columns: Int, rows: Int, cursorRow: Int, lines: [String], live: Bool, scrolls: Bool,
+        above count: Int, sure: Bool, sequence: Int
     ) {
         let sameWidth = grid?.columns == columns
         grid = (columns, rows)
-        sawAbove(above, sameWidth: sameWidth)
+        above.saw(sequence: sequence, sure: sure, reading: reading && sameWidth && count >= total)
+        sawAbove(count, sameWidth: sameWidth)
         if scrolls != self.scrolls {
             self.scrolls = scrolls
             runway.on = scrolls
@@ -1140,7 +1141,8 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             saw: { [weak self] screen, lines in
                 self?.saw(
                     columns: screen.columns, rows: screen.rows, cursorRow: screen.cursorY, lines: lines,
-                    live: screen.live, scrolls: screen.scrolls, above: screen.above)
+                    live: screen.live, scrolls: screen.scrolls, above: screen.above, sure: screen.aboveSure,
+                    sequence: screen.sequence)
             },
             trying: { [weak self] in self?.trying() })
     }
@@ -1415,6 +1417,10 @@ extension WatchController {
               text.components(separatedBy: "\n").compactMap(number) == Array(1...350) else {
             throw Failure(why: "The text page has other rows: \(text.prefix(300))")
         }
+        let fifth = textPage(at: .init(row: 4 - total, column: 4)).reading
+        guard let word = fifth.word, (fifth.text as NSString).substring(with: word) == "5" else {
+            throw Failure(why: "Not the word that was pressed: \(String(describing: fifth.word))")
+        }
         guard !composing.controller, composing.waiting == nil, grid?.columns == shape else {
             throw Failure(why: "Reading took control")
         }
@@ -1439,6 +1445,13 @@ extension WatchController {
         try await wait("rows to be printed again") { total > 60 }
         pressTurn(turnBeside[0])
         try await wait("a page of them") { goal == nil && whole() != nil }
+        // A program such as `less` comes and goes. The rows are the same as before.
+        fputs("above: program\n", stderr)
+        try await wait("the program") { scrolls && !reading }
+        fputs("above: shell\n", stderr)
+        try await wait("the shell") { !scrolls && total > 60 }
+        pressTurn(turnBeside[0])
+        try await wait("the page again") { goal == nil && whole() != nil }
         startWriting()
         try await wait("the screen again") { well.contentOffset.y >= -0.5 && aboveView.isHidden && !reading }
         fputs("above: read \(total) rows\n", stderr)

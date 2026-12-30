@@ -155,8 +155,11 @@ struct Screen: Equatable {
     var scrolled = false
     /// The program scrolls by itself: what came earlier is the program's to show.
     var scrolls = false
-    /// Rows the host keeps above the screen.
+    /// Rows the host keeps above the screen, and whether those told are still right.
     var above = 0
+    var aboveSure = false
+    /// The host's number for this state of the terminal.
+    var sequence = 0
     /// How much of the first row is above the top edge, from 0 to 1. `below` is the row
     /// that shows at the bottom then.
     var part: CGFloat = 0
@@ -191,6 +194,8 @@ struct Screen: Equatable {
         scrolled = event["scrolled"] as? Bool ?? false
         scrolls = event["scrolls"] as? Bool ?? false
         above = max(0, (event["above"] as? NSNumber)?.intValue ?? 0)
+        aboveSure = event["above_sure"] as? Bool ?? false
+        sequence = (event["sequence"] as? NSNumber)?.intValue ?? 0
     }
 }
 

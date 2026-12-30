@@ -141,6 +141,7 @@ fn rows_above_the_screen_are_read_page_by_page_and_told_once() {
             (&screen["sequence"], &screen["above"]),
             (&json!(seq), &json!(above)),
         );
+        assert_eq!(screen["above_sure"], false);
     };
     let ok = json!({"ok": true});
     let ask = |from: u32| assert_eq!(act(s, json!({"act":"earlier", "from":from})), ok);
@@ -223,12 +224,26 @@ fn rows_above_the_screen_are_read_page_by_page_and_told_once() {
         (&json!(false), &json!([]))
     );
     ask(30);
-    screen(&mut relay, 11, 44);
+    let cursor = [2, 2, 1, 0, 0, 0, 0, 0, 44, 0];
+    say(&mut relay, ROWS, 11, &wire::delta(cursor, &[]));
+    assert_eq!(next(s)["above_sure"], true);
+    screen(&mut relay, 12, 44);
     ask(30);
-    let others = page(&mut relay, 11, 44, 44, 'o');
+    let others = page(&mut relay, 12, 44, 44, 'o');
     assert_eq!(
         (&others["fresh"], &others["start"]),
         (&json!(true), &json!(12))
+    );
+    // `less` comes and goes, and the app keeps nothing over it: all is told again.
+    let less = wire::delta([2, 2, 0, 0, 1, 0, 0, 0, 0, 0], &[]);
+    say(&mut relay, ROWS, 13, &less);
+    assert_eq!(next(s)["above"], 0);
+    screen(&mut relay, 14, 44);
+    ask(30);
+    let again = page(&mut relay, 14, 44, 44, 'o');
+    assert_eq!(
+        (&again["fresh"], &again["sequence"], &again["start"]),
+        (&json!(true), &json!(14), &json!(12))
     );
     assert_eq!(
         act(s, json!({"act":"earlier"}))["error"],

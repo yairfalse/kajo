@@ -447,10 +447,12 @@ enum PhoneLogicTests {
             check(!left.composing.outcome.contains("Not sent"), left.composing.outcome)
         }
 
+        func page(_ start: Int, _ lines: [String], fresh: Bool = false, at sequence: Int = 1) -> [String: Any] {
+            ["status": "ready", "sequence": sequence, "start": start, "lines": lines, "wraps": lines.map { _ in false },
+             "fresh": fresh]
+        }
+
         test("rows above the screen join what is known, and only a fresh page replaces it") {
-            func page(_ start: Int, _ lines: [String], fresh: Bool = false) -> [String: Any] {
-                ["status": "ready", "start": start, "lines": lines, "wraps": lines.map { _ in false }, "fresh": fresh]
-            }
             var above = Above()
             above.take(page(4, ["e", "f"], fresh: true), columns: 9)
             above.take(page(2, ["c", "d"]), columns: 9)
@@ -464,13 +466,42 @@ enum PhoneLogicTests {
             check(above.start == 2 && above.end == 7, "\(above)")
             // The text page has them where nothing is missing before the screen.
             var screen = Screen()
-            (screen.columns, screen.rows, screen.lines) = (9, 1, [[Run(x: 0, text: "now")]])
-            let whole = above.over(screen, of: 7)
-            check(Reading(whole.screen).text == "c\nd\ne\nf\ng\nnow" && whole.added == 5, Reading(whole.screen).text)
-            check(above.over(screen, of: 8).added == 0, "rows with a gap before the screen are read as one text")
-            check(Reading(above.over(screen, of: 7, most: 2).screen).text == "f\ng\nnow", "the newest are kept")
+            (screen.columns, screen.rows, screen.lines, screen.above) = (9, 1, [[Run(x: 0, text: "now")]], 7)
+            func text(_ row: Int?, of total: Int = 7) -> String {
+                let whole = above.over(screen, pressed: row, of: total)
+                let word = Reading(whole.screen, at: whole.row.map { .init(row: $0, column: 0) })
+                return word.text + "|" + (word.word.map { (word.text as NSString).substring(with: $0) } ?? "")
+            }
+            check(text(nil) == "c\nd\ne\nf\ng\nnow|" && text(0) == "c\nd\ne\nf\ng\nnow|now", text(0))
+            check(text(-4) == "c\nd\ne\nf\ng\nnow|d", text(-4))
+            // With a gap, a press takes the part it was in. Its row was counted on an older screen.
+            screen.above = 8
+            check(text(0) == "now|now" && text(-4) == "c\nd\ne\nf\ng|d" && text(-7) == "c\nd\ne\nf\ng|", text(-4))
             above.take(page(0, ["new"], fresh: true), columns: 9)
             check(above.start == 0 && above.end == 1, "\(above)")
+        }
+
+        test("rows above the screen are shown once they were compared, and stay while they are read") {
+            var above = Above()
+            func seen(_ above: Above) -> Bool { above.row(0) != nil && above.over(Screen(), pressed: -1, of: 1).row == 0 }
+            above.saw(sequence: 5, sure: false, reading: false)
+            above.take(page(0, ["a"], fresh: true, at: 5), columns: 9)
+            check(seen(above) && above.sure, "\(above)")
+            // The terminal scrolled while nobody read: not shown until an answer that is as new.
+            above.saw(sequence: 7, sure: false, reading: false)
+            check(!seen(above) && !above.sure, "\(above)")
+            above.saw(sequence: 8, sure: false, reading: true)
+            above.take(page(1, [], at: 6), columns: 9)
+            check(!seen(above) && !above.sure, "an answer from before the reading began")
+            above.take(page(1, [], at: 7), columns: 9)
+            check(seen(above) && !above.sure, "\(above)")
+            above.take(page(1, [], at: 8), columns: 9)
+            check(seen(above) && above.sure, "\(above)")
+            // While they are read they stay, and are asked for again.
+            above.saw(sequence: 9, sure: false, reading: true)
+            check(seen(above) && !above.sure, "\(above)")
+            above.saw(sequence: 9, sure: true, reading: false)
+            check(seen(above) && above.sure, "\(above)")
         }
 
         test("a row of plain text takes the cells it took in the terminal") {

@@ -112,8 +112,9 @@ char *kajo_client_act(uint64_t session, const char *intent);
 // live grid; the returned lines never include it. Never join handles, sessions
 // or cuts. Restart from newest after expiry. Disconnect ends pending reads.
 //   {"event":"earlier", "status":"ready" | "expired" | "unavailable"}
-// Ready has "start", "lines" and "wraps" as above, each row once, and "fresh": forget all
-// rows told before, they have moved. Expired: the terminal printed meanwhile, ask again.
+// Ready has "sequence", "start", "lines" and "wraps" as above, each row once, and "fresh":
+// forget all rows told before, they have moved. Keep them otherwise, also without any new
+// line: they were compared. Expired: the terminal printed meanwhile, ask again.
 //   {"event": "screen", "status": "live" | "ended" | "last-seen" | ..., "sequence", "text", "widths",
 //    "lines", "cursor", "cursor_visible", "scrolls", ...}
 //   {"event": "receipt", "state": "written" | "partly-written" | "refused" | "busy" |
@@ -131,6 +132,8 @@ char *kajo_client_act(uint64_t session, const char *intent);
 // soft-wraps to the next row, not a paint style. "fg" and "bg" are "#rrggbb"
 // overrides; absent means the app's own colours. Cells that show nothing have no run.
 // "above": how many earlier rows the host keeps above the screen, none where it "scrolls".
+// "above_sure": the rows told by "earlier" were compared since the terminal last scrolled.
+// Otherwise ask again before showing them: they can have moved, even if as many are there.
 // "scrolls": the program scrolls by itself and the host keeps no rows of it, so what came
 // earlier is asked for with {"act": "scroll"}, not with {"act": "history"}.
 // The screen event is always the latest screen: intermediate ones are not queued, and
