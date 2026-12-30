@@ -5850,6 +5850,7 @@ mod ssh_route {
         );
         watch_cursor(&phone, &l, &s)?;
         stalls(&phone, &l, &s)?;
+        wheel(&phone, &l, &s)?;
         all_work(&phone)
     }
 
@@ -6060,21 +6061,7 @@ mod ssh_route {
         drop(flood);
         let proxy = Proxy::to(ssh.port)?;
         let log = l.d.join("stalls.log");
-        let mut launch = Command::new("xcrun")
-            .args([
-                "simctl",
-                "launch",
-                "--console",
-                "--terminate-running-process",
-            ])
-            .args([phone, "app.kajo.phone", "--stall-probe", &id])
-            .arg(format!("127.0.0.1:{}", proxy.port))
-            .args([&ssh.user, &ssh.key_file, &ssh.host_key])
-            .arg(relay_command(l))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(fs::File::create(&log)?)
-            .spawn()?;
+        let mut launch = probe(phone, "--stall-probe", &id, l, ssh, proxy.port, &log)?;
         let said = || fs::read_to_string(&log).unwrap_or_default();
         let check = (|| -> R<()> {
             let mut until = |word: &str| -> R<()> {
@@ -6157,6 +6144,113 @@ mod ssh_route {
         check
     }
 
+    /// The phone app at one of its checks, reaching the lab over SSH through `port`.
+    #[cfg(target_os = "macos")]
+    fn probe(
+        phone: &str,
+        check: &str,
+        id: &str,
+        l: &Lab,
+        ssh: &Sshd,
+        port: u16,
+        log: &std::path::Path,
+    ) -> R<Child> {
+        Ok(Command::new("xcrun")
+            .args([
+                "simctl",
+                "launch",
+                "--console",
+                "--terminate-running-process",
+            ])
+            .args([phone, "app.kajo.phone", check, id])
+            .arg(format!("127.0.0.1:{port}"))
+            .args([&ssh.user, &ssh.key_file, &ssh.host_key])
+            .arg(relay_command(l))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(log)?)
+            .spawn()?)
+    }
+
+    /// A program that scrolls by itself, as Claude Code does: it fills the screen, follows
+    /// the mouse and here writes down what it gets. A finger and the keys turn its wheel,
+    /// and nothing of that reaches the shell once the program has ended.
+    #[cfg(target_os = "macos")]
+    fn wheel(phone: &str, l: &Lab, ssh: &Sshd) -> R<()> {
+        let id = l.cli(&["create", "wheel", l.d.to_str().unwrap()])?;
+        let _cleanup = Cleanup(l, &id);
+        let program = r#"stty raw -echo; printf '\033[?1049h\033[?1000h\033[?1006h'
+cat <&3 > wheel & while [ ! -e wheeled ]; do sleep 0.1; done; kill $!
+printf '\033[?1006l\033[?1000l\033[?1049l'; stty sane; echo ok > left"#;
+        fs::write(l.d.join("program"), program)?;
+        let desk = bind(l, &id)?;
+        desk.act(serde_json::json!({"act":"control"}))?;
+        while desk.until("role")?["role"] != "controller" {}
+        desk.act(serde_json::json!({"act":"submit","id":11,"text":"sh program 3<&0\n"}))?;
+        assert_eq!(desk.until("receipt")?["state"], "written");
+        while desk.settled(200)?["scrolls"] != true {}
+        desk.act(serde_json::json!({"act":"release"}))?;
+        while desk.until("role")?["role"] != "observer" {}
+        let log = l.d.join("wheel.log");
+        let mut launch = probe(phone, "--scroll-probe", &id, l, ssh, ssh.port, &log)?;
+        let said = || fs::read_to_string(&log).unwrap_or_default();
+        let check = (|| -> R<()> {
+            let mut told = |word: &str| -> R<String> {
+                let start = format!("scroll: {word} ");
+                let line = || {
+                    said()
+                        .lines()
+                        .find_map(|l| Some(l.strip_prefix(&start)?.to_owned()))
+                };
+                wait_up_to(word, Duration::from_secs(30), || {
+                    line().is_some() || matches!(launch.try_wait(), Ok(Some(_)))
+                })?;
+                line().ok_or_else(|| format!("expected {word}: {}", said()).into())
+            };
+            let answer = |word: &str| fs::write(format!("{}.{word}", ssh.key_file), b"ok");
+            let got = |want: &str| {
+                let _ = wait_for("the program to get the wheel", || {
+                    fs::read_to_string(l.d.join("wheel")).is_ok_and(|got| got.len() >= want.len())
+                });
+                thread::sleep(Duration::from_millis(200));
+                assert_eq!(
+                    fs::read_to_string(l.d.join("wheel")).unwrap_or_default(),
+                    want
+                );
+            };
+            let finger = format!("\x1b[<64;{}M", told("finger")?).repeat(3);
+            got(&finger);
+            answer("finger")?;
+            let key = told("key")?;
+            let (at, rows) = key.rsplit_once(';').ok_or("no rows")?;
+            got(&(finger + &format!("\x1b[<65;{at}M").repeat(rows.parse()?)));
+            answer("key")?;
+            fs::write(l.d.join("wheeled"), b"")?;
+            l.file("left")?;
+            told("shell")?;
+            let before = submitted(l, &id)?;
+            answer("shell")?;
+            told("quiet")?;
+            thread::sleep(Duration::from_millis(200));
+            assert_eq!(submitted(l, &id)?, before, "a shell was scrolled by typing");
+            answer("quiet")?;
+            wait_for("the scroll probe to exit", || {
+                matches!(launch.try_wait(), Ok(Some(_)))
+            })?;
+            assert!(said().contains("scroll: passed\n"), "{}", said());
+            println!(
+                "scroll: 3 rows of a finger and {rows} of a key reached the program, none the shell"
+            );
+            Ok(())
+        })();
+        if check.is_err() {
+            within(Command::new("xcrun").args(["simctl", "terminate", phone, "app.kajo.phone"]));
+            let _ = launch.kill();
+        }
+        let _ = launch.wait();
+        check
+    }
+
     /// Exercise WatchController, not the self-test presenter. No echo and no
     /// program output between grants: only a role change can repaint the cursor.
     #[cfg(target_os = "macos")]
@@ -6175,24 +6269,7 @@ mod ssh_route {
         assert_eq!(before["cursor_visible"], true);
         let proxy = Proxy::to(ssh.port)?;
         let log = l.d.join("watch.log");
-        let mut launch = Command::new("xcrun")
-            .args([
-                "simctl",
-                "launch",
-                "--console",
-                "--terminate-running-process",
-                phone,
-                "app.kajo.phone",
-                "--watch-probe",
-                &id,
-            ])
-            .arg(format!("127.0.0.1:{}", proxy.port))
-            .args([&ssh.user, &ssh.key_file, &ssh.host_key])
-            .arg(relay_command(l))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(fs::File::create(&log)?)
-            .spawn()?;
+        let mut launch = probe(phone, "--watch-probe", &id, l, ssh, proxy.port, &log)?;
         let check = (|| -> R<()> {
             let said = || fs::read_to_string(&log).unwrap_or_default();
             let mut phase = |name: &str| -> R<()> {

@@ -40,6 +40,15 @@ and of what waits for it, as leaving the terminal does; the draft stays. The tex
 screen that is not live says so. Only a web address that is written out can be tapped, and
 it opens in the browser. What has scrolled away is not there yet.
 
+A program that fills the screen or follows the mouse, as Claude Code and `less` do, scrolls
+by itself, and the host keeps no rows of it. Over one, a finger that goes up or down turns
+the program's wheel, as a desktop's mouse does, and so do "pg↑" and "pg↓" beside the line,
+among the keys and in VoiceOver. That is typing: it asks for control once for each touch,
+as a tap does, but opens no keyboard, and while another device has control it moves
+nothing. Rows that cannot be sent at once are owed: they go together, turning back takes
+them back, and a lost connection forgets them. Over a shell nothing is sent, since the same
+keys would bring back an old command.
+
 The reader checks ten-second waits for the initial live or ended screen,
 control, a write and a receipt. Unrelated output does not extend them.
 Before a grant, a draft is local. Once submitted, a missing outcome is

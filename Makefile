@@ -172,6 +172,7 @@ phone-app: $(if $(filter simulator,$(PHONE_FOR)),phone-logic-test)
 		Experiments/PersistentTerminal/phone-app/Terminals.swift \
 		Experiments/PersistentTerminal/phone-app/Attachment.swift \
 		Experiments/PersistentTerminal/phone-app/Watch.swift \
+		Experiments/PersistentTerminal/phone-app/Runway.swift \
 		Experiments/PersistentTerminal/phone-app/Reading.swift \
 		Experiments/PersistentTerminal/phone-app/TextPage.swift \
 		Experiments/PersistentTerminal/client-app/GridText.swift \

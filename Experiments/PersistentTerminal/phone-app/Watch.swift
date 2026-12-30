@@ -63,6 +63,17 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     private let enter = Press("Run", .go)
     private let mic = Press("mic", .key)
     private let copying = Press("copy", .key)
+    /// The same as a finger over a program that scrolls by itself: among the keys while the
+    /// person writes, beside the line otherwise.
+    private let turnKeys = WatchController.turnPresses(), turnBeside = WatchController.turnPresses()
+    private lazy var beside = Page.pair(turnBeside, spacing: 0)
+    private let runway = Runway()
+    private var turning = Turning()
+    private var turnedAt = (column: 1, row: 1)
+    /// Sends what is still owed when nothing else would: the finger rests, the grant came.
+    private var paying: Task<Void, Never>?
+    /// The program scrolls by itself, so what came earlier is the program's to show.
+    private var scrolls = false
     private let read = Press("Read and copy the text", .outline)
     private let ending = UIStackView()
     private let shared = Shared()
@@ -128,9 +139,14 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         once.require(toFail: twice)
         well.addGestureRecognizer(once)
         well.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(held(_:))))
-        well.accessibilityCustomActions = [UIAccessibilityCustomAction(name: "Read and copy the text") { [weak self] _ in
-            self?.openText(at: nil) ?? false
-        }]
+        // It goes before the page and before the screen itself, wherever it takes the finger.
+        well.addSubview(runway)
+        well.addGestureRecognizer(runway.panGestureRecognizer)
+        well.panGestureRecognizer.require(toFail: runway.panGestureRecognizer)
+        scroll.panGestureRecognizer.require(toFail: runway.panGestureRecognizer)
+        runway.takes = { [weak self] in self?.isForProgram($0) ?? false }
+        runway.touched = { [weak self] in self?.touchedRunway() }
+        runway.moved = { [weak self] in self?.turned($0) }
         wellHeight = well.heightAnchor.constraint(equalToConstant: 120)
         wellHeight?.isActive = true
         add(well, bleed: true)
@@ -188,7 +204,11 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         }
         // One row: what a phone's keyboard lacks, then the other ways to send. It scrolls
         // where a phone is too narrow for all of them.
-        let keys = Page.pair(keyButtons + [type, mic, copying], spacing: 0)
+        for (at, key) in (turnKeys + turnBeside).enumerated() {
+            key.tag = at % 2 == 0 ? -1 : 1
+            key.addTarget(self, action: #selector(pressTurn(_:)), for: .touchUpInside)
+        }
+        let keys = Page.pair(keyButtons + turnKeys + [type, mic, copying], spacing: 0)
         keys.translatesAutoresizingMaskIntoConstraints = false
         keyRow.showsHorizontalScrollIndicator = false
         keyRow.addSubview(keys)
@@ -200,7 +220,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             keys.heightAnchor.constraint(equalTo: keyRow.heightAnchor),
             keys.widthAnchor.constraint(greaterThanOrEqualTo: keyRow.frameLayoutGuide.widthAnchor),
         ])
-        for key in keyButtons + [type, mic, copying] {
+        for key in keyButtons + turnKeys + turnBeside + [type, mic, copying] {
             key.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
         }
         type.said = "Type the draft without Return"
@@ -210,7 +230,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         // The command line: the draft and what runs it. It sits on the keyboard, under the
         // keys, and grows upward with the draft; turned on its side, the phone has no
         // height for two rows, so the keys stand beside it.
-        inputRow = UIStackView(arrangedSubviews: [draftBox, enter])
+        inputRow = UIStackView(arrangedSubviews: [draftBox, beside, enter])
         inputRow.axis = .horizontal
         inputRow.alignment = .bottom
         enter.widthAnchor.constraint(equalToConstant: 56).isActive = true
@@ -441,6 +461,65 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
 
     @objc private func openAllText() { openText(at: nil) }
 
+    // A program that scrolls by itself.
+
+    private static func turnPresses() -> [Press] {
+        [("pg↑", "Scroll up"), ("pg↓", "Scroll down")].map { shows, said in
+            let key = Press(shows, .key)
+            key.said = said
+            return key
+        }
+    }
+
+    /// A finger that goes up or down is for the program, once the part of its screen that is
+    /// out of view on that side has been reached.
+    private func isForProgram(_ way: CGPoint) -> Bool {
+        guard scrolls, composing.connected, abs(way.y) > abs(way.x) else { return false }
+        let most = max(0, well.contentSize.height - well.bounds.height)
+        return way.y > 0 ? well.contentOffset.y <= 0.5 : well.contentOffset.y >= most - 0.5
+    }
+
+    private func touchedRunway() {
+        revealingOutcome = false
+        turning.touched()
+        let (at, cell) = (runway.panGestureRecognizer.location(in: terminal), terminal.model.painter.cell)
+        guard cell.width > 0, cell.height > 0, at.x.isFinite, at.y.isFinite else { return }
+        turnedAt = (max(1, Int((at.x - TerminalView.margin) / cell.width) + 1),
+                    max(1, Int((at.y - TerminalView.margin) / cell.height) + 1))
+    }
+
+    private func turned(_ points: CGFloat) {
+        guard scrolls else { return }
+        turning.turned(Double(points / max(1, terminal.model.painter.cell.height * well.zoomScale)))
+        turn()
+    }
+
+    /// One press: a third of the screen, as many programs go three lines for each row.
+    @objc private func pressTurn(_ key: UIControl) { turnPage(key.tag) }
+    @discardableResult
+    private func turnPage(_ way: Int) -> Bool {
+        guard scrolls, composing.connected, let grid else { return false }
+        runway.stop()
+        turning.touched()
+        turnedAt = (grid.columns / 2 + 1, grid.rows / 2 + 1)
+        turning.turned(Double(way * max(1, grid.rows / 3)))
+        turn()
+        return true
+    }
+
+    private func turn() {
+        let waited = composing.waiting
+        composing.turn(&turning, column: turnedAt.column, row: turnedAt.row, act: shared.act)
+        if composing.waiting != waited || !composing.goesWell { refresh() }
+        // While control or a receipt is awaited, that event goes on with it (`take`).
+        guard turning.owed != 0, composing.controller, composing.free, paying == nil else { return }
+        paying = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(16))
+            self?.paying = nil
+            self?.turn()
+        }
+    }
+
     @discardableResult
     private func openText(at place: GridText.Place?) -> Bool {
         guard let navigation = navigationController, navigation.transitionCoordinator == nil,
@@ -463,8 +542,13 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     }
 
     /// A screen from the session thread, on the main thread: its size and last lines.
-    private func saw(columns: Int, rows: Int, cursorRow: Int, lines: [String], live: Bool) {
+    private func saw(columns: Int, rows: Int, cursorRow: Int, lines: [String], live: Bool, scrolls: Bool) {
         grid = (columns, rows)
+        if scrolls != self.scrolls {
+            self.scrolls = scrolls
+            if !scrolls { runway.stop() }
+            refresh()
+        }
         if cursorRow != self.cursorRow {
             self.cursorRow = cursorRow
             if follows { settle() }
@@ -528,6 +612,8 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     }
 
     @objc private func typeHere() {
+        // As anywhere on the phone, a tap on what still runs on only stops it.
+        if runway.stop() { return }
         if !composing.ended { startWriting() }
     }
 
@@ -625,6 +711,14 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         show(stale, trouble || old)
         show(keyRow, writing && !composing.ended)
         show(enter, writing && !composing.ended)
+        let turns = scrolls && live
+        turnKeys.forEach { $0.isHidden = !turns }
+        beside.isHidden = !turns || writing
+        well.accessibilityCustomActions = [
+            UIAccessibilityCustomAction(name: "Read and copy the text") { [weak self] _ in self?.openText(at: nil) ?? false }
+        ] + (turns ? [("Scroll up", -1), ("Scroll down", 1)] : []).map { name, way in
+            UIAccessibilityCustomAction(name: name) { [weak self] _ in self?.turnPage(way) ?? false }
+        }
         // A draft outlives its terminal, so that it can be copied.
         show(typing, !composing.ended || !(draft.text ?? "").isEmpty)
         hint.isHidden = writing || !(draft.text ?? "").isEmpty
@@ -632,8 +726,9 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         // While it runs, the way to the text is among the keys, or a long press.
         show(ending, composing.ended && grid != nil)
         let warning = visit.error.map { "Could not save the last-terminal shortcut. \(machineStoreMessage($0))" }
-        // Over a draft, what the terminal shows anyway would only push it about.
-        let message = writing && composing.goesWell ? "" : composing.outcome
+        // Over a draft or under a finger that scrolls, what the terminal shows anyway would
+        // only push it about.
+        let message = (writing || composing.waiting == .control) && composing.goesWell ? "" : composing.outcome
         outcome.text = warning.map { message.isEmpty ? $0 : "\(message)\n\($0)" } ?? message
         show(outcome, !message.isEmpty || warning != nil)
         // What is shown changed, so the room for the terminal may have: measured again.
@@ -862,6 +957,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         refresh()
         if composing.outcome != previous { reportOutcome() }
         if composing.takeHeld() { runLine() }
+        if turning.owed != 0 { turn() }
         reshape()
     }
 
@@ -882,7 +978,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             saw: { [weak self] screen, lines in
                 self?.saw(
                     columns: screen.columns, rows: screen.rows, cursorRow: screen.cursorY, lines: lines,
-                    live: screen.live)
+                    live: screen.live, scrolls: screen.scrolls)
             },
             trying: { [weak self] in self?.trying() })
     }
@@ -996,6 +1092,11 @@ extension WatchController {
                 guard try store.last()?.last.handle == "previous" else {
                     throw Failure(why: "Opening a terminal replaced the shortcut before its first screen")
                 }
+                if a[1] == "--scroll-probe" {
+                    try await page.checkScroll(answers: a[5])
+                    fputs("scroll: passed\n", stderr)
+                    exit(0)
+                }
                 try await page.checkControl(released: a[5] + ".released")
                 fputs("watch: passed\n", stderr)
             } catch {
@@ -1004,6 +1105,68 @@ extension WatchController {
             }
             exit(0)
         }
+    }
+
+    /// A finger and the keys over a program that scrolls by itself, and then over the shell
+    /// it leaves. The test compares what is said here with what the program got.
+    private func checkScroll(answers: String) async throws {
+        func wait(_ what: String, _ ready: () -> Bool) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(12))
+            while !ready() {
+                guard ContinuousClock.now < deadline else {
+                    throw Failure(why: "Waiting for \(what): \(composing.status), \(composing.outcome)")
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        func tell(_ word: String, _ more: String) async throws {
+            fputs("scroll: \(word) \(more)\n", stderr)
+            try await wait("the test to look at the \(word)") {
+                FileManager.default.fileExists(atPath: "\(answers).\(word)")
+            }
+        }
+        /// As UIKit tells it: a finger that comes down and goes this many rows.
+        func drag(_ rows: CGFloat) {
+            runway.scrollViewWillBeginDragging(runway)
+            runway.contentOffset.y += rows * terminal.model.painter.cell.height * well.zoomScale
+            runway.scrollViewDidEndDragging(runway, willDecelerate: false)
+        }
+        let (down, sideways) = (CGPoint(x: 40, y: 300), CGPoint(x: 300, y: 40))
+        try await wait("the program's screen") { composing.connected && scrolls }
+        view.layoutIfNeeded()
+        guard isForProgram(down), !isForProgram(sideways) else {
+            throw Failure(why: "Which way is the program's: \(isForProgram(down)), \(isForProgram(sideways))")
+        }
+        guard !beside.isHidden, turnBeside.allSatisfy({ $0.bounds.width >= 44 && $0.bounds.height >= 44 }) else {
+            throw Failure(why: "No keys to scroll with beside the line: \(turnBeside.map(\.bounds))")
+        }
+        guard well.accessibilityCustomActions?.map(\.name) == ["Read and copy the text", "Scroll up", "Scroll down"] else {
+            throw Failure(why: "VoiceOver cannot scroll")
+        }
+        drag(-3.5)
+        guard composing.waiting == .control, turning.owed == -3 else {
+            throw Failure(why: "A finger did not ask for control: \(turning.owed) rows, \(composing.outcome)")
+        }
+        try await wait("the finger's rows to go") { composing.controller && turning.owed == 0 }
+        guard !draft.isFirstResponder, composing.outcome.isEmpty else {
+            throw Failure(why: "Scrolling opened the keyboard or said \(composing.outcome)")
+        }
+        try await tell("finger", "\(turnedAt.column);\(turnedAt.row)")
+        try await wait("the phone's shape") { hasItsShape }
+        guard let grid else { throw Failure(why: "No screen") }
+        pressTurn(turnBeside[1])
+        try await wait("the key's rows to go") { turning.owed == 0 }
+        try await tell("key", "\(grid.columns / 2 + 1);\(grid.rows / 2 + 1);\(grid.rows / 3)")
+        try await wait("the shell") { !scrolls }
+        view.layoutIfNeeded()
+        guard beside.isHidden, turnKeys.allSatisfy(\.isHidden), !isForProgram(down) else {
+            throw Failure(why: "The ways to scroll stay for a shell")
+        }
+        try await tell("shell", "")
+        drag(-3)
+        pressTurn(turnBeside[0])
+        guard turning.owed == 0 else { throw Failure(why: "A shell is owed \(turning.owed) rows") }
+        try await tell("quiet", "")
     }
 
     /// What iOS counts against the app, in MiB.

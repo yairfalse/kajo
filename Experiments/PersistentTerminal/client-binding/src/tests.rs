@@ -4,7 +4,7 @@
 use super::*;
 use kajo_client_core::{
     protocol::{
-        self, ACK, ACQUIRE, CAPS, END, ERR, FEATURES, INPUT, KEY, Outcome, PROFILE, RECEIPT,
+        self, ACK, ACQUIRE, CAPS, END, ERR, FEATURES, INPUT, KEY, MOUSE, Outcome, PROFILE, RECEIPT,
         RELEASE, RENEW, ROWS, Receipt, SIZE, SUBMIT,
     },
     wire,
@@ -547,6 +547,67 @@ fn a_size_goes_as_columns_and_rows_and_a_senseless_one_is_not_sent() {
     // The refused ones sent nothing: the next request is the one made now.
     act(s, json!({"act": "key", "key": "tab"}));
     assert_eq!(expect(&mut relay, INPUT), b"\t");
+}
+
+/// A 2x2 screen of a program that fills the screen, follows the mouse, or neither.
+fn program(alternate: u16, mouse: u16) -> Vec<u8> {
+    wire::delta([2, 2, 0, 0, alternate, 0, 0, 0, 0, mouse], &[])
+}
+
+#[test]
+fn a_program_that_scrolls_by_itself_gets_the_wheel_as_from_a_desktop() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"controller", Some(b"receipt-v1"));
+    let scroll = |rows: i64, at: Value| {
+        let mut intent = json!({"act": "scroll", "rows": rows});
+        if let Some(at) = at.as_array() {
+            (intent["column"], intent["row"]) = (at[0].clone(), at[1].clone());
+        }
+        act(s, intent)
+    };
+    let mut seq = 5;
+    let mut show = |relay: &mut UnixStream, alternate, mouse| {
+        seq += 1;
+        say(relay, ROWS, seq, &program(alternate, mouse));
+        let screen = next(s);
+        assert_eq!(screen["sequence"], seq, "{screen}");
+        screen["scrolls"].clone()
+    };
+    let ok = json!({"ok": true});
+    // It follows the mouse, on the whole screen or not: a wheel event for each row, all in
+    // order, where the finger is or in the middle, and never outside of the screen.
+    for alternate in [1, 0] {
+        assert_eq!(show(&mut relay, alternate, 3), true);
+        assert_eq!(scroll(-2, json!([1, 2])), ok);
+        assert_eq!(expect(&mut relay, MOUSE), [64, 0, 1, 0, 2, 0]);
+        assert_eq!(expect(&mut relay, MOUSE), [64, 0, 1, 0, 2, 0]);
+        assert_eq!(scroll(1, json!([900, 0])), ok);
+        assert_eq!(expect(&mut relay, MOUSE), [65, 0, 2, 0, 1, 0]);
+        assert_eq!(scroll(1, Value::Null), ok);
+        assert_eq!(expect(&mut relay, MOUSE), [65, 0, 2, 0, 2, 0]);
+    }
+    // It fills the screen without the mouse, as less does: arrow keys.
+    assert_eq!(show(&mut relay, 1, 0), true);
+    assert_eq!(scroll(-1, Value::Null), ok);
+    assert_eq!(expect(&mut relay, KEY), b"A");
+    assert_eq!(scroll(1, Value::Null), ok);
+    assert_eq!(expect(&mut relay, KEY), b"B");
+    for rows in [0, 61, -61, i64::MIN] {
+        assert_eq!(
+            scroll(rows, Value::Null),
+            json!({"error": "a scroll needs a number of rows"})
+        );
+    }
+    // A shell: an arrow would bring back an old command, so nothing is sent.
+    assert_eq!(show(&mut relay, 0, 0), false);
+    assert_eq!(
+        scroll(-1, Value::Null),
+        json!({"error": "this program does not scroll by itself: ask for history"})
+    );
+    // The refused ones sent nothing: the next request is the one made now.
+    act(s, json!({"act": "key", "key": "tab"}));
+    assert_eq!(expect(&mut relay, INPUT), b"\t");
+    kajo_client_close(s);
 }
 
 #[test]

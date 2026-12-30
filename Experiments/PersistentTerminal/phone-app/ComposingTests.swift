@@ -66,7 +66,9 @@ final class Bench {
         let what = intent["act"] as? String ?? "?"
         acts.append(
             what == "submit" ? "submit \(String(reflecting: intent["text"] as? String ?? ""))"
-                : what == "key" ? "key \(intent["key"] ?? "?")" : what)
+                : what == "key" ? "key \(intent["key"] ?? "?")"
+                : what == "scroll" ? "scroll \(intent["rows"] ?? "?") at \(intent["column"] ?? "?"),\(intent["row"] ?? "?")"
+                : what)
     }
     func ask(_ intent: Composing.Intent, then next: Composing.Intent? = nil) {
         composing.ask(intent, then: next, id: 7, act: act)
@@ -443,6 +445,140 @@ enum PhoneLogicTests {
             left.composing.takeControl(act: left.act)
             left.composing.left(act: left.act)
             check(!left.composing.outcome.contains("Not sent"), left.composing.outcome)
+        }
+
+        test("a finger's rows go as whole rows, in one send, and turning back takes them back") {
+            var turning = Turning()
+            turning.touched()
+            for _ in 0..<5 { turning.turned(-0.5) }
+            check(turning.owed == -2, "half rows: \(turning.owed)")
+            turning.turned(-0.5)
+            check(turning.owed == -3, "the parts were lost: \(turning.owed)")
+            turning.turned(5)
+            check(turning.owed == 2, "turned back: \(turning.owed)")
+            turning.turned(1e300)
+            turning.turned(.nan)
+            check(turning.owed == Turning.most, "more than one send takes: \(turning.owed)")
+            turning.turned(-1e300)
+            check(turning.owed == -Turning.most, "\(turning.owed)")
+            turning.touched()
+            check(turning.owed == 0, "a new touch goes on with the old rows")
+        }
+
+        test("a turn asks for control once for each touch and keeps its rows for the grant") {
+            let b = Bench.live()
+            var turning = Turning()
+            func turn(_ rows: Double, on bench: Bench) {
+                turning.turned(rows)
+                bench.composing.turn(&turning, column: 3, row: 4, act: bench.act)
+            }
+            turning.touched()
+            for _ in 0..<3 { turn(-1, on: b) }
+            check(b.acts == ["control"] && turning.owed == -3, "\(b.acts) \(turning.owed)")
+            check(b.composing.goesWell, b.composing.outcome)
+            b.granted()
+            turn(-1, on: b)
+            check(b.acts == ["control", "scroll -4 at 3,4"] && turning.owed == 0, "\(b.acts) \(turning.owed)")
+            check(b.composing.outcome.isEmpty, b.composing.outcome)
+            // The turn before is still on its way: the rows wait and go together.
+            b.refuses = "Previous action still pending."
+            turn(-2, on: b)
+            turn(-3, on: b)
+            check(turning.owed == -5 && b.composing.outcome.isEmpty, "\(turning.owed) \(b.composing.outcome)")
+            b.refuses = nil
+            turn(0, on: b)
+            check(b.acts.last == "scroll -5 at 3,4" && turning.owed == 0, "\(b.acts)")
+            // Nothing is typed into a line on its way, and then the rows go.
+            b.ask(.text("ls"))
+            turn(2, on: b)
+            check(b.acts.last == "submit \"ls\"" && turning.owed == 2, "\(b.acts)")
+            b.take(["event": "receipt", "state": "written", "written": 2])
+            turn(0, on: b)
+            check(b.acts.last == "scroll 2 at 3,4", "\(b.acts)")
+
+            // Somebody else has control: said once, and not asked again under the same finger.
+            let busy = Bench.live()
+            turning.touched()
+            turn(-1, on: busy)
+            busy.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            check(busy.composing.outcome == "Another device has control. You can look, but not type.",
+                  busy.composing.outcome)
+            for _ in 0..<3 { turn(-1, on: busy) }
+            check(busy.acts == ["control"] && turning.owed == 0, "\(busy.acts) \(turning.owed)")
+            turning.touched()
+            turn(-1, on: busy)
+            check(busy.acts == ["control", "control"], "a new touch does not ask: \(busy.acts)")
+
+            // Left before the grant: control goes straight back and nothing turns.
+            let left = Bench.live()
+            turning.touched()
+            turn(-1, on: left)
+            left.composing.left(act: left.act)
+            left.granted()
+            turn(-1, on: left)
+            check(left.acts == ["control", "release"], "\(left.acts)")
+
+            // Not live: forgotten, not kept for the next connection.
+            let gone = Bench.live()
+            gone.granted()
+            gone.take(["event": "screen", "status": "last-seen"])
+            turning.touched()
+            turn(-1, on: gone)
+            check(gone.acts.isEmpty && turning.owed == 0, "\(gone.acts) \(turning.owed)")
+        }
+
+        test("a program that ends under the finger is no news and keeps the connection") {
+            let b = Bench.live()
+            b.granted()
+            var turning = Turning()
+            turning.touched()
+            turning.turned(-1)
+            b.composing.turn(&turning, column: 1, row: 1, act: b.act)
+            b.take(["event": "refused", "why": "pointer outside enabled terminal"])
+            check(b.composing.outcome.isEmpty && b.composing.controller, b.composing.outcome)
+            // The refusal of anything else is.
+            b.ask(.key(name: "tab", said: "Tab"))
+            b.take(["event": "refused", "why": "child ended"])
+            check(b.composing.outcome.contains("child ended"), b.composing.outcome)
+
+            let closed = NSLock()
+            var closes = 0
+            let lane = ActionLane(write: { action in
+                if case .scroll = action { throw Failure(why: "this program does not scroll by itself") }
+            }, close: { closed.withLock { closes += 1 } })
+            try! lane.offer(.scroll(-1, column: 1, row: 1))
+            lane.drainForTest()
+            check(lane.takeFailure() == nil, "a turn that was not sent is reported")
+            check((try? lane.offer(.key("tab"))) != nil, "the connection was given up for a turn")
+            lane.drainForTest()
+            check(closed.withLock { closes } == 0, "the connection was closed")
+        }
+
+        test("turns do not pile up, and what is typed next follows them") {
+            let hold = DispatchSemaphore(value: 0), lock = NSLock()
+            var written: [String] = []
+            let lane = ActionLane(write: { action in
+                lock.withLock { written.append(action.request["act"] as? String ?? "?") }
+                if written.count == 1 { hold.wait() }
+            }, close: {})
+            try! lane.offer(.scroll(-1, column: 1, row: 1))
+            check((try? lane.offer(.scroll(-1, column: 1, row: 1))) == nil, "a turn overtook the one before")
+            check((try? lane.offer(.key("escape"))) != nil, "a key waits for a turn")
+            hold.signal()
+            lane.drainForTest()
+            check(lock.withLock { written.prefix(2) } == ["scroll", "key"], "\(written)")
+            let request = SessionAction.scroll(-3, column: 7, row: 9).request
+            check(request["rows"] as? Int == -3 && request["column"] as? Int == 7 && request["row"] as? Int == 9, "\(request)")
+            // Leaving in the middle of a turn gives control back on the same connection.
+            let calm = DispatchSemaphore(value: 0)
+            var shut = false
+            let leaving = ActionLane(write: { _ in calm.wait() }, close: { lock.withLock { shut = true } })
+            try! leaving.offer(.scroll(-1, column: 1, row: 1))
+            try! leaving.offer(.release)
+            calm.signal()
+            calm.signal()
+            leaving.drainForTest()
+            check(!lock.withLock { shut }, "leaving in the middle of a turn closed the connection")
         }
 
         test("what is pressed while the keyboard asks for control goes with the grant, once") {
