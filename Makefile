@@ -371,8 +371,12 @@ test-core test:
 test-desktop: build
 	$(DESKTOP_TEST) --locked --release --features $(DESKTOP_FEATURE) --test desktop
 
+# The terminal probes send X11 keys and clicks, so they get a display of their own and stay
+# off the desktop, also under Wayland. TEST_DISPLAY= uses the display that is there.
+TEST_SCREEN ?= 1280x1024x24
+TEST_DISPLAY ?= env -u WAYLAND_DISPLAY xvfb-run -a -s "-screen 0 $(TEST_SCREEN)"
 test-terminal: build
-	$(DESKTOP_TEST) --locked --release --features $(DESKTOP_FEATURE) --bin kajo-desktop --test terminal
+	$(TEST_DISPLAY) env GDK_BACKEND=x11 $(DESKTOP_TEST) --locked --release --features $(DESKTOP_FEATURE) --bin kajo-desktop --test terminal
 
 GHOSTTY ?= ghostty
 .PHONY: compare-terminal probe-typing probe-views

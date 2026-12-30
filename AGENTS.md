@@ -38,7 +38,7 @@ On macOS it also runs the Swift bridge harness, which compiles
 file in `Sources/`. Use descriptive Rust test names that state the behavior being checked;
 add regressions beside related cases in `rust/tests.rs` or `Tests/`. For UI or
 terminal changes, run `make test-desktop` in a graphical session and
-`make test-terminal` on macOS, or `xvfb-run -a -s "-screen 0 1280x1024x24" make test-terminal` on Linux.
+`make test-terminal`, which on Linux brings its own X11 display (Xvfb).
 An Xvfb pass covers X11, not Wayland.
 
 ## Commits and Pull Requests

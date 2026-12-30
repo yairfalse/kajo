@@ -15,17 +15,21 @@ use std::{
 static DISPLAY: Mutex<()> = Mutex::new(());
 
 /// The display, for one probe at a time. Kajo's window must fit on it: a click beside it is
-/// lost, and the probe then fails far from the reason. `xvfb-run` makes 640x480 on Fedora.
+/// lost, and the probe then fails far from the reason. Under Wayland the window would open on
+/// the desktop instead. `make test-terminal` sets both.
 fn display() -> MutexGuard<'static, ()> {
     let display = DISPLAY.lock().unwrap_or_else(|error| error.into_inner());
+    assert!(
+        std::env::var("GDK_BACKEND").as_deref() == Ok("x11"),
+        "Kajo's window has to open on the X11 display: use make test-terminal"
+    );
     let size = xdo(&["getdisplaygeometry"]);
     let size = String::from_utf8_lossy(&size.stdout).trim().to_owned();
     let mut sides = size.split(' ').map(|side| side.parse::<u32>().unwrap_or(0));
     let (width, height) = (sides.next().unwrap_or(0), sides.next().unwrap_or(0));
     assert!(
         width >= 1024 && height >= 768,
-        "The display is {size:?}, too small for Kajo's window. Use \
-         xvfb-run -a -s \"-screen 0 1280x1024x24\" make test-terminal"
+        "The display is {size:?}, too small for Kajo's window: use make test-terminal"
     );
     display
 }
