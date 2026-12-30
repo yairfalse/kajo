@@ -610,34 +610,56 @@ pub fn peer_closed(s: &UnixStream) -> bool {
                 io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
             ))
 }
-/// Writes as much of `b` as the terminal accepts within `patience`, and says how much
-/// that was. The count is exact: these bytes entered the terminal driver. Any error
-/// comes with the count before it.
+/// How many times its patience a write takes at most.
+const SLOWEST: u32 = 8;
+/// Writes as much of `b` as the terminal accepts, and says how much that was. It waits
+/// `patience` for the program to read more, and `SLOWEST` times that in all: a shell can
+/// need a while for a long line, but the caller waits too. The count is exact: these bytes
+/// entered the terminal driver. Any error comes with the count before it.
 pub fn write_counted(
     mut f: &File,
     b: &[u8],
     patience: std::time::Duration,
 ) -> (usize, Option<io::Error>) {
-    let deadline = std::time::Instant::now() + patience;
+    let room = |left: std::time::Duration| {
+        let mut p = libc::pollfd {
+            fd: f.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        unsafe { libc::poll(&mut p, 1, left.as_micros().div_ceil(1000) as i32) };
+    };
+    count_written(|b| f.write(b), room, b, patience)
+}
+fn count_written(
+    mut write: impl FnMut(&[u8]) -> io::Result<usize>,
+    room: impl Fn(std::time::Duration),
+    b: &[u8],
+    patience: std::time::Duration,
+) -> (usize, Option<io::Error>) {
+    let start = std::time::Instant::now();
+    let mut read = start;
     let mut done = 0;
     while done < b.len() {
-        match f.write(&b[done..]) {
+        let full = match write(&b[done..]) {
             Ok(0) => break,
-            Ok(n) => done += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                let left = deadline.saturating_duration_since(std::time::Instant::now());
-                if left.is_zero() {
-                    break;
-                }
-                let mut p = libc::pollfd {
-                    fd: f.as_raw_fd(),
-                    events: libc::POLLOUT,
-                    revents: 0,
-                };
-                unsafe { libc::poll(&mut p, 1, left.as_millis() as i32) };
+            Ok(n) => {
+                done += n;
+                read = std::time::Instant::now();
+                false
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => false,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => true,
             Err(e) => return (done, Some(e)),
+        };
+        let left = patience
+            .saturating_sub(read.elapsed())
+            .min((patience * SLOWEST).saturating_sub(start.elapsed()));
+        if left.is_zero() {
+            break;
+        }
+        if full {
+            room(left);
         }
     }
     (done, None)
@@ -1187,6 +1209,82 @@ mod writes {
         all_written(done, data.len(), error).unwrap();
         drop(w);
         assert_eq!(reader.join().unwrap(), data.len());
+    }
+    /// Writes 1 MiB for `patience` to someone who takes 128 KiB every 40 ms, `times` times.
+    fn slowly(patience: u64, times: usize) -> (usize, std::time::Duration) {
+        let (mut r, w) = pipe();
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let reader = std::thread::spawn(move || {
+            let mut some = vec![0; 128 << 10];
+            for _ in 0..times {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                if r.read_exact(&mut some).is_err() {
+                    break;
+                }
+            }
+            let _ = ended.recv();
+        });
+        let start = std::time::Instant::now();
+        let patience = std::time::Duration::from_millis(patience);
+        let (done, error) = write_counted(&w, &vec![7; 1 << 20], patience);
+        let took = start.elapsed();
+        assert!(error.is_none(), "{error:?}");
+        drop((w, end));
+        reader.join().unwrap();
+        (done, took)
+    }
+    #[test]
+    fn a_write_waits_for_a_slow_reader_but_not_for_ever() {
+        // Longer than its patience, as something is read all the time.
+        let (done, took) = slowly(150, 9);
+        assert_eq!(done, 1 << 20);
+        assert!(took > std::time::Duration::from_millis(200), "{took:?}");
+        // One that stops reading is given up soon after.
+        let (done, took) = slowly(150, 3);
+        assert!(done > 256 << 10 && done < 1 << 20, "{done}");
+        assert!(took < std::time::Duration::from_millis(900), "{took:?}");
+    }
+    #[test]
+    fn a_write_ends_even_if_the_reader_always_takes_a_little() {
+        let (r, w) = pipe();
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let reader = std::thread::spawn(move || {
+            let mut r = r;
+            let mut little = [0; 8 << 10];
+            while ended.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                let _ = r.read(&mut little);
+            }
+        });
+        let start = std::time::Instant::now();
+        let patience = std::time::Duration::from_millis(40);
+        let (done, _) = write_counted(&w, &vec![7; 16 << 20], patience);
+        let took = start.elapsed();
+        drop((end, w));
+        reader.join().unwrap();
+        assert!(done < 16 << 20);
+        assert!(took >= patience * (SLOWEST - 1), "{took:?}");
+        assert!(took < patience * (SLOWEST + 8), "{took:?}");
+    }
+    #[test]
+    fn a_write_ends_even_if_the_terminal_is_never_full() {
+        let patience = std::time::Duration::from_millis(5);
+        let slow = |answer: fn() -> io::Result<usize>| {
+            let start = std::time::Instant::now();
+            let write = |_: &[u8]| {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                answer()
+            };
+            let (done, error) = count_written(write, |_| (), &[7; 1000], patience);
+            assert!(error.is_none(), "{error:?}");
+            (done, start.elapsed())
+        };
+        // A byte at a time.
+        let (done, took) = slow(|| Ok(1));
+        assert!(done > 0 && done < 1000, "{done}");
+        assert!(took >= patience * SLOWEST, "{took:?}");
+        // Interrupted every time.
+        assert_eq!(slow(|| Err(io::ErrorKind::Interrupted.into())).0, 0);
     }
     #[test]
     fn a_write_nobody_reads_reports_how_much_went_in() {

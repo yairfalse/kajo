@@ -3387,6 +3387,27 @@ fn a_line_that_the_terminal_would_cut_is_refused_until_the_program_reads_keys() 
 }
 
 #[test]
+fn text_arrives_whole_in_a_program_that_answers_every_character() -> R<()> {
+    let l = lab("ec")?;
+    let id = l.cli(&["create", "echo", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let send = |text: &str| -> R<serde_json::Value> {
+        let o = l.cmd().args(["send", &id, text]).output()?;
+        Ok(serde_json::from_slice(o.stdout.trim_ascii())?)
+    };
+    // It reads the next character only when it could write the one before, as a shell
+    // does at its prompt.
+    send(
+        "stty raw -echo; echo a > keys; dd bs=1 count=6000 2> /dev/null && echo b > end; stty sane\n",
+    )?;
+    l.file("keys")?;
+    let v = send(&"a".repeat(6000))?;
+    assert_eq!(v["state"], "written", "{v}");
+    l.file("end")?;
+    Ok(())
+}
+
+#[test]
 fn a_second_submission_while_one_is_outstanding_is_busy_not_queued() -> R<()> {
     let l = lab("rb")?;
     let id = l.cli(&["create", "busy", l.d.to_str().unwrap()])?;

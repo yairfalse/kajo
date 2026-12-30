@@ -18,6 +18,7 @@ use io::{bad, hex};
 use kajo_client_core::{protocol, submit, view, wire};
 use protocol::*;
 use std::{
+    collections::VecDeque,
     fs,
     io::{Read, Result, Write},
     os::unix::{
@@ -34,7 +35,8 @@ use std::{
     time::{Duration, Instant},
 };
 type Packet = Arc<Vec<u8>>;
-/// How long one write may wait for a program that is not reading its terminal.
+/// How long one write may wait for a program that is not reading its terminal. In all it
+/// takes less than the caller waits for its answer (`PATIENCE`).
 const PTY_WRITE: Duration = Duration::from_millis(250);
 /// Every request id this terminal session has answered, so that a repeat is never
 /// written again: it gets its original receipt while one of the last 64 is kept, and
@@ -42,7 +44,7 @@ const PTY_WRITE: Duration = Duration::from_millis(250);
 /// session, and so the ledger, ends with its owner.
 struct Ledger {
     limit: usize,
-    receipts: std::collections::VecDeque<Receipt>,
+    receipts: VecDeque<Receipt>,
     ids: std::collections::HashSet<u64>,
 }
 impl Ledger {
@@ -51,7 +53,7 @@ impl Ledger {
     fn new(limit: usize) -> Self {
         Self {
             limit,
-            receipts: std::collections::VecDeque::with_capacity(Self::RECEIPTS),
+            receipts: VecDeque::with_capacity(Self::RECEIPTS),
             ids: Default::default(),
         }
     }
@@ -125,6 +127,8 @@ enum Action {
 type View = (u8, Tx, u32, Arc<AtomicBool>, Option<Receiver<()>>);
 const CALLS: usize = 64;
 const EVENTS: usize = 32;
+/// The most output one event carries.
+const BLOCK: usize = 8192;
 const REAPED: &[u8] = b"stopped; direct child reaped";
 const UNAVAILABLE: &[u8] = b"host unavailable, terminal outcome unknown";
 const STOPPED: &[u8] = b"terminal stopped";
@@ -1047,28 +1051,51 @@ fn serve(dir: &Path) -> Result<()> {
     listen(listener, calls.clone(), q.clone());
     let mut owner = new_owner(exec, inc, key);
     let failed = owner.reader_failed.clone();
-    thread::spawn(move || {
-        let mut b = [0; 8192];
-        loop {
-            match execution::read_pty(&read, &mut b, -1) {
-                Ok(Some(0)) => break,
-                Ok(Some(n)) => {
-                    if q.send(E::Bytes(b[..n].to_vec())).is_err() {
-                        return;
-                    }
-                }
-                Ok(None) => continue,
-                Err(_) => {
-                    let _ = q.send(reader_failure(&failed));
-                    return;
-                }
-            }
-        }
-        let _ = q.send(E::Eof);
-    });
+    thread::spawn(move || read_output(&read, &q, &failed));
     run_owner(&mut owner, &dir, calls, called, rx)?;
     fs::remove_file(dir.join("socket"))?;
     Ok(())
+}
+
+/// Hands the output of the terminal to its owner. While the owner writes input it takes
+/// none, and a program that answers every character stops reading once its answers have
+/// nowhere to go. So collect them meanwhile, as much again as the queue holds: more would
+/// only show a flood later.
+fn read_output(master: &fs::File, owner: &SyncSender<E>, failed: &AtomicBool) {
+    let mut b = [0; BLOCK];
+    let mut kept: VecDeque<Vec<u8>> = VecDeque::new();
+    let last = loop {
+        let wait = if kept.is_empty() { -1 } else { 2 };
+        match execution::read_pty(master, &mut b, wait) {
+            Ok(Some(0)) => break E::Eof,
+            Ok(Some(n)) => match kept.back_mut() {
+                Some(block) if block.len() + n <= BLOCK => block.extend_from_slice(&b[..n]),
+                _ => kept.push_back(b[..n].to_vec()),
+            },
+            Ok(None) => (),
+            Err(_) => break reader_failure(failed),
+        }
+        while let Some(block) = kept.pop_front() {
+            match owner.try_send(E::Bytes(block)) {
+                Ok(()) => (),
+                Err(mpsc::TrySendError::Full(E::Bytes(block))) if kept.len() < EVENTS => {
+                    kept.push_front(block);
+                    break;
+                }
+                Err(mpsc::TrySendError::Full(block)) => {
+                    if owner.send(block).is_err() {
+                        return;
+                    }
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => return,
+            }
+        }
+    };
+    for event in kept.into_iter().map(E::Bytes).chain([last]) {
+        if owner.send(event).is_err() {
+            return;
+        }
+    }
 }
 
 fn run_owner(
@@ -1253,6 +1280,49 @@ fn lease(dir: &Path, inc: [u8; 16], key: [u8; 32], ms: u32) -> Result<[u8; 32]> 
 
 pub fn run_host() -> Result<()> {
     registry::entry()
+}
+#[test]
+fn output_is_collected_in_order_while_the_owner_is_busy_but_not_without_end() {
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    ours.set_nonblocking(true).unwrap();
+    theirs.set_nonblocking(true).unwrap();
+    let (tx, rx) = mpsc::sync_channel(EVENTS);
+    let reader = thread::spawn(move || {
+        let master = fs::File::from(std::os::fd::OwnedFd::from(ours));
+        read_output(&master, &tx, &AtomicBool::new(false));
+    });
+    // The owner takes nothing, and the program writes until nothing more goes,
+    // or far too much did.
+    let (mut sent, mut stuck) = (Vec::new(), 0);
+    while stuck < 50 && sent.len() < 4 * EVENTS * BLOCK {
+        let block: Vec<u8> = (sent.len()..sent.len() + 1000)
+            .map(|n| (n / 7) as u8)
+            .collect();
+        match (&theirs).write(&block) {
+            Ok(n) => {
+                sent.extend_from_slice(&block[..n]);
+                stuck = 0;
+            }
+            Err(_) => {
+                thread::sleep(Duration::from_millis(5));
+                stuck += 1;
+            }
+        }
+    }
+    assert!(sent.len() > EVENTS * BLOCK, "{}", sent.len());
+    assert!(sent.len() < 4 * EVENTS * BLOCK, "{}", sent.len());
+    drop(theirs);
+    let (mut got, mut ended) = (Vec::new(), false);
+    for event in rx {
+        match event {
+            E::Bytes(bytes) => got.extend(bytes),
+            E::Eof => ended = true,
+            _ => panic!("neither output nor its end"),
+        }
+    }
+    assert!(got == sent, "{} of {}", got.len(), sent.len());
+    assert!(ended);
+    reader.join().unwrap();
 }
 #[test]
 fn stop_does_not_follow_a_producer_that_keeps_refilling_the_queue() {
