@@ -708,6 +708,9 @@ fn a_gap_on_an_open_relay_disconnects_once_and_a_fresh_view_observes_without_rep
     assert_eq!(live["status"], "live");
     assert_eq!(live["sequence"], 40);
     assert_eq!(live["text"], json!(["xy", "zz"]));
+    // An observer renews nothing. It only asked whether the relay listens.
+    let (kind, seq, _) = protocol::read(&mut other).unwrap();
+    assert_eq!((kind, seq), (RENEW, protocol::ASK_SEEN));
     // Leave both sockets open across a renewal interval, then check both directions.
     relay
         .set_read_timeout(Some(Duration::from_millis(2500)))
@@ -1085,6 +1088,110 @@ impl Write for FailsAfter {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+#[test]
+fn a_relay_that_listens_hears_what_the_viewer_has_and_may_join_updates() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1"));
+    relay
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let (kind, seq, _) = protocol::read(&mut relay).unwrap();
+    assert_eq!((kind, seq), (RENEW, protocol::ASK_SEEN));
+    // Nothing is said to one that does not listen.
+    say(&mut relay, ROWS, 6, &viewport("ab", "ef"));
+    assert_eq!(next(s)["sequence"], 6);
+    assert!(protocol::read(&mut relay).is_err());
+    say(&mut relay, protocol::SEEN, 0, &[]);
+    let (kind, seq, _) = protocol::read(&mut relay).unwrap();
+    assert_eq!((kind, seq), (protocol::SEEN, 6));
+    let joined = |first: u64, top: &str| [&first.to_le_bytes()[..], &viewport(top, "gh")].concat();
+    say(&mut relay, protocol::JOINED, 20, &joined(7, "xy"));
+    let screen = next(s);
+    assert_eq!(screen["sequence"], 20);
+    assert_eq!(screen["text"], json!(["xy", "gh"]));
+    let (kind, seq, _) = protocol::read(&mut relay).unwrap();
+    assert_eq!((kind, seq), (protocol::SEEN, 20));
+    // One that leaves an update out is a loss like any other.
+    say(&mut relay, protocol::JOINED, 30, &joined(22, "no"));
+    let lost = next(s);
+    assert_ne!(lost["status"], "live", "{lost}");
+    assert_ne!(lost["text"], json!(["no", "gh"]), "{lost}");
+    kajo_client_close(s);
+}
+
+/// A request side that takes so many writes, and then none for as long as the other end
+/// of its channel is there.
+struct StuckAfter(usize, std::sync::mpsc::Receiver<()>);
+impl Write for StuckAfter {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.0 == 0 {
+            let _ = self.1.recv();
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        self.0 -= 1;
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn what_arrives_is_shown_while_a_request_is_still_on_its_way() {
+    let (ours, mut relay) = UnixStream::pair().unwrap();
+    let (stuck, until) = std::sync::mpsc::channel();
+    let s = Session::open("h", ours, StuckAfter(2, until)).unwrap();
+    say(&mut relay, CAPS, 0, PROFILE);
+    say(&mut relay, ROWS, 5, &first_screen());
+    say(&mut relay, ACK, 0, b"observer");
+    say(&mut relay, protocol::SEEN, 0, &[]);
+    for (seq, top) in [(6, "xy"), (7, "zz")] {
+        // What it has seen of the one before waits, and this one is shown.
+        std::thread::sleep(Duration::from_millis(50));
+        say(&mut relay, ROWS, seq, &viewport(top, "gh"));
+        let begun = std::time::Instant::now();
+        while s.next(Duration::from_millis(100))["text"] != json!([top, "gh"]) {
+            assert!(begun.elapsed() < Duration::from_secs(3), "{top} never came");
+        }
+    }
+    say(&mut relay, END, 8, b"PTY ended");
+    let begun = std::time::Instant::now();
+    while s.next(Duration::from_millis(100))["status"] != "ended" {
+        assert!(begun.elapsed() < Duration::from_secs(3), "no end");
+    }
+    drop(stuck);
+}
+
+#[test]
+fn what_arrived_is_shown_even_if_the_relay_no_longer_hears() {
+    let (ours, mut relay) = UnixStream::pair().unwrap();
+    // The attach request and the questions arrive, and nothing after them.
+    let s = Session::open("h", ours, FailsAfter(2)).unwrap();
+    say(&mut relay, CAPS, 0, PROFILE);
+    say(&mut relay, ROWS, 5, &first_screen());
+    say(&mut relay, ACK, 0, b"observer");
+    say(&mut relay, protocol::SEEN, 0, &[]);
+    // Each of these would be answered. Then it ends, as after an exit.
+    for (seq, top) in [(6, "xy"), (7, "zz")] {
+        say(&mut relay, ROWS, seq, &viewport(top, "gh"));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    say(&mut relay, END, 8, b"PTY ended");
+    std::thread::sleep(Duration::from_millis(100));
+    drop(relay);
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    let last = loop {
+        assert!(std::time::Instant::now() < until, "no end");
+        let e = s.next(Duration::from_millis(500));
+        assert_ne!(e["status"], "last-seen", "{e}");
+        if e["status"] == "ended" {
+            break e;
+        }
+    };
+    assert_eq!(last["text"], json!(["zz", "gh"]), "{last}");
+    s.close();
 }
 
 #[test]
