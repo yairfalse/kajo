@@ -1,5 +1,7 @@
 use crate::{
-    Rpc, bad, io, lease,
+    Rpc, bad,
+    flow::{Flow, Update},
+    io, lease,
     protocol::*,
     registry::{secret, send},
     rpc, rpc_frame, submit, view, wire,
@@ -332,10 +334,20 @@ impl Hosted {
 struct RelayOutput<W> {
     writer: W,
     ended: bool,
+    flow: Flow,
 }
 type Sink = Arc<Mutex<RelayOutput<std::io::Stdout>>>;
 fn emit(out: &Mutex<RelayOutput<impl Write>>, k: u8, n: u64, b: &[u8]) -> Result<()> {
     let mut out = out.lock().map_err(|_| bad("output closed"))?;
+    if k == ROWS {
+        let next = out.flow.offer(n, b, Instant::now()).map_err(bad)?;
+        return update(&mut out, next);
+    }
+    // The last screen comes before the end, whatever was seen.
+    if k == END || k == ERR && n != 0 {
+        let rest = out.flow.rest(Instant::now());
+        update(&mut out, rest)?;
+    }
     // The view and control RPCs race. Order the role with END under the
     // same lock as the frame writes. Receipts can legitimately follow END.
     let payload = if out.ended && k == ACK && b == b"controller" {
@@ -346,6 +358,23 @@ fn emit(out: &Mutex<RelayOutput<impl Write>>, k: u8, n: u64, b: &[u8]) -> Result
     send(&mut out.writer, k, n, payload)?;
     out.ended |= k == END;
     Ok(())
+}
+/// Sends one or several joined updates.
+fn update(out: &mut RelayOutput<impl Write>, next: Option<Update>) -> Result<()> {
+    match next {
+        Some((k, n, p)) => send(&mut out.writer, k, n, &p),
+        None => Ok(()),
+    }
+}
+/// A viewer that can say what it has seen: whether it only asked for that, or did it.
+fn told(out: &Mutex<RelayOutput<impl Write>>, op: u8, seq: u64) -> Result<()> {
+    let mut out = out.lock().map_err(|_| bad("output closed"))?;
+    if op == RENEW {
+        out.flow.listen();
+        return send(&mut out.writer, SEEN, 0, &[]);
+    }
+    let next = out.flow.seen(seq, Instant::now());
+    update(&mut out, next)
 }
 pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Result<()> {
     let query = |op, key, data| rpc(dir, Req { op, key, inc, data });
@@ -371,6 +400,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
     let out = Arc::new(Mutex::new(RelayOutput {
         writer: std::io::stdout(),
         ended: false,
+        flow: Flow::default(),
     }));
     emit(&out, CAPS, seq, PROFILE)?;
     emit(&out, k, seq, &p)?;
@@ -418,9 +448,17 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
         None
     };
     let submitted = tx.clone();
+    let seen = out.clone();
     thread::spawn(move || {
         let mut r = std::io::stdin().lock();
         while let Ok((op, flags, b)) = super::protocol::read_max(&mut r, 8192) {
+            // Not behind the commands: one of them may wait for the owner.
+            if op == SEEN || op == RENEW && flags == ASK_SEEN {
+                if told(&seen, op, flags).is_err() {
+                    break;
+                }
+                continue;
+            }
             if tx.send(Msg::Command(op, flags, b)).is_err() {
                 break;
             }
@@ -1965,14 +2003,16 @@ fn link(
     tx: &mpsc::SyncSender<Tagged>,
     notify: &UnixStream,
 ) -> Result<Link> {
-    link_child(
-        start(alias, quiet(alias))?,
-        handle,
-        policy,
-        number,
-        tx,
-        notify,
-    )
+    let child = start(alias, quiet(alias))?;
+    listened_to(link_child(child, handle, policy, number, tx, notify)?)
+}
+
+/// A relay that knows this holds back what goes too far beyond what the viewer has seen.
+fn listened_to(mut link: Link) -> Result<Link> {
+    // Right behind the attachment, not after the first screen: what a busy terminal wrote
+    // meanwhile would be on its way already. If it cannot be sent, reading says why.
+    let _ = send(link.writer(), RENEW, ASK_SEEN, &[]);
+    Ok(link)
 }
 
 fn link_child(
@@ -3063,7 +3103,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
             }
             // History hides live changes. On return we repaint the whole
             // grid, so no old grid is needed for a cell-by-cell diff.
-            if k == ROWS && history.visible().is_none() {
+            if matches!(k, ROWS | JOINED) && history.visible().is_none() {
                 old.get_or_insert_with(|| session.replica.grid().clone());
             }
             match session.frame(attachment, k, n, &p) {
@@ -3151,6 +3191,14 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 }
                 Event::Ignore | Event::Profile => {}
             }
+        }
+        // The relay holds back what goes too far beyond what this view has.
+        if !lost
+            && !write_failed
+            && let Some(seq) = session.seen()
+            && let Some(l) = link.as_mut()
+        {
+            write_failed = send(l.writer(), SEEN, seq, &[]).is_err();
         }
         // The host said it confirms sends after Enter waited for it: send the draft now,
         // if this view still holds control on this connection.
@@ -4047,6 +4095,7 @@ mod relay_status {
         let out = Mutex::new(RelayOutput {
             writer: Vec::new(),
             ended: false,
+            flow: Flow::default(),
         });
         emit(&out, END, 7, b"PTY ended").unwrap();
         emit(&out, ACK, 0, b"controller").unwrap();
@@ -4391,6 +4440,27 @@ mod renewal {
 #[cfg(test)]
 mod phase_tests {
     use super::*;
+
+    #[test]
+    fn a_view_asks_to_be_told_before_the_first_screen_is_there() -> Result<()> {
+        let (tx, rx) = mpsc::sync_channel::<Tagged>(8);
+        let (notify, _wake) = UnixStream::pair()?;
+        // It says what it is told, and never shows a screen.
+        let mut cat = Command::new("/bin/cat");
+        cat.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let link = link_child(cat.spawn()?, "h", "observe", 0, &tx, &notify)?;
+        let mut link = listened_to(link)?;
+        for wanted in [(CAPS, 0), (RENEW, ASK_SEEN)] {
+            let (_, frame) = rx
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| bad("nothing"))?;
+            let (kind, seq, _) = frame?;
+            assert_eq!((kind, seq), wanted);
+        }
+        link.w = None;
+        link.child.wait()?;
+        Ok(())
+    }
 
     fn reattaching(profile: bool, delay: Duration) -> Phase {
         Phase::Reattaching {

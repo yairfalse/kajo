@@ -4,7 +4,7 @@
 //! into events.
 use kajo_client_core::{
     protocol::{self, CAPS, ControlRefusal, FEATURES, INPUT, KEY, RENEW, SIZE},
-    session::{Event, Intent, Reason, Role, Session as Core},
+    session::{Event, Intent, Reason, Retry, Role, Session as Core},
     submit::Shown,
     view,
 };
@@ -55,7 +55,8 @@ struct State {
     core: Core,
     control_replies: ControlReplies,
     attachment: u64,
-    final_screen: bool,
+    /// Attaching again changes nothing until a person has.
+    stopped: bool,
     /// The screen changed since the app last read it.
     screen: bool,
     delivery: Delivery,
@@ -135,8 +136,18 @@ impl Session {
     /// `writer` and writes frames to `reader`.
     pub fn open(
         handle: &str,
+        reader: impl Read + Send + 'static,
+        writer: impl Write + Send + 'static,
+    ) -> Result<Session, String> {
+        Self::open_over(handle, reader, writer, || None)
+    }
+
+    /// The same over a transport that may know why the relay ended.
+    pub(crate) fn open_over(
+        handle: &str,
         mut reader: impl Read + Send + 'static,
         writer: impl Write + Send + 'static,
+        ending: impl Fn() -> Option<(Reason, String)> + Send + 'static,
     ) -> Result<Session, String> {
         let mut state = State::default();
         state.handle = handle.to_owned();
@@ -151,11 +162,9 @@ impl Session {
             }),
         };
         session.send(CAPS, &attach)?;
-        session.send_frames(&protocol::frame(
-            FEATURES,
-            protocol::ASK_HISTORY,
-            protocol::REPEAT_TOTAL_V1,
-        ))?;
+        let mut asks = protocol::frame(FEATURES, protocol::ASK_HISTORY, protocol::REPEAT_TOTAL_V1);
+        asks.extend(protocol::frame(RENEW, protocol::ASK_SEEN, &[]));
+        session.send_frames(&asks)?;
         let shared = session.shared.clone();
         let writer = session.writer.clone();
         let spawned = |e: std::io::Error| format!("could not start a thread: {e}");
@@ -163,12 +172,16 @@ impl Session {
             .spawn(move || {
                 loop {
                     let frame = protocol::read(&mut reader);
+                    let ended = frame.is_err().then(&ending).flatten();
                     let (m, cv) = &*shared;
                     let mut st = lock(m);
                     if st.gone.is_some() {
                         break;
                     }
-                    st.take(frame);
+                    match ended {
+                        Some((reason, why)) => st.lost(reason, &why),
+                        None => st.take(frame),
+                    }
                     cv.notify_all();
                     if st.gone.is_some() {
                         // Fence requests (including renewals) already queued behind a
@@ -180,25 +193,46 @@ impl Session {
             })
             .map_err(spawned)?;
         let (shared, writer) = (session.shared.clone(), session.writer.clone());
-        let renewing = thread::Builder::new().spawn(move || {
+        // Never on the thread that reads: a write waits while a long text is on its way,
+        // and what has arrived is shown meanwhile.
+        let telling = thread::Builder::new().spawn(move || {
+            let (m, cv) = &*shared;
+            let mut renewed = Instant::now();
             loop {
-                thread::sleep(RENEW_EVERY);
-                let (controller, gone) = {
-                    let st = lock(&shared.0);
-                    (st.core.controls(), st.gone.is_some())
+                let mut st = lock(m);
+                let (seen, renew) = loop {
+                    if st.gone.is_some() {
+                        return;
+                    }
+                    let seen = st.core.seen();
+                    let left = RENEW_EVERY.saturating_sub(renewed.elapsed());
+                    if seen.is_some() || left.is_zero() {
+                        break (seen, left.is_zero());
+                    }
+                    st = (cv.wait_timeout(st, left))
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .0;
                 };
-                if gone {
-                    break;
+                let controller = st.core.controls();
+                drop(st);
+                if let Some(seq) = seen {
+                    // A relay that no longer hears this can have sent its last screen
+                    // and the end already: the reader goes on, and that tells.
+                    let _ = write_frames(&writer, &protocol::frame(protocol::SEEN, seq, &[]));
                 }
+                if !renew {
+                    continue;
+                }
+                renewed = Instant::now();
                 if controller && let Err(why) = write(&writer, RENEW, &[]) {
                     // Control cannot be kept: never let the app go on showing it.
-                    lock(&shared.0).broken(&why);
-                    shared.1.notify_all();
+                    lock(m).broken(&why);
+                    cv.notify_all();
                     break;
                 }
             }
         });
-        if let Err(e) = renewing {
+        if let Err(e) = telling {
             // The reader is running: end it too (the caller shuts the socket down).
             session.close();
             return Err(spawned(e));
@@ -400,7 +434,7 @@ impl Session {
                 }
             }
             if let Some(why) = &st.gone {
-                return json!({"event": "disconnected", "why": why, "retry": if st.final_screen { "stop" } else { "backoff" }});
+                return json!({"event": "disconnected", "why": why, "retry": if st.stopped { "stop" } else { "backoff" }});
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -530,8 +564,12 @@ impl State {
     }
 
     fn broken(&mut self, why: &str) {
+        self.lost(Reason::Transport, why);
+    }
+
+    fn lost(&mut self, reason: Reason, why: &str) {
         let sending = self.core.composer.shown() == &Shown::Sending;
-        if let Event::Lost(reason, _) = self.core.lost(self.attachment, Reason::Transport, why) {
+        if let Event::Lost(reason, _) = self.core.lost(self.attachment, reason, why) {
             self.finish(reason, why, sending);
         }
     }
@@ -541,9 +579,9 @@ impl State {
         if sending {
             self.push(receipt(self.core.composer.shown(), None));
         }
-        self.final_screen = reason == Reason::Final;
+        self.stopped = reason.retry() == Retry::Stop;
         self.gone = Some(
-            if self.final_screen {
+            if reason == Reason::Final {
                 "terminal stream ended"
             } else {
                 why

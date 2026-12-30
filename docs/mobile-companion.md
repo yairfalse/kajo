@@ -23,6 +23,23 @@ and discards the queued reacquire. Leaving retires the writer and closes its rou
 during a blocked text or key write also retires the route; reconnect starts
 as an observer and never inherits an action.
 
+A network can go silent without an error. The app asks the host for a sign of life after
+every five seconds without one, and gives the connection up after 15. Back in front, or on
+another network, it asks at once and waits three seconds. What still arrives counts as a
+sign of life, so a slow connection is not cut for being slow.
+
+When the host's helper ends without an answer, the app repeats what the host said about it.
+A lost connection is tried again by itself. Where that would change nothing (another host
+key than the pinned one, a refused key, no Kajo there) the app stops, says why, and tries
+again when the person asks for it or comes back to the app. The pinned key stays pinned.
+
+A long press on a terminal, "copy" among the keys, or the button under an ended one opens
+the text of the screen as it is at that moment: rows that run on are one line, the word that
+was pressed is selected, and one tap copies it, or all of it. Opening it lets go of control
+and of what waits for it, as leaving the terminal does; the draft stays. The text of a
+screen that is not live says so. Only a web address that is written out can be tapped, and
+it opens in the browser. What has scrolled away is not there yet.
+
 The reader checks ten-second waits for the initial live or ended screen,
 control, a write and a receipt. Unrelated output does not extend them.
 Before a grant, a draft is local. Once submitted, a missing outcome is

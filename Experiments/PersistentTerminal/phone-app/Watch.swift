@@ -1,10 +1,12 @@
+import Network
 import UIKit
 
 /// One terminal: the host's screen as it is, read only until the person writes
 /// (docs/mobile-companion.md). The host's columns are never resized for the phone: the
 /// screen is shown at a size that can be read, with the cursor's row in view, to be
 /// dragged sideways; a double tap shows all of it small, and a pinch sets any size
-/// between. Its last written lines are what VoiceOver reads of it.
+/// between. Its last written lines are what VoiceOver reads of it. A long press opens its
+/// text, to read, select and copy (TextPage.swift).
 ///
 /// A tap on the screen or "Write a follow-up" opens a command line over the keyboard, with
 /// the terminal still above it and the extra keys in two rows between. Writing is a local
@@ -18,6 +20,8 @@ import UIKit
 /// is made again by itself, to observe only.
 final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UIScrollViewDelegate {
     private let machine: Machine
+    private let network = NWPathMonitor()
+    private var path: NWPath?
     private let store: MachineStore
     private var visit = ShortcutVisit()
     private let handle: String
@@ -58,6 +62,9 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     private let retry = Press("Try now", .outline)
     private let enter = Press("Run", .go)
     private let mic = Press("mic", .key)
+    private let copying = Press("copy", .key)
+    private let read = Press("Read and copy the text", .outline)
+    private let ending = UIStackView()
     private let shared = Shared()
     // Screens arrive on the session thread. Local release and role changes
     // run on main. Serialize the two paints, never a network operation.
@@ -120,6 +127,10 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         let once = UITapGestureRecognizer(target: self, action: #selector(typeHere))
         once.require(toFail: twice)
         well.addGestureRecognizer(once)
+        well.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(held(_:))))
+        well.accessibilityCustomActions = [UIAccessibilityCustomAction(name: "Read and copy the text") { [weak self] _ in
+            self?.openText(at: nil) ?? false
+        }]
         wellHeight = well.heightAnchor.constraint(equalToConstant: 120)
         wellHeight?.isActive = true
         add(well, bleed: true)
@@ -177,7 +188,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         }
         // One row: what a phone's keyboard lacks, then the other ways to send. It scrolls
         // where a phone is too narrow for all of them.
-        let keys = Page.pair(keyButtons + [type, mic], spacing: 0)
+        let keys = Page.pair(keyButtons + [type, mic, copying], spacing: 0)
         keys.translatesAutoresizingMaskIntoConstraints = false
         keyRow.showsHorizontalScrollIndicator = false
         keyRow.addSubview(keys)
@@ -189,7 +200,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             keys.heightAnchor.constraint(equalTo: keyRow.heightAnchor),
             keys.widthAnchor.constraint(greaterThanOrEqualTo: keyRow.frameLayoutGuide.widthAnchor),
         ])
-        for key in keyButtons + [type, mic] {
+        for key in keyButtons + [type, mic, copying] {
             key.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
         }
         type.said = "Type the draft without Return"
@@ -204,8 +215,16 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         inputRow.alignment = .bottom
         enter.widthAnchor.constraint(equalToConstant: 56).isActive = true
         retry.addTarget(self, action: #selector(cameBack), for: .touchUpInside)
+        copying.said = "Read and copy the text"
+        copying.addTarget(self, action: #selector(openAllText), for: .touchUpInside)
+        read.addTarget(self, action: #selector(openAllText), for: .touchUpInside)
         add(outcome)
         add(retry)
+        // Nothing is under it once the terminal has ended, so it keeps off the edge itself.
+        ending.isLayoutMarginsRelativeArrangement = true
+        ending.directionalLayoutMargins = .init(top: 0, leading: 0, bottom: 12, trailing: 0)
+        ending.addArrangedSubview(read)
+        add(ending)
         typing.addArrangedSubview(keyRow)
         typing.addArrangedSubview(inputRow)
         addAction(Look.rule())
@@ -231,6 +250,10 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         NotificationCenter.default.addObserver(
             self, selector: #selector(cameBack), name: UIApplication.willEnterForegroundNotification,
             object: nil)
+        network.pathUpdateHandler = { [weak self] path in
+            DispatchQueue.main.async { self?.moved(to: path) }
+        }
+        network.start(queue: .main)
         NotificationCenter.default.addObserver(
             self, selector: #selector(bringDraftUp), name: UIResponder.keyboardDidShowNotification, object: nil)
         refresh()
@@ -239,6 +262,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
 
     /// However the screen goes, its session thread ends with it.
     deinit {
+        network.cancel()
         shared.leave()
     }
 
@@ -407,6 +431,37 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         refresh()
     }
 
+    /// A long press: the text of the screen as it is now, with the word under it selected.
+    @objc private func held(_ press: UILongPressGestureRecognizer) {
+        guard press.state == .began else { return }
+        let (at, cell) = (press.location(in: terminal), terminal.model.painter.cell)
+        openText(at: .init(row: Int(((at.y - TerminalView.margin) / cell.height).rounded(.down)),
+                           column: Int(((at.x - TerminalView.margin) / cell.width).rounded(.down))))
+    }
+
+    @objc private func openAllText() { openText(at: nil) }
+
+    @discardableResult
+    private func openText(at place: GridText.Place?) -> Bool {
+        guard let navigation = navigationController, navigation.transitionCoordinator == nil,
+              navigation.topViewController === self
+        else { return false }
+        let page = textPage(at: place)
+        guard !page.reading.text.isEmpty else { return false }
+        // As leaving the screen does, and before it slides away: nothing that waits for
+        // control is sent while the terminal is out of sight. The draft stays.
+        giveControlBack()
+        if place != nil { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
+        navigation.pushViewController(page, animated: true)
+        return true
+    }
+
+    private func textPage(at place: GridText.Place?) -> TextController {
+        let when = Reading.when(ended: composing.ended, old: isOld, time: (isOld ? lastLive : Date()).map(Look.time))
+        return TextController(Reading(drawing.withLock { terminal.model.screen }, at: place),
+                              of: called, when: when, old: isOld ? oldness : nil)
+    }
+
     /// A screen from the session thread, on the main thread: its size and last lines.
     private func saw(columns: Int, rows: Int, cursorRow: Int, lines: [String], live: Bool) {
         grid = (columns, rows)
@@ -510,7 +565,14 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
 
     /// Back in front, or "Try now": a wait before the next try to connect ends now.
     @objc private func cameBack() {
-        shared.turn.hurry()
+        shared.hurry()
+    }
+
+    /// Another Wi-Fi, or none and the mobile network: a connection seldom outlives that,
+    /// and nothing tells it so. The first path is only the one there is.
+    private func moved(to path: NWPath) {
+        defer { self.path = path }
+        if let before = self.path, before != path { shared.move() }
     }
 
     /// Closing the app or locking the phone: control goes back and listening stops. A
@@ -522,6 +584,13 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         }
         composing.left(act: shared.act)
         refresh()
+    }
+
+    /// Seen once and not live now: what is shown is an old screen.
+    private var isOld: Bool { !composing.connected && !composing.ended && grid != nil }
+    private var oldness: String {
+        guard let lastLive else { return "This screen is not live; the program may have moved on." }
+        return "This is the screen as it was at \(Look.time(lastLive)); the program may have moved on."
     }
 
     private func refresh() {
@@ -545,18 +614,13 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             draft.resignFirstResponder()
         }
         let live = composing.connected
-        // Seen once and not live now: what is shown is an old screen.
-        let old = !live && !composing.ended && grid != nil
+        let old = isOld
         back(to: writing ? "Terminal" : backName)
         terminal.alpha = old ? 0.5 : 1
         // The bar has one line; what went wrong can take more, so it is said here whole.
         let trouble = !live && !composing.ended && (composing.again != nil || composing.gaveUp)
         var said = [trouble || old ? "\(composing.status)." : ""]
-        if let lastLive, old {
-            said.append("This is the screen as it was at \(Look.time(lastLive)); the program may have moved on.")
-        } else if old {
-            said.append("This screen is not live; the program may have moved on.")
-        }
+        if old { said.append(oldness) }
         stale.text = said.joined(separator: " ")
         show(stale, trouble || old)
         show(keyRow, writing && !composing.ended)
@@ -565,6 +629,8 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         show(typing, !composing.ended || !(draft.text ?? "").isEmpty)
         hint.isHidden = writing || !(draft.text ?? "").isEmpty
         show(retry, composing.again != nil)
+        // While it runs, the way to the text is among the keys, or a long press.
+        show(ending, composing.ended && grid != nil)
         let warning = visit.error.map { "Could not save the last-terminal shortcut. \(machineStoreMessage($0))" }
         // Over a draft, what the terminal shows anyway would only push it about.
         let message = writing && composing.goesWell ? "" : composing.outcome
@@ -850,6 +916,45 @@ extension WatchController {
     var isLive: Bool { composing.connected }
     var hasControl: Bool { composing.controller }
     func writeForCheck() { startWriting() }
+    /// For the live check: the text of the screen, with the pressed word selected, copied
+    /// both ways, and back to the terminal as it was. What waited for control is not sent.
+    func checkText(_ wait: (String, () -> Bool) async throws -> Void) async throws {
+        // The session thread replaces both while it paints.
+        let rows = { self.drawing.withLock { self.terminal.model.rows } }
+        let starts = { rows().firstIndex { $0.first?.isLetter == true } }
+        try await wait("some text") { starts() != nil }
+        try await wait("a free line") { self.composing.ready }
+        composing.ask(.text("not while reading"), id: .random(in: 1...UInt64.max), act: shared.act)
+        guard composing.waiting != nil else { throw Failure(why: "Nothing waits for control: \(composing.outcome)") }
+        guard let row = starts(), let line = Optional(rows()[row]),
+              openText(at: .init(row: row, column: 0)), let page = navigationController?.topViewController as? TextController
+        else { throw Failure(why: "The text did not open: \(rows())") }
+        let unsent = "Not sent: you left before control was granted."
+        guard composing.waiting == nil, composing.sending == nil, !composing.controller, composing.outcome == unsent else {
+            throw Failure(why: "A line still waits behind the text: \(composing.outcome)")
+        }
+        try await wait("the pressed word") { page.words.selectedRange.length > 0 }
+        let (shown, word) = (page.words.text as NSString, page.words.selectedRange)
+        guard line.hasPrefix(shown.substring(with: word)), shown as String == page.reading.text, page.old == nil else {
+            throw Failure(why: "The text is not the screen's: \(shown)")
+        }
+        for (part, says) in [(word, "Copy selected"), (NSRange(location: 0, length: 0), "Copy all")] {
+            page.words.selectedRange = part
+            try await wait("the button to say \(says)") { page.take.text == says }
+            page.take.sendActions(for: .touchUpInside)
+            guard UIPasteboard.general.string == page.reading.copied(part.length > 0 ? part : nil) else {
+                throw Failure(why: "\(says): \(UIPasteboard.general.string ?? "")")
+            }
+        }
+        page.wayBack()
+        try await wait("the terminal again") {
+            self.navigationController?.topViewController === self && self.navigationController?.transitionCoordinator == nil
+        }
+        guard composing.connected, composing.outcome == unsent, !rows().contains(where: { $0.contains("not while") }) else {
+            throw Failure(why: "After reading the text: \(composing.outcome), \(rows())")
+        }
+    }
+
     var waysOffered: [String] { bar.ways.map(\.name) }
     var opened: String { handle }
     var draftForCheck: String {
@@ -1022,8 +1127,9 @@ extension WatchController {
                 + "\(ms(longest)) ms, \(Int(before)) MiB before and \(Int(after)) after\n", stderr)
     }
 
-    /// A machine that shows another key than the pinned one is final, and the whole reason
-    /// is on the screen: nobody should have to guess it from the start of a line.
+    /// A machine that shows another key than the pinned one is not tried again by itself.
+    /// The whole reason is on the screen, as nobody should have to guess it from the start
+    /// of a line, and so is the way to try again.
     private func checkRefusedKey(in window: UIWindow) async throws {
         window.rootViewController = self
         loadViewIfNeeded()
@@ -1035,7 +1141,8 @@ extension WatchController {
         view.layoutIfNeeded()
         let note = stale.convert(stale.bounds, to: view)
         guard composing.status.contains("key"), stale.text == "\(composing.status).", stale.superview?.isHidden == false,
-              view.bounds.contains(note), note.height > 0, bar.shown.mode == "FAILED", composing.again == nil
+              view.bounds.contains(note), note.height > 0, bar.shown.mode == "FAILED", composing.again == .infinity,
+              retry.superview?.isHidden == false, view.bounds.contains(retry.convert(retry.bounds, to: view))
         else { throw Failure(why: "Another key: \(bar.shown), the note at \(note) says “\(stale.text)”") }
     }
 
@@ -1181,6 +1288,10 @@ extension WatchController {
         try await check(true)
         fputs("watch: cut\n", stderr)
         try await wait("loss") { !composing.connected }
+        let text = textPage(at: nil)
+        guard text.when.hasPrefix("not live"), text.old != nil else {
+            throw Failure(why: "The text of a lost screen looks live: \(text.when)")
+        }
         try await wait("stale cursor to disappear") { pixels() == 0 }
         view.layoutIfNeeded()
         guard scroll.bounds.height >= 44, stale.text.hasPrefix("\(composing.status)."), stale.superview?.isHidden == false,
@@ -1190,7 +1301,28 @@ extension WatchController {
         guard !composing.free, !composing.controller else {
             throw Failure(why: "stale cursor or control")
         }
+        guard let old = textPage(at: nil).old, stale.text.hasSuffix(old) else {
+            throw Failure(why: "The text of an old screen does not say so: \(textPage(at: nil).when)")
+        }
         try await wait("reconnect") { composing.connected }
+        // The network goes silent while the app is away, then because it is another one.
+        // The app does not take the old screen for a live one until the connection gives
+        // up by itself. What the system says of a new network cannot be made here.
+        for reason in ["away", "moved"] {
+            fputs("watch: silent \(reason)\n", stderr)
+            try await wait("the silence") { FileManager.default.fileExists(atPath: "\(released).\(reason)") }
+            guard composing.connected else { throw Failure(why: "The silence was no silence") }
+            let doubt = ContinuousClock.now
+            if reason == "away" {
+                NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+            } else {
+                shared.move()
+            }
+            try await wait("the silence to be noticed, \(reason)") { !composing.connected }
+            guard ContinuousClock.now - doubt < .seconds(6) else { throw Failure(why: "Noticed late, \(reason)") }
+            fputs("watch: noticed \(reason)\n", stderr)
+            try await wait("reconnect after the silence") { composing.connected }
+        }
         guard try store.last()?.last == recent else { throw Failure(why: "Reconnect rewrote the shortcut") }
         try await check(false)
         // A pasted line break makes the draft taller, over no key, and runs nothing.
