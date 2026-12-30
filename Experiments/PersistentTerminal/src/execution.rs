@@ -37,8 +37,8 @@ pub(super) struct Execution {
     pub retired: bool,
     reply_failed: bool,
     pub retry_delay: Duration,
-    /// How much of an unfinished line was written, for a program that reads whole lines.
-    line: usize,
+    /// What was written of an unfinished line, for a program that reads whole lines.
+    pub line: io::Line,
 }
 
 impl Execution {
@@ -58,7 +58,7 @@ impl Execution {
             retired: false,
             reply_failed: false,
             retry_delay: RETRY_MIN,
-            line: 0,
+            line: Default::default(),
         }
     }
     pub fn feed(&mut self, data: &[u8]) {
@@ -84,8 +84,11 @@ impl Execution {
             return;
         }
         if !self.eof && !self.retired && !self.reply_failed {
-            let (done, error) =
-                io::write_counted(&self.master, &self.term.pending_replies(), Duration::ZERO);
+            let keys = io::line_keys(&self.master);
+            let replies = self.term.pending_replies();
+            let (done, error) = io::write_counted(&self.master, &replies, Duration::ZERO);
+            self.line.wrote(&replies[..done], keys.as_ref());
+            drop(replies);
             self.term.consume_replies(done);
             if error.is_none() {
                 self.retry_delay = if done > 0 {
@@ -117,37 +120,13 @@ impl Execution {
 
     pub fn input(&mut self, bytes: &[u8]) -> Result<()> {
         self.before_input().map_err(bad)?;
-        let ends = io::line_ends(&self.master);
-        if self.too_long(bytes, ends.as_deref()) {
+        let keys = io::line_keys(&self.master);
+        if (keys.as_ref()).is_some_and(|keys| !self.line.takes(bytes, keys)) {
             return Err(bad(TOO_LONG));
         }
         let (done, error) = io::write_counted(&self.master, bytes, PTY_WRITE);
-        self.wrote(&bytes[..done], ends.as_deref());
+        self.line.wrote(&bytes[..done], keys.as_ref());
         io::all_written(done, bytes.len(), error)
-    }
-
-    /// Whether the terminal would drop a part of `text`, together with what it has of an
-    /// unfinished line. `ends` are its `io::line_ends`.
-    pub(super) fn too_long(&self, text: &[u8], ends: Option<&[u8]>) -> bool {
-        let mut before = self.line;
-        ends.is_some_and(|ends| {
-            text.split(|byte| ends.contains(byte)).any(|line| {
-                let before = std::mem::take(&mut before);
-                // What only finishes a line always fits.
-                !line.is_empty() && before + line.len() >= io::LINE
-            })
-        })
-    }
-
-    /// Counts what was written of a line that is not finished, with the `ends` from before
-    /// the write. A program that reads keys takes everything.
-    pub(super) fn wrote(&mut self, bytes: &[u8], ends: Option<&[u8]>) {
-        let end = |ends: &[u8]| bytes.iter().rposition(|byte| ends.contains(byte));
-        self.line = match ends.map(end) {
-            None => 0,
-            Some(None) => self.line + bytes.len(),
-            Some(Some(end)) => bytes.len() - end - 1,
-        };
     }
 
     pub fn key(&mut self, key: &[u8]) -> Result<()> {
@@ -945,9 +924,10 @@ impl Direct {
         if remaining == 0 && !e.input_ready().map_err(bad)? {
             return Ok(0);
         }
-        let ends = io::line_ends(&e.master);
+        let keys = io::line_keys(&e.master);
         // A line that is too long already has waited once.
-        if remaining == 0 && e.line < io::LINE && e.too_long(bytes, ends.as_deref()) {
+        let too_long = |keys| !e.line.cut && !e.line.takes(bytes, keys);
+        if remaining == 0 && keys.as_ref().is_some_and(too_long) {
             let since = *self.long.get_or_insert_with(Instant::now);
             if since.elapsed() < LINE_PATIENCE {
                 return Ok(0);
@@ -960,10 +940,10 @@ impl Direct {
             }
             result => result?,
         };
+        e.line.wrote(&bytes[..written], keys.as_ref());
         if written == bytes.len() {
             e.flush_replies();
         }
-        e.wrote(&bytes[..written], ends.as_deref());
         self.remaining = bytes.len() - written;
         // Not before: the terminal can be full, and the wait does not begin again.
         self.long = None;
@@ -2777,8 +2757,55 @@ fn a_host_refuses_a_line_that_the_terminal_would_cut() -> Result<()> {
     mode(&e, |mode| mode.c_lflag |= libc::ICANON)?;
     e.input(&vec![b'a'; most / 2])?;
     // What only finishes a line is never refused.
-    e.line = most;
+    e.line.cut = true;
     e.input(b"\x03")?;
+    Ok(())
+}
+
+#[test]
+fn a_line_can_be_corrected_for_as_long_as_it_takes() -> Result<()> {
+    let mut e = Execution::spawn({
+        let mut sh = Command::new("/bin/sh");
+        sh.args(["-c", "exec cat > /dev/null"]);
+        sh
+    })?;
+    mode(&e, |mode| {
+        mode.c_lflag = mode.c_lflag & !libc::ECHO | libc::IEXTEN;
+        mode.c_iflag |= libc::IUTF8;
+        for (key, byte) in [(libc::VERASE, 127), (libc::VWERASE, 23), (libc::VLNEXT, 22)] {
+            mode.c_cc[key] = byte;
+        }
+    })?;
+    let full = vec![b'a'; io::LINE - 1];
+    e.input(&full)?;
+    assert!(e.input(b"a").is_err());
+    // A character for each Backspace, and never more than there is.
+    e.input(b"\x7f")?;
+    e.input(b"b")?;
+    assert!(e.input(b"b").is_err());
+    e.input(&vec![127; 2 * io::LINE])?;
+    e.input(&full)?;
+    e.input(&vec![127; io::LINE])?;
+    // One of several bytes is one character.
+    e.input("ü".repeat(io::LINE / 2 - 1).as_bytes())?;
+    e.input(&vec![127; io::LINE / 2 - 1])?;
+    e.input(&full)?;
+    // Ctrl-W takes the last word and the spaces behind it.
+    e.input(b"\x15")?;
+    e.input(&[&full[..io::LINE / 2], b" ", &full[..io::LINE / 2 - 3], b" "].concat())?;
+    e.input(b"\x17")?;
+    e.input(&full[..io::LINE / 2 - 2])?;
+    assert!(e.input(b"a").is_err());
+    // After Ctrl-V the end of a line is a character like others.
+    e.input(b"\x15")?;
+    e.input(&full[..io::LINE / 2])?;
+    e.input(b"\x16\x15")?;
+    assert!(e.input(&full[..io::LINE / 2]).is_err());
+    e.input(b"\n")?;
+    // What the terminal answers is in the same line.
+    e.input(&full[..io::LINE - 3])?;
+    e.feed(b"\x1b[6n");
+    assert!(e.input(b"aa").is_err());
     Ok(())
 }
 
@@ -2811,11 +2838,12 @@ fn what_did_not_reach_the_terminal_does_not_count() -> Result<()> {
     })?;
     // Finished lines that nobody reads.
     while e.input(b"\n").is_ok() {}
-    e.line = 100;
-    assert!(e.input(&[b'a'; 10]).is_err());
-    assert_eq!(e.line, 100);
+    let keys = io::line_keys(&e.master).unwrap();
+    let most = [b'a'; io::LINE - 1];
+    e.line.wrote(&most[..most.len() - 5], Some(&keys));
+    assert!(e.input(&[b'a'; 3]).is_err());
     assert!(e.input(b"\n").is_err());
-    assert_eq!(e.line, 100);
+    assert!(e.line.takes(&[b'a'; 5], &keys) && !e.line.takes(&[b'a'; 6], &keys));
     Ok(())
 }
 
