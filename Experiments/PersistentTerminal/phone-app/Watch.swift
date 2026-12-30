@@ -1178,8 +1178,8 @@ extension WatchController {
         drag(-3)
         pressTurn(turnBeside[0])
         guard turning.owed == 0 else { throw Failure(why: "A shell is owed \(turning.owed) rows") }
-        ask(.key(name: "tab", said: "Tab"))
-        try await wait("the key to go") { composing.free && composing.outcome.contains("Tab") }
+        ask(.key(name: "escape", said: "Escape"))
+        try await wait("the key to go") { composing.free && composing.outcome.contains("Escape") }
         try await Task.sleep(for: .milliseconds(300))
     }
 

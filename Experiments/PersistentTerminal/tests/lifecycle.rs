@@ -6228,8 +6228,8 @@ printf '\033[?1006l\033[?1000l\033[?1049l'; exec cat <&3 > left"#;
             got(&(finger + &format!("\x1b[<65;{at}M").repeat(rows.parse()?)));
             answer("key")?;
             fs::write(l.d.join("wheeled"), b"")?;
-            // The Tab pressed after the finger and the key is all that arrives.
-            assert_eq!(l.file("left")?, "\t", "a shell was scrolled by typing");
+            // The Escape pressed after the finger and the key is all that arrives.
+            assert_eq!(l.file("left")?, "\x1b", "a shell was scrolled by typing");
             wait_for("the scroll probe to exit", || {
                 matches!(launch.try_wait(), Ok(Some(_)))
             })?;
