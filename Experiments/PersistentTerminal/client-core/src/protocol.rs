@@ -91,6 +91,22 @@ pub const CAPS: u8 = 19;
 pub const PAGE: u8 = 20;
 pub const KEY: u8 = 21;
 pub const MOUSE: u8 = 22;
+
+/// Whether the program scrolls by itself: it follows the mouse, or it fills the screen.
+/// The host keeps no rows of such a program that could be asked for instead.
+pub fn scrolls(meta: &[u16; 10]) -> bool {
+    meta[9] != 0 || meta[4] == 1
+}
+
+/// `MOUSE` for one row turned on the wheel, at a cell counted from one. The owner makes it
+/// what the program wants by then, or refuses it.
+pub fn wheel(meta: &[u16; 10], earlier: bool, at: [u16; 2]) -> Vec<u8> {
+    let mut event = vec![if earlier { 64 } else { 65 }, 0];
+    for (cell, most) in at.into_iter().zip([meta[0], meta[1]]) {
+        event.extend(cell.clamp(1, most.max(1)).to_le_bytes());
+    }
+    event
+}
 pub const PROFILE: &[u8] =
     b"kajo.cells/1:rows,rgb,style,width,grapheme,history,key-v1,mouse-v1,wrap-v1";
 /// Asks which capabilities the peer carries (op), and answers with them (frame kind).

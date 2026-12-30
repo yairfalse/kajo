@@ -23,6 +23,8 @@ use std::{
 /// Events the app has not read yet, beyond the screen, which is only ever the latest.
 /// An app that falls this far behind loses the session rather than events.
 const PENDING_MAX: usize = 256;
+/// Rows that one scroll can ask for: more than a screen moves nothing that is seen.
+const SCROLL_MAX: u64 = 60;
 /// The relay holds control for 5 s and renews it only when asked.
 const RENEW_EVERY: Duration = Duration::from_secs(2);
 /// How long a submission waits to learn whether the host confirms submissions.
@@ -288,6 +290,32 @@ impl Session {
         self.send(protocol::PAGE, &request.encode())
     }
 
+    /// The wheel, for a program that scrolls by itself. All its rows go in one write.
+    fn scroll(&self, intent: &Value) -> Result<(), String> {
+        let rows = intent["rows"]
+            .as_i64()
+            .filter(|rows| *rows != 0 && rows.unsigned_abs() <= SCROLL_MAX)
+            .ok_or("a scroll needs a number of rows")?;
+        let meta = {
+            let st = lock(&self.shared.0);
+            if !matches!(st.core.replica.status(), view::Status::Live { .. }) {
+                return Err("the screen is not live".into());
+            }
+            st.core.replica.grid().meta
+        };
+        if !protocol::scrolls(&meta) {
+            return Err("this program does not scroll by itself: ask for history".into());
+        }
+        // In the middle, unless the finger says where: a program can have several parts.
+        let cell = |name: &str, most: u16| {
+            let cell = intent[name].as_u64().and_then(|n| u16::try_from(n).ok());
+            cell.unwrap_or(most / 2 + 1)
+        };
+        let at = [cell("column", meta[0]), cell("row", meta[1])];
+        let one = protocol::frame(protocol::MOUSE, 0, &protocol::wheel(&meta, rows < 0, at));
+        self.send_frames(&one.repeat(rows.unsigned_abs() as usize))
+    }
+
     /// A command's outcome comes as an event.
     /// A submission answered with an error was not sent; once accepted, its receipt
     /// event is the only outcome, "may have been sent" included.
@@ -356,8 +384,9 @@ impl Session {
                 };
                 self.send(SIZE, &[cols.to_le_bytes(), rows.to_le_bytes()].concat())
             }
+            Some("scroll") => self.scroll(intent),
             _ => Err(
-                "unknown act: use capabilities, history, search, control, release, submit, key or resize"
+                "unknown act: use capabilities, history, search, control, release, submit, key, resize or scroll"
                     .into(),
             ),
         }
@@ -641,6 +670,7 @@ fn screen(
         "cursor": [meta[2], meta[3]],
         "alternate_screen": meta[4] == 1,
         "cursor_visible": meta[5] == 1,
+        "scrolls": protocol::scrolls(&meta),
     });
     if let Some((frame, changed)) = delivery {
         event["frame"] = frame.into();

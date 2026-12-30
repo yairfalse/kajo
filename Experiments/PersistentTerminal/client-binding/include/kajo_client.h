@@ -73,6 +73,12 @@ char *kajo_client_ssh(const char *request);
 // {"act": "control"} | {"act": "release"} | {"act": "submit", "id": N, "text": "..."}
 // | {"act": "key", "key": "interrupt" | "tab" | "escape" | "backspace" | "up" | "down" | "left"
 // | "right"}.
+// | {"act": "scroll", "rows": N, "column": X, "row": Y}: turns the wheel for a program that
+// scrolls by itself (the screen's "scrolls"), 1..60 rows, negative for what came earlier.
+// The cell, counted from one, is where the finger is; without it, the middle. It is typing:
+// it needs control and has no receipt. Any other program is an error: use history. The host
+// makes it a wheel event or an arrow key, whichever the program wants when it arrives, and
+// refuses it once the program is gone.
 // | {"act": "resize", "cols": N, "rows": N}: the terminal takes this shape for everyone who
 // watches it, so it needs control, like typing. The next screens have the new size.
 // Answers {"ok": true} or {"error": "..."}; the outcome arrives later as an event.
@@ -100,7 +106,7 @@ char *kajo_client_act(uint64_t session, const char *intent);
 // live grid; the returned lines never include it. Never join handles, sessions
 // or cuts. Restart from newest after expiry. Disconnect ends pending reads.
 //   {"event": "screen", "status": "live" | "ended" | "last-seen" | ..., "sequence", "text", "widths",
-//    "lines", "cursor", "cursor_visible", ...}
+//    "lines", "cursor", "cursor_visible", "scrolls", ...}
 //   {"event": "receipt", "state": "written" | "partly-written" | "refused" | "busy" |
 //    "duplicate" | "may-have-been-sent", "written", "of", "sequence", "repeat", "why"}
 //   {"event": "refused", "why", "reason"?: "control-busy" | "lease-lost" | "previous-control"}
@@ -115,6 +121,8 @@ char *kajo_client_act(uint64_t session, const char *intent);
 // (1 single, 2 double, 3 curly, 4 dotted, 5 dashed). Bit 15 at x=0 means the row
 // soft-wraps to the next row, not a paint style. "fg" and "bg" are "#rrggbb"
 // overrides; absent means the app's own colours. Cells that show nothing have no run.
+// "scrolls": the program scrolls by itself and the host keeps no rows of it, so what came
+// earlier is asked for with {"act": "scroll"}, not with {"act": "history"}.
 // The screen event is always the latest screen: intermediate ones are not queued, and
 // its order relative to other events is not promised. An app that leaves 256 other
 // events unread loses the session (disconnected) rather than losing events; a receipt

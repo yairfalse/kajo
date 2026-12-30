@@ -159,8 +159,24 @@ impl Execution {
         Ok(bytes)
     }
 
+    /// A pointer event of a viewer. Only here is it known what the program wants at the
+    /// moment the wheel arrives: a viewer that sent arrow keys itself could type them into
+    /// the shell a program has just left.
     pub fn mouse(&mut self, button: u8, end: u8, x: u16, y: u16) -> Result<()> {
+        if let (64 | 65, 0, Some(key)) = (button, end, self.wheel_key(button == 64)?) {
+            return self.input(&key);
+        }
         self.input(&self.mouse_bytes(button, end, x, y)?)
+    }
+
+    /// The arrow key that stands for one row of the wheel in a full-screen program that does
+    /// not follow the mouse, unless it wants none (mode 1007).
+    fn wheel_key(&self, up: bool) -> Result<Option<Vec<u8>>> {
+        let screen = self.term.screen()?;
+        if screen.tracking != 0 || !screen.alternate || !self.term.alternate_scroll()? {
+            return Ok(None);
+        }
+        self.key_bytes(if up { b"A" } else { b"B" }).map(Some)
     }
 
     pub(super) fn mouse_bytes(&self, button: u8, end: u8, x: u16, y: u16) -> Result<Vec<u8>> {
@@ -1011,10 +1027,7 @@ impl Direct {
     /// negative, in a full-screen program that does not follow the mouse.
     pub fn wheel_bytes(&mut self, rows: i32) -> Result<Vec<u8>> {
         let e = self.inner.as_ref().unwrap();
-        if !e.term.screen()?.alternate || !e.term.alternate_scroll()? {
-            return Ok(Vec::new());
-        }
-        let key = e.key_bytes(if rows < 0 { b"A" } else { b"B" })?;
+        let key = e.wheel_key(rows < 0)?.unwrap_or_default();
         Ok(key.repeat(rows.unsigned_abs().min(60) as usize))
     }
     /// Tell programs that ask what the view's text, ground and cursor look like.
@@ -1676,6 +1689,54 @@ fn the_wheel_is_arrow_keys_only_in_a_full_screen_program() -> Result<()> {
     // less and vim ask for the other form of the arrows.
     assert_eq!(sent("\x1b[?1h", 2), "\x1bOB\x1bOB");
     assert_eq!(sent("\x1b[?1007l", 2), "");
+    Ok(())
+}
+
+/// What a program gets that writes down its input, for each turn of a viewer's wheel.
+#[test]
+fn a_viewers_wheel_is_what_the_program_wants_when_it_arrives() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("kajo-wheel-{}", std::process::id()));
+    let _ = std::fs::remove_file(&dir);
+    let mut program = Command::new("/bin/sh");
+    program
+        .args(["-c", "stty raw -echo; echo ready; exec cat > \"$0\""])
+        .arg(&dir);
+    let mut d = Direct::spawn(program)?;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !dir.exists() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let mut want = String::new();
+    let mut turn = |modes: &str, button, bytes: Option<&str>| {
+        let e = d.inner.as_mut().unwrap();
+        e.term.feed(modes.as_bytes());
+        assert_eq!(
+            e.mouse(button, 0, 3, 2).is_ok(),
+            bytes.is_some(),
+            "{modes:?}"
+        );
+        want += bytes.unwrap_or_default();
+    };
+    // A shell: the arrow would bring back an old command.
+    turn("", 64, None);
+    turn("\x1b[?1049h", 64, Some("\x1b[A"));
+    turn("\x1b[?1h", 65, Some("\x1bOB"));
+    // Only the wheel stands for arrows, and not where the program wants none.
+    turn("", 0, None);
+    turn("\x1b[?1007l", 64, None);
+    turn(
+        "\x1b[?1007h\x1b[?1000h\x1b[?1006h",
+        64,
+        Some("\x1b[<64;3;2M"),
+    );
+    turn("\x1b[?1000l\x1b[?1049l", 64, None);
+    let got = || std::fs::read_to_string(&dir).unwrap_or_default();
+    while got().len() < want.len() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(got(), want);
+    let _ = std::fs::remove_file(&dir);
     Ok(())
 }
 

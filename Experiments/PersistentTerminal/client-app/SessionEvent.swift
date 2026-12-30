@@ -4,6 +4,8 @@ import Foundation
 
 enum SessionAction {
     case control, release, key(String), submit(UInt64, String), resize(Int, Int)
+    /// Rows of the wheel, negative for what came earlier, at a cell counted from one.
+    case scroll(Int, column: Int, row: Int)
 
     var request: [String: Any] {
         switch self {
@@ -12,6 +14,8 @@ enum SessionAction {
         case .key(let name): return ["act": "key", "key": name]
         case .submit(let id, let text): return ["act": "submit", "id": id, "text": text]
         case .resize(let columns, let rows): return ["act": "resize", "cols": columns, "rows": rows]
+        case .scroll(let rows, let column, let row):
+            return ["act": "scroll", "rows": rows, "column": column, "row": row]
         }
     }
 }
