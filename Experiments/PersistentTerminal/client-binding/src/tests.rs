@@ -128,6 +128,98 @@ fn history_browse_does_not_require_a_matching_live_frame() {
 }
 
 #[test]
+fn rows_above_the_screen_are_read_page_by_page_and_told_once() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1,history-v1"));
+    let screen = |relay: &mut UnixStream, seq, above: u16| {
+        let meta = [2, 2, 0, 0, 0, 0, 0, 0, above, 0];
+        say(relay, ROWS, seq, &wire::delta(meta, &[]));
+        let screen = next(s);
+        assert_eq!(
+            (&screen["sequence"], &screen["above"]),
+            (&json!(seq), &json!(above)),
+        );
+    };
+    let ok = json!({"ok": true});
+    let ask = |from: u32| assert_eq!(act(s, json!({"act":"earlier", "from":from})), ok);
+    // What the host is asked, and what it answers: its rows are named by their number.
+    let page = |relay: &mut UnixStream, seq: u64, total: u32, before: u32, first: char| {
+        let asked = protocol::HistoryRequest::decode(&expect(relay, protocol::PAGE)).unwrap();
+        assert_eq!(
+            (asked.sequence, asked.before, asked.limit),
+            (seq, before, 32)
+        );
+        let mut reply = asked.ticket.to_le_bytes().to_vec();
+        reply.push(0);
+        reply.extend(seq.to_le_bytes());
+        reply.extend(total.to_le_bytes());
+        for row in before.saturating_sub(32)..before {
+            let line = format!("{first}{row}");
+            reply.extend([u8::from(row == 39), line.len() as u8, 0]);
+            reply.extend(line.as_bytes());
+        }
+        say(relay, protocol::PAGE, 0, &reply);
+        next(s)
+    };
+    screen(&mut relay, 6, 40);
+    ask(0);
+    // One at a time: a second wish waits for the page.
+    ask(0);
+    let newest = page(&mut relay, 6, 40, 40, 'r');
+    assert_eq!(
+        (&newest["event"], &newest["fresh"]),
+        (&json!("earlier"), &json!(true))
+    );
+    assert_eq!(
+        (&newest["start"], &newest["lines"][31]),
+        (&json!(8), &json!("r39"))
+    );
+    assert_eq!(
+        (&newest["wraps"][30], &newest["wraps"][31]),
+        (&json!(false), &json!(true))
+    );
+    ask(0);
+    let oldest = page(&mut relay, 6, 40, 12, 'r');
+    assert_eq!(
+        (&oldest["start"], &oldest["fresh"]),
+        (&json!(0), &json!(false))
+    );
+    assert_eq!(oldest["lines"].as_array().unwrap().len(), 8);
+    // All of it is known: nothing is asked. More is printed, and only that is read.
+    ask(0);
+    screen(&mut relay, 7, 42);
+    ask(30);
+    let more = page(&mut relay, 7, 42, 42, 'r');
+    assert_eq!(
+        (&more["start"], &more["lines"]),
+        (&json!(40), &json!(["r40", "r41"]))
+    );
+    // It printed again before the page was read. Then other rows stand at these numbers.
+    screen(&mut relay, 8, 43);
+    ask(30);
+    let asked = protocol::HistoryRequest::decode(&expect(&mut relay, protocol::PAGE)).unwrap();
+    say(
+        &mut relay,
+        protocol::PAGE,
+        0,
+        &asked.failure(protocol::HistoryError::Expired),
+    );
+    assert_eq!(next(s), json!({"event":"earlier", "status":"expired"}));
+    screen(&mut relay, 9, 44);
+    ask(30);
+    let moved = page(&mut relay, 9, 44, 44, 'n');
+    assert_eq!(
+        (&moved["fresh"], &moved["start"]),
+        (&json!(true), &json!(12))
+    );
+    assert_eq!(
+        act(s, json!({"act":"earlier"}))["error"],
+        "the first row of interest is missing"
+    );
+    kajo_client_close(s);
+}
+
+#[test]
 fn history_browse_then_search_retains_same_cut_wrap_context() {
     for late in [false, true] {
         let (s, mut relay) = session();

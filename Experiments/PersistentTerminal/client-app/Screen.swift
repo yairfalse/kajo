@@ -155,6 +155,8 @@ struct Screen: Equatable {
     var scrolled = false
     /// The program scrolls by itself: what came earlier is the program's to show.
     var scrolls = false
+    /// Rows the host keeps above the screen.
+    var above = 0
     /// How much of the first row is above the top edge, from 0 to 1. `below` is the row
     /// that shows at the bottom then.
     var part: CGFloat = 0
@@ -188,6 +190,7 @@ struct Screen: Equatable {
         live = event["status"] as? String == "live"
         scrolled = event["scrolled"] as? Bool ?? false
         scrolls = event["scrolls"] as? Bool ?? false
+        above = max(0, (event["above"] as? NSNumber)?.intValue ?? 0)
     }
 }
 

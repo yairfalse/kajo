@@ -1,0 +1,81 @@
+// The rows above a shell's screen, as far as they were read from its host. Which to read
+// next, and whether they fit together, is decided in client-core/src/earlier.rs.
+import Foundation
+
+struct Above {
+    /// The number of the first known row, counted from the oldest the host keeps.
+    private(set) var start = 0
+    private(set) var rows: [[Run]] = []
+    var end: Int { start + rows.count }
+
+    func row(_ number: Int) -> [Run]? {
+        (start..<end).contains(number) ? rows[number - start] : nil
+    }
+
+    mutating func forget() { self = Above() }
+
+    /// The rows an event brings. One that says nothing new changes nothing.
+    mutating func take(_ event: [String: Any], columns: Int) {
+        guard event["status"] as? String == "ready", let at = event["start"] as? Int,
+            let lines = event["lines"] as? [String], let wraps = event["wraps"] as? [Bool], lines.count == wraps.count
+        else { return }
+        let new = zip(lines, wraps).map { Self.runs($0, wraps: $1, columns: columns) }
+        if event["fresh"] as? Bool == true {
+            (start, rows) = (at, new)
+        } else if at + new.count == start {
+            (start, rows) = (at, new + rows)
+        } else if at == end {
+            rows += new
+        }
+    }
+
+    /// The screen with the rows above it, for reading as text, and how many those are. They
+    /// are left out where some between them and the screen are not known.
+    func over(_ screen: Screen, of total: Int, most: Int = 1000) -> (screen: Screen, added: Int) {
+        guard end == total, !rows.isEmpty else { return (screen, 0) }
+        var all = screen
+        let added = rows.suffix(most)
+        all.lines = added + screen.lines
+        all.rows += added.count
+        all.cursorY += added.count
+        return (all, added.count)
+    }
+
+    /// The host sends these rows as text alone: no colours, and wide characters without
+    /// the cell they cover beside their own.
+    static func runs(_ line: String, wraps: Bool, columns: Int) -> [Run] {
+        var runs: [Run] = []
+        var x = 0
+        for character in line {
+            let width = wide(character) ? 2 : 1
+            guard x + width <= columns else { break }
+            let plain = width == 1 && character.unicodeScalars.count == 1
+            if plain, let last = runs.last, last.span == nil {
+                runs[runs.count - 1].text.append(character)
+            } else {
+                runs.append(Run(x: x, text: String(character), span: plain ? nil : width))
+            }
+            x += width
+        }
+        if wraps {
+            if runs.isEmpty { runs.append(Run(x: 0, text: " ")) }
+            runs[0].flags |= 1 << 15
+        }
+        return runs
+    }
+
+    /// Two cells: what East Asian text and emoji take in a terminal.
+    private static func wide(_ character: Character) -> Bool {
+        let scalars = character.unicodeScalars
+        guard let first = scalars.first, first.value >= 0x1100 else { return false }
+        if first.properties.isEmojiPresentation { return true }
+        if first.properties.isEmoji, scalars.contains(where: { $0.value == 0xFE0F }) { return true }
+        switch first.value {
+        case 0x1100...0x115F, 0x2E80...0x303E, 0x3041...0x33FF, 0x3400...0x4DBF, 0x4E00...0xA4CF, 0xA960...0xA97F,
+            0xAC00...0xD7A3, 0xF900...0xFAFF, 0xFE30...0xFE6F, 0xFF00...0xFF60, 0xFFE0...0xFFE6, 0x1F900...0x1F9FF,
+            0x20000...0x3FFFD:
+            return true
+        default: return false
+        }
+    }
+}

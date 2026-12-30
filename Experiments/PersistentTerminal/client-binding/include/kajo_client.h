@@ -70,6 +70,12 @@ char *kajo_client_ssh(const char *request);
 // Search is literal, case-sensitive, 1..512 UTF-8 bytes, no control characters.
 // Neither operation needs control. An unsupported request returns an error.
 //
+// {"act":"earlier","from":N} reads the rows above the running screen for an app that shows
+// them in place: the rows from N on, counted from the oldest, of the screen's "above". Each
+// call asks for one page of at most 32 rows and answers {"ok":true} also where all of it is
+// known or a page is on its way, so call it again after each "earlier" and each screen
+// while rows of interest are missing. It needs no control.
+//
 // {"act": "control"} | {"act": "release"} | {"act": "submit", "id": N, "text": "..."}
 // | {"act": "key", "key": "interrupt" | "tab" | "escape" | "backspace" | "up" | "down" | "left"
 // | "right"}.
@@ -105,6 +111,9 @@ char *kajo_client_act(uint64_t session, const char *intent);
 // include hits spanning soft wraps. A match can continue onto the same-cut
 // live grid; the returned lines never include it. Never join handles, sessions
 // or cuts. Restart from newest after expiry. Disconnect ends pending reads.
+//   {"event":"earlier", "status":"ready" | "expired" | "unavailable"}
+// Ready has "start", "lines" and "wraps" as above, each row once, and "fresh": forget all
+// rows told before, they have moved. Expired: the terminal printed meanwhile, ask again.
 //   {"event": "screen", "status": "live" | "ended" | "last-seen" | ..., "sequence", "text", "widths",
 //    "lines", "cursor", "cursor_visible", "scrolls", ...}
 //   {"event": "receipt", "state": "written" | "partly-written" | "refused" | "busy" |
@@ -121,6 +130,7 @@ char *kajo_client_act(uint64_t session, const char *intent);
 // (1 single, 2 double, 3 curly, 4 dotted, 5 dashed). Bit 15 at x=0 means the row
 // soft-wraps to the next row, not a paint style. "fg" and "bg" are "#rrggbb"
 // overrides; absent means the app's own colours. Cells that show nothing have no run.
+// "above": how many earlier rows the host keeps above the screen, none where it "scrolls".
 // "scrolls": the program scrolls by itself and the host keeps no rows of it, so what came
 // earlier is asked for with {"act": "scroll"}, not with {"act": "history"}.
 // The screen event is always the latest screen: intermediate ones are not queued, and

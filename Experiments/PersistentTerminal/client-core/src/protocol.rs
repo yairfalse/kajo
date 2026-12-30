@@ -260,6 +260,22 @@ impl HistoryRequest {
 }
 
 impl HistoryPage {
+    /// A page as a host would send it.
+    #[cfg(test)]
+    pub(crate) fn plain(sequence: u64, total: u32, start: u32, lines: Vec<String>) -> Self {
+        let wraps = vec![false; lines.len()];
+        let (continuation, missing_live) = (String::new(), false);
+        Self {
+            sequence,
+            total,
+            start,
+            lines,
+            wraps,
+            continuation,
+            missing_live,
+        }
+    }
+
     pub fn partial(&self) -> bool {
         self.lines.len() != self.total as usize
     }

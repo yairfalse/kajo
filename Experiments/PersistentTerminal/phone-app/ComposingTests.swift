@@ -447,6 +447,44 @@ enum PhoneLogicTests {
             check(!left.composing.outcome.contains("Not sent"), left.composing.outcome)
         }
 
+        test("rows above the screen join what is known, and only a fresh page replaces it") {
+            func page(_ start: Int, _ lines: [String], fresh: Bool = false, status: String = "ready") -> [String: Any] {
+                ["status": status, "start": start, "lines": lines, "wraps": lines.map { _ in false }, "fresh": fresh]
+            }
+            var above = Above()
+            above.take(page(4, ["e", "f"], fresh: true), columns: 9)
+            above.take(page(2, ["c", "d"]), columns: 9)
+            above.take(page(6, ["g"]), columns: 9)
+            check(above.start == 2 && above.rows.compactMap(\.first?.text) == ["c", "d", "e", "f", "g"], "\(above)")
+            check(above.row(1) == nil && above.row(7) == nil && above.row(6)?.first?.text == "g", "\(above)")
+            // An answer that came too late, or one with a gap, changes nothing.
+            above.take(page(0, ["x"], status: "expired"), columns: 9)
+            above.take(page(9, ["x"]), columns: 9)
+            check(above.start == 2 && above.end == 7, "\(above)")
+            // The text page has them where nothing is missing before the screen.
+            var screen = Screen()
+            (screen.columns, screen.rows, screen.lines) = (9, 1, [[Run(x: 0, text: "now")]])
+            let whole = above.over(screen, of: 7)
+            check(Reading(whole.screen).text == "c\nd\ne\nf\ng\nnow" && whole.added == 5, Reading(whole.screen).text)
+            check(above.over(screen, of: 8).added == 0, "rows with a gap before the screen are read as one text")
+            check(Reading(above.over(screen, of: 7, most: 2).screen).text == "f\ng\nnow", "the newest are kept")
+            above.take(page(0, ["new"], fresh: true), columns: 9)
+            check(above.start == 0 && above.end == 1, "\(above)")
+        }
+
+        test("a row of plain text takes the cells it took in the terminal") {
+            func at(_ line: String, columns: Int = 20, wraps: Bool = false) -> [String] {
+                Above.runs(line, wraps: wraps, columns: columns).map { "\($0.x) \($0.text) \($0.span ?? 0) \($0.flags >> 15)" }
+            }
+            check(at("ls -la") == ["0 ls -la 0 0"], "\(at("ls -la"))")
+            check(at("a日本b") == ["0 a 0 0", "1 日 2 0", "3 本 2 0", "5 b 0 0"], "\(at("a日本b"))")
+            check(at("ok ✅ e\u{301}x") == ["0 ok  0 0", "3 ✅ 2 0", "5   0 0", "6 e\u{301} 1 0", "7 x 0 0"],
+                  "\(at("ok ✅ e\u{301}x"))")
+            check(at("│ ✓ →") == ["0 │ ✓ → 0 0"], "\(at("│ ✓ →"))")
+            check(at("abc日", columns: 4) == ["0 abc 0 0"], "a row runs over the edge")
+            check(at("", wraps: true) == ["0   0 1"] && at("ab", wraps: true) == ["0 ab 0 1"], "a line that runs on is cut")
+        }
+
         test("a finger's rows go as whole rows, in one send, and turning back takes them back") {
             var turning = Turning()
             turning.touched()

@@ -129,6 +129,7 @@ PHONE_LOGIC = Experiments/PersistentTerminal/client-app/Screen.swift \
 	Experiments/PersistentTerminal/phone-app/Composing.swift \
 	Experiments/PersistentTerminal/phone-app/Work.swift \
 	Experiments/PersistentTerminal/phone-app/Reading.swift \
+	Experiments/PersistentTerminal/phone-app/Above.swift \
 	Experiments/PersistentTerminal/phone-app/ComposingTests.swift
 .PHONY: phone-logic-test
 phone-logic-test:
@@ -174,6 +175,8 @@ phone-app: $(if $(filter simulator,$(PHONE_FOR)),phone-logic-test)
 		Experiments/PersistentTerminal/phone-app/Watch.swift \
 		Experiments/PersistentTerminal/phone-app/Runway.swift \
 		Experiments/PersistentTerminal/phone-app/Reading.swift \
+		Experiments/PersistentTerminal/phone-app/Above.swift \
+		Experiments/PersistentTerminal/phone-app/AboveView.swift \
 		Experiments/PersistentTerminal/phone-app/TextPage.swift \
 		Experiments/PersistentTerminal/client-app/GridText.swift \
 		Experiments/PersistentTerminal/phone-app/Composing.swift \

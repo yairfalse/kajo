@@ -147,6 +147,25 @@ impl History {
         Ok(request)
     }
 
+    /// A page is on its way.
+    pub fn waiting(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// The rows before one of those above a live screen, whose sequence and number of
+    /// earlier rows are a cut of their own.
+    pub fn above(
+        &mut self,
+        (sequence, total): (u64, u32),
+        before: u32,
+        limit: u16,
+    ) -> Result<HistoryRequest, &'static str> {
+        if self.pending.is_none() {
+            (self.cut, self.prefix) = (Some((sequence, total)), None);
+        }
+        self.request(Some((sequence, before)), limit)
+    }
+
     pub fn receive(
         &mut self,
         bytes: &[u8],

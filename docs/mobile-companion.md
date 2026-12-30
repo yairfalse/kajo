@@ -38,7 +38,16 @@ the text of the screen as it is at that moment: rows that run on are one line, t
 was pressed is selected, and one tap copies it, or all of it. Opening it lets go of control
 and of what waits for it, as leaving the terminal does; the draft stays. The text of a
 screen that is not live says so. Only a web address that is written out can be tapped, and
-it opens in the browser. What has scrolled away is not there yet.
+it opens in the browser. The rows above the screen that were read are in it too.
+
+Above a shell's screen are the rows its host keeps, and the same finger, keys and VoiceOver
+actions go there. That is reading: it needs no control and changes nothing for others. The
+host tells their number with each screen, and the app reads those in view in pages, each
+overlapping what it has, since an answer is valid for one state of the terminal only: where
+the overlap differs, what was read is forgotten, never joined. A row still on its way is a
+dot, never an empty line; while a program prints without a pause, dots can stay. Output
+does not move the rows being read, and typing goes back to the screen. They are text
+without colours. Without a connection, what was read stays.
 
 A program that fills the screen or follows the mouse, as Claude Code and `less` do, scrolls
 by itself, and the host keeps no rows of it. Over one, a finger that goes up or down turns

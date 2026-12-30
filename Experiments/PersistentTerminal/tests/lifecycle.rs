@@ -5851,6 +5851,7 @@ mod ssh_route {
         watch_cursor(&phone, &l, &s)?;
         stalls(&phone, &l, &s)?;
         wheel(&phone, &l, &s)?;
+        above(&phone, &l, &s)?;
         all_work(&phone)
     }
 
@@ -6237,6 +6238,60 @@ printf '\033[?1006l\033[?1000l\033[?1049l'; exec cat <&3 > left"#;
             println!(
                 "scroll: 3 rows of a finger and {rows} of a key reached the program, none the shell"
             );
+            Ok(())
+        })();
+        if check.is_err() {
+            within(Command::new("xcrun").args(["simctl", "terminate", phone, "app.kajo.phone"]));
+            let _ = launch.kill();
+        }
+        let _ = launch.wait();
+        check
+    }
+
+    /// A shell's earlier output, read on the phone while the shell prints more.
+    #[cfg(target_os = "macos")]
+    fn above(phone: &str, l: &Lab, ssh: &Sshd) -> R<()> {
+        let id = l.cli(&["create", "above", l.d.to_str().unwrap()])?;
+        let _cleanup = Cleanup(l, &id);
+        let desk = bind(l, &id)?;
+        desk.act(serde_json::json!({"act":"control"}))?;
+        while desk.until("role")?["role"] != "controller" {}
+        let print = |id: u32, from: u32, to: u32| -> R<()> {
+            let text = format!(
+                "clear; i={from}; while [ $i -le {to} ]; do echo row $i; i=$((i+1)); done\n"
+            );
+            let text = if from == 1 {
+                text
+            } else {
+                text.replace("clear; ", "")
+            };
+            desk.act(serde_json::json!({"act":"submit","id":id,"text":text}))?;
+            while desk.until("receipt")?["state"] != "written" {}
+            Ok(())
+        };
+        // Without a prompt or an echo, the rows are all there is.
+        desk.act(serde_json::json!({"act":"submit","id":10,"text":"PS1=; stty -echo\n"}))?;
+        assert_eq!(desk.until("receipt")?["state"], "written");
+        desk.settled(300)?;
+        print(11, 1, 300)?;
+        while desk.settled(200)?["above"].as_u64() < Some(200) {}
+        let log = l.d.join("above.log");
+        let mut launch = probe(phone, "--above-probe", &id, l, ssh, ssh.port, &log)?;
+        let said = || fs::read_to_string(&log).unwrap_or_default();
+        let check = (|| -> R<()> {
+            for word in ["above: reading\n", "above: passed\n"] {
+                wait_up_to(word, Duration::from_secs(60), || {
+                    said().contains(word) || matches!(launch.try_wait(), Ok(Some(_)))
+                })?;
+                if !said().contains(word) {
+                    return Err(format!("expected {word}: {}", said()).into());
+                }
+                if word.contains("reading") {
+                    print(12, 301, 350)?;
+                    desk.act(serde_json::json!({"act":"release"}))?;
+                }
+            }
+            println!("{}", said().trim());
             Ok(())
         })();
         if check.is_err() {
