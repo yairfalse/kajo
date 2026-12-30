@@ -3,7 +3,7 @@
   "id": "kajo.machines",
   "label": "Machines",
   "executable": "kajo-workflow",
-  "environment": ["SSH_AUTH_SOCK", "XDG_DATA_HOME"],
+  "environment": ["SSH_AUTH_SOCK", "TOIMIJA_STATE_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"],
   "commands": [
     {"id": "machines", "label": "Open Work", "context": "none", "pinned": true, "timeout_seconds": 20}
   ]

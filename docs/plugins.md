@@ -159,7 +159,8 @@ plugin removed or changed since is not run under its old registration.
 
 - **Machines** (`kajo.machines`, `kajo-workflow`): Open Work (pinned),
   what [`kajo work --all`](workspaces.md#open-work-on-every-machine)
-  shows. It is passed `SSH_AUTH_SOCK` and `XDG_DATA_HOME`.
+  shows. It is passed `SSH_AUTH_SOCK`, `TOIMIJA_STATE_DIR` and the
+  XDG folders.
 
 Git and Workflow could be written outside this repository with the same result.
 Machines reads a list in Kajo's own data folder, so Kajo passes its bundled

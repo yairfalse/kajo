@@ -120,6 +120,21 @@ fn the_page_shows_the_same_and_reads_the_same_list() {
 }
 
 #[test]
+fn the_page_finds_what_sessions_are_for_where_the_command_finds_it() {
+    // Toimija keeps its sessions where these say, and `kajo work` passes them on as they are.
+    let bundled = kajo::plugin::bundled();
+    let told = |id: &str| {
+        let plugin = bundled.iter().find(|it| it.id == id).unwrap();
+        plugin.environment.clone()
+    };
+    let machines = told("kajo.machines");
+    for name in told("kajo.workflow") {
+        assert!(machines.contains(&name), "{name}");
+    }
+    assert!(machines.contains(&"SSH_AUTH_SOCK".to_string()));
+}
+
+#[test]
 fn the_page_takes_no_button_from_a_plugin_of_your_own() {
     let folder = std::env::temp_dir().join(format!("kajo-machines-{}-pins", std::process::id()));
     fs::create_dir_all(folder.join("plugins")).unwrap();

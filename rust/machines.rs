@@ -105,8 +105,8 @@ pub fn list(data: &Path) -> Result<Vec<String>> {
     Ok(names.machines)
 }
 
-/// Changes the list, one change at a time.
-fn change(data: &Path, change: impl FnOnce(&mut Vec<String>) -> Result<()>) -> Result<()> {
+/// Held while the list or what was seen is changed.
+fn lock(data: &Path) -> Result<File> {
     let lock = OpenOptions::new()
         .write(true)
         .create(true)
@@ -115,6 +115,12 @@ fn change(data: &Path, change: impl FnOnce(&mut Vec<String>) -> Result<()>) -> R
         .custom_flags(libc::O_NOFOLLOW)
         .open(data.join(".machines.lock"))?;
     lock.lock()?;
+    Ok(lock)
+}
+
+/// Changes the list, one change at a time.
+fn change(data: &Path, change: impl FnOnce(&mut Vec<String>) -> Result<()>) -> Result<()> {
+    let _lock = lock(data)?;
     let mut machines = list(data)?;
     change(&mut machines)?;
     let version = VERSION;
@@ -184,13 +190,20 @@ pub fn ask_all(data: &Path, patience: Duration) -> Result<Vec<Answer>> {
 }
 
 fn keep(data: &Path, answers: &mut [Answer], now: u64) {
+    if answers.iter().all(|answer| answer.machine.is_none()) {
+        return;
+    }
+    // A machine can be removed while it is asked: nothing of it is kept then.
+    let Ok((_lock, names)) = lock(data).and_then(|lock| Ok((lock, list(data)?))) else {
+        return;
+    };
     let path = data.join(SEEN);
     // Only a memory: one that cannot be read is begun again, and one that cannot be
     // written leaves the answers as they are.
     let mut seen: BTreeMap<String, Seen> = read(&path).unwrap_or_default();
     let mut news = false;
     for answer in answers {
-        let Some(machine) = &answer.machine else {
+        let Some(machine) = answer.machine.as_ref().filter(|it| names.contains(it)) else {
             continue;
         };
         match &answer.open {
@@ -254,6 +267,14 @@ fn view(answers: &[Answer], now: u64) -> View {
             marks,
             actions: Vec::new(),
         };
+        let remarks = |open: &Open, marks| {
+            let label = match open.remarks.len() {
+                0 => return None,
+                1 => "Toimija has a remark".into(),
+                many => format!("Toimija has {many} remarks"),
+            };
+            Some(row(label, open.remarks.join(" · "), marks))
+        };
         let name = answer.machine.as_deref().unwrap_or("This machine");
         match &answer.open {
             Ok(open) => {
@@ -263,6 +284,7 @@ fn view(answers: &[Answer], now: u64) -> View {
                 if open.work.is_empty() {
                     rows.push(row("Nothing is running".into(), String::new(), Vec::new()));
                 }
+                rows.extend(remarks(open, Vec::new()));
                 lacking.extend((open.warnings.iter()).map(|why| format!("{name}: {why}")));
             }
             Err(error) => {
@@ -275,6 +297,7 @@ fn view(answers: &[Answer], now: u64) -> View {
                     let entries = before.open.entries(before.at).into_iter();
                     let then = || vec![mark("then", Tone::Quiet)];
                     rows.extend(entries.map(|it| row(it.label, it.facts, then())));
+                    rows.extend(remarks(&before.open, then()));
                 }
                 lacking.push(format!("{name} did not answer."));
             }
@@ -351,7 +374,15 @@ mod tests {
             &mut [answer(Some("desk"), Ok(open("me", &["cargo"])))],
             5,
         );
+        let kept = std::fs::read_to_string(data.join(SEEN)).unwrap();
+        assert!(kept.contains("cargo"), "{kept}");
         remove(&data, "desk").unwrap();
+        // One that was being asked when it was removed.
+        keep(
+            &data,
+            &mut [answer(Some("desk"), Ok(open("me", &["cargo"])))],
+            6,
+        );
         assert!(remove(&data, "desk").is_err());
         assert_eq!(list(&data).unwrap(), ["me@server.example"]);
         let kept = std::fs::read_to_string(data.join(SEEN)).unwrap();
@@ -405,6 +436,7 @@ mod tests {
     #[test]
     fn a_machine_that_is_asleep_shows_what_was_open_when_it_was_last_seen() {
         let data = folder();
+        add(&data, "desk").unwrap();
         let mut answers = [answer(Some("desk"), Ok(open("me", &["cargo"])))];
         keep(&data, &mut answers, 4_600);
         assert_eq!(answers[0].before, None);
@@ -457,12 +489,20 @@ mod tests {
     fn terminals_at_a_prompt_are_counted_beside_the_name_and_are_no_work() {
         let mut quiet = open("me", &[]);
         quiet.idle = 3;
+        quiet.remarks = vec!["two share a folder".into(), "one is old".into()];
         let page = view(&[answer(None, Ok(quiet))], 9);
         let rows: Vec<_> = (page.rows.iter())
-            .map(|row| (row.group.as_str(), row.label.as_str()))
+            .map(|row| (row.group.as_str(), row.label.as_str(), row.detail.as_str()))
             .collect();
         let group = "This machine · me · 3 at a prompt";
-        assert_eq!(rows, [(group, "Nothing is running")]);
+        let remarks = "two share a folder · one is old";
+        assert_eq!(
+            rows,
+            [
+                (group, "Nothing is running", ""),
+                (group, "Toimija has 2 remarks", remarks)
+            ]
+        );
         assert_eq!(page.partial, None);
         assert!(page.text.starts_with("0 running") && page.text.contains("kajo machine add"));
     }

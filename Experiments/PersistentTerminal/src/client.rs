@@ -5267,8 +5267,10 @@ mod host_tests {
             std::fs::set_permissions(&helper, PermissionsExt::from_mode(0o755)).unwrap();
         }
         let path = path.replace('~', home.to_str().unwrap());
+        // This machine may have a Kajo of its own: look in the same folders under `home`.
+        let helper = HELPER.replace(":/", ":$HOME/");
         let output = Command::new("/bin/sh")
-            .args(["-c", &format!("{HELPER} rpc")])
+            .args(["-c", &format!("{helper} rpc")])
             .env("HOME", &home)
             .env("PATH", path)
             .output()
@@ -5285,7 +5287,7 @@ mod host_tests {
             String::from_utf8(output.stdout).unwrap()
         };
         let app = "Applications/Kajo.app/Contents/MacOS";
-        for folder in [".local/bin", app] {
+        for folder in [".local/bin", "usr/local/bin", "opt/homebrew/bin", app] {
             let said = said(&[folder], "/usr/bin:/bin");
             assert!(
                 said.ends_with(&format!("/{folder}/kajo-host rpc\n")),
@@ -5295,9 +5297,7 @@ mod host_tests {
         let said = said(&[".local/bin", "own"], "/usr/bin:/bin:~/own");
         assert!(said.ends_with("/own/kajo-host rpc\n"), "{said}");
         // Said as "cannot run Kajo's helper", with the reason.
-        if !Path::new("/Applications/Kajo.app/Contents/MacOS/kajo-host").exists() {
-            assert_eq!(found(&[], "/usr/bin:/bin").status.code(), Some(127));
-        }
+        assert_eq!(found(&[], "/usr/bin:/bin").status.code(), Some(127));
     }
 
     #[test]
