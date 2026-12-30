@@ -14,13 +14,14 @@ use std::time::{Duration, Instant};
 
 const FOLDER_LIMIT: usize = 1024;
 const INTENT_LIMIT: usize = 200;
+const WHO_LIMIT: usize = 40;
 const SHOWN: usize = 100;
 const REMARKS: usize = 100;
 /// Folders in which toimija is asked, and how long all of them may take.
 const ASKED: usize = 32;
 const PATIENCE: Duration = Duration::from_secs(2);
 /// Longer than `kajo-host` waits for a machine.
-const ANSWER: Duration = Duration::from_secs(40);
+pub const ANSWER: Duration = Duration::from_secs(40);
 /// What starts a desktop after a login, by the 15 letters that Linux keeps of a name.
 /// One that is missing here shows its desktop as work, which hides nothing.
 const DESKTOP_LOGINS: &[&str] = &[
@@ -83,6 +84,9 @@ pub struct Open {
     /// Terminals at a prompt.
     pub idle: usize,
     pub home: Option<String>,
+    /// The name of the account whose work this is. A Kajo from before this field says none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub who: Option<String>,
     /// Something may be missing; `warnings` says what.
     pub partial: bool,
     pub warnings: Vec<String>,
@@ -321,8 +325,9 @@ fn put_together(
             within: opened_by(process, &by_pid),
         });
     }
-    // The newest first.
-    work.sort_by_key(|work| (std::cmp::Reverse(work.since), work.pid));
+    // What says its purpose, then the rest, the newest of each first.
+    let newest = std::cmp::Reverse;
+    work.sort_by_key(|work| (work.intent.is_none(), newest(work.since), work.pid));
     (work, idle)
 }
 
@@ -503,6 +508,31 @@ fn where_toimija_runs(processes: &[Process], open: &mut Open) -> BTreeMap<PathBu
     folders
 }
 
+/// The name this user logs in with.
+fn account() -> Option<String> {
+    let mut space = vec![0; 16 * 1024];
+    // SAFETY: a record of numbers and pointers, for which zeros are a value.
+    let mut record: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found = std::ptr::null_mut();
+    // SAFETY: the record, the space for its texts with its size, and the result are ours.
+    let failed = unsafe {
+        let user = libc::geteuid();
+        libc::getpwuid_r(
+            user,
+            &mut record,
+            space.as_mut_ptr(),
+            space.len(),
+            &mut found,
+        )
+    };
+    if failed != 0 || found.is_null() {
+        return None;
+    }
+    // SAFETY: after a success this points to a text with an end, inside `space`.
+    let name = unsafe { std::ffi::CStr::from_ptr(record.pw_name) };
+    one_line(&name.to_string_lossy(), WHO_LIMIT)
+}
+
 /// Everything open on this machine now.
 pub fn open() -> Result<Open> {
     let processes = system::processes()?;
@@ -510,6 +540,7 @@ pub fn open() -> Result<Open> {
         home: std::env::var("HOME")
             .ok()
             .and_then(|home| folder_name(&home)),
+        who: account(),
         ..Open::default()
     };
     let sessions = sessions(where_toimija_runs(&processes, &mut open), &mut open);
@@ -536,14 +567,14 @@ pub fn open() -> Result<Open> {
 
 /// What is open on another machine, asked over the person's own SSH by `host`, the
 /// `kajo-host` beside this program. Its text is not trusted any more than a program's.
-pub fn open_on(host: &Path, machine: &str) -> Result<Open> {
+pub fn open_on(host: &Path, machine: &str, patience: Duration) -> Result<Open> {
     let output = capture(
         host,
         &["--ssh", machine, "work"],
         Path::new("/"),
         Keep::First,
         PREVIEW_LIMIT * 8,
-        Watch::Until(Instant::now() + ANSWER),
+        Watch::Until(Instant::now() + patience),
     )?;
     if output.truncated || !matches!(output.code, Some(0 | 4)) {
         let said = String::from_utf8_lossy(&output.stderr);
@@ -567,6 +598,7 @@ pub fn open_on(host: &Path, machine: &str) -> Result<Open> {
     }
     let mut open: Open = serde_json::from_value(answer).map_err(unread)?;
     open.home = open.home.and_then(|home| folder_name(&home));
+    open.who = open.who.and_then(|who| one_line(&who, WHO_LIMIT));
     for said in [&mut open.warnings, &mut open.remarks] {
         *said = said.iter().filter_map(|why| one_line(why, 400)).collect();
     }
@@ -593,10 +625,17 @@ pub fn age(since: u64, now: u64) -> String {
     format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
 }
 
+/// One piece of work as a person reads it: what it is for, or else its program, and the
+/// rest that is known of it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub label: String,
+    pub facts: String,
+}
+
 impl Open {
-    /// The list as lines of text, for a person.
-    pub fn lines(&self, now: u64) -> Vec<String> {
-        let mut lines = Vec::new();
+    pub fn entries(&self, now: u64) -> Vec<Entry> {
+        let mut entries = Vec::new();
         // What a listed piece of work opened for itself is named with it, unless it says
         // itself what it is for.
         let owner = |it: &Work| {
@@ -632,12 +671,13 @@ impl Open {
             });
             let mut facts: Vec<String> = folder.into_iter().collect();
             facts.extend(work.since.map(|since| age(since, now)));
-            if let Some(intent) = &work.intent {
-                lines.push(intent.clone());
-                facts.insert(0, program);
-            } else {
-                lines.push(program);
-            }
+            let label = match &work.intent {
+                Some(intent) => {
+                    facts.insert(0, program);
+                    intent.clone()
+                }
+                None => program,
+            };
             let opened: Vec<String> = (self.work.iter())
                 .filter(|it| part_of(it) == Some(at))
                 .map(name)
@@ -645,8 +685,15 @@ impl Open {
             if !opened.is_empty() {
                 facts.push(format!("opened {}", opened.join(", ")));
             }
-            lines.push(format!("  {}", facts.join(" · ")));
+            let facts = facts.join(" · ");
+            entries.push(Entry { label, facts });
         }
+        entries
+    }
+
+    /// What there is to say about the terminals that are not in the list.
+    pub fn quiet(&self) -> Vec<String> {
+        let mut lines = Vec::new();
         if self.work.is_empty() {
             lines.push("Nothing is running in front in a terminal.".into());
         }
@@ -655,6 +702,15 @@ impl Open {
             1 => lines.push("1 terminal waits at its prompt.".into()),
             idle => lines.push(format!("{idle} terminals wait at their prompt.")),
         }
+        lines
+    }
+
+    /// The list as lines of text, for a person.
+    pub fn lines(&self, now: u64) -> Vec<String> {
+        let mut lines: Vec<String> = (self.entries(now).into_iter())
+            .flat_map(|entry| [entry.label, format!("  {}", entry.facts)])
+            .collect();
+        lines.extend(self.quiet());
         lines.extend(
             self.warnings
                 .iter()
@@ -942,6 +998,23 @@ mod tests {
         let busy = [process(10, 1, 10, 10, "zsh")];
         let (work, idle) = put_together(&busy, 0, &[], folder, |_| false);
         assert_eq!((work[0].program.as_deref(), idle), (Some("zsh"), 0));
+    }
+
+    #[test]
+    fn work_with_a_purpose_comes_first_and_then_the_newest() {
+        // Programs in terminals of their own; `process` makes the higher number the newer.
+        let processes: Vec<_> = [10, 30, 50]
+            .into_iter()
+            .flat_map(|shell| {
+                let front = process(shell + 1, shell, shell + 1, shell + 1, "toimija");
+                [process(shell, 1, shell, shell + 1, "zsh"), front]
+                    .map(|it| elsewhere(it, shell as u64, shell))
+            })
+            .collect();
+        let said = [session(11, "claude", Some("Old work"))];
+        let (work, _) = put_together(&processes, 0, &said, folder, waiting);
+        let order: Vec<_> = work.iter().filter_map(|work| work.pid).collect();
+        assert_eq!(order, [11, 51, 31]);
     }
 
     #[test]
@@ -1280,6 +1353,7 @@ mod tests {
             partial: true,
             warnings: vec!["one could not be read".into()],
             remarks: vec!["two share a folder".into()],
+            who: None,
         };
         assert_eq!(
             open.lines(1000 + 7200),
@@ -1397,19 +1471,20 @@ mod tests {
     fn another_machine_is_believed_about_its_work_and_not_about_how_to_draw_it() {
         let ask = |script: &str| {
             let path = stand_in("kajo-host", script);
-            let open = open_on(&path, "desk");
+            let open = open_on(&path, "desk", ANSWER);
             std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
             open
         };
         let open = ask(
             r#"[ "$*" = "--ssh desk work" ] || exit 1
-printf '%s' '{"work":[{"intent":"a\u202eb\nc","program":"make\u0007","directory":"/w","since":5,"pid":1,"session":1,"terminal":"h"}],"idle":2,"home":"/w","partial":true,"warnings":["not\tall"],"host":"x","terminals":[]}'
+printf '%s' '{"work":[{"intent":"a\u202eb\nc","program":"make\u0007","directory":"/w","since":5,"pid":1,"session":1,"terminal":"h"}],"idle":2,"home":"/w","who":"me\u202e\nyou","partial":true,"warnings":["not\tall"],"host":"x","terminals":[]}'
 exit 4"#,
         )
         .unwrap();
         assert_eq!(open.work[0].intent.as_deref(), Some("ab c"));
         assert_eq!(open.work[0].program.as_deref(), Some("make"));
         assert_eq!((open.idle, open.partial), (2, true));
+        assert_eq!(open.who.as_deref(), Some("me you"));
         assert_eq!(open.warnings, ["not all"]);
         let old = "echo 'kajo terminal: expected create, list, inspect, attach' >&2; exit 1";
         assert!(ask(old).unwrap_err().to_string().contains("too old"));
@@ -1417,6 +1492,12 @@ exit 4"#,
         let said = ask(gone).unwrap_err().to_string();
         assert_eq!(said, "no connection to desk: timed out");
         assert!(ask("exit 1").unwrap_err().to_string().contains("no reason"));
+        // One that stalls is not waited for longer than was asked.
+        let path = stand_in("kajo-host", "exec sleep 30");
+        let begun = Instant::now();
+        assert!(open_on(&path, "desk", Duration::from_millis(300)).is_err());
+        assert!(begun.elapsed() < Duration::from_secs(10));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
         assert!(
             ask("echo '{}'").is_err(),
             "an empty answer is not an empty machine"

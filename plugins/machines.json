@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "id": "kajo.machines",
+  "label": "Machines",
+  "executable": "kajo-workflow",
+  "environment": ["SSH_AUTH_SOCK", "XDG_DATA_HOME"],
+  "commands": [
+    {"id": "machines", "label": "Open Work", "context": "none", "pinned": true, "timeout_seconds": 20}
+  ]
+}

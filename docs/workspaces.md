@@ -48,7 +48,7 @@ workspaces and leaves the file untouched.
 
 `kajo work` lists what is open on this machine: each terminal with a program in front, in
 any terminal app, with its folder and how long it has run. Terminals at a prompt are only
-counted. A shell that runs a script, or a loop typed at its prompt, is listed like any other
+counted. Work with a stated purpose comes first, then the newest. A shell that runs a script, or a loop typed at its prompt, is listed like any other
 program: Kajo looks at what the shell was started with and at its terminal's settings, and
 neither leaves the machine. A shell started with options that Kajo does not know is listed even at
 its prompt. Two things typed at a prompt cannot be told from it: a wait for
@@ -62,6 +62,25 @@ kajo work --ssh desk --ssh server  # and these two, over your own SSH
 kajo work --json                   # the same for a program
 ```
 
+To see them all without naming them each time, add each machine once:
+
+```sh
+kajo machine add desk              # a name from your SSH settings
+kajo machine add me@server.example # or user@address
+kajo machine list
+kajo machine remove desk
+kajo work --all                    # this machine and all of these
+```
+
+**Open Work** in the app shows the same page: one group for each machine, with
+the account whose work it is. A machine that does not answer within six seconds is marked with
+when it was last seen, and what was open then stays on the page, marked **then**. It may still
+run: a machine that cannot be reached has not ended its work.
+
+The list and each machine's last answer are kept in Kajo's data folder on this machine, for
+its owner only; removing a machine removes its answer too. No machine is told about another,
+and `kajo work` alone asks nobody else. Each machine you want to look from needs its own list.
+
 Where Toimija sessions run, the list says what each one is for, in the words of its
 `--intent` or of `toimija intent`. Without Toimija you see the program and its folder. What
 runs in terminals that a piece of work opened, as an agent does for its commands, is named
@@ -69,7 +88,8 @@ with that work. What Toimija remarks or warns of is counted in the list, and `--
 words.
 
 Another machine needs `kajo` and `kajo-host` of the same version, and an SSH login that asks
-nothing. One that cannot be reached, or whose Kajo is older, is listed as **Not known** and
+nothing. Kajo is found there on the `PATH` that SSH gives, then in `~/.local/bin`,
+`/usr/local/bin` and `/opt/homebrew/bin`, then in `Kajo.app`. One that cannot be reached, or whose Kajo is older, is listed as **Not known** and
 hides none of the others; the command then ends with exit code 4, as it does when any answer
 is incomplete.
 

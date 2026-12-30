@@ -1,0 +1,491 @@
+//! The other machines that this one asks what is open there. A machine is a name that `ssh`
+//! knows, or `user@address`: how to reach it, and who may, stays the person's own SSH setup.
+//! Kajo keeps the names, and each machine's last answer, so that one which is asleep still
+//! shows what was open when it was last seen. No machine tells another about a third.
+
+use crate::plugin::{
+    clip, Mark, Row, Tone, View, DETAIL_BYTES, GROUP_BYTES, PARTIAL_BYTES, ROW_LABEL_BYTES,
+    ROW_LIMIT, VERSION,
+};
+use crate::work::{age, Open};
+use crate::{Error, Result};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const NAMES: &str = "machines.json";
+const SEEN: &str = "machines-seen.json";
+/// All of them are asked side by side, each over a connection of its own.
+const MOST: usize = 16;
+const NAME_LIMIT: usize = 128;
+/// Every machine's last answer, each with at most a hundred pieces of work.
+const FILE_LIMIT: u64 = 4 << 20;
+/// How long the page waits for a machine. One that is asleep must not keep the others.
+const PAGE: Duration = Duration::from_secs(6);
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Names {
+    version: u32,
+    machines: Vec<String>,
+}
+
+/// What a machine answered, and when, in seconds since 1970.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Seen {
+    pub at: u64,
+    pub open: Open,
+}
+
+pub struct Answer {
+    /// `None` for this machine.
+    pub machine: Option<String>,
+    pub open: Result<Open>,
+    /// What it answered before, if it does not now.
+    pub before: Option<Seen>,
+}
+
+/// Kajo's data folder, to read the list there. Nothing is created for it.
+pub fn folder() -> Result<PathBuf> {
+    let data = crate::Locations::data_path()?;
+    if data.exists() {
+        crate::check_private_dir(&data)?;
+    }
+    Ok(data)
+}
+
+/// Seconds since 1970.
+pub fn now() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0, |now| now.as_secs())
+}
+
+/// What `ssh` takes as one machine and never as an option or a command.
+fn check(name: &str) -> Result<()> {
+    let plain = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with('-')
+            && (part.bytes()).all(|it| it.is_ascii_alphanumeric() || b"._-".contains(&it))
+    };
+    let (user, address) = name.split_once('@').unwrap_or(("me", name));
+    if name.len() <= NAME_LIMIT && plain(user) && plain(address) {
+        return Ok(());
+    }
+    Err(Error::new(
+        "A machine is a name from your SSH settings, or user@address.",
+    ))
+}
+
+fn read<T: Default + DeserializeOwned>(path: &Path) -> Result<T> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(T::default()),
+        Err(error) => return Err(error.into()),
+    };
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let mut bytes = Vec::new();
+    file.take(FILE_LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > FILE_LIMIT {
+        return Err(Error::new(format!("{name} is too large.")));
+    }
+    serde_json::from_slice(&bytes).map_err(|error| Error::new(format!("{name}: {error}.")))
+}
+
+/// The machines to ask, in the order they were added.
+pub fn list(data: &Path) -> Result<Vec<String>> {
+    let names: Names = read(&data.join(NAMES))?;
+    if !matches!(names.version, 0 | VERSION) {
+        return Err(Error::new(format!("{NAMES}: unsupported version.")));
+    }
+    names.machines.iter().try_for_each(|name| check(name))?;
+    Ok(names.machines)
+}
+
+/// Changes the list, one change at a time.
+fn change(data: &Path, change: impl FnOnce(&mut Vec<String>) -> Result<()>) -> Result<()> {
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(data.join(".machines.lock"))?;
+    lock.lock()?;
+    let mut machines = list(data)?;
+    change(&mut machines)?;
+    let version = VERSION;
+    crate::core::save_json(&data.join(NAMES), &Names { version, machines })
+}
+
+pub fn add(data: &Path, name: &str) -> Result<()> {
+    check(name)?;
+    change(data, |machines| {
+        if machines.iter().any(|it| it == name) {
+            return Err(Error::new(format!("{name} is in the list already.")));
+        }
+        if machines.len() == MOST {
+            return Err(Error::new(format!(
+                "The list has room for {MOST} machines."
+            )));
+        }
+        machines.push(name.into());
+        Ok(())
+    })
+}
+
+/// Forgets a machine, and what was seen on it.
+pub fn remove(data: &Path, name: &str) -> Result<()> {
+    change(data, |machines| {
+        let before = machines.len();
+        machines.retain(|it| it != name);
+        if machines.len() == before {
+            return Err(Error::new(format!("{name} is not in the list.")));
+        }
+        let mut seen: BTreeMap<String, Seen> = read(&data.join(SEEN)).unwrap_or_default();
+        seen.remove(name);
+        crate::core::save_json(&data.join(SEEN), &seen)
+    })
+}
+
+/// Asks this machine and each of these, side by side. One that does not answer hides none
+/// of the others.
+pub fn ask(machines: &[String], patience: Duration) -> Vec<Answer> {
+    std::thread::scope(|scope| {
+        let asked: Vec<_> = machines
+            .iter()
+            .map(|machine| {
+                let ask = move || crate::work::open_on(&crate::lasting::host()?, machine, patience);
+                (machine, scope.spawn(ask))
+            })
+            .collect();
+        let answer = |machine, open| Answer {
+            machine,
+            open,
+            before: None,
+        };
+        let mut answers = vec![answer(None, crate::work::open())];
+        answers.extend(asked.into_iter().map(|(machine, asked)| {
+            let gone = |_| Err(Error::new("Kajo failed while it asked"));
+            answer(Some(machine.clone()), asked.join().unwrap_or_else(gone))
+        }));
+        answers
+    })
+}
+
+/// Asks every machine in the list. What they answer is kept for when they do not.
+pub fn ask_all(data: &Path, patience: Duration) -> Result<Vec<Answer>> {
+    let mut answers = ask(&list(data)?, patience);
+    keep(data, &mut answers, now());
+    Ok(answers)
+}
+
+fn keep(data: &Path, answers: &mut [Answer], now: u64) {
+    let path = data.join(SEEN);
+    // Only a memory: one that cannot be read is begun again, and one that cannot be
+    // written leaves the answers as they are.
+    let mut seen: BTreeMap<String, Seen> = read(&path).unwrap_or_default();
+    let mut news = false;
+    for answer in answers {
+        let Some(machine) = &answer.machine else {
+            continue;
+        };
+        match &answer.open {
+            Ok(open) => {
+                let open = open.clone();
+                seen.insert(machine.clone(), Seen { at: now, open });
+                news = true;
+            }
+            Err(_) => answer.before = seen.get(machine).cloned(),
+        }
+    }
+    if news {
+        let _ = crate::core::save_json(&path, &seen);
+    }
+}
+
+impl Answer {
+    /// The machine, and whose work it is.
+    pub fn title(&self) -> String {
+        let name = self.machine.as_deref().unwrap_or("This machine");
+        let open = (self.open.as_ref().ok()).or(self.before.as_ref().map(|seen| &seen.open));
+        match open.and_then(|open| open.who.as_deref()) {
+            // `user@address` says it already.
+            Some(who) if !name.starts_with(&format!("{who}@")) => format!("{name} · {who}"),
+            _ => name.into(),
+        }
+    }
+
+    /// When it was last seen, for one that does not answer now.
+    pub fn last_seen(&self, now: u64) -> Option<String> {
+        let at = self.before.as_ref()?.at;
+        Some(match age(at, now) {
+            now if now == "just now" => "last seen just now".into(),
+            age => format!("last seen {age} ago"),
+        })
+    }
+}
+
+/// The page of every machine, for either desktop.
+pub fn page(data: &Path) -> Result<View> {
+    Ok(view(&ask_all(data, PAGE)?, now()))
+}
+
+fn view(answers: &[Answer], now: u64) -> View {
+    let mark = |text: &str, tone| Mark {
+        text: text.into(),
+        tone,
+    };
+    let (mut rows, mut lacking, mut running) = (Vec::new(), Vec::new(), 0);
+    for answer in answers {
+        let group = match answer.open.as_ref().map_or(0, |open| open.idle) {
+            0 => answer.title(),
+            idle => format!("{} · {idle} at a prompt", answer.title()),
+        };
+        let row = |label: String, detail: String, marks| Row {
+            group: clip(&group, GROUP_BYTES),
+            label: clip(&label, ROW_LABEL_BYTES),
+            detail: clip(&detail, DETAIL_BYTES),
+            lanes: Vec::new(),
+            graph: None,
+            marks,
+            actions: Vec::new(),
+        };
+        let name = answer.machine.as_deref().unwrap_or("This machine");
+        match &answer.open {
+            Ok(open) => {
+                let entries = open.entries(now);
+                running += entries.len();
+                rows.extend((entries.into_iter()).map(|it| row(it.label, it.facts, Vec::new())));
+                if open.work.is_empty() {
+                    rows.push(row("Nothing is running".into(), String::new(), Vec::new()));
+                }
+                lacking.extend((open.warnings.iter()).map(|why| format!("{name}: {why}")));
+            }
+            Err(error) => {
+                // Not an empty machine: what ran there may run on.
+                let seen = answer.last_seen(now);
+                let seen = seen.unwrap_or_else(|| "never seen".into());
+                let marks = vec![mark(&seen, Tone::Warn)];
+                rows.push(row("Not reached".into(), format!("{error}."), marks));
+                if let Some(before) = &answer.before {
+                    let entries = before.open.entries(before.at).into_iter();
+                    let then = || vec![mark("then", Tone::Quiet)];
+                    rows.extend(entries.map(|it| row(it.label, it.facts, then())));
+                }
+                lacking.push(format!("{name} did not answer."));
+            }
+        }
+    }
+    if rows.len() > ROW_LIMIT {
+        lacking.insert(
+            0,
+            format!("{} more rows are not shown.", rows.len() - ROW_LIMIT),
+        );
+        rows.truncate(ROW_LIMIT);
+    }
+    let machines = match answers.len() {
+        1 => "This machine only. Add one that you reach with ssh: kajo machine add NAME".into(),
+        many => format!("{many} machines"),
+    };
+    View {
+        title: "Open Work".into(),
+        text: format!("{running} running · {machines}"),
+        rows,
+        partial: (!lacking.is_empty()).then(|| clip(&lacking.join(" "), PARTIAL_BYTES)),
+        compact: true,
+        focus: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::work::Work;
+
+    fn folder() -> std::path::PathBuf {
+        let folder = std::env::temp_dir().join(format!("kajo-{}", crate::new_id().unwrap()));
+        std::fs::create_dir(&folder).unwrap();
+        folder
+    }
+
+    fn open(who: &str, programs: &[&str]) -> Open {
+        let work = |program: &&str| Work {
+            intent: None,
+            program: Some(program.to_string()),
+            directory: Some("/home/me/store".into()),
+            since: Some(1_000),
+            pid: None,
+            session: None,
+            within: None,
+        };
+        Open {
+            work: programs.iter().map(work).collect(),
+            home: Some("/home/me".into()),
+            who: Some(who.into()),
+            ..Open::default()
+        }
+    }
+
+    fn answer(machine: Option<&str>, open: Result<Open>) -> Answer {
+        Answer {
+            machine: machine.map(Into::into),
+            open,
+            before: None,
+        }
+    }
+
+    #[test]
+    fn a_machine_is_added_once_and_forgotten_whole() {
+        let data = folder();
+        assert_eq!(list(&data).unwrap(), Vec::<String>::new());
+        add(&data, "desk").unwrap();
+        add(&data, "me@server.example").unwrap();
+        assert!(add(&data, "desk").is_err());
+        assert_eq!(list(&data).unwrap(), ["desk", "me@server.example"]);
+        keep(
+            &data,
+            &mut [answer(Some("desk"), Ok(open("me", &["cargo"])))],
+            5,
+        );
+        remove(&data, "desk").unwrap();
+        assert!(remove(&data, "desk").is_err());
+        assert_eq!(list(&data).unwrap(), ["me@server.example"]);
+        let kept = std::fs::read_to_string(data.join(SEEN)).unwrap();
+        assert!(!kept.contains("cargo"), "{kept}");
+        for at in 1..MOST {
+            add(&data, &format!("m{at}")).unwrap();
+        }
+        assert!(add(&data, "one-more").is_err());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn a_machine_is_never_an_option_or_a_command() {
+        let data = folder();
+        for name in [
+            "",
+            "-oProxyCommand=x",
+            "me@-oProxyCommand=x",
+            "-me@desk",
+            "a b",
+            "a;b",
+            "$(x)",
+            "me@you@desk",
+            "@desk",
+            "me@",
+            "desk\n",
+        ] {
+            assert!(add(&data, name).is_err(), "{name:?}");
+        }
+        // Nor in a file that something else wrote.
+        std::fs::write(
+            data.join(NAMES),
+            r#"{"version":1,"machines":["desk","-oProxyCommand=x"]}"#,
+        )
+        .unwrap();
+        assert!(list(&data).is_err());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_list_is_said_and_left_as_it_is() {
+        let data = folder();
+        for bad in ["{", r#"{"version":2,"machines":[]}"#] {
+            std::fs::write(data.join(NAMES), bad).unwrap();
+            assert!(list(&data).is_err() && add(&data, "desk").is_err(), "{bad}");
+            assert_eq!(std::fs::read_to_string(data.join(NAMES)).unwrap(), bad);
+        }
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn a_machine_that_is_asleep_shows_what_was_open_when_it_was_last_seen() {
+        let data = folder();
+        let mut answers = [answer(Some("desk"), Ok(open("me", &["cargo"])))];
+        keep(&data, &mut answers, 4_600);
+        assert_eq!(answers[0].before, None);
+        let mut answers = [
+            answer(None, Ok(open("yair", &["vim", "claude"]))),
+            answer(Some("desk"), Err(Error::new("no connection to desk"))),
+            answer(Some("new"), Err(Error::new("no connection to new"))),
+        ];
+        keep(&data, &mut answers, 11_800);
+        let page = view(&answers, 11_800);
+        let rows: Vec<_> = (page.rows.iter())
+            .map(|row| {
+                let marks: Vec<_> = row.marks.iter().map(|mark| mark.text.as_str()).collect();
+                (
+                    row.group.as_str(),
+                    row.label.as_str(),
+                    row.detail.as_str(),
+                    marks,
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("This machine · yair", "vim", "~/store · 3 hours", vec![]),
+                ("This machine · yair", "claude", "~/store · 3 hours", vec![]),
+                (
+                    "desk · me",
+                    "Not reached",
+                    "no connection to desk.",
+                    vec!["last seen 2 hours ago"]
+                ),
+                // Its age then, not one that grew while nobody could see it.
+                ("desk · me", "cargo", "~/store · 1 hour", vec!["then"]),
+                (
+                    "new",
+                    "Not reached",
+                    "no connection to new.",
+                    vec!["never seen"]
+                ),
+            ]
+        );
+        assert_eq!(page.text, "2 running · 3 machines");
+        let partial = page.partial.unwrap();
+        assert_eq!(partial, "desk did not answer. new did not answer.");
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn terminals_at_a_prompt_are_counted_beside_the_name_and_are_no_work() {
+        let mut quiet = open("me", &[]);
+        quiet.idle = 3;
+        let page = view(&[answer(None, Ok(quiet))], 9);
+        let rows: Vec<_> = (page.rows.iter())
+            .map(|row| (row.group.as_str(), row.label.as_str()))
+            .collect();
+        let group = "This machine · me · 3 at a prompt";
+        assert_eq!(rows, [(group, "Nothing is running")]);
+        assert_eq!(page.partial, None);
+        assert!(page.text.starts_with("0 running") && page.text.contains("kajo machine add"));
+    }
+
+    #[test]
+    fn a_page_keeps_the_limits_of_a_plugin() {
+        let mut full = open("me", &["x".repeat(5_000).as_str(); 100]);
+        full.warnings = vec!["w".repeat(400); 100];
+        let answers: Vec<_> = (0..=MOST)
+            .map(|at| answer((at > 0).then_some("desk"), Ok(full.clone())))
+            .collect();
+        let page = view(&answers, 5_000);
+        let plugins = crate::plugin::bundled();
+        let machines = plugins.iter().find(|it| it.id == "kajo.machines").unwrap();
+        machines.validate_view(&page).unwrap();
+        assert!(page.partial.unwrap().contains("not shown"));
+    }
+
+    #[test]
+    fn an_address_with_its_user_does_not_name_them_twice() {
+        let title = |machine, who| answer(Some(machine), Ok(open(who, &[]))).title();
+        assert_eq!(title("me@desk", "me"), "me@desk");
+        assert_eq!(title("me@desk", "you"), "me@desk · you");
+        assert_eq!(title("desk", "me"), "desk · me");
+    }
+}

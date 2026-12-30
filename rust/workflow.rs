@@ -76,6 +76,8 @@ pub fn invoke(request: Invocation) -> Result<View> {
     }
     // The fuller views (`workflow_views`).
     match request.command.as_str() {
+        // The Machines plugin, of the same program (`plugins/machines.json`).
+        "machines" => return crate::machines::page(&crate::machines::folder()?),
         "review-findings" => {
             let git = tool_path(&request, "git")?;
             let worktree = request
