@@ -414,6 +414,10 @@ fn history_reply(term: &Engine, sequence: u64, q: HistoryRequest) -> Vec<u8> {
 
 struct Owner {
     exec: Execution,
+    /// Since when the program is in the middle of a frame, also if a part of it was shown.
+    held: Option<Instant>,
+    /// There is output that viewers have not seen.
+    unseen: bool,
     reader_failed: Arc<AtomicBool>,
     stop_outcome: Option<&'static [u8]>,
     seq: u64,
@@ -437,6 +441,8 @@ struct Owner {
 fn new_owner(exec: Execution, inc: [u8; 16], key: [u8; 32]) -> Owner {
     Owner {
         exec,
+        held: None,
+        unseen: false,
         reader_failed: Arc::new(AtomicBool::new(false)),
         stop_outcome: None,
         seq: 0,
@@ -468,7 +474,35 @@ impl Owner {
         }
         Ok(b)
     }
+    /// Shows what arrived, unless it is a part of a frame. One that takes longer than
+    /// `execution::WHOLE` is shown as it is, as a program can forget to end it.
+    fn show(&mut self) -> Result<()> {
+        self.unseen = true;
+        self.show_whole()
+    }
+    /// Shows what is left to show if no frame is being drawn, or for too long.
+    fn show_whole(&mut self) -> Result<()> {
+        if self.exec.term.held()? {
+            if self.held.get_or_insert_with(Instant::now).elapsed() < execution::WHOLE {
+                return Ok(());
+            }
+            self.exec.term.let_go()?;
+        }
+        self.held = None;
+        self.show_part();
+        Ok(())
+    }
+    /// Shows a frame that is not finished as it is. It still has to end in time.
+    fn show_part(&mut self) {
+        if self.unseen {
+            self.event(VT, b"");
+        }
+    }
     fn event(&mut self, k: u8, p: &[u8]) {
+        // An end carries no screen, so it comes after the last one.
+        if std::mem::take(&mut self.unseen) && k == END {
+            self.event(VT, b"");
+        }
         self.seq += 1;
         let b = if k == END {
             Some(Arc::new(frame(k, self.seq, p)))
@@ -524,9 +558,17 @@ impl Owner {
     fn absorb(&mut self, e: E) -> Result<()> {
         match e {
             E::Bytes(v) => {
-                self.exec.feed(&v);
                 self.pty_bytes += v.len() as u64;
-                self.event(VT, &v)
+                // Before the last frame begins, the screen is as the program wants it
+                // seen until that one ends. One that draws without a rest begins the
+                // next frame at once, and would never be seen with a whole one.
+                let (seen, rest) = v.split_at(execution::last_frame(&v).unwrap_or(0));
+                if !seen.is_empty() {
+                    self.exec.feed(seen);
+                    self.show()?;
+                }
+                self.exec.feed(rest);
+                self.show()?
             }
             E::ReadFailure => return Err(bad("PTY read failure; outcome unknown")),
             E::Eof => {
@@ -858,6 +900,8 @@ impl Owner {
     }
 
     fn page(&mut self, r: &Req, tx: &Tx) -> Result<()> {
+        // A sequence stands for one state of the earlier output.
+        self.show_part();
         if r.data.len() == 22 {
             let q = HistoryRequest::decode(&r.data).ok_or_else(|| bad("history bounds"))?;
             try_send(
@@ -926,6 +970,8 @@ impl Owner {
         if self.views.len() >= 12 {
             return Err(bad("subscriber limit"));
         }
+        // The whole screen for one takes from what is new for the others.
+        self.show_part();
         let (k, data) = (ROWS, self.render(true)?);
         try_send(tx, frame(k, self.seq, &data));
         if frames > 1 && self.exec.eof {
@@ -1111,6 +1157,9 @@ fn run_owner(
         } else {
             owner.exec.retry_delay
         };
+        let wait = owner.held.map_or(wait, |since| {
+            wait.min(execution::WHOLE.saturating_sub(since.elapsed()))
+        });
         match pending.take().map_or_else(|| rx.recv_timeout(wait), Ok) {
             Ok(E::Bytes(mut v)) => {
                 let deadline = Instant::now() + Duration::from_millis(2);
@@ -1132,6 +1181,9 @@ fn run_owner(
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 owner.exec.flush_replies();
                 owner.exec.reap()?;
+                if owner.held.is_some() {
+                    owner.show_whole()?;
+                }
             }
             Err(_) => break,
         }
