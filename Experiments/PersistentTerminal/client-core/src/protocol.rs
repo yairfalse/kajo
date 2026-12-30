@@ -98,20 +98,14 @@ pub fn scrolls(meta: &[u16; 10]) -> bool {
     meta[9] != 0 || meta[4] == 1
 }
 
-/// What one row turned on the wheel is for such a program, as on a desktop: a wheel event
-/// at a cell counted from one, or an arrow key where it does not follow the mouse.
-pub fn wheel(meta: &[u16; 10], earlier: bool, at: [u16; 2]) -> Option<(u8, Vec<u8>)> {
-    if !scrolls(meta) {
-        return None;
-    }
-    if meta[9] == 0 {
-        return Some((KEY, if earlier { b"A" } else { b"B" }.to_vec()));
-    }
+/// `MOUSE` for one row turned on the wheel, at a cell counted from one. The owner makes it
+/// what the program wants by then, or refuses it.
+pub fn wheel(meta: &[u16; 10], earlier: bool, at: [u16; 2]) -> Vec<u8> {
     let mut event = vec![if earlier { 64 } else { 65 }, 0];
     for (cell, most) in at.into_iter().zip([meta[0], meta[1]]) {
         event.extend(cell.clamp(1, most.max(1)).to_le_bytes());
     }
-    Some((MOUSE, event))
+    event
 }
 pub const PROFILE: &[u8] =
     b"kajo.cells/1:rows,rgb,style,width,grapheme,history,key-v1,mouse-v1,wrap-v1";

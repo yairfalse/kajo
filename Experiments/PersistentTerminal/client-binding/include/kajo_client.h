@@ -76,7 +76,9 @@ char *kajo_client_ssh(const char *request);
 // | {"act": "scroll", "rows": N, "column": X, "row": Y}: turns the wheel for a program that
 // scrolls by itself (the screen's "scrolls"), 1..60 rows, negative for what came earlier.
 // The cell, counted from one, is where the finger is; without it, the middle. It is typing:
-// it needs control and has no receipt. Any other program is an error: use history.
+// it needs control and has no receipt. Any other program is an error: use history. The host
+// makes it a wheel event or an arrow key, whichever the program wants when it arrives, and
+// refuses it once the program is gone.
 // | {"act": "resize", "cols": N, "rows": N}: the terminal takes this shape for everyone who
 // watches it, so it needs control, like typing. The next screens have the new size.
 // Answers {"ok": true} or {"error": "..."}; the outcome arrives later as an event.

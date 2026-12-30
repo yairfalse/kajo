@@ -532,8 +532,11 @@ struct Composing {
                 cancelledRequest = false
                 break
             }
-            // The program stopped listening to the wheel under the finger: seen, not news.
-            if turnedLast, waiting == nil, event.reason == nil { break }
+            // It has just ended, or wants no wheel, or its host is older than the phone.
+            if turnedLast, waiting == nil, event.reason == nil || event.reason == .previous {
+                say("The program did not take the scroll.")
+                break
+            }
             let why = Listing.said(event.why, or: "no reason given")
             let reason =
                 event.reason == .busy ? "Another device has control." : "The host refused: \(why)."

@@ -586,12 +586,26 @@ fn a_program_that_scrolls_by_itself_gets_the_wheel_as_from_a_desktop() {
         assert_eq!(scroll(1, Value::Null), ok);
         assert_eq!(expect(&mut relay, MOUSE), [65, 0, 2, 0, 2, 0]);
     }
-    // It fills the screen without the mouse, as less does: arrow keys.
+    // It fills the screen without the mouse, as less does. What it wants instead is for the
+    // host to know: an arrow key from here could reach the shell the program has just left.
     assert_eq!(show(&mut relay, 1, 0), true);
     assert_eq!(scroll(-1, Value::Null), ok);
-    assert_eq!(expect(&mut relay, KEY), b"A");
-    assert_eq!(scroll(1, Value::Null), ok);
-    assert_eq!(expect(&mut relay, KEY), b"B");
+    assert_eq!(expect(&mut relay, MOUSE), [64, 0, 2, 0, 2, 0]);
+    // Each row can be refused. An app that is slow to read keeps the session all the same,
+    // though it has more refusals than it may leave unread.
+    for _ in 0..300 {
+        say(&mut relay, ERR, 0, b"no wheel");
+    }
+    say(&mut relay, ERR, 0, b"another");
+    std::thread::sleep(Duration::from_millis(300));
+    let refused = |why| json!({"event": "refused", "why": why, "reason": "previous-control"});
+    let last = loop {
+        let event = next(s);
+        if event != refused("no wheel") {
+            break event;
+        }
+    };
+    assert_eq!(last, refused("another"));
     for rows in [0, 61, -61, i64::MIN] {
         assert_eq!(
             scroll(rows, Value::Null),

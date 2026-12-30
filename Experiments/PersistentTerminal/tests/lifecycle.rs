@@ -6181,13 +6181,15 @@ mod ssh_route {
         let _cleanup = Cleanup(l, &id);
         let program = r#"stty raw -echo; printf '\033[?1049h\033[?1000h\033[?1006h'
 cat <&3 > wheel & while [ ! -e wheeled ]; do sleep 0.1; done; kill $!
-printf '\033[?1006l\033[?1000l\033[?1049l'; stty sane; echo ok > left"#;
+printf '\033[?1006l\033[?1000l\033[?1049l'; exec cat <&3 > left"#;
         fs::write(l.d.join("program"), program)?;
         let desk = bind(l, &id)?;
         desk.act(serde_json::json!({"act":"control"}))?;
         while desk.until("role")?["role"] != "controller" {}
         desk.act(serde_json::json!({"act":"submit","id":11,"text":"sh program 3<&0\n"}))?;
         assert_eq!(desk.until("receipt")?["state"], "written");
+        // Wider than the phone, so that a finger can also move the screen sideways.
+        desk.act(serde_json::json!({"act":"resize","cols":140,"rows":24}))?;
         while desk.settled(200)?["scrolls"] != true {}
         desk.act(serde_json::json!({"act":"release"}))?;
         while desk.until("role")?["role"] != "observer" {}
@@ -6226,14 +6228,8 @@ printf '\033[?1006l\033[?1000l\033[?1049l'; stty sane; echo ok > left"#;
             got(&(finger + &format!("\x1b[<65;{at}M").repeat(rows.parse()?)));
             answer("key")?;
             fs::write(l.d.join("wheeled"), b"")?;
-            l.file("left")?;
-            told("shell")?;
-            let before = submitted(l, &id)?;
-            answer("shell")?;
-            told("quiet")?;
-            thread::sleep(Duration::from_millis(200));
-            assert_eq!(submitted(l, &id)?, before, "a shell was scrolled by typing");
-            answer("quiet")?;
+            // The Tab pressed after the finger and the key is all that arrives.
+            assert_eq!(l.file("left")?, "\t", "a shell was scrolled by typing");
             wait_for("the scroll probe to exit", || {
                 matches!(launch.try_wait(), Ok(Some(_)))
             })?;

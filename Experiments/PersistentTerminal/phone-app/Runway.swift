@@ -11,11 +11,23 @@ final class Runway: UIScrollView, UIScrollViewDelegate {
     /// Points, negative towards what came earlier.
     var moved: (CGFloat) -> Void = { _ in }
     private var last = Runway.middle
+    /// Off, it holds up no other finger.
+    var on = false {
+        didSet {
+            guard on != oldValue else { return }
+            panGestureRecognizer.isEnabled = on
+            if !on { rest() }
+        }
+    }
 
     init() {
         super.init(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
-        contentSize = CGSize(width: 1, height: 2 * Runway.middle)
-        contentOffset.y = Runway.middle
+        // It has room sideways too, though that moves nothing: UIKit asks a scroll view only
+        // about the ways it can go, and what waits for its answer would wait until the
+        // finger has left.
+        contentSize = CGSize(width: 2 * Runway.middle, height: 2 * Runway.middle)
+        contentOffset = CGPoint(x: Runway.middle, y: Runway.middle)
+        panGestureRecognizer.isEnabled = false
         contentInsetAdjustmentBehavior = .never
         // A tap on the clock is for the page.
         scrollsToTop = false
@@ -36,7 +48,7 @@ final class Runway: UIScrollView, UIScrollViewDelegate {
         let ran = isDecelerating
         // A finger still down has to be lifted first: this ends its gesture.
         panGestureRecognizer.isEnabled = false
-        panGestureRecognizer.isEnabled = true
+        panGestureRecognizer.isEnabled = on
         rest()
         return ran
     }
@@ -44,7 +56,7 @@ final class Runway: UIScrollView, UIScrollViewDelegate {
     /// Back to the middle, without telling: there is always as much way ahead.
     private func rest() {
         last = Runway.middle
-        setContentOffset(CGPoint(x: 0, y: Runway.middle), animated: false)
+        setContentOffset(CGPoint(x: Runway.middle, y: Runway.middle), animated: false)
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) { touched() }

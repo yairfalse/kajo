@@ -303,15 +303,16 @@ impl Session {
             }
             st.core.replica.grid().meta
         };
+        if !protocol::scrolls(&meta) {
+            return Err("this program does not scroll by itself: ask for history".into());
+        }
         // In the middle, unless the finger says where: a program can have several parts.
         let cell = |name: &str, most: u16| {
             let cell = intent[name].as_u64().and_then(|n| u16::try_from(n).ok());
             cell.unwrap_or(most / 2 + 1)
         };
         let at = [cell("column", meta[0]), cell("row", meta[1])];
-        let (kind, data) = protocol::wheel(&meta, rows < 0, at)
-            .ok_or("this program does not scroll by itself: ask for history")?;
-        let one = protocol::frame(kind, 0, &data);
+        let one = protocol::frame(protocol::MOUSE, 0, &protocol::wheel(&meta, rows < 0, at));
         self.send_frames(&one.repeat(rows.unsigned_abs() as usize))
     }
 
@@ -585,7 +586,10 @@ impl State {
                     }
                     ControlRefusal::Other => {}
                 }
-                self.push(event);
+                // Each row of a scroll can be refused, and one unread refusal says it all.
+                if code != ControlRefusal::Other || self.pending.back() != Some(&event) {
+                    self.push(event);
+                }
             }
             Event::Lost(reason, why) => self.finish(reason, &clean(why.as_bytes()), sending),
         }

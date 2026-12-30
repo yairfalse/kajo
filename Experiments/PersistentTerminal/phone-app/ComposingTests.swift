@@ -527,16 +527,18 @@ enum PhoneLogicTests {
             check(gone.acts.isEmpty && turning.owed == 0, "\(gone.acts) \(turning.owed)")
         }
 
-        test("a program that ends under the finger is no news and keeps the connection") {
+        test("a program that ends under the finger is said in plain words and keeps the connection") {
             let b = Bench.live()
             b.granted()
             var turning = Turning()
             turning.touched()
             turning.turned(-1)
             b.composing.turn(&turning, column: 1, row: 1, act: b.act)
-            b.take(["event": "refused", "why": "pointer outside enabled terminal"])
-            check(b.composing.outcome.isEmpty && b.composing.controller, b.composing.outcome)
-            // The refusal of anything else is.
+            // As the binding labels every refusal of a controller that is not about control.
+            b.take(["event": "refused", "why": "pointer outside enabled terminal", "reason": "previous-control"])
+            check(b.composing.outcome == "The program did not take the scroll." && b.composing.controller,
+                  b.composing.outcome)
+            // The refusal of anything else is told as the host has it.
             b.ask(.key(name: "tab", said: "Tab"))
             b.take(["event": "refused", "why": "child ended"])
             check(b.composing.outcome.contains("child ended"), b.composing.outcome)

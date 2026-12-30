@@ -546,7 +546,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         grid = (columns, rows)
         if scrolls != self.scrolls {
             self.scrolls = scrolls
-            if !scrolls { runway.stop() }
+            runway.on = scrolls
             refresh()
         }
         if cursorRow != self.cursorRow {
@@ -1143,6 +1143,19 @@ extension WatchController {
         guard well.accessibilityCustomActions?.map(\.name) == ["Read and copy the text", "Scroll up", "Scroll down"] else {
             throw Failure(why: "VoiceOver cannot scroll")
         }
+        // The finger's recognizer is on the well and still asks the runway which way is its.
+        let (pan, takes) = (runway.panGestureRecognizer, runway.takes)
+        var asked = 0
+        for answer in [true, false] {
+            runway.takes = { _ in asked += 1; return answer }
+            guard pan.view === well, pan.delegate?.gestureRecognizerShouldBegin?(pan) == answer else {
+                throw Failure(why: "A finger is the program's whichever way it goes")
+            }
+        }
+        runway.takes = takes
+        guard asked == 2, pan.isEnabled, runway.contentSize.width > runway.bounds.width else {
+            throw Failure(why: "The runway was asked \(asked) times, or not about every way")
+        }
         drag(-3.5)
         guard composing.waiting == .control, turning.owed == -3 else {
             throw Failure(why: "A finger did not ask for control: \(turning.owed) rows, \(composing.outcome)")
@@ -1159,14 +1172,15 @@ extension WatchController {
         try await tell("key", "\(grid.columns / 2 + 1);\(grid.rows / 2 + 1);\(grid.rows / 3)")
         try await wait("the shell") { !scrolls }
         view.layoutIfNeeded()
-        guard beside.isHidden, turnKeys.allSatisfy(\.isHidden), !isForProgram(down) else {
+        guard beside.isHidden, turnKeys.allSatisfy(\.isHidden), !isForProgram(down), !pan.isEnabled else {
             throw Failure(why: "The ways to scroll stay for a shell")
         }
-        try await tell("shell", "")
         drag(-3)
         pressTurn(turnBeside[0])
         guard turning.owed == 0 else { throw Failure(why: "A shell is owed \(turning.owed) rows") }
-        try await tell("quiet", "")
+        ask(.key(name: "tab", said: "Tab"))
+        try await wait("the key to go") { composing.free && composing.outcome.contains("Tab") }
+        try await Task.sleep(for: .milliseconds(300))
     }
 
     /// What iOS counts against the app, in MiB.
