@@ -81,6 +81,8 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     private lazy var aboveView = AboveView(like: terminal.model.painter, font: Look.terminal as CTFont)
     /// The person looks at rows above the screen, which more output does not move.
     private var reading = false
+    /// Where a page key is taking the well, until it has arrived.
+    private var goal: CGFloat?
     private let read = Press("Read and copy the text", .outline)
     private let ending = UIStackView()
     private let shared = Shared()
@@ -404,7 +406,11 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         let rows = CGFloat(max(grid?.rows ?? 1, 1))
         let below = (TerminalView.margin + (painted.height - 2 * TerminalView.margin) * CGFloat(cursorRow + 2) / rows) * well.zoomScale
         let most = max(0, well.contentSize.height - well.bounds.height)
-        if follows { reading = false }
+        if follows {
+            reading = false
+            if goal != nil { well.setContentOffset(well.contentOffset, animated: false) }
+            goal = nil
+        }
         // Once the person moved the screen, they chose where to look: only kept inside it.
         well.contentOffset = CGPoint(
             x: min(well.contentOffset.x, max(0, well.contentSize.width - well.bounds.width)),
@@ -423,11 +429,23 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         guard scrollView === well else { return }
         columnsInView()
+        if well.isDragging || well.isDecelerating { lookedAbove() }
         placeAbove()
-        guard well.isDragging || well.isDecelerating else { return }
-        // Back at the screen by hand: it is followed again.
+    }
+
+    func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+        guard scrollView === well else { return }
+        // The end of a way that another key or more output has replaced is no arrival.
+        if let goal, abs(goal - well.contentOffset.y) > 1 { return }
+        goal = nil
+        lookedAbove()
+        placeAbove()
+    }
+
+    private func lookedAbove() {
         let now = well.contentOffset.y < -1
-        if reading, !now { follows = true }
+        // Back at the screen: it is followed again.
+        if now { follows = false } else if reading { follows = true }
         reading = now
     }
 
@@ -551,7 +569,9 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     private func placeAbove() {
         let cell = terminal.model.painter.cell
         let top = (well.contentOffset.y / well.zoomScale - TerminalView.margin) / cell.height
-        guard reach > 0, top < 0, let grid else { return aboveView.isHidden = true }
+        // Only where a person has gone: UIKit moves the well for a moment too, while its
+        // room or its size changes.
+        guard reading, reach > 0, top < 0, let grid else { return aboveView.isHidden = true }
         let first = max(total - reach, total + Int(top.rounded(.down)))
         let last = min(total, first + Int((well.bounds.height / rowHeight).rounded(.up)) + 1)
         guard first < last else { return aboveView.isHidden = true }
@@ -571,18 +591,32 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
-        if scrollView === well { readAbove(total) }
+        guard scrollView === well else { return }
+        goal = nil
+        readAbove(total)
     }
 
     private func pageAbove(_ way: Int) -> Bool {
         guard reach > 0 else { return false }
         let most = max(0, well.contentSize.height - well.bounds.height)
         let step = max(rowHeight, well.bounds.height - 2 * rowHeight)
-        let y = min(most, max(-well.contentInset.top, well.contentOffset.y + CGFloat(way) * step))
+        // From where the key before this one is still going: two make two pages.
+        let y = min(most, max(-well.contentInset.top, (goal ?? well.contentOffset.y) + CGFloat(way) * step))
         readAbove(total)
-        (reading, follows) = (y < -1, y >= -1)
-        well.setContentOffset(CGPoint(x: well.contentOffset.x, y: y), animated: !UIAccessibility.isReduceMotionEnabled)
+        // On the way back the rows stay until it has arrived.
+        if y < -1 { (reading, follows) = (true, false) }
+        head(for: y)
         return true
+    }
+
+    private func head(for y: CGFloat) {
+        let moves = !UIAccessibility.isReduceMotionEnabled && abs(y - well.contentOffset.y) > 1
+        goal = moves ? y : nil
+        well.setContentOffset(CGPoint(x: well.contentOffset.x, y: y), animated: moves)
+        if !moves {
+            lookedAbove()
+            placeAbove()
+        }
     }
 
     /// More output puts rows above the screen. Who reads there goes on with the same ones.
@@ -596,7 +630,14 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         }
         let at = well.contentOffset
         roomAbove()
-        if reading { well.contentOffset = CGPoint(x: at.x, y: at.y - CGFloat(grown) * rowHeight) }
+        if reading {
+            let rows = CGFloat(grown) * rowHeight
+            // A page on its way goes on, to the same rows; the way back still ends at the screen.
+            let next = goal.map { $0 < -1 ? $0 - rows : $0 }
+            if next != nil { well.setContentOffset(at, animated: false) }
+            well.contentOffset = CGPoint(x: at.x, y: at.y - rows)
+            if let next { head(for: next) }
+        }
         if count == 0 || grown == count { refresh() }
     }
 
@@ -1326,20 +1367,28 @@ extension WatchController {
         }
         let shape = grid?.columns
         pressTurn(turnBeside[0])
-        try await wait("a page above") { whole() != nil && well.layer.animationKeys() == nil }
+        try await wait("a page above") { goal == nil && whole() != nil }
+        let page = well.contentOffset.y
         // All that is in view of them belongs right above the screen's first row.
         let edge = above.row(total - 1)?.first?.text
         guard let edge, let last = number(edge), onScreen() == last + 1 else {
             throw Failure(why: "Between \(edge ?? "nothing") and \(onScreen() ?? 0) rows are missing")
         }
-        pressTurn(turnBeside[0])
-        try await Task.sleep(for: .milliseconds(500))
-        guard let before = whole() else { throw Failure(why: "The second page: \(aboveView.lines)") }
-        let had = total
+        // Two keys at once are two pages, and the end of the first way is not the way back.
+        for _ in 0..<2 { pressTurn(turnBeside[0]) }
+        try await wait("two more pages") { goal == nil && whole() != nil }
+        guard let before = whole(), reading, !follows, abs(well.contentOffset.y - 3 * page) < 2 else {
+            throw Failure(why: "Two more pages: at \(well.contentOffset.y) after \(page), \(aboveView.lines)")
+        }
+        let (had, place) = (total, terminal.convert(aboveView.frame.origin, to: view))
         fputs("above: reading\n", stderr)
         try await wait("more output") { total >= had + 50 }
         try await Task.sleep(for: .milliseconds(300))
-        guard whole() == before else { throw Failure(why: "Output moved \(before) to \(aboveView.lines)") }
+        // The same rows at the same place, then those that were still on the screen before.
+        let moved = terminal.convert(aboveView.frame.origin, to: view)
+        guard let now = whole(), now.starts(with: before), abs(moved.y - place.y) < 1 else {
+            throw Failure(why: "Output moved \(before) at \(place) to \(aboveView.lines) at \(moved)")
+        }
         // To the oldest: there is an end, and a dot is never what stays.
         for _ in 0..<60 where well.contentOffset.y > -well.contentInset.top + 1 {
             pressTurn(turnBeside[0])
