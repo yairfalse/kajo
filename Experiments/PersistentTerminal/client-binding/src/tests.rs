@@ -185,6 +185,10 @@ fn rows_above_the_screen_are_read_page_by_page_and_told_once() {
         (&json!(0), &json!(false))
     );
     assert_eq!(oldest["lines"].as_array().unwrap().len(), 8);
+    assert_eq!(
+        (&newest["newest"], &oldest["newest"]),
+        (&json!(true), &json!(false))
+    );
     // All of it is known: nothing is asked. More is printed, and only that is read.
     ask(0);
     screen(&mut relay, 7, 42);
@@ -227,6 +231,14 @@ fn rows_above_the_screen_are_read_page_by_page_and_told_once() {
     assert_eq!(
         (&others["fresh"], &others["start"]),
         (&json!(true), &json!(12))
+    );
+    // The app begins to read again and holds none, though nothing has changed here.
+    let anew = json!({"act":"earlier", "from":30, "anew":true});
+    assert_eq!(act(s, anew), ok);
+    let anew = page(&mut relay, 11, 44, 44, 'o');
+    assert_eq!(
+        (&anew["fresh"], &anew["newest"], &anew["start"]),
+        (&json!(true), &json!(true), &json!(12))
     );
     // `less` comes and goes, and the app keeps nothing over it: all is told again.
     let less = wire::delta([2, 2, 0, 0, 1, 0, 0, 0, 0, 0], &[]);

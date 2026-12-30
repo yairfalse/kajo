@@ -7,14 +7,15 @@ const PAGE: u32 = 32;
 /// One run of rows without a gap, counted as the host counts them: from the oldest it
 /// keeps. More output only adds rows at the end, so the numbers stay, until the host drops
 /// its oldest (hundreds at once), the terminal is cleared or another width wraps them anew.
-/// Their number does not tell: as many can have been printed since. So they are right for
-/// the one state of the terminal in which they were compared with the host's, no longer.
+/// Their number does not tell: as many can have been printed since, and like ones. So they
+/// are kept only while a person reads them (`anew`), and compared as that goes on.
 #[derive(Default)]
 pub struct Earlier {
     start: u32,
     rows: Vec<(String, bool)>,
-    /// The state in which they were compared.
-    compared: u64,
+    /// The states in which the oldest and the newest of them were compared. The one says
+    /// nothing about the other.
+    compared: (u64, u64),
     /// The last screen: its state, its width and how many rows are above it.
     seen: (u64, u16, u32),
 }
@@ -23,6 +24,8 @@ pub struct Earlier {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Known {
     pub fresh: bool,
+    /// They were compared up to the screen of the page's state.
+    pub newest: bool,
     pub start: u32,
     pub rows: Vec<(String, bool)>,
 }
@@ -47,15 +50,15 @@ impl Earlier {
     }
 
     /// The page to ask for, as the row it ends before and its length, so that the rows from
-    /// `top` to the last screen become known and are right for it; `None` if they are.
-    /// Rows that were compared in another state are compared again by half a page, while
-    /// the other half goes on, first to what is looked at: output without a pause does not
-    /// hold up the reading.
-    pub fn next(&mut self, top: u32) -> Option<(u32, u16)> {
+    /// `top` to the last screen become known and fit to it; `None` if they do. An app that
+    /// holds none, as before each reading, starts `anew`. An end that was compared in another
+    /// state is compared again by half a page, while the other half goes on, first to what is
+    /// looked at: output without a pause does not hold up the reading.
+    pub fn next(&mut self, top: u32, anew: bool) -> Option<(u32, u16)> {
         let (sequence, _, total) = self.seen;
-        let right = self.compared == sequence;
-        let overlap = if right { 1 } else { PAGE / 2 };
-        if self.end() > total {
+        let (oldest, newest) = (self.compared.0 == sequence, self.compared.1 == sequence);
+        let overlap = |right| if right { 1 } else { PAGE / 2 };
+        if anew || self.end() > total {
             self.rows.clear();
         }
         let before = if total == 0 {
@@ -63,10 +66,10 @@ impl Earlier {
         } else if self.rows.is_empty() {
             total
         } else if top < self.start {
-            self.end().min(self.start + overlap)
+            self.end().min(self.start + overlap(oldest))
         } else if self.end() < total {
-            total.min(self.end() + PAGE - overlap)
-        } else if !right {
+            total.min(self.end() + PAGE - overlap(newest))
+        } else if !newest {
             total
         } else {
             return None;
@@ -86,16 +89,26 @@ impl Earlier {
             .collect();
         let (start, end) = (page.start, page.start + rows.len() as u32);
         let (from, to) = (start.max(self.start), end.min(self.end()));
-        let right = std::mem::replace(&mut self.compared, page.sequence) == page.sequence;
+        let newest = end == page.total;
+        let reaches = (start <= self.start, end >= self.end());
+        let right = reaches.0 && self.compared.0 == page.sequence
+            || reaches.1 && self.compared.1 == page.sequence;
         let fits = from < to && {
             let both = &rows[(from - start) as usize..(to - start) as usize];
             both == &self.rows[(from - self.start) as usize..(to - self.start) as usize]
                 && (right || both.iter().any(|row| row != &both[0]))
         };
+        if !fits || reaches.0 {
+            self.compared.0 = page.sequence;
+        }
+        if !fits || reaches.1 {
+            self.compared.1 = page.sequence;
+        }
         if !fits {
             (self.start, self.rows) = (start, rows.clone());
             return Known {
                 fresh: true,
+                newest,
                 start,
                 rows,
             };
@@ -113,6 +126,7 @@ impl Earlier {
         };
         Known {
             fresh: false,
+            newest,
             start,
             rows: new,
         }
@@ -162,7 +176,7 @@ mod tests {
             HistoryPage::plain(self.sequence, self.rows.len() as u32, start, lines)
         }
         fn ask(&mut self, top: u32) -> HistoryPage {
-            let ask = self.earlier.next(top).unwrap();
+            let ask = self.earlier.next(top, false).unwrap();
             self.page(ask)
         }
         fn take(&mut self, page: &HistoryPage) -> Known {
@@ -170,8 +184,9 @@ mod tests {
             if known.fresh {
                 self.shown.clear();
             }
-            self.shown
-                .resize(self.shown.len().max(self.rows.len()), None);
+            // A page can come from a state with more rows than there are now.
+            let end = known.start as usize + known.rows.len();
+            self.shown.resize(self.shown.len().max(end), None);
             for (at, (row, _)) in known.rows.iter().enumerate() {
                 let place = &mut self.shown[known.start as usize + at];
                 assert!(known.fresh || place.is_none(), "row {at} was told twice");
@@ -183,7 +198,7 @@ mod tests {
         fn read(&mut self, top: u32) -> usize {
             self.saw();
             for pages in 0..100 {
-                let Some(ask) = self.earlier.next(top) else {
+                let Some(ask) = self.earlier.next(top, false) else {
                     return pages;
                 };
                 self.take(&self.page(ask));
@@ -235,7 +250,7 @@ mod tests {
     }
 
     #[test]
-    fn rows_are_right_for_the_state_in_which_they_were_compared() {
+    fn rows_that_have_moved_are_never_joined_to_others() {
         let mut lab = Lab::new(printed(0..100));
         lab.read(0);
         // Any new screen: one page is compared, and nothing is told twice.
@@ -271,6 +286,46 @@ mod tests {
         lab.screen();
         lab.take(&page);
         assert_eq!(lab.read(0), 1, "it was compared in an older state");
+    }
+
+    #[test]
+    fn each_reading_starts_anew() {
+        let mut lab = Lab::new(printed(0..100));
+        lab.read(0);
+        // The same command again, in as many rows: its first and last ones are the same.
+        for row in &mut lab.rows[40..60] {
+            *row = format!("other {row}");
+        }
+        lab.screen();
+        let ask = lab.earlier.next(0, true).unwrap();
+        let page = lab.page(ask);
+        assert!(lab.take(&page).fresh);
+        lab.read(0);
+        lab.all_right();
+        // Within one reading, rows further up say nothing about those next to the screen.
+        let mut lab = Lab::new(printed(0..200));
+        lab.read(150);
+        lab.rows[199] = "other".into();
+        lab.screen();
+        let page = lab.ask(100);
+        let known = lab.take(&page);
+        assert!(!known.fresh && !known.newest);
+        lab.read(100);
+        assert_eq!(lab.shown[199].as_deref(), Some("other"));
+        // Nor do those next to the screen about the ones further up: here only the oldest
+        // known row is as it was.
+        let mut lab = Lab::new(printed(0..200));
+        lab.read(150);
+        let oldest = lab.earlier.start as usize;
+        for row in &mut lab.rows[oldest + 1..160] {
+            *row = format!("other {row}");
+        }
+        lab.screen();
+        assert_eq!(lab.read(150), 1);
+        let page = lab.ask(0);
+        assert!(lab.take(&page).fresh);
+        lab.read(0);
+        lab.all_right();
     }
 
     #[test]

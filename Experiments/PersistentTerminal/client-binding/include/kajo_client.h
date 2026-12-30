@@ -70,11 +70,13 @@ char *kajo_client_ssh(const char *request);
 // Search is literal, case-sensitive, 1..512 UTF-8 bytes, no control characters.
 // Neither operation needs control. An unsupported request returns an error.
 //
-// {"act":"earlier","from":N} reads the rows above the running screen for an app that shows
-// them in place: the rows from N on, counted from the oldest, of the screen's "above". Each
+// {"act":"earlier","from":N,"anew":B} reads the rows above the running screen for an app
+// that shows them in place: from N on, counted from the oldest, of the screen's "above". Each
 // call asks for one page of at most 32 rows and answers {"ok":true} also where all of it is
 // known or a page is on its way, so call it again after each "earlier" and each screen
-// while rows of interest are missing. It needs no control.
+// while rows of interest are missing. "anew" is for an app that holds no rows: keep them
+// only while a person reads, since later they can be others, even if as many are there. It
+// needs no control.
 //
 // {"act": "control"} | {"act": "release"} | {"act": "submit", "id": N, "text": "..."}
 // | {"act": "key", "key": "interrupt" | "tab" | "escape" | "backspace" | "up" | "down" | "left"
@@ -112,10 +114,10 @@ char *kajo_client_act(uint64_t session, const char *intent);
 // live grid; the returned lines never include it. Never join handles, sessions
 // or cuts. Restart from newest after expiry. Disconnect ends pending reads.
 //   {"event":"earlier", "status":"ready" | "expired" | "unavailable"}
-// Ready has "start", "lines" and "wraps" as above, each row once, "sequence", and
-// "fresh": forget all rows told before, they have moved. Otherwise those were compared, and
-// all of them are right for the screen with this sequence. After a later one they can have
-// moved, even if as many are there: ask again before showing them. Expired: the terminal printed meanwhile, ask again.
+// Ready has "start", "lines" and "wraps" as above, each row once, "sequence",
+// "fresh": forget all rows told before, they have moved, and "newest": the rows fit to the
+// screen with this sequence, with none missing between. Expired: the terminal printed
+// meanwhile, ask again.
 //   {"event": "screen", "status": "live" | "ended" | "last-seen" | ..., "sequence", "text", "widths",
 //    "lines", "cursor", "cursor_visible", "scrolls", ...}
 //   {"event": "receipt", "state": "written" | "partly-written" | "refused" | "busy" |

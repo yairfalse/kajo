@@ -80,7 +80,9 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     private var above = Above()
     private lazy var aboveView = AboveView(like: terminal.model.painter, font: Look.terminal as CTFont)
     /// The person looks at rows above the screen, which more output does not move.
-    private var reading = false
+    private var reading: Bool = false {
+        didSet { if reading != oldValue { above.begin() } }
+    }
     /// Where a page key is taking the well, until it has arrived.
     private var goal: CGFloat?
     private let read = Press("Read and copy the text", .outline)
@@ -135,6 +137,8 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         well.indicatorStyle = .white
         well.delegate = self
         well.bouncesZoom = false
+        // A tap on the status bar would jump over a thousand rows that are not read yet.
+        well.scrollsToTop = false
         well.addSubview(terminal)
         well.isAccessibilityElement = true
         well.accessibilityLabel = "The terminal's screen"
@@ -323,9 +327,10 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             }
         }
         defer { reshape() }
-        guard painted.width > 0, well.bounds.width > 0 else { return }
+        guard painted.width > 0 else { return }
+        // First: in the page's very first pass, only this gives the well a width.
         let room = max(writing ? 88 : 160, room(for: well))
-        guard well.bounds.width != wellWidth || abs(room - wellRoom) > 0.5 else { return }
+        guard well.bounds.width > 0, well.bounds.width != wellWidth || abs(room - wellRoom) > 0.5 else { return }
         (wellWidth, wellRoom) = (well.bounds.width, room)
         let whole = min(1, wellWidth / painted.width)
         well.minimumZoomScale = whole
@@ -550,7 +555,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     /// The rows above that can be reached: all, or without a connection those that were read
     /// where nothing is missing between them and the screen.
     private var reach: Int {
-        composing.connected ? total : above.shown && above.end == total ? above.rows.count : 0
+        composing.connected ? total : above.end == total ? above.rows.count : 0
     }
 
     private var rowHeight: CGFloat { terminal.model.painter.cell.height * well.zoomScale }
@@ -585,13 +590,12 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
 
     private func readAbove(_ first: Int, moving: Bool = false) {
         guard composing.connected, above.asks(from: first, of: total, moving: moving) else { return }
-        shared.readAbove(from: max(0, first - 48))
+        shared.readAbove(from: max(0, first - 48), anew: above.rows.isEmpty)
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         guard scrollView === well else { return }
         goal = nil
-        readAbove(total, moving: true)
     }
 
     private func pageAbove(_ way: Int) -> Bool {
@@ -600,7 +604,6 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         let step = max(rowHeight, well.bounds.height - 2 * rowHeight)
         // From where the key before this one is still going: two make two pages.
         let y = min(most, max(-well.contentInset.top, (goal ?? well.contentOffset.y) + CGFloat(way) * step))
-        readAbove(total, moving: true)
         // On the way back the rows stay until it has arrived.
         if y < -1 { (reading, follows) = (true, false) }
         head(for: y)
@@ -611,9 +614,10 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         let moves = !UIAccessibility.isReduceMotionEnabled && abs(y - well.contentOffset.y) > 1
         goal = moves ? y : nil
         well.setContentOffset(CGPoint(x: well.contentOffset.x, y: y), animated: moves)
+        // At the oldest row there is nowhere to go, but the person asked to.
         if !moves {
             lookedAbove()
-            placeAbove()
+            placeAbove(moving: true)
         }
     }
 
@@ -687,7 +691,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     ) {
         let sameWidth = grid?.columns == columns
         grid = (columns, rows)
-        above.saw(sequence: sequence, reading: reading && sameWidth && count >= total)
+        above.saw(sequence: sequence)
         sawAbove(count, sameWidth: sameWidth)
         if scrolls != self.scrolls {
             self.scrolls = scrolls
@@ -1350,7 +1354,8 @@ extension WatchController {
             while !ready() {
                 guard ContinuousClock.now < deadline else {
                     throw Failure(why: "Waiting for \(what): \(composing.status), \(total) above, \(above.start) to "
-                        + "\(above.end) known, at \(well.contentOffset), in view \(aboveView.lines)")
+                        + "\(above.end) known, at \(well.contentOffset), in view \(aboveView.lines), then "
+                        + "\(drawing.withLock { terminal.model.rows })")
                 }
                 try await Task.sleep(for: .milliseconds(20))
             }
@@ -1362,6 +1367,13 @@ extension WatchController {
             let rows = aboveView.lines.compactMap(number)
             guard rows.count == aboveView.lines.count, zip(rows, rows.dropFirst()).allSatisfy({ $1 == $0 + 1 }) else { return nil }
             return rows
+        }
+        // A screen that comes before the page was laid out for the first time has its size
+        // after that one pass: nothing asks for another.
+        fit(CGSize(width: 680, height: 452))
+        view.layoutIfNeeded()
+        guard well.bounds.width > 0, wellWidth == well.bounds.width, well.zoomScale == fitted, fitted < 1 else {
+            throw Failure(why: "Not sized in the first pass: \(well.bounds.size) at \(well.zoomScale), not \(fitted)")
         }
         func onScreen() -> Int? { drawing.withLock { terminal.model.rows }.first.flatMap(number) }
         try await wait("the shell's rows") { composing.connected && total > 200 }
@@ -1442,19 +1454,41 @@ extension WatchController {
         try await wait("the shell") { !scrolls && total > 60 }
         pressTurn(turnBeside[0])
         try await wait("the page again") { goal == nil && whole() != nil }
-        // Back at the screen, where as many other rows are printed: the old ones are gone.
-        pressTurn(turnBeside[1])
-        try await wait("the way back") { goal == nil && !reading && aboveView.isHidden }
-        fputs("above: mark\n", stderr)
+        // As many other rows are printed while these are read. Back at the screen and up
+        // again, the old ones are gone.
         let count = total
-        try await wait("the mark") { drawing.withLock { terminal.model.rows }.contains("mark") && total == count }
-        pressTurn(turnBeside[0])
-        var old = false
-        try await wait("the page once more") {
-            old = old || !aboveView.isHidden && aboveView.lines.compactMap(number).contains { $0 <= 200 }
-            return goal == nil && whole() != nil
+        /// The page itself has taken that screen in, not only the drawing.
+        func others(_ word: String) -> Bool {
+            drawing.withLock { terminal.model.rows }.contains(word) && total == count && !above.sure
         }
-        guard !old else { throw Failure(why: "Rows that were gone were shown") }
+        fputs("above: mark\n", stderr)
+        try await wait("the mark") { others("mark") }
+        for _ in 0..<2 { pressTurn(turnBeside[1]) }
+        try await wait("the way back") { goal == nil && !reading && aboveView.isHidden }
+        let kept = above.rows.count
+        // An answer can still come then. It is not for the next reading either.
+        take(SessionEvent(["event": "earlier", "status": "ready", "sequence": Int.max, "fresh": true, "newest": true,
+                           "start": 0, "lines": ["late"], "wraps": [false]]))
+        pressTurn(turnBeside[0])
+        guard kept == 0, reading, above.rows.isEmpty else {
+            throw Failure(why: "From one reading to the next: \(kept) rows, then \(above.rows.count)")
+        }
+        try await wait("the page once more") { goal == nil && whole().map { $0[0] > 200 } == true }
+        // And again, but the person stays up there: going on shows that they are others.
+        fputs("above: other\n", stderr)
+        try await wait("the other rows") { others("other") }
+        pressTurn(turnBeside[0])
+        try await wait("the other rows above") { goal == nil && whole().map { $0[0] > 400 } == true }
+        guard reading else { throw Failure(why: "Going on led back to the screen") }
+        // Once more at the oldest row, from where a key can go no further.
+        for _ in 0..<60 where well.contentOffset.y > -well.contentInset.top + 1 {
+            pressTurn(turnBeside[0])
+            try await wait("the way up") { goal == nil }
+        }
+        fputs("above: last\n", stderr)
+        try await wait("the last rows") { others("last") }
+        pressTurn(turnBeside[0])
+        try await wait("the last rows above") { goal == nil && whole().map { $0[0] > 600 } == true }
         startWriting()
         try await wait("the screen again") { well.contentOffset.y >= -0.5 && aboveView.isHidden && !reading }
         fputs("above: read \(total) rows\n", stderr)

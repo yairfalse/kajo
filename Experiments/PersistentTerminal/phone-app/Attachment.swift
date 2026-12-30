@@ -38,7 +38,7 @@ final class Shared: @unchecked Sendable {
     private var session: UInt64?
     /// Reads rows above the screen, off the main thread and past the lane: that carries
     /// what is typed, and reading is not to hold it up.
-    private var read: (@Sendable (Int) -> Void)?
+    private var read: (@Sendable (Int, Bool) -> Void)?
     private let reader = DispatchQueue(label: "kajo.earlier")
     /// Whether and when the session thread attaches again.
     let turn = Turn()
@@ -67,12 +67,12 @@ final class Shared: @unchecked Sendable {
         if let session = lock.withLock({ self.session }) { kajo_client_check(session) }
     }
 
-    func readAbove(from row: Int) {
+    func readAbove(from row: Int, anew: Bool) {
         guard let read = lock.withLock({ self.read }) else { return }
-        reader.async { read(row) }
+        reader.async { read(row, anew) }
     }
 
-    func open(_ next: ActionLane?, session: UInt64? = nil, read: (@Sendable (Int) -> Void)? = nil) {
+    func open(_ next: ActionLane?, session: UInt64? = nil, read: (@Sendable (Int, Bool) -> Void)? = nil) {
         lock.lock()
         let old = lane
         lane = isGone ? nil : next
@@ -116,9 +116,9 @@ final class Shared: @unchecked Sendable {
                     }
                     let lane = ActionLane(write: session.act, close: { kajo_client_cancel(session.id) })
                     let id = session.id
-                    open(lane, session: id, read: { row in
+                    open(lane, session: id, read: { row, anew in
                         // Nothing to do about an answer: a session that is over says so itself.
-                        _ = json(SessionAction.earlier(row).request).withCString { answer(kajo_client_act(id, $0)) }
+                        _ = json(SessionAction.earlier(row, anew: anew).request).withCString { answer(kajo_client_act(id, $0)) }
                     })
                     defer { open(nil) }
                     var refresh: RefreshGroup?

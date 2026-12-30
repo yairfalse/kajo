@@ -6287,6 +6287,8 @@ printf '\033[?1006l\033[?1000l\033[?1049l'; exec cat <&3 > left"#;
                 "above: program\n",
                 "above: shell\n",
                 "above: mark\n",
+                "above: other\n",
+                "above: last\n",
                 "above: passed\n",
             ] {
                 wait_up_to(word, Duration::from_secs(60), || {
@@ -6306,8 +6308,21 @@ printf '\033[?1006l\033[?1000l\033[?1049l'; exec cat <&3 > left"#;
                     fs::write(l.d.join("clear"), b"")?;
                 } else if word.contains("again") {
                     print(15, 1, 100)?;
-                    let text = "until [ -e less ]; do sleep 0.1; done; printf '\\033[?1049h'; until [ -e shell ]; do sleep 0.1; done; printf '\\033[?1049l'; until [ -e mark ]; do sleep 0.1; done; \
-                        printf '\\033[H\\033[2J\\033[3J'; i=201; while [ $i -le 300 ]; do echo row $i; i=$((i+1)); done; printf mark\n";
+                    // As many rows as before each time, but others.
+                    let others = |word: &str, from: u32| {
+                        format!(
+                            "until [ -e {word} ]; do sleep 0.1; done; printf '\\033[H\\033[2J\\033[3J'; i={from}; \
+                             while [ $i -lt {} ]; do echo row $i; i=$((i+1)); done; printf {word}",
+                            from + 100
+                        )
+                    };
+                    let text = format!(
+                        "until [ -e less ]; do sleep 0.1; done; printf '\\033[?1049h'; \
+                         until [ -e shell ]; do sleep 0.1; done; printf '\\033[?1049l'; {}; {}; {}\n",
+                        others("mark", 201),
+                        others("other", 401),
+                        others("last", 601)
+                    );
                     desk.act(serde_json::json!({"act":"submit","id":16,"text":text}))?;
                     while desk.until("receipt")?["state"] != "written" {}
                     desk.act(serde_json::json!({"act":"release"}))?;
@@ -6317,6 +6332,10 @@ printf '\033[?1006l\033[?1000l\033[?1049l'; exec cat <&3 > left"#;
                     fs::write(l.d.join("shell"), b"")?;
                 } else if word.contains("mark") {
                     fs::write(l.d.join("mark"), b"")?;
+                } else if word.contains("other") {
+                    fs::write(l.d.join("other"), b"")?;
+                } else if word.contains("last") {
+                    fs::write(l.d.join("last"), b"")?;
                 }
             }
             println!("{}", said().trim());

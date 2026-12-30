@@ -447,9 +447,9 @@ enum PhoneLogicTests {
             check(!left.composing.outcome.contains("Not sent"), left.composing.outcome)
         }
 
-        func page(_ start: Int, _ lines: [String], fresh: Bool = false, at sequence: Int = 1) -> [String: Any] {
+        func page(_ start: Int, _ lines: [String], fresh: Bool = false, newest: Bool = true, at sequence: Int = 1) -> [String: Any] {
             ["status": "ready", "sequence": sequence, "start": start, "lines": lines, "wraps": lines.map { _ in false },
-             "fresh": fresh]
+             "fresh": fresh, "newest": newest]
         }
 
         test("rows above the screen join what is known, and only a fresh page replaces it") {
@@ -483,50 +483,45 @@ enum PhoneLogicTests {
             check(above.start == 0 && above.end == 1, "\(above)")
         }
 
-        test("rows above the screen are shown once they were compared, and stay while they are read") {
+        test("rows above the screen are kept only while they are read") {
             var above = Above()
-            /// On the page and in the text page alike.
-            func seen(_ yes: Bool) -> Bool {
-                (above.row(0) != nil) == yes && (above.over(Screen(), pressed: -1, of: 1).row == 0) == yes
-            }
-            above.saw(sequence: 5, reading: false)
+            above.saw(sequence: 5)
+            above.begin()
+            above.take(page(0, ["a"], fresh: true, at: 4), columns: 9)
+            check(above.rows.isEmpty, "an answer from before the reading")
+            above.take(page(0, ["a"], at: 5), columns: 9)
+            check(above.rows.isEmpty, "an answer that goes on with rows of the reading before")
             above.take(page(0, ["a"], fresh: true, at: 5), columns: 9)
-            check(seen(true) && above.sure, "\(above)")
-            // Another screen while nobody read: not shown until they were compared for it.
-            above.saw(sequence: 7, reading: false)
-            check(seen(false) && !above.sure, "\(above)")
-            above.saw(sequence: 8, reading: true)
+            check(above.row(0) != nil && above.sure, "\(above)")
+            // More output does not take them away, but they are not put before its screen
+            // until they were found to fit.
+            above.saw(sequence: 6)
+            check(above.row(0) != nil && !above.sure, "\(above)")
+            func text(_ sequence: Int, pressed: Int? = nil) -> String {
+                var screen = Screen()
+                (screen.columns, screen.rows, screen.lines) = (9, 1, [[Run(x: 0, text: "now")]])
+                (screen.above, screen.sequence) = (1, sequence)
+                return Reading(above.over(screen, pressed: pressed, of: 1).screen).text
+            }
+            check(text(5) == "a\nnow" && text(6) == "now" && text(6, pressed: -1) == "a", text(6))
+            above.take(page(1, [], newest: false, at: 6), columns: 9)
+            check(!above.sure && text(6) == "now", "older rows say nothing about the newest")
             above.take(page(1, [], at: 6), columns: 9)
-            check(seen(false) && !above.sure, "an answer from before the reading began")
-            above.take(page(1, [], at: 7), columns: 9)
-            check(seen(true) && !above.sure, "\(above)")
-            above.take(page(1, [], at: 8), columns: 9)
-            check(seen(true) && above.sure, "\(above)")
-            // While they are read they stay, but are not put before a newer screen.
-            above.saw(sequence: 9, reading: true)
-            check(seen(true) && !above.sure, "\(above)")
-            var screen = Screen()
-            (screen.columns, screen.rows, screen.lines) = (9, 1, [[Run(x: 0, text: "now")]])
-            (screen.above, screen.sequence) = (1, 8)
-            check(above.over(screen, pressed: nil, of: 1).screen.rows == 2, "\(above)")
-            screen.sequence = 9
-            check(above.over(screen, pressed: nil, of: 1).screen.rows == 1, "\(above)")
-            check(above.over(screen, pressed: -1, of: 1).screen.lines.first?.first?.text == "a", "\(above)")
+            check(above.sure && text(6) == "a\nnow", "\(above)")
+            above.begin()
+            check(above.rows.isEmpty && !above.sure && text(6, pressed: -1) == "now", "\(above)")
         }
 
-        test("the host is asked for rows that are missing, hidden or may have moved, and no others") {
+        test("the host is asked for rows that are missing or may have moved, and no others") {
             var above = Above()
-            above.saw(sequence: 1, reading: false)
+            above.saw(sequence: 1)
             check(above.asks(from: 60, of: 60, moving: false) && !above.asks(from: 0, of: 0, moving: true), "none known")
             above.take(page(28, (28..<60).map { "\($0)" }, fresh: true), columns: 9)
             check(!above.asks(from: 44, of: 60, moving: true), "all there")
             check(above.asks(from: 43, of: 60, moving: false) && above.asks(from: 44, of: 61, moving: false), "missing")
-            // Another screen while they are read, then one after the reading.
-            above.saw(sequence: 2, reading: true)
+            above.saw(sequence: 2)
             check(!above.asks(from: 44, of: 60, moving: false) && above.asks(from: 44, of: 60, moving: true), "moved")
-            above.saw(sequence: 3, reading: false)
-            check(above.asks(from: 44, of: 60, moving: false), "hidden")
-            above.take(page(0, (0..<32).map { "\($0)" }, fresh: true, at: 3), columns: 9)
+            above.take(page(0, (0..<32).map { "\($0)" }, fresh: true, at: 2), columns: 9)
             check(!above.asks(from: 0, of: 32, moving: true), "from the oldest on")
         }
 

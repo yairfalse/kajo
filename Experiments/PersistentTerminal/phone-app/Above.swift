@@ -8,53 +8,58 @@ struct Above {
     private(set) var start = 0
     private(set) var rows: [[Run]] = []
     var end: Int { start + rows.count }
-    /// The last screen, the last one before the person began to read, and the one for which
-    /// the rows were last compared with the host's. They can have moved in a later one.
-    private var seen = 0, before = 0, compared = -1
-    /// They are right for the last screen.
-    var sure: Bool { compared >= seen }
-    /// They were compared since the person began to read, so they can be shown. More output
-    /// does not take them away again: they are what is being read.
-    var shown: Bool { compared >= before }
+    /// The last screen, the last one before the person began to read, and the one to which
+    /// the rows were last found to fit.
+    private var seen = 0, before = 0, fits = -1
+    var sure: Bool { fits >= seen }
 
     func row(_ number: Int) -> [Run]? {
-        shown && (start..<end).contains(number) ? rows[number - start] : nil
+        (start..<end).contains(number) ? rows[number - start] : nil
+    }
+
+    /// The person begins to read, or goes back to the screen. Nothing is kept from one time
+    /// to the next: the host may have other rows by then, even if as many.
+    mutating func begin() {
+        let last = seen
+        self = Above()
+        (seen, before) = (last, last)
     }
 
     /// Whether to ask the host, with this row the first in view: also a little ahead of it.
-    /// Rows that are all there are compared again when the person goes on (`moving`), not at
+    /// Rows that are all there are looked at again when the person goes on (`moving`), not at
     /// each new screen: a program that only draws a spinner costs nothing.
     func asks(from first: Int, of total: Int, moving: Bool) -> Bool {
-        total > 0 && (!shown || moving && !sure || end != total || start > max(0, first - 16))
+        total > 0 && (rows.isEmpty || moving && !sure || end != total || start > max(0, first - 16))
     }
 
-    mutating func saw(sequence: Int, reading: Bool) {
-        seen = sequence
-        if !reading { before = sequence }
-    }
+    mutating func saw(sequence: Int) { seen = sequence }
 
-    /// The rows an event brings. It can come after a screen that is newer than its rows.
+    /// The rows an event brings. It can come after a screen that is newer than its rows, but
+    /// one from before the reading is of no use, nor one that goes on with rows that are not
+    /// here.
     mutating func take(_ event: [String: Any], columns: Int) {
         guard let sequence = event["sequence"] as? Int, let at = event["start"] as? Int,
             let lines = event["lines"] as? [String], let wraps = event["wraps"] as? [Bool], lines.count == wraps.count
         else { return }
+        let fresh = event["fresh"] as? Bool == true
+        guard sequence >= before, fresh || !rows.isEmpty else { return }
         let new = zip(lines, wraps).map { Self.runs($0, wraps: $1, columns: columns) }
-        if event["fresh"] as? Bool == true {
+        if fresh {
             (start, rows) = (at, new)
         } else if at + new.count == start {
             (start, rows) = (at, new + rows)
         } else if at == end {
             rows += new
         }
-        compared = sequence
+        if event["newest"] as? Bool == true { fits = sequence }
     }
 
     /// The screen with the rows above it, for reading as text, and where a pressed row is in
     /// that: below zero it is one of those above, counted from the screen it was pressed on.
-    /// Where they may not belong right before the screen, it is the one or the other alone.
+    /// Where they are not known to fit to the screen, it is the one or the other alone.
     func over(_ screen: Screen, pressed row: Int?, of total: Int) -> (screen: Screen, row: Int?) {
-        let joins = compared == screen.sequence && end == screen.above
-        guard shown, !rows.isEmpty, joins || row ?? 0 < 0 else { return (screen, row) }
+        let joins = fits == screen.sequence && end == screen.above
+        guard !rows.isEmpty, joins || row ?? 0 < 0 else { return (screen, row) }
         var all = screen
         all.lines = joins ? rows + screen.lines : rows
         all.rows = all.lines.count

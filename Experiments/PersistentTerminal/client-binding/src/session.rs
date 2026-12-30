@@ -307,7 +307,8 @@ impl Session {
         if st.history.is_some() || st.core.history.waiting() {
             return Ok(());
         }
-        let Some((before, limit)) = st.earlier.next(top) else {
+        let anew = intent["anew"].as_bool().unwrap_or(false);
+        let Some((before, limit)) = st.earlier.next(top, anew) else {
             return Ok(());
         };
         let cut = (seq, earlier::above(&st.core.replica.grid().meta));
@@ -641,7 +642,7 @@ impl State {
         let known = self.earlier.take(&page);
         let (lines, wraps): (Vec<_>, Vec<_>) = known.rows.into_iter().unzip();
         json!({"event":"earlier", "status":"ready", "sequence":page.sequence, "fresh":known.fresh,
-            "start":known.start, "lines":lines, "wraps":wraps})
+            "newest":known.newest, "start":known.start, "lines":lines, "wraps":wraps})
     }
 
     fn broken(&mut self, why: &str) {
