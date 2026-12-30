@@ -81,6 +81,7 @@ impl Ledger {
 }
 const REPLY_PENDING: &str = "terminal reply pending; no input written";
 const REPLY_FAILED: &str = "terminal reply failed; input disabled";
+const TOO_LONG: &str = "a line of this text is too long for a program that reads whole lines, as a shell does while it starts; nothing was written";
 const RETRY_MIN: Duration = Duration::from_millis(5);
 #[derive(Clone)]
 struct Tx {
@@ -699,6 +700,7 @@ impl Owner {
         {
             self.lease = None;
         }
+        let keys = io::line_keys(&self.exec.master);
         let receipt = if self.exec.eof {
             answer(Outcome::Refused, 0, "terminal stream ended")
         } else if !self.lease.as_ref().is_some_and(|x| io::same(&x.0, &r.key)) {
@@ -719,6 +721,8 @@ impl Owner {
             )
         } else if let Err(why) = self.exec.before_input() {
             answer(Outcome::Refused, 0, why)
+        } else if (keys.as_ref()).is_some_and(|keys| !self.exec.line.takes(text, keys)) {
+            answer(Outcome::Refused, 0, TOO_LONG)
         } else if !caller.load(Ordering::Acquire) || peer.is_some_and(io::peer_closed) {
             // The caller gave up waiting (a relay says "may have been sent" after its
             // patience) and may already be submitting the next one: never write this
@@ -732,6 +736,7 @@ impl Owner {
         } else {
             let (done, error) = io::write_counted(&self.exec.master, text, PTY_WRITE);
             self.submitted += done as u64;
+            self.exec.line.wrote(&text[..done], keys.as_ref());
             let why = match &error {
                 Some(e) => format!("{done} of {total} bytes reached the terminal, then: {e}"),
                 None if done < text.len() => {

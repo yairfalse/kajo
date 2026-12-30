@@ -3356,6 +3356,37 @@ fn send_says_what_happened_and_the_relay_refuses_what_it_must() -> R<()> {
 }
 
 #[test]
+fn a_line_that_the_terminal_would_cut_is_refused_until_the_program_reads_keys() -> R<()> {
+    let l = lab("ll")?;
+    let id = l.cli(&["create", "long", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let send = |text: &str| -> R<serde_json::Value> {
+        let o = l.cmd().args(["send", &id, text]).output()?;
+        Ok(serde_json::from_slice(o.stdout.trim_ascii())?)
+    };
+    send(
+        "echo a > lines; head -n 1 > short; stty raw -echo; echo b > keys; head -c 6000 > long; stty sane; echo c > end\n",
+    )?;
+    l.file("lines")?;
+    let long = "a".repeat(6000);
+    let v = send(&long)?;
+    assert_eq!(v["state"], "refused", "{v}");
+    assert_eq!(v["written"], 0, "{v}");
+    assert!(v["why"].as_str().unwrap().contains("whole lines"), "{v}");
+    // Nothing of it is in the way of what comes next, but what was sent of a line counts.
+    let part = "b".repeat(if cfg!(target_os = "macos") { 600 } else { 2100 });
+    assert_eq!(send(&part)?["state"], "written");
+    assert_eq!(send(&part)?["state"], "refused");
+    send("\n")?;
+    l.file("keys")?;
+    assert_eq!(l.file("short")?.trim(), part);
+    assert_eq!(send(&long)?["state"], "written");
+    l.file("end")?;
+    assert_eq!(l.file("long")?, long);
+    Ok(())
+}
+
+#[test]
 fn a_second_submission_while_one_is_outstanding_is_busy_not_queued() -> R<()> {
     let l = lab("rb")?;
     let id = l.cli(&["create", "busy", l.d.to_str().unwrap()])?;
