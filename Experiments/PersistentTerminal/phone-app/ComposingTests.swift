@@ -1672,6 +1672,30 @@ enum PhoneLogicTests {
             check(still == nil, "an endless wait ended by itself: \(String(describing: still))")
         }
 
+        test("another network ends a wait for a time, never a wait for the person") {
+            let turn = Turn()
+            let long = waited(turn, limit: 3) {
+                turn.decide(15)
+                Thread.sleep(forTimeInterval: 0.2)
+                turn.move()
+            }
+            check(long?.again == true && (long?.took ?? 9) < 2, "\(String(describing: long))")
+            let early = waited(turn, limit: 3) {
+                turn.move()
+                turn.decide(15)
+            }
+            check(early?.again == true && (early?.took ?? 9) < 2, "\(String(describing: early))")
+            // The phone may be locked: only the person ends this one.
+            let person = Turn()
+            let still = waited(person, limit: 3) {
+                person.decide(.infinity)
+                person.move()
+                Thread.sleep(forTimeInterval: 0.5)
+                person.hurry()
+            }
+            check(still?.again == true && (still?.took ?? 0) >= 0.45, "\(String(describing: still))")
+        }
+
         test("coming back while the screen is still deciding is not lost") {
             let turn = Turn()
             let kept = waited(turn, limit: 3) {

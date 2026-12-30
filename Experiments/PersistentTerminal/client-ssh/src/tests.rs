@@ -289,3 +289,120 @@ fn a_typed_address_gets_its_port_and_ipv6_its_brackets() {
         assert!(address(typed).is_err(), "{typed}");
     }
 }
+
+/// Carries bytes between the app and `port`, and can stop doing so without a word, as a
+/// network does. `slow` waits before each piece from the host.
+struct Network {
+    port: u16,
+    silent: Arc<AtomicBool>,
+}
+impl Network {
+    fn to(port: u16, slow: Duration) -> Self {
+        let here = TcpListener::bind("[::1]:0").unwrap();
+        let network = Self {
+            port: here.local_addr().unwrap().port(),
+            silent: Arc::default(),
+        };
+        let silent = network.silent.clone();
+        thread::spawn(move || {
+            let app = here.accept().unwrap().0;
+            let host = TcpStream::connect(("::1", port)).unwrap();
+            let carry = |mut from: TcpStream, mut to: TcpStream, wait: Duration| {
+                let silent = silent.clone();
+                thread::spawn(move || {
+                    let mut piece = [0; 16 * 1024];
+                    while let Ok(n @ 1..) = from.read(&mut piece) {
+                        thread::sleep(wait);
+                        // What is lost here is never made up for, and nothing is closed.
+                        if !silent.load(Ordering::SeqCst) && to.write_all(&piece[..n]).is_err() {
+                            break;
+                        }
+                    }
+                })
+            };
+            let up = carry(
+                app.try_clone().unwrap(),
+                host.try_clone().unwrap(),
+                Duration::ZERO,
+            );
+            let _ = carry(host, app, slow).join();
+            let _ = up.join();
+        });
+        network
+    }
+}
+
+/// Runs `command` through a network of its own.
+fn through(name: &str, command: &str, slow: Duration) -> (Sshd, Network, Connection) {
+    let s = sshd(name, &public_line(&secret()));
+    let offered = host_key(&format!("[::1]:{}", s.port), Duration::from_secs(5)).unwrap();
+    let network = Network::to(s.port, slow);
+    let mut route = route(&s, Key::Seed(secret()), offered.line);
+    route.address = format!("[::1]:{}", network.port);
+    route.command = command.into();
+    let connection = connect(&route, Duration::from_secs(10)).unwrap();
+    (s, network, connection)
+}
+
+/// How long until the output ends, at most ten seconds.
+fn ends(mut output: PipeReader) -> Option<Duration> {
+    let (tell, ended) = mpsc::channel();
+    let start = Instant::now();
+    thread::spawn(move || {
+        let _ = std::io::copy(&mut output, &mut std::io::sink());
+        let _ = tell.send(start.elapsed());
+    });
+    ended.recv_timeout(Duration::from_secs(10)).ok()
+}
+
+#[test]
+fn a_silent_network_ends_the_connection_soon_and_sooner_when_asked() {
+    for asked in [false, true] {
+        let (_s, network, c) = through(&format!("silent{asked}"), "cat", Duration::ZERO);
+        network.silent.store(true, Ordering::SeqCst);
+        if asked {
+            c.hang_up.check();
+        }
+        let took = ends(c.output).expect("it never ended");
+        let (least, most) = match asked {
+            true => (ANSWER, 2 * QUIET),
+            false => (2 * QUIET, 6 * QUIET),
+        };
+        assert!(
+            took >= least.mul_f32(0.9) && took < most,
+            "{asked}: {took:?}"
+        );
+    }
+}
+
+#[test]
+fn a_connection_that_answers_stays() {
+    let (_s, _network, mut c) = through("answers", "cat", Duration::ZERO);
+    for _ in 0..3 {
+        c.hang_up.check();
+        c.hang_up.check();
+        thread::sleep(ANSWER);
+    }
+    // Quiet for longer than a silent one lasts.
+    thread::sleep(4 * QUIET);
+    c.input.write_all(b"still here").unwrap();
+    let mut said = [0; 10];
+    c.output.read_exact(&mut said).unwrap();
+    assert_eq!(&said, b"still here");
+}
+
+#[test]
+fn on_a_slow_connection_the_answer_may_wait_behind_the_output() {
+    // About a second and a half for all of it, in pieces that never take long.
+    let command = "head -c 500000 /dev/zero; cat";
+    let (_s, _network, mut c) = through("behind", command, Duration::from_millis(50));
+    c.hang_up.check();
+    let start = Instant::now();
+    let mut all = vec![0; 500_000];
+    c.output.read_exact(&mut all).unwrap();
+    assert!(start.elapsed() > ANSWER, "too fast to show anything");
+    c.input.write_all(b"still here").unwrap();
+    let mut said = [0; 10];
+    c.output.read_exact(&mut said).unwrap();
+    assert_eq!(&said, b"still here");
+}

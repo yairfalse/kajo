@@ -5298,6 +5298,29 @@ mod ssh_route {
     }
 
     #[test]
+    fn over_ssh_an_app_that_doubts_a_silent_connection_soon_knows() -> R<()> {
+        let l = lab("dc")?;
+        let id = l.cli(&["create", "doubt", l.d.to_str().unwrap()])?;
+        let _cleanup = Cleanup(&l, &id);
+        let s = sshd(&l)?;
+        let proxy = Proxy::to(s.port)?;
+        let b = bind_ssh(&l, &id, &s, proxy.port, &s.host_key, &s.key_file)?;
+        assert_eq!(b.until("role")?["role"], "observer");
+        // Nothing arrives any more, and nothing says so.
+        proxy.down.store(true, Ordering::SeqCst);
+        let start = Instant::now();
+        kajo_client_binding::kajo_client_check(b.s);
+        b.until("disconnected")?;
+        let took = start.elapsed();
+        assert!(took > Duration::from_secs(2), "{took:?}");
+        assert!(took < Duration::from_secs(8), "{took:?}");
+        // A session that is over, or never was, is no error.
+        kajo_client_binding::kajo_client_check(b.s);
+        kajo_client_binding::kajo_client_check(u64::MAX);
+        Ok(())
+    }
+
+    #[test]
     fn over_ssh_a_cut_before_the_host_takes_a_submission_writes_nothing() -> R<()> {
         let l = lab("sa")?;
         let id = l.cli(&["create", "cut-a", l.d.to_str().unwrap()])?;
@@ -6157,6 +6180,13 @@ mod ssh_route {
                 return Err("terminal output changed during the cursor probe".into());
             }
             proxy.cut_connections();
+            for reason in ["away", "moved"] {
+                phase(&format!("watch: silent {reason}"))?;
+                proxy.down.store(true, Ordering::SeqCst);
+                fs::write(format!("{}.released.{reason}", ssh.key_file), b"ok")?;
+                phase(&format!("watch: noticed {reason}"))?;
+                proxy.cut_connections();
+            }
             phase("watch: final")?;
             // Of the four Tabs asked for, one was refused and one was given up. The other two
             // may arrive: a key has no receipt, so one can still go with the connection.

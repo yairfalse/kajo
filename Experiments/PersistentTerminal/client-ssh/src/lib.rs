@@ -35,6 +35,14 @@ use std::{
 /// the connection, its thread and the socket alive.
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
 
+/// A network can go silent without an error. After this long without a byte from the host
+/// it is asked for a sign of life, and a connection on which nothing came after three of
+/// them ends: 15 seconds in all.
+const QUIET: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5000 });
+/// How long the host has to answer [`HangUp::check`]. What still arrives before the answer
+/// starts it again: on a slow connection the answer waits behind it.
+const ANSWER: Duration = Duration::from_millis(if cfg!(test) { 600 } else { 3000 });
+
 /// Where and how to reach a host.
 pub struct Route {
     /// `host:port`.
@@ -298,10 +306,21 @@ pub struct Connection {
 /// queued before it has been taken, which a host that stops reading can prevent: to be
 /// sure, hang up (the binding always does when a session closes).
 #[derive(Clone)]
-pub struct HangUp(Arc<tokio::sync::Notify>);
+pub struct HangUp(Arc<Asked>);
+#[derive(Default)]
+struct Asked {
+    end: tokio::sync::Notify,
+    check: tokio::sync::Notify,
+}
 impl HangUp {
     pub fn hang_up(&self) {
-        self.0.notify_one();
+        self.0.end.notify_one();
+    }
+    /// Asks the host for a sign of life and ends the connection if none comes soon. For
+    /// when the app has a reason to doubt it: it was away, or the network changed.
+    /// Returns at once.
+    pub fn check(&self) {
+        self.0.check.notify_one();
     }
 }
 
@@ -377,7 +396,7 @@ pub fn connect_classified(route: &Route, timeout: Duration) -> Result<Connection
     let (output, to_app) = std::io::pipe().map_err(|e| e.to_string())?;
     let (from_app, input) = std::io::pipe().map_err(|e| e.to_string())?;
     let (ready, started) = mpsc::channel();
-    let hang_up = HangUp(Arc::new(tokio::sync::Notify::new()));
+    let hang_up = HangUp(Arc::default());
     let ending = hang_up.0.clone();
     let setup = Setup {
         address: route.address.clone(),
@@ -427,7 +446,7 @@ async fn run(
     ready: mpsc::Sender<Result<(), ConnectError>>,
     mut to_app: PipeWriter,
     mut from_app: PipeReader,
-    hang_up: Arc<tokio::sync::Notify>,
+    asked: Arc<Asked>,
 ) {
     let refused = Arc::new(AtomicBool::new(false));
     let handler = Pinned {
@@ -436,8 +455,8 @@ async fn run(
     };
     let started = tokio::time::timeout(setup.timeout, async {
         let config = Arc::new(Config {
-            keepalive_interval: Some(Duration::from_secs(10)),
-            keepalive_max: 3,
+            keepalive_interval: Some(QUIET),
+            keepalive_max: 2,
             nodelay: true,
             ..Default::default()
         });
@@ -490,7 +509,7 @@ async fn run(
     }
     // The app's input, read on a thread of its own: a pipe read blocks.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
-    let input_ended = hang_up.clone();
+    let input_ended = asked.clone();
     let reading = thread::Builder::new()
         .name("kajo-ssh-input".into())
         .spawn(move || {
@@ -507,7 +526,7 @@ async fn run(
                     Err(_) => break,
                 }
             }
-            input_ended.notify_one();
+            input_ended.end.notify_one();
         });
     if reading.is_err() {
         return;
@@ -530,6 +549,9 @@ async fn run(
     // that stops reading) or a command still running (the host closes a channel only
     // once the command's output closes).
     let mut deadline: Option<tokio::time::Instant> = None;
+    // The answer that a check waits for, and until when.
+    let mut answer = None;
+    let mut until = tokio::time::Instant::now();
     loop {
         let grace = async {
             match deadline {
@@ -544,19 +566,29 @@ async fn run(
                     if to_app.write_all(&data).is_err() {
                         break;
                     }
+                    until = tokio::time::Instant::now() + ANSWER;
                 }
                 Some(ChannelMsg::Eof | ChannelMsg::Close) | None => break,
                 Some(_) => {}
             },
             _ = give_up.notified() => break,
-            _ = hang_up.notified(), if deadline.is_none() => {
+            _ = asked.end.notified(), if deadline.is_none() => {
                 deadline = Some(tokio::time::Instant::now() + CLOSE_GRACE);
             }
+            _ = asked.check.notified(), if answer.is_none() => {
+                answer = Some(Box::pin(session.send_ping()));
+                until = tokio::time::Instant::now() + ANSWER;
+            }
+            _ = async { answer.as_mut().expect("asked").await }, if answer.is_some() => {
+                answer = None;
+            }
+            _ = tokio::time::sleep_until(until), if answer.is_some() => break,
             _ = grace => break,
         }
     }
     // The app sees the end of the output; the host sees the connection go.
     drop(to_app);
+    drop(answer);
     sending.abort();
     let _ = session
         .disconnect(russh::Disconnect::ByApplication, "", "")
