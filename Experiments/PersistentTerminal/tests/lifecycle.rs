@@ -1526,11 +1526,40 @@ fn pages_of_history_are_of_one_state_also_in_the_middle_of_a_frame() -> R<()> {
     l.file("one")?;
     let page: serde_json::Value = serde_json::from_str(&l.cli(&["history", &id, "0", "4"])?)?;
     let cut = page["sequence"].to_string();
+    // Nothing new came, also when the frame has taken too long.
+    for wait in [0, 1300] {
+        thread::sleep(Duration::from_millis(wait));
+        l.cli(&["history", &id, "4", "4", &cut])?;
+    }
     fs::write(l.d.join("go"), b"")?;
     l.file("two")?;
     let next = l.cli(&["history", &id, "4", "4", &cut]);
     let why = next.unwrap_err().to_string();
     assert!(why.contains("history changed"), "{why}");
+    Ok(())
+}
+
+#[test]
+fn one_who_comes_in_a_frame_that_never_ends_does_not_delay_what_comes_later() -> R<()> {
+    let l = lab("ml")?;
+    let id = l.cli(&["create", "late", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.attach(&id, "control")?;
+    let mut watcher = Watcher::new(&l, &id)?;
+    p.send(
+        5,
+        b"printf '\\033[?2026hop%s' en; echo $$ > held; sleep 2; printf 'aft%s' er; echo $$ > late; sleep 9\n",
+    )?;
+    l.file("held")?;
+    cells_of(&l, &id)?;
+    l.file("late")?;
+    let begun = Instant::now();
+    watcher.screens("after")?;
+    assert!(
+        begun.elapsed() < Duration::from_millis(600),
+        "{:?}",
+        begun.elapsed()
+    );
     Ok(())
 }
 

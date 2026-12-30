@@ -414,8 +414,10 @@ fn history_reply(term: &Engine, sequence: u64, q: HistoryRequest) -> Vec<u8> {
 
 struct Owner {
     exec: Execution,
-    /// Since when the program is in the middle of a frame that viewers have not seen.
+    /// Since when the program is in the middle of a frame, also if a part of it was shown.
     held: Option<Instant>,
+    /// There is output that viewers have not seen.
+    unseen: bool,
     reader_failed: Arc<AtomicBool>,
     stop_outcome: Option<&'static [u8]>,
     seq: u64,
@@ -440,6 +442,7 @@ fn new_owner(exec: Execution, inc: [u8; 16], key: [u8; 32]) -> Owner {
     Owner {
         exec,
         held: None,
+        unseen: false,
         reader_failed: Arc::new(AtomicBool::new(false)),
         stop_outcome: None,
         seq: 0,
@@ -474,24 +477,30 @@ impl Owner {
     /// Shows what arrived, unless it is a part of a frame. One that takes longer than
     /// `execution::WHOLE` is shown as it is, as a program can forget to end it.
     fn show(&mut self) -> Result<()> {
+        self.unseen = true;
+        self.show_whole()
+    }
+    /// Shows what is left to show if no frame is being drawn, or for too long.
+    fn show_whole(&mut self) -> Result<()> {
         if self.exec.term.held()? {
             if self.held.get_or_insert_with(Instant::now).elapsed() < execution::WHOLE {
                 return Ok(());
             }
             self.exec.term.let_go()?;
         }
-        self.event(VT, b"");
+        self.held = None;
+        self.show_part();
         Ok(())
     }
-    /// Shows a frame that is not finished as it is.
+    /// Shows a frame that is not finished as it is. It still has to end in time.
     fn show_part(&mut self) {
-        if self.held.is_some() {
+        if self.unseen {
             self.event(VT, b"");
         }
     }
     fn event(&mut self, k: u8, p: &[u8]) {
         // An end carries no screen, so it comes after the last one.
-        if self.held.take().is_some() && k == END {
+        if std::mem::take(&mut self.unseen) && k == END {
             self.event(VT, b"");
         }
         self.seq += 1;
@@ -1173,7 +1182,7 @@ fn run_owner(
                 owner.exec.flush_replies();
                 owner.exec.reap()?;
                 if owner.held.is_some() {
-                    owner.show()?;
+                    owner.show_whole()?;
                 }
             }
             Err(_) => break,
