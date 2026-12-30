@@ -448,8 +448,8 @@ enum PhoneLogicTests {
         }
 
         test("rows above the screen join what is known, and only a fresh page replaces it") {
-            func page(_ start: Int, _ lines: [String], fresh: Bool = false, status: String = "ready") -> [String: Any] {
-                ["status": status, "start": start, "lines": lines, "wraps": lines.map { _ in false }, "fresh": fresh]
+            func page(_ start: Int, _ lines: [String], fresh: Bool = false) -> [String: Any] {
+                ["status": "ready", "start": start, "lines": lines, "wraps": lines.map { _ in false }, "fresh": fresh]
             }
             var above = Above()
             above.take(page(4, ["e", "f"], fresh: true), columns: 9)
@@ -458,7 +458,8 @@ enum PhoneLogicTests {
             check(above.start == 2 && above.rows.compactMap(\.first?.text) == ["c", "d", "e", "f", "g"], "\(above)")
             check(above.row(1) == nil && above.row(7) == nil && above.row(6)?.first?.text == "g", "\(above)")
             // An answer that came too late, or one with a gap, changes nothing.
-            above.take(page(0, ["x"], status: "expired"), columns: 9)
+            above.take(["status": "expired"], columns: 9)
+            above.take(page(0, ["x"]), columns: 9)
             above.take(page(9, ["x"]), columns: 9)
             check(above.start == 2 && above.end == 7, "\(above)")
             // The text page has them where nothing is missing before the screen.

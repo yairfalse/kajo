@@ -1423,14 +1423,22 @@ extension WatchController {
         fputs("above: full\n", stderr)
         try await wait("the last row") { drawing.withLock { terminal.model.rows }.contains("row 3000") }
         try await Task.sleep(for: .milliseconds(300))
-        guard total < 2000, reading || abs(well.contentOffset.y) < 1 || follows else {
-            throw Failure(why: "Left at \(well.contentOffset.y) with \(total) rows, reading \(reading)")
-        }
+        guard total < 2000 else { throw Failure(why: "The terminal is not full with \(total) rows") }
         for _ in 0..<2 { pressTurn(turnBeside[0]) }
         try await wait("the rows of a full terminal") { goal == nil && whole() != nil && above.end == total }
         guard let edge = above.row(total - 1)?.first?.text, let last = number(edge), onScreen() == last + 1 else {
             throw Failure(why: "In a full terminal, \(above.rows.suffix(2)) is above \(onScreen() ?? 0)")
         }
+        // Cleared while they are read: back at the screen, not in the empty room they leave.
+        fputs("above: clear\n", stderr)
+        try await wait("the rows to go") { total == 0 }
+        guard !reading, aboveView.isHidden, well.contentOffset.y >= -0.5 else {
+            throw Failure(why: "Left at \(well.contentOffset.y) after the rows were cleared")
+        }
+        fputs("above: again\n", stderr)
+        try await wait("rows to be printed again") { total > 60 }
+        pressTurn(turnBeside[0])
+        try await wait("a page of them") { goal == nil && whole() != nil }
         startWriting()
         try await wait("the screen again") { well.contentOffset.y >= -0.5 && aboveView.isHidden && !reading }
         fputs("above: read \(total) rows\n", stderr)

@@ -258,7 +258,7 @@ mod tests {
         read(&mut earlier, &host, 0, &mut shown);
         assert_eq!(shown, all(&host));
         // They were dropped and more were printed, with an end that is like the one before.
-        for row in &mut host.rows[97..] {
+        for row in &mut host.rows[96..] {
             *row = String::new();
         }
         let mut earlier = Earlier::default();
@@ -266,8 +266,8 @@ mod tests {
         earlier.saw(&host.meta(), b"");
         host.rows.truncate(40);
         earlier.saw(&host.meta(), b"");
-        host.rows.extend((200..257).map(|n| format!("row {n}")));
-        host.rows.extend(vec![String::new(); 20]);
+        host.rows.extend((200..256).map(|n| format!("row {n}")));
+        host.rows.extend(vec![String::new(); 40]);
         earlier.saw(&host.meta(), b"");
         read(&mut earlier, &host, 0, &mut shown);
         assert_eq!(shown, all(&host));

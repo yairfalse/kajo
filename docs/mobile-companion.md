@@ -49,6 +49,11 @@ dot, never an empty line; while a program prints without a pause, dots can stay.
 does not move the rows being read, and typing goes back to the screen. They are text
 without colours. Without a connection, what was read stays.
 
+A host keeps 512 KiB of them, often fewer than a thousand rows, and drops hundreds of the
+oldest at once. Then the app goes back to the screen, as it cannot tell where the rows being
+read are now. When as many were printed since, their number says nothing: under another
+first row of the screen a page is read again and compared.
+
 A program that fills the screen or follows the mouse, as Claude Code and `less` do, scrolls
 by itself, and the host keeps no rows of it. Over one, a finger that goes up or down turns
 the program's wheel, as a desktop's mouse does, and so do "pg↑" and "pg↓" beside the line,

@@ -16,7 +16,7 @@ struct Above {
 
     /// The rows an event brings. One that says nothing new changes nothing.
     mutating func take(_ event: [String: Any], columns: Int) {
-        guard event["status"] as? String == "ready", let at = event["start"] as? Int,
+        guard let at = event["start"] as? Int,
             let lines = event["lines"] as? [String], let wraps = event["wraps"] as? [Bool], lines.count == wraps.count
         else { return }
         let new = zip(lines, wraps).map { Self.runs($0, wraps: $1, columns: columns) }
@@ -37,7 +37,6 @@ struct Above {
         let added = rows.suffix(most)
         all.lines = added + screen.lines
         all.rows += added.count
-        all.cursorY += added.count
         return (all, added.count)
     }
 
