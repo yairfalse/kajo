@@ -3398,7 +3398,7 @@ fn text_arrives_whole_in_a_program_that_answers_every_character() -> R<()> {
     // It reads the next character only when it could write the one before, as a shell
     // does at its prompt.
     send(
-        "stty raw -echo; echo a > keys; dd bs=1 count=6000 2> /dev/null; stty sane; echo b > end\n",
+        "stty raw -echo; echo a > keys; dd bs=1 count=6000 2> /dev/null && echo b > end; stty sane\n",
     )?;
     l.file("keys")?;
     let v = send(&"a".repeat(6000))?;

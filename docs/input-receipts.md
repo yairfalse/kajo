@@ -4,7 +4,7 @@
 
 ## Today
 
-- The owner writes an `INPUT` request to the PTY with a patience of 250 ms without progress, two seconds in all (`io::write_within`) and answers with a text ACK: "accepted by PTY; app delivery unconfirmed".
+- The owner writes an `INPUT` request to the PTY with a patience of 250 ms without progress, two seconds in all (`io::write_counted`) and answers with a text ACK: "accepted by PTY; app delivery unconfirmed".
 - The relay drops that ACK. A client hears about input only when it fails, as an `ERR` at sequence 0.
 - Refused-before-writing ("current controller lease required", "owner busy; nothing was done; retry") and partly written ("the program is not reading: 3 of 8 bytes reached the terminal; do not retry") arrive the same way, so a client cannot tell them apart.
 - Nothing names a request, so a client cannot match an answer to what it sent.
