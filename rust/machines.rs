@@ -39,15 +39,24 @@ struct Names {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Seen {
     pub at: u64,
+    /// The part of a second after `at`: two windows can ask within one.
+    #[serde(default)]
+    pub nanos: u32,
     pub open: Open,
+}
+
+impl Seen {
+    fn time(&self) -> Duration {
+        Duration::new(self.at, self.nanos)
+    }
 }
 
 pub struct Answer {
     /// `None` for this machine.
     pub machine: Option<String>,
     pub open: Result<Open>,
-    /// When it answered, or did not: one machine can take much longer than another.
-    pub at: u64,
+    /// When it answered, or did not, since 1970: one machine can take much longer than another.
+    pub at: Duration,
     /// What it answered before, if it does not now.
     pub before: Option<Seen>,
 }
@@ -61,10 +70,15 @@ pub fn folder() -> Result<PathBuf> {
     Ok(data)
 }
 
+/// Since 1970.
+fn clock() -> Duration {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.unwrap_or_default()
+}
+
 /// Seconds since 1970.
 pub fn now() -> u64 {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    now.map_or(0, |now| now.as_secs())
+    clock().as_secs()
 }
 
 /// What `ssh` takes as one machine and never as an option or a command.
@@ -168,7 +182,7 @@ pub fn ask(machines: &[String], patience: Duration) -> Vec<Answer> {
             .iter()
             .map(|machine| {
                 let ask = move || crate::work::open_on(&crate::lasting::host()?, machine, patience);
-                (machine, scope.spawn(move || (ask(), now())))
+                (machine, scope.spawn(move || (ask(), clock())))
             })
             .collect();
         let answer = |machine, (open, at)| Answer {
@@ -177,9 +191,9 @@ pub fn ask(machines: &[String], patience: Duration) -> Vec<Answer> {
             at,
             before: None,
         };
-        let mut answers = vec![answer(None, (crate::work::open(), now()))];
+        let mut answers = vec![answer(None, (crate::work::open(), clock()))];
         answers.extend(asked.into_iter().map(|(machine, asked)| {
-            let gone = |_| (Err(Error::new("Kajo failed while it asked")), now());
+            let gone = |_| (Err(Error::new("Kajo failed while it asked")), clock());
             answer(Some(machine.clone()), asked.join().unwrap_or_else(gone))
         }));
         answers
@@ -189,11 +203,11 @@ pub fn ask(machines: &[String], patience: Duration) -> Vec<Answer> {
 /// Asks every machine in the list. What they answer is kept for when they do not.
 pub fn ask_all(data: &Path, patience: Duration) -> Result<Vec<Answer>> {
     let mut answers = ask(&list(data)?, patience);
-    keep(data, &mut answers, now());
+    keep(data, &mut answers, clock());
     Ok(answers)
 }
 
-fn keep(data: &Path, answers: &mut [Answer], now: u64) {
+fn keep(data: &Path, answers: &mut [Answer], now: Duration) {
     if answers.iter().all(|answer| answer.machine.is_none()) {
         return;
     }
@@ -214,12 +228,13 @@ fn keep(data: &Path, answers: &mut [Answer], now: u64) {
             Ok(open) => {
                 // Another window can have asked later and heard sooner. A time that is still
                 // to come is of a clock that was set back since, and says nothing.
-                let newer = |it: &Seen| it.at > answer.at && it.at <= now;
+                let newer = |it: &Seen| it.time() > answer.at && it.time() <= now;
                 if seen.get(machine).is_some_and(newer) {
                     continue;
                 }
-                let (at, open) = (answer.at, open.clone());
-                seen.insert(machine.clone(), Seen { at, open });
+                let (at, nanos) = (answer.at.as_secs(), answer.at.subsec_nanos());
+                let open = open.clone();
+                seen.insert(machine.clone(), Seen { at, nanos, open });
                 news = true;
             }
             Err(_) => answer.before = seen.get(machine).cloned(),
@@ -375,12 +390,13 @@ mod tests {
         Answer {
             machine: machine.map(Into::into),
             open,
-            at: 0,
+            at: Duration::ZERO,
             before: None,
         }
     }
 
-    fn answered(machine: &str, programs: &[&str], at: u64) -> Answer {
+    fn answered(machine: &str, programs: &[&str], at: f64) -> Answer {
+        let at = Duration::from_secs_f64(at);
         let answer = answer(Some(machine), Ok(open("me", programs)));
         Answer { at, ..answer }
     }
@@ -394,14 +410,22 @@ mod tests {
             let seen = &seen["desk"];
             (seen.at, seen.open.work[0].program.clone().unwrap())
         };
+        let keep = |programs: &[&str], at, now| {
+            let answers = &mut [answered("desk", programs, at)];
+            keep(&data, answers, Duration::from_secs(now));
+        };
         // One window asks first and waits for another machine; the next one is done before it.
-        keep(&data, &mut [answered("desk", &["new"], 20)], 21);
-        keep(&data, &mut [answered("desk", &["old"], 10)], 30);
+        keep(&["new"], 20.0, 21);
+        keep(&["old"], 10.0, 30);
         assert_eq!(kept(), (20, "new".into()));
-        keep(&data, &mut [answered("desk", &["newer"], 40)], 41);
+        // Also within one second.
+        keep(&["later"], 20.75, 30);
+        keep(&["sooner"], 20.25, 30);
+        assert_eq!(kept(), (20, "later".into()));
+        keep(&["newer"], 40.0, 41);
         assert_eq!(kept(), (40, "newer".into()));
         // The clock was set back: what is kept is from a time that has not come.
-        keep(&data, &mut [answered("desk", &["now"], 5)], 6);
+        keep(&["now"], 5.0, 6);
         assert_eq!(kept(), (5, "now".into()));
         std::fs::remove_dir_all(data).unwrap();
     }
@@ -414,6 +438,7 @@ mod tests {
             let mut desk = answer(Some("desk"), Err(Error::new("no connection to desk")));
             desk.before = Some(Seen {
                 at: 5,
+                nanos: 0,
                 open: open.clone(),
             });
             view(&[desk], 9).partial.unwrap()
@@ -444,7 +469,7 @@ mod tests {
         keep(
             &data,
             &mut [answer(Some("desk"), Ok(open("me", &["cargo"])))],
-            5,
+            Duration::from_secs(5),
         );
         let kept = std::fs::read_to_string(data.join(SEEN)).unwrap();
         assert!(kept.contains("cargo"), "{kept}");
@@ -453,7 +478,7 @@ mod tests {
         keep(
             &data,
             &mut [answer(Some("desk"), Ok(open("me", &["cargo"])))],
-            6,
+            Duration::from_secs(6),
         );
         assert!(remove(&data, "desk").is_err());
         assert_eq!(list(&data).unwrap(), ["me@server.example"]);
@@ -509,15 +534,15 @@ mod tests {
     fn a_machine_that_is_asleep_shows_what_was_open_when_it_was_last_seen() {
         let data = folder();
         add(&data, "desk").unwrap();
-        let mut answers = [answered("desk", &["cargo"], 4_600)];
-        keep(&data, &mut answers, 4_600);
+        let mut answers = [answered("desk", &["cargo"], 4_600.0)];
+        keep(&data, &mut answers, Duration::from_secs(4_600));
         assert_eq!(answers[0].before, None);
         let mut answers = [
             answer(None, Ok(open("yair", &["vim", "claude"]))),
             answer(Some("desk"), Err(Error::new("no connection to desk"))),
             answer(Some("new"), Err(Error::new("no connection to new"))),
         ];
-        keep(&data, &mut answers, 11_800);
+        keep(&data, &mut answers, Duration::from_secs(11_800));
         let page = view(&answers, 11_800);
         let rows: Vec<_> = (page.rows.iter())
             .map(|row| {
