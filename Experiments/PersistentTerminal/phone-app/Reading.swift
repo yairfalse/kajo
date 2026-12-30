@@ -31,14 +31,25 @@ struct Reading {
     }
 
     /// All of it for the clipboard, or a part: without the blanks a program painted at the
-    /// ends of lines.
+    /// ends of lines. A blank before more words of its line was chosen, and stays.
     func copied(_ part: NSRange? = nil) -> String {
-        let text = part.map { (self.text as NSString).substring(with: $0) } ?? self.text
-        return text.components(separatedBy: "\n").map { line in
-            var line = Substring(line)
-            while line.last == " " { line.removeLast() }
-            return String(line)
-        }.joined(separator: "\n")
+        let whole = text as NSString
+        let part = part ?? NSRange(location: 0, length: whole.length)
+        let after = whole.substring(from: part.upperBound).prefix { $0 != "\n" }
+        var lines = whole.substring(with: part).components(separatedBy: "\n")
+        let ends = after.allSatisfy { $0 == " " } ? lines.count : lines.count - 1
+        for at in 0..<ends {
+            while lines[at].last == " " { lines[at].removeLast() }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// What stands over the text wherever it is scrolled to: a time alone is that of a
+    /// screen that was live then.
+    static func when(ended: Bool, old: Bool, time: String?) -> String {
+        if ended { return "final screen" }
+        guard let time else { return "not live" }
+        return old ? "not live since \(time)" : time
     }
 
     /// Nothing is guessed: README.md and main.rs look like a web address to the system, as

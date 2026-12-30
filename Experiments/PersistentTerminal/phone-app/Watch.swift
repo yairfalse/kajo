@@ -457,7 +457,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     }
 
     private func textPage(at place: GridText.Place?) -> TextController {
-        let when = composing.ended ? "final screen" : isOld ? lastLive.map(Look.time) ?? "not live" : Look.time(Date())
+        let when = Reading.when(ended: composing.ended, old: isOld, time: (isOld ? lastLive : Date()).map(Look.time))
         return TextController(Reading(drawing.withLock { terminal.model.screen }, at: place),
                               of: called, when: when, old: isOld ? oldness : nil)
     }
@@ -1288,6 +1288,10 @@ extension WatchController {
         try await check(true)
         fputs("watch: cut\n", stderr)
         try await wait("loss") { !composing.connected }
+        let text = textPage(at: nil)
+        guard text.when.hasPrefix("not live"), text.old != nil else {
+            throw Failure(why: "The text of a lost screen looks live: \(text.when)")
+        }
         try await wait("stale cursor to disappear") { pixels() == 0 }
         view.layoutIfNeeded()
         guard scroll.bounds.height >= 44, stale.text.hasPrefix("\(composing.status)."), stale.superview?.isHidden == false,

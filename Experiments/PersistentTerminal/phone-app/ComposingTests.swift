@@ -1668,7 +1668,20 @@ enum PhoneLogicTests {
             check(Reading(screen).copied() == "cargo test --lib\n\nok\n\nend", "\(Reading(screen).copied().debugDescription)")
             let part = NSRange(location: 6, length: 16)
             check(Reading(screen).copied(part) == "test --lib\n\nok", "\(Reading(screen).copied(part).debugDescription)")
+            // A blank that was chosen between words stays; one at the end of a line does not.
+            for (from, length, copied) in [(0, 6, "cargo "), (17, 4, "\nok"), (18, 3, "ok"), (5, 1, " "), (0, 0, "")] {
+                let part = NSRange(location: from, length: length)
+                check(Reading(screen).copied(part) == copied, "\(Reading(screen).copied(part).debugDescription)")
+            }
             check(Reading(Screen()).text.isEmpty, "an empty screen has text")
+            check(Reading(Screen()).copied().isEmpty, "an empty screen copies something")
+        }
+
+        test("the text of a screen that is not live says so where it cannot be scrolled away") {
+            check(Reading.when(ended: false, old: false, time: "14:03") == "14:03", "live")
+            check(Reading.when(ended: false, old: true, time: "14:03") == "not live since 14:03", "lost")
+            check(Reading.when(ended: false, old: true, time: nil) == "not live", "lost, time unknown")
+            check(Reading.when(ended: true, old: false, time: "14:03") == "final screen", "ended")
         }
 
         test("a long press takes the whole word under it, or none") {
