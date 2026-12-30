@@ -1423,6 +1423,164 @@ fn stop_ends_background_jobs_of_the_session_and_tells_viewers_it_ended() -> R<()
     Ok(())
 }
 
+/// A viewer that takes each screen as it comes.
+struct Watcher(Peer, kajo_client_core::wire::View);
+impl Watcher {
+    fn new(l: &Lab, id: &str) -> R<Self> {
+        let mut peer = l.open(id, "observe")?;
+        peer.until(19)?;
+        let mut grid = kajo_client_core::wire::View::default();
+        grid.apply(&peer.until(12)?)?;
+        Ok(Self(peer, grid))
+    }
+    /// Every screen up to one that says `last`, or to the end of the terminal.
+    fn screens(&mut self, last: &str) -> R<Vec<Vec<String>>> {
+        let mut seen = vec![];
+        for _ in 0..2000 {
+            let (kind, body) = self.0.get()?;
+            if kind == 15 {
+                return Ok(seen);
+            }
+            if kind == 12 {
+                self.1.apply(&body)?;
+                seen.push(kajo_client_core::view::text(&self.1));
+                if seen.last().unwrap().iter().any(|row| row.contains(last)) {
+                    return Ok(seen);
+                }
+            }
+        }
+        Err(format!("no {last}").into())
+    }
+}
+
+#[test]
+fn a_viewer_sees_only_whole_frames_of_a_program_that_marks_them() -> R<()> {
+    let l = lab("wf")?;
+    let id = l.cli(&["create", "frames", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.attach(&id, "control")?;
+    let mut watcher = Watcher::new(&l, &id)?;
+    // With a rest after each frame, and with the next one right behind it.
+    for (round, rest) in [("A", "sleep .04"), ("B", ":")] {
+        // In a script, as a shell at its prompt can print a complaint about its jobs.
+        fs::write(
+            l.d.join("frames.sh"),
+            format!(
+                "clear; for n in 1 2 3 4 5 6 7 8; do printf '\\033[?2026h\\033[HTOP%s\\n' {round}$n
+                 sleep .04; printf 'END%s\\033[?2026l' {round}$n; {rest}; done
+                 printf '\\nover{round}\\n'"
+            ),
+        )?;
+        p.send(5, b"sh frames.sh\n")?;
+        let mut whole = String::new();
+        for screen in watcher.screens(&format!("over{round}"))? {
+            if let Some(n) = screen[0].strip_prefix(&format!("TOP{round}")) {
+                assert_eq!(screen[1], format!("END{round}{n}"), "half of a frame");
+                if !whole.ends_with(n) {
+                    whole += n;
+                }
+            }
+        }
+        // A busy machine can miss one, but never the last.
+        assert!(whole.len() >= 4 && whole.ends_with('8'), "{whole}, {rest}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_frame_that_never_ends_is_shown_after_a_second_and_at_the_end() -> R<()> {
+    let l = lab("ne")?;
+    let id = l.cli(&["create", "stuck", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.attach(&id, "control")?;
+    let mut watcher = Watcher::new(&l, &id)?;
+    p.send(
+        5,
+        b"printf '\\033[?2026hst%s' uck; echo $$ > held; sleep 3\n",
+    )?;
+    l.file("held")?;
+    let begun = Instant::now();
+    watcher.screens("stuck")?;
+    let waited = begun.elapsed();
+    assert!(
+        waited > Duration::from_millis(700) && waited < Duration::from_millis(2500),
+        "{waited:?}"
+    );
+    p.send(5, b"printf '\\033[?2026hb%s' ye; exit\n")?;
+    watcher.screens("nothing says this")?;
+    let last = kajo_client_core::view::text(&watcher.1);
+    assert!(last.iter().any(|row| row.contains("bye")), "{last:?}");
+    Ok(())
+}
+
+#[test]
+fn pages_of_history_are_of_one_state_also_in_the_middle_of_a_frame() -> R<()> {
+    let l = lab("hf")?;
+    let id = l.cli(&["create", "pages", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.attach(&id, "control")?;
+    p.send(
+        5,
+        b"seq 1 60; printf '\\033[?2026h'; echo a > one; until test -f go; do sleep .01; done; seq 61 90; echo b > two; sleep 9\n",
+    )?;
+    l.file("one")?;
+    let page: serde_json::Value = serde_json::from_str(&l.cli(&["history", &id, "0", "4"])?)?;
+    let cut = page["sequence"].to_string();
+    // Nothing new came, also when the frame has taken too long.
+    for wait in [0, 1300] {
+        thread::sleep(Duration::from_millis(wait));
+        l.cli(&["history", &id, "4", "4", &cut])?;
+    }
+    fs::write(l.d.join("go"), b"")?;
+    l.file("two")?;
+    let next = l.cli(&["history", &id, "4", "4", &cut]);
+    let why = next.unwrap_err().to_string();
+    assert!(why.contains("history changed"), "{why}");
+    Ok(())
+}
+
+#[test]
+fn one_who_comes_in_a_frame_that_never_ends_does_not_delay_what_comes_later() -> R<()> {
+    let l = lab("ml")?;
+    let id = l.cli(&["create", "late", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.attach(&id, "control")?;
+    let mut watcher = Watcher::new(&l, &id)?;
+    p.send(
+        5,
+        b"printf '\\033[?2026hop%s' en; echo $$ > held; sleep 2; printf 'aft%s' er; echo $$ > late; sleep 9\n",
+    )?;
+    l.file("held")?;
+    cells_of(&l, &id)?;
+    l.file("late")?;
+    let begun = Instant::now();
+    watcher.screens("after")?;
+    assert!(
+        begun.elapsed() < Duration::from_millis(600),
+        "{:?}",
+        begun.elapsed()
+    );
+    Ok(())
+}
+
+#[test]
+fn one_who_comes_in_the_middle_of_a_frame_takes_nothing_from_the_others() -> R<()> {
+    let l = lab("mf")?;
+    let id = l.cli(&["create", "middle", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.attach(&id, "control")?;
+    let mut watcher = Watcher::new(&l, &id)?;
+    p.send(
+        5,
+        b"clear; printf '\\033[?2026h\\033[5;1Hfi%s\\033[9;1H' rst; echo $$ > held; sleep .5; printf '\\033[6;1Hsec%s\\033[?2026l' ond; sleep 9\n",
+    )?;
+    l.file("held")?;
+    cells_of(&l, &id)?;
+    watcher.screens("second")?;
+    assert_eq!(watcher.1.rows, cells_of(&l, &id)?.rows);
+    Ok(())
+}
+
 #[test]
 fn every_viewer_is_told_of_a_stop_before_the_owner_goes() -> R<()> {
     // The owner exits right after a stop. Each viewer's end is written by a thread of
@@ -3137,6 +3295,28 @@ fn a_program_that_stops_reading_gets_a_partly_written_receipt() -> R<()> {
 }
 
 #[test]
+fn a_shell_is_told_of_utf_8_and_of_what_was_chosen_for_it() -> R<()> {
+    let l = lab("lu")?;
+    let told = |name: &str, chosen: &[(&str, &str)]| -> R<String> {
+        let made = (l.cmd().env_remove("LANG").envs(chosen.iter().copied()))
+            .args(["create", name, l.d.to_str().unwrap()])
+            .output()?;
+        let id = String::from_utf8(made.stdout)?.trim().to_owned();
+        let say = format!("echo \"$LANG|$LC_CTYPE|$LC_ALL|\" > {name}\n");
+        l.cli(&["send", &id, &say])?;
+        let told = l.file(name)?.trim().to_owned();
+        l.cli(&["stop", &id])?;
+        Ok(told)
+    };
+    // Which of the two names it is depends on the machine.
+    let none = told("none", &[])?;
+    assert!(["|C.UTF-8||", "|en_US.UTF-8||"].contains(&&*none), "{none}");
+    assert_eq!(told("all", &[("LC_ALL", "C")])?, "||C|");
+    assert_eq!(told("lang", &[("LANG", "C")])?, "C|||");
+    Ok(())
+}
+
+#[test]
 fn send_says_what_happened_and_the_relay_refuses_what_it_must() -> R<()> {
     let l = lab("rs")?;
     let id = l.cli(&["create", "send", l.d.to_str().unwrap()])?;
@@ -3172,6 +3352,37 @@ fn send_says_what_happened_and_the_relay_refuses_what_it_must() -> R<()> {
     drop(holder);
     assert_eq!(submitted(&l, &id)?, 16, "nothing else was written");
     assert!(!l.d.join("observer-wrote").exists() && !l.d.join("held").exists());
+    Ok(())
+}
+
+#[test]
+fn a_line_that_the_terminal_would_cut_is_refused_until_the_program_reads_keys() -> R<()> {
+    let l = lab("ll")?;
+    let id = l.cli(&["create", "long", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let send = |text: &str| -> R<serde_json::Value> {
+        let o = l.cmd().args(["send", &id, text]).output()?;
+        Ok(serde_json::from_slice(o.stdout.trim_ascii())?)
+    };
+    send(
+        "echo a > lines; head -n 1 > short; stty raw -echo; echo b > keys; head -c 6000 > long; stty sane; echo c > end\n",
+    )?;
+    l.file("lines")?;
+    let long = "a".repeat(6000);
+    let v = send(&long)?;
+    assert_eq!(v["state"], "refused", "{v}");
+    assert_eq!(v["written"], 0, "{v}");
+    assert!(v["why"].as_str().unwrap().contains("whole lines"), "{v}");
+    // Nothing of it is in the way of what comes next, but what was sent of a line counts.
+    let part = "b".repeat(if cfg!(target_os = "macos") { 600 } else { 2100 });
+    assert_eq!(send(&part)?["state"], "written");
+    assert_eq!(send(&part)?["state"], "refused");
+    send("\n")?;
+    l.file("keys")?;
+    assert_eq!(l.file("short")?.trim(), part);
+    assert_eq!(send(&long)?["state"], "written");
+    l.file("end")?;
+    assert_eq!(l.file("long")?, long);
     Ok(())
 }
 

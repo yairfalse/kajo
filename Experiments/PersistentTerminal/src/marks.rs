@@ -1,9 +1,6 @@
 //! What the user selected. Its ends belong to the text, not to the screen: they move
 //! with it when the view scrolls, output arrives or the lines wrap anew.
-use crate::{
-    engine::{Engine, Tracked},
-    wire::View,
-};
+use crate::engine::{Engine, Tracked};
 use std::{collections::VecDeque, io::Result};
 
 /// A row and a column. In a view, rows count from its first one.
@@ -211,13 +208,13 @@ impl Marks {
         }
     }
 
-    /// A new view: its number, and what it shows of the selection. A selection whose own
+    /// A new view of `shown` rows: its number, and what it shows of the selection. A selection whose own
     /// text changed is gone.
     pub fn show(
         &mut self,
         term: &Engine,
-        grid: &View,
-        below: Option<&View>,
+        shown: usize,
+        cols: u16,
     ) -> Result<(u32, Option<Marked>)> {
         self.turn(term)?;
         let (up, most) = term.scrolled()?;
@@ -237,12 +234,11 @@ impl Marks {
         let Some(on) = &mut self.on else {
             return Ok((self.number, None));
         };
-        let shown = grid.rows.len() + usize::from(below.is_some());
         let last = top + shown - 1;
         on.remember(term, (last + 1).saturating_sub(most))?;
         let marked = on.range(term)?.map(|[from, to]| Marked {
             at: (from.0 <= last && to.0 >= top).then(|| {
-                let end = (last - top, usize::from(grid.meta[0]) - 1);
+                let end = (last - top, usize::from(cols) - 1);
                 let start = if from.0 < top {
                     (0, 0)
                 } else {
