@@ -223,12 +223,12 @@ struct Composing {
     private var replaced = false
     private(set) var status = "Connecting…"
     /// After the connection was lost or could not be made: how many seconds to wait
-    /// before attaching again, or nil where it is not tried again; `.infinity` waits for
-    /// the person to come back to the app. Attaching again only observes: nothing waits
-    /// and nothing is ever sent again.
+    /// before attaching again, or nil once the terminal has ended; `.infinity` waits for
+    /// the person to come back to the app or to ask for it. Attaching again only observes:
+    /// nothing waits and nothing is ever sent again.
     private(set) var again: TimeInterval?
-    /// The connection failed for a reason that trying again does not change, such as another
-    /// key than the pinned one. The person has to read it.
+    /// The connection failed for a reason that trying again does not change by itself, such
+    /// as another key than the pinned one, or no Kajo there. The person has to read it.
     private(set) var gaveUp = false
     /// Tries since the last live screen.
     private var tries = 0
@@ -555,7 +555,7 @@ struct Composing {
                 again = nil
             } else {
                 status = "Disconnected: \(Listing.said(event.why, or: "the connection ended"))"
-                if event.retry == .backoff { tryAgain() }
+                if event.retry == .backoff { tryAgain() } else { again = .infinity }
                 gaveUp = event.retry == .stop
             }
             if let sent = sending {
@@ -570,9 +570,10 @@ struct Composing {
             let why = Listing.said(event.why, or: "Could not connect.")
             status = why
             switch event.retry {
-            case .foreground: again = .infinity
             case .backoff: tryAgain()
-            case .stop: again = nil
+            // Trying again by itself would not help. When the person comes back, or asks for
+            // it, something may have changed: a key added there, or Kajo installed.
+            case .foreground, .stop: again = .infinity
             }
             gaveUp = event.retry == .stop
         case .none:

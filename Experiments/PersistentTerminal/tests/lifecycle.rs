@@ -5321,6 +5321,46 @@ mod ssh_route {
     }
 
     #[test]
+    fn over_ssh_an_app_hears_why_the_helper_did_not_run() -> R<()> {
+        let mut l = lab("nk")?;
+        let s = sshd(&l)?;
+        for (bin, why, said, retry) in [
+            (
+                "/nowhere/kajo-host",
+                "Kajo is not installed there, or its helper cannot run: ",
+                "/nowhere/kajo-host",
+                "stop",
+            ),
+            (
+                "/usr/bin/false",
+                "Kajo's helper there ended: ",
+                "status 1",
+                "backoff",
+            ),
+        ] {
+            l.bin = bin.into();
+            let b = bind_ssh(&l, "any", &s, s.port, &s.host_key, &s.key_file)?;
+            let end = b.until("disconnected")?;
+            let told = end["why"].as_str().unwrap_or_default();
+            assert!(told.starts_with(why) && told.contains(said), "{end}");
+            assert_eq!(end["retry"], retry, "{end}");
+            // Asked for its list, the host has the same to say.
+            let question = CString::new(
+                serde_json::json!({"ask": "terminals", "ssh": {
+                    "address": format!("127.0.0.1:{}", s.port), "user": s.user,
+                    "key_file": s.key_file, "host_key": s.host_key,
+                    "command": relay_command(&l),
+                }})
+                .to_string(),
+            )?;
+            // SAFETY: a valid C string for the call.
+            let list = answer(unsafe { kajo_client_binding::kajo_client_ssh(question.as_ptr()) })?;
+            assert_eq!(list["error"], told, "{list}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn over_ssh_a_cut_before_the_host_takes_a_submission_writes_nothing() -> R<()> {
         let l = lab("sa")?;
         let id = l.cli(&["create", "cut-a", l.d.to_str().unwrap()])?;

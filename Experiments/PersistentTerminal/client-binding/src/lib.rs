@@ -242,6 +242,22 @@ fn terminals(route: &kajo_client_ssh::Route) -> Result<Value, String> {
     }
 }
 
+/// Why the relay ended, in words for the person, and whether trying again can help.
+#[cfg(feature = "ssh")]
+fn explain(why: kajo_client_ssh::Why) -> (Reason, String) {
+    use kajo_client_ssh::Why;
+    match why {
+        Why::CannotRun(said) => (
+            Reason::Configuration,
+            format!("Kajo is not installed there, or its helper cannot run: {said}"),
+        ),
+        Why::Failed(said) => (
+            Reason::Transport,
+            format!("Kajo's helper there ended: {said}"),
+        ),
+    }
+}
+
 /// One request to the relay over `route`, one answer, and the connection ends.
 #[cfg(feature = "ssh")]
 fn request(route: &kajo_client_ssh::Route, question: &[u8]) -> Result<Value, String> {
@@ -266,8 +282,10 @@ fn request(route: &kajo_client_ssh::Route, question: &[u8]) -> Result<Value, Str
         .write_all(&frame(CAPS, 0, question))
         .map_err(|e| format!("could not ask the host: {e}"))
         .and_then(|()| {
-            read_max(&mut connection.output, LIST_MAX)
-                .map_err(|e| format!("the host's answer could not be read: {e}"))
+            read_max(&mut connection.output, LIST_MAX).map_err(|e| {
+                let why = connection.ending.why().map(|why| explain(why).1);
+                why.unwrap_or_else(|| format!("the host's answer could not be read: {e}"))
+            })
         });
     drop(answered);
     hang_up.hang_up();
@@ -359,7 +377,9 @@ fn open_ssh(r: &Value) -> Result<u64, OpenFailure> {
             OpenFailure(reason, error.message())
         })?;
     let hang_up = connection.hang_up.clone();
-    let session = Session::open(handle, connection.output, connection.input)
+    let ending = connection.ending;
+    let ended = move || ending.why().map(explain);
+    let session = Session::open_over(handle, connection.output, connection.input, ended)
         .map_err(|e| OpenFailure(Reason::Transport, e))
         .inspect_err(|_| hang_up.hang_up())?;
     let doubted = hang_up.clone();

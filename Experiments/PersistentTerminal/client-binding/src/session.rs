@@ -4,7 +4,7 @@
 //! into events.
 use kajo_client_core::{
     protocol::{self, CAPS, ControlRefusal, FEATURES, INPUT, KEY, RENEW, SIZE},
-    session::{Event, Intent, Reason, Role, Session as Core},
+    session::{Event, Intent, Reason, Retry, Role, Session as Core},
     submit::Shown,
     view,
 };
@@ -55,7 +55,8 @@ struct State {
     core: Core,
     control_replies: ControlReplies,
     attachment: u64,
-    final_screen: bool,
+    /// Attaching again changes nothing until a person has.
+    stopped: bool,
     /// The screen changed since the app last read it.
     screen: bool,
     delivery: Delivery,
@@ -135,8 +136,18 @@ impl Session {
     /// `writer` and writes frames to `reader`.
     pub fn open(
         handle: &str,
+        reader: impl Read + Send + 'static,
+        writer: impl Write + Send + 'static,
+    ) -> Result<Session, String> {
+        Self::open_over(handle, reader, writer, || None)
+    }
+
+    /// The same over a transport that may know why the relay ended.
+    pub(crate) fn open_over(
+        handle: &str,
         mut reader: impl Read + Send + 'static,
         writer: impl Write + Send + 'static,
+        ending: impl Fn() -> Option<(Reason, String)> + Send + 'static,
     ) -> Result<Session, String> {
         let mut state = State::default();
         state.handle = handle.to_owned();
@@ -161,12 +172,16 @@ impl Session {
             .spawn(move || {
                 loop {
                     let frame = protocol::read(&mut reader);
+                    let ended = frame.is_err().then(&ending).flatten();
                     let (m, cv) = &*shared;
                     let mut st = lock(m);
                     if st.gone.is_some() {
                         break;
                     }
-                    st.take(frame);
+                    match ended {
+                        Some((reason, why)) => st.lost(reason, &why),
+                        None => st.take(frame),
+                    }
                     cv.notify_all();
                     if st.gone.is_some() {
                         // Fence requests (including renewals) already queued behind a
@@ -419,7 +434,7 @@ impl Session {
                 }
             }
             if let Some(why) = &st.gone {
-                return json!({"event": "disconnected", "why": why, "retry": if st.final_screen { "stop" } else { "backoff" }});
+                return json!({"event": "disconnected", "why": why, "retry": if st.stopped { "stop" } else { "backoff" }});
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -549,8 +564,12 @@ impl State {
     }
 
     fn broken(&mut self, why: &str) {
+        self.lost(Reason::Transport, why);
+    }
+
+    fn lost(&mut self, reason: Reason, why: &str) {
         let sending = self.core.composer.shown() == &Shown::Sending;
-        if let Event::Lost(reason, _) = self.core.lost(self.attachment, Reason::Transport, why) {
+        if let Event::Lost(reason, _) = self.core.lost(self.attachment, reason, why) {
             self.finish(reason, why, sending);
         }
     }
@@ -560,9 +579,9 @@ impl State {
         if sending {
             self.push(receipt(self.core.composer.shown(), None));
         }
-        self.final_screen = reason == Reason::Final;
+        self.stopped = reason.retry() == Retry::Stop;
         self.gone = Some(
-            if self.final_screen {
+            if reason == Reason::Final {
                 "terminal stream ended"
             } else {
                 why
