@@ -261,6 +261,8 @@ mod tests {
         // The same screen again, or one more row: nothing is compared twice.
         assert_eq!(read(&mut earlier, &host, 0, &mut shown), 0);
         host.rows.push("row 100".into());
+        earlier.saw(&host.meta(), host.first.as_bytes());
+        assert!(!earlier.sure());
         assert_eq!(read(&mut earlier, &host, 0, &mut shown), 1);
         // A program paints over the first row in place: one look, and nothing is told twice.
         host.first = "12:00";

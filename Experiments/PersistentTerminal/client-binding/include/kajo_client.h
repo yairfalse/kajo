@@ -112,9 +112,9 @@ char *kajo_client_act(uint64_t session, const char *intent);
 // live grid; the returned lines never include it. Never join handles, sessions
 // or cuts. Restart from newest after expiry. Disconnect ends pending reads.
 //   {"event":"earlier", "status":"ready" | "expired" | "unavailable"}
-// Ready has "sequence", "start", "lines" and "wraps" as above, each row once, and "fresh":
-// forget all rows told before, they have moved. Keep them otherwise, also without any new
-// line: they were compared. Expired: the terminal printed meanwhile, ask again.
+// Ready has "start", "lines" and "wraps" as above, each row once, "sequence": the last
+// screen they are right for, and "fresh": forget all rows told before, they have moved. Keep
+// them otherwise, also without any new line: they were compared. Expired: the terminal printed meanwhile, ask again.
 //   {"event": "screen", "status": "live" | "ended" | "last-seen" | ..., "sequence", "text", "widths",
 //    "lines", "cursor", "cursor_visible", "scrolls", ...}
 //   {"event": "receipt", "state": "written" | "partly-written" | "refused" | "busy" |

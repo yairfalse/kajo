@@ -216,34 +216,41 @@ fn rows_above_the_screen_are_read_page_by_page_and_told_once() {
         (&json!(true), &json!(12))
     );
     // As many rows, but the screen has moved: they are compared once, and stay if they fit.
+    // A cursor that moves meanwhile moves none, and what is told holds for that screen.
+    let mut column = 0;
+    let mut cursor = |relay: &mut UnixStream, seq| {
+        column ^= 1;
+        let meta = [2, 2, column, 0, 0, 0, 0, 0, 44, 0];
+        say(relay, ROWS, seq, &wire::delta(meta, &[]));
+        next(s)["above_sure"].clone()
+    };
     screen(&mut relay, 10, 44);
     ask(30);
+    assert_eq!(cursor(&mut relay, 11), false);
     let same = page(&mut relay, 10, 44, 44, 'n');
     assert_eq!(
-        (&same["fresh"], &same["lines"]),
-        (&json!(false), &json!([]))
+        (&same["fresh"], &same["lines"], &same["sequence"]),
+        (&json!(false), &json!([]), &json!(11))
     );
     ask(30);
-    let cursor = [2, 2, 1, 0, 0, 0, 0, 0, 44, 0];
-    say(&mut relay, ROWS, 11, &wire::delta(cursor, &[]));
-    assert_eq!(next(s)["above_sure"], true);
-    screen(&mut relay, 12, 44);
+    assert_eq!(cursor(&mut relay, 12), true);
+    screen(&mut relay, 13, 44);
     ask(30);
-    let others = page(&mut relay, 12, 44, 44, 'o');
+    let others = page(&mut relay, 13, 44, 44, 'o');
     assert_eq!(
         (&others["fresh"], &others["start"]),
         (&json!(true), &json!(12))
     );
     // `less` comes and goes, and the app keeps nothing over it: all is told again.
     let less = wire::delta([2, 2, 0, 0, 1, 0, 0, 0, 0, 0], &[]);
-    say(&mut relay, ROWS, 13, &less);
+    say(&mut relay, ROWS, 14, &less);
     assert_eq!(next(s)["above"], 0);
-    screen(&mut relay, 14, 44);
+    screen(&mut relay, 15, 44);
     ask(30);
-    let again = page(&mut relay, 14, 44, 44, 'o');
+    let again = page(&mut relay, 15, 44, 44, 'o');
     assert_eq!(
-        (&again["fresh"], &again["sequence"], &again["start"]),
-        (&json!(true), &json!(14), &json!(12))
+        (&again["fresh"], &again["start"]),
+        (&json!(true), &json!(12))
     );
     assert_eq!(
         act(s, json!({"act":"earlier"}))["error"],

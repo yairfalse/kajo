@@ -1452,6 +1452,18 @@ extension WatchController {
         try await wait("the shell") { !scrolls && total > 60 }
         pressTurn(turnBeside[0])
         try await wait("the page again") { goal == nil && whole() != nil }
+        // Back at the screen, where something is written without a new row: nothing has
+        // moved, so they are there at once.
+        pressTurn(turnBeside[1])
+        try await wait("the way back") { goal == nil && !reading && aboveView.isHidden }
+        fputs("above: mark\n", stderr)
+        try await wait("the mark") { drawing.withLock { terminal.model.rows }.contains("mark") }
+        try await Task.sleep(for: .milliseconds(300))
+        pressTurn(turnBeside[0])
+        guard !aboveView.lines.isEmpty, whole() != nil || aboveView.isHidden else {
+            throw Failure(why: "Rows that are known are not shown: \(aboveView.lines)")
+        }
+        try await wait("the page once more") { goal == nil && whole() != nil }
         startWriting()
         try await wait("the screen again") { well.contentOffset.y >= -0.5 && aboveView.isHidden && !reading }
         fputs("above: read \(total) rows\n", stderr)

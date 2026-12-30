@@ -6286,6 +6286,7 @@ printf '\033[?1006l\033[?1000l\033[?1049l'; exec cat <&3 > left"#;
                 "above: again\n",
                 "above: program\n",
                 "above: shell\n",
+                "above: mark\n",
                 "above: passed\n",
             ] {
                 wait_up_to(word, Duration::from_secs(60), || {
@@ -6305,7 +6306,7 @@ printf '\033[?1006l\033[?1000l\033[?1049l'; exec cat <&3 > left"#;
                     fs::write(l.d.join("clear"), b"")?;
                 } else if word.contains("again") {
                     print(15, 1, 100)?;
-                    let text = "until [ -e less ]; do sleep 0.1; done; printf '\\033[?1049h'; until [ -e shell ]; do sleep 0.1; done; printf '\\033[?1049l'\n";
+                    let text = "until [ -e less ]; do sleep 0.1; done; printf '\\033[?1049h'; until [ -e shell ]; do sleep 0.1; done; printf '\\033[?1049l'; until [ -e mark ]; do sleep 0.1; done; printf mark\n";
                     desk.act(serde_json::json!({"act":"submit","id":16,"text":text}))?;
                     while desk.until("receipt")?["state"] != "written" {}
                     desk.act(serde_json::json!({"act":"release"}))?;
@@ -6313,6 +6314,8 @@ printf '\033[?1006l\033[?1000l\033[?1049l'; exec cat <&3 > left"#;
                     fs::write(l.d.join("less"), b"")?;
                 } else if word.contains("shell") {
                     fs::write(l.d.join("shell"), b"")?;
+                } else if word.contains("mark") {
+                    fs::write(l.d.join("mark"), b"")?;
                 }
             }
             println!("{}", said().trim());

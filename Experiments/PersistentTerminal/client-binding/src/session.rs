@@ -645,9 +645,11 @@ impl State {
         let Some(known) = self.earlier.take(&page) else {
             return json!({"event":"earlier", "status":"expired"});
         };
+        // Nothing has moved since the page was asked for, so it holds for the last screen too.
+        let (_, sequence, _) = self.core.replica.status().fields();
         let (lines, wraps): (Vec<_>, Vec<_>) = known.rows.into_iter().unzip();
-        json!({"event":"earlier", "status":"ready", "sequence":page.sequence, "fresh":known.fresh, "start":known.start,
-            "lines":lines, "wraps":wraps})
+        json!({"event":"earlier", "status":"ready", "sequence":sequence, "fresh":known.fresh,
+            "start":known.start, "lines":lines, "wraps":wraps})
     }
 
     fn broken(&mut self, why: &str) {
