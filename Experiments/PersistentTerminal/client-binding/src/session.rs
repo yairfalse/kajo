@@ -481,16 +481,13 @@ impl Session {
                     // the next update while we build the much larger JSON tree.
                     let state = st.core.replica.status();
                     let meta = st.core.replica.grid().meta;
-                    let sure = st.earlier.sure();
                     let mut rows = st.core.replica.painted_rows();
                     let delivery = match lines {
                         Lines::Changes(base) => Some(st.delivery.select(base, &mut rows)),
                         _ => None,
                     };
                     drop(st);
-                    let mut screen = screen(state, meta, rows, lines, delivery);
-                    screen["above_sure"] = sure.into();
-                    return screen;
+                    return screen(state, meta, rows, lines, delivery);
                 }
             }
             if let Some(why) = &st.gone {
@@ -605,12 +602,11 @@ impl State {
                 self.push(json!({"event": "role", "role": role}));
             }
             Event::Receipt => self.push(receipt(self.core.composer.shown(), Some(seq))),
-            Event::Screen | Event::End => {
-                let grid = self.core.replica.grid();
-                let first = grid.rows.first().map_or(&[][..], |row| row);
-                self.earlier.saw(&grid.meta, first);
+            Event::Screen => {
+                self.earlier.saw(seq, &self.core.replica.grid().meta);
                 self.screen = true;
             }
+            Event::End => self.screen = true,
             Event::Refusal(code) => {
                 let mut event = json!({"event":"refused", "why":clean(&p)});
                 match code {
@@ -642,13 +638,9 @@ impl State {
             }
             Ok(page) => page,
         };
-        let Some(known) = self.earlier.take(&page) else {
-            return json!({"event":"earlier", "status":"expired"});
-        };
-        // Nothing has moved since the page was asked for, so it holds for the last screen too.
-        let (_, sequence, _) = self.core.replica.status().fields();
+        let known = self.earlier.take(&page);
         let (lines, wraps): (Vec<_>, Vec<_>) = known.rows.into_iter().unzip();
-        json!({"event":"earlier", "status":"ready", "sequence":sequence, "fresh":known.fresh,
+        json!({"event":"earlier", "status":"ready", "sequence":page.sequence, "fresh":known.fresh,
             "start":known.start, "lines":lines, "wraps":wraps})
     }
 

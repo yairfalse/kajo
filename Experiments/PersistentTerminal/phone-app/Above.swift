@@ -8,21 +8,29 @@ struct Above {
     private(set) var start = 0
     private(set) var rows: [[Run]] = []
     var end: Int { start + rows.count }
-    /// They were compared with the host's, and the terminal has not scrolled since.
-    private(set) var sure = false
+    /// The last screen, the last one before the person began to read, and the one for which
+    /// the rows were last compared with the host's. They can have moved in a later one.
+    private var seen = 0, before = 0, compared = -1
+    /// They are right for the last screen.
+    var sure: Bool { compared >= seen }
     /// They were compared since the person began to read, so they can be shown. More output
     /// does not take them away again: they are what is being read.
-    private(set) var shown = false
-    /// The last screen, and the last one before the person began to read.
-    private var seen = 0, before = 0
+    var shown: Bool { compared >= before }
 
     func row(_ number: Int) -> [Run]? {
         shown && (start..<end).contains(number) ? rows[number - start] : nil
     }
 
-    mutating func saw(sequence: Int, sure: Bool, reading: Bool) {
-        (seen, self.sure) = (sequence, sure)
-        if !reading { (before, shown) = (sequence, sure) }
+    /// Whether to ask the host, with this row the first in view: also a little ahead of it.
+    /// Rows that are all there are compared again when the person goes on (`moving`), not at
+    /// each new screen: a program that only draws a spinner costs nothing.
+    func asks(from first: Int, of total: Int, moving: Bool) -> Bool {
+        total > 0 && (!shown || moving && !sure || end != total || start > max(0, first - 16))
+    }
+
+    mutating func saw(sequence: Int, reading: Bool) {
+        seen = sequence
+        if !reading { before = sequence }
     }
 
     /// The rows an event brings. It can come after a screen that is newer than its rows.
@@ -38,15 +46,14 @@ struct Above {
         } else if at == end {
             rows += new
         }
-        if sequence >= before { shown = true }
-        if sequence >= seen { sure = true }
+        compared = sequence
     }
 
     /// The screen with the rows above it, for reading as text, and where a pressed row is in
     /// that: below zero it is one of those above, counted from the screen it was pressed on.
-    /// Where some rows before the screen are not known, it is the one or the other alone.
+    /// Where they may not belong right before the screen, it is the one or the other alone.
     func over(_ screen: Screen, pressed row: Int?, of total: Int) -> (screen: Screen, row: Int?) {
-        let joins = end == screen.above
+        let joins = compared == screen.sequence && end == screen.above
         guard shown, !rows.isEmpty, joins || row ?? 0 < 0 else { return (screen, row) }
         var all = screen
         all.lines = joins ? rows + screen.lines : rows

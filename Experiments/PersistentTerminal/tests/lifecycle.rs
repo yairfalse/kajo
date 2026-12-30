@@ -6306,7 +6306,8 @@ printf '\033[?1006l\033[?1000l\033[?1049l'; exec cat <&3 > left"#;
                     fs::write(l.d.join("clear"), b"")?;
                 } else if word.contains("again") {
                     print(15, 1, 100)?;
-                    let text = "until [ -e less ]; do sleep 0.1; done; printf '\\033[?1049h'; until [ -e shell ]; do sleep 0.1; done; printf '\\033[?1049l'; until [ -e mark ]; do sleep 0.1; done; printf mark\n";
+                    let text = "until [ -e less ]; do sleep 0.1; done; printf '\\033[?1049h'; until [ -e shell ]; do sleep 0.1; done; printf '\\033[?1049l'; until [ -e mark ]; do sleep 0.1; done; \
+                        printf '\\033[H\\033[2J\\033[3J'; i=201; while [ $i -le 300 ]; do echo row $i; i=$((i+1)); done; printf mark\n";
                     desk.act(serde_json::json!({"act":"submit","id":16,"text":text}))?;
                     while desk.until("receipt")?["state"] != "written" {}
                     desk.act(serde_json::json!({"act":"release"}))?;

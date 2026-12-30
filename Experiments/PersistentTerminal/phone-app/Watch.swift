@@ -83,8 +83,6 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     private var reading = false
     /// Where a page key is taking the well, until it has arrived.
     private var goal: CGFloat?
-    /// The first of the rows above in view.
-    private var firstAbove = 0
     private let read = Press("Read and copy the text", .outline)
     private let ending = UIStackView()
     private let shared = Shared()
@@ -432,7 +430,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         guard scrollView === well else { return }
         columnsInView()
         if well.isDragging || well.isDecelerating { lookedAbove() }
-        placeAbove()
+        placeAbove(moving: true)
     }
 
     func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
@@ -568,7 +566,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         placeAbove()
     }
 
-    private func placeAbove() {
+    private func placeAbove(moving: Bool = false) {
         let cell = terminal.model.painter.cell
         let top = (well.contentOffset.y / well.zoomScale - TerminalView.margin) / cell.height
         // Only where a person has gone: UIKit moves the well for a moment too, while its
@@ -582,22 +580,18 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             x: TerminalView.margin, y: TerminalView.margin + CGFloat(first - total) * cell.height,
             width: CGFloat(grid.columns) * cell.width, height: CGFloat(last - first) * cell.height)
         aboveView.show((first..<last).map(above.row), columns: grid.columns)
-        firstAbove = first
-        readAbove(first)
+        readAbove(first, moving: moving)
     }
 
-    /// Asks for what is missing from this row on, and a little ahead of it. Only a scroll
-    /// over rows that are all there and right asks nothing.
-    private func readAbove(_ first: Int) {
-        guard composing.connected, total > 0,
-              !above.sure || above.end != total || above.start > max(0, first - 16) else { return }
+    private func readAbove(_ first: Int, moving: Bool = false) {
+        guard composing.connected, above.asks(from: first, of: total, moving: moving) else { return }
         shared.readAbove(from: max(0, first - 48))
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         guard scrollView === well else { return }
         goal = nil
-        readAbove(total)
+        readAbove(total, moving: true)
     }
 
     private func pageAbove(_ way: Int) -> Bool {
@@ -606,7 +600,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         let step = max(rowHeight, well.bounds.height - 2 * rowHeight)
         // From where the key before this one is still going: two make two pages.
         let y = min(most, max(-well.contentInset.top, (goal ?? well.contentOffset.y) + CGFloat(way) * step))
-        readAbove(total)
+        readAbove(total, moving: true)
         // On the way back the rows stay until it has arrived.
         if y < -1 { (reading, follows) = (true, false) }
         head(for: y)
@@ -625,11 +619,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
 
     /// More output puts rows above the screen. Who reads there goes on with the same ones.
     private func sawAbove(_ count: Int, sameWidth: Bool) {
-        guard count != total || !sameWidth else {
-            // As many rows need not be the same ones.
-            if reading { readAbove(firstAbove) }
-            return
-        }
+        guard count != total || !sameWidth else { return }
         let grown = count - total
         total = count
         if !sameWidth || grown < 0 {
@@ -693,11 +683,11 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     /// A screen from the session thread, on the main thread: its size and last lines.
     private func saw(
         columns: Int, rows: Int, cursorRow: Int, lines: [String], live: Bool, scrolls: Bool,
-        above count: Int, sure: Bool, sequence: Int
+        above count: Int, sequence: Int
     ) {
         let sameWidth = grid?.columns == columns
         grid = (columns, rows)
-        above.saw(sequence: sequence, sure: sure, reading: reading && sameWidth && count >= total)
+        above.saw(sequence: sequence, reading: reading && sameWidth && count >= total)
         sawAbove(count, sameWidth: sameWidth)
         if scrolls != self.scrolls {
             self.scrolls = scrolls
@@ -1141,7 +1131,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             saw: { [weak self] screen, lines in
                 self?.saw(
                     columns: screen.columns, rows: screen.rows, cursorRow: screen.cursorY, lines: lines,
-                    live: screen.live, scrolls: screen.scrolls, above: screen.above, sure: screen.aboveSure,
+                    live: screen.live, scrolls: screen.scrolls, above: screen.above,
                     sequence: screen.sequence)
             },
             trying: { [weak self] in self?.trying() })
@@ -1452,18 +1442,19 @@ extension WatchController {
         try await wait("the shell") { !scrolls && total > 60 }
         pressTurn(turnBeside[0])
         try await wait("the page again") { goal == nil && whole() != nil }
-        // Back at the screen, where something is written without a new row: nothing has
-        // moved, so they are there at once.
+        // Back at the screen, where as many other rows are printed: the old ones are gone.
         pressTurn(turnBeside[1])
         try await wait("the way back") { goal == nil && !reading && aboveView.isHidden }
         fputs("above: mark\n", stderr)
-        try await wait("the mark") { drawing.withLock { terminal.model.rows }.contains("mark") }
-        try await Task.sleep(for: .milliseconds(300))
+        let count = total
+        try await wait("the mark") { drawing.withLock { terminal.model.rows }.contains("mark") && total == count }
         pressTurn(turnBeside[0])
-        guard !aboveView.lines.isEmpty, whole() != nil || aboveView.isHidden else {
-            throw Failure(why: "Rows that are known are not shown: \(aboveView.lines)")
+        var old = false
+        try await wait("the page once more") {
+            old = old || !aboveView.isHidden && aboveView.lines.compactMap(number).contains { $0 <= 200 }
+            return goal == nil && whole() != nil
         }
-        try await wait("the page once more") { goal == nil && whole() != nil }
+        guard !old else { throw Failure(why: "Rows that were gone were shown") }
         startWriting()
         try await wait("the screen again") { well.contentOffset.y >= -0.5 && aboveView.isHidden && !reading }
         fputs("above: read \(total) rows\n", stderr)

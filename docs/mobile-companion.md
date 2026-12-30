@@ -50,11 +50,12 @@ does not move the rows being read, and typing goes back to the screen. They are 
 without colours. Without a connection, what was read stays.
 
 A host keeps 512 KiB of them, often fewer than a thousand rows, and drops hundreds of the
-oldest at once. Then the app goes back to the screen, as it cannot tell where the rows being
-read are now. When as many were printed since, their number says nothing: under another
-first row of the screen a page is read again and compared. Whether the rows an app was told
-are still right is decided in one place (`client-core/src/earlier.rs`) and told with each
-screen; until then the app shows dots, not rows that may have moved.
+oldest at once. When the app sees fewer rows, it goes back to the screen, as it cannot tell
+where those being read are now. As many rows can still be others, so what was read is right
+only for the state of the terminal in which it was compared: after another screen, scrolling
+compares half a page again before anything is shown, and rows that are all alike prove
+nothing. This is decided in one place, `client-core/src/earlier.rs`. Output that repeats
+itself in less than half a page can still pass for older output of the same kind.
 
 A program that fills the screen or follows the mouse, as Claude Code and `less` do, scrolls
 by itself, and the host keeps no rows of it. Over one, a finger that goes up or down turns

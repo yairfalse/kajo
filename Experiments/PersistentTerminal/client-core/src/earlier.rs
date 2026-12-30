@@ -3,23 +3,20 @@ use crate::protocol::{HistoryPage, scrolls};
 
 /// The most rows of one page (`HistoryRequest::valid`).
 const PAGE: u32 = 32;
-/// Rows of a page that are known already, to see that it belongs to them.
-const OVERLAP: u32 = 4;
 
 /// One run of rows without a gap, counted as the host counts them: from the oldest it
 /// keeps. More output only adds rows at the end, so the numbers stay, until the host drops
 /// its oldest (hundreds at once), the terminal is cleared or another width wraps them anew.
-/// Only this decides whether the rows an app was told are still right (`sure`, `fresh`).
+/// Their number does not tell: as many can have been printed since. So they are right for
+/// the one state of the terminal in which they were compared with the host's, no longer.
 #[derive(Default)]
 pub struct Earlier {
     start: u32,
     rows: Vec<(String, bool)>,
-    /// The last screen: its width, how many rows were above it, and its own first one.
-    seen: (u16, u32, Vec<u8>),
-    /// The rows were compared with the host's, and no screen since has scrolled.
-    sure: bool,
-    /// A screen can have moved the rows since the last page was asked for.
-    moved: bool,
+    /// The state in which they were compared.
+    compared: u64,
+    /// The last screen: its state, its width and how many rows are above it.
+    seen: (u64, u16, u32),
 }
 
 /// What a page changed: these rows are known now, and after `fresh` only these.
@@ -40,57 +37,47 @@ impl Earlier {
         self.start + self.rows.len() as u32
     }
 
-    /// Each new screen passes here. As many rows above another first row can be others: the
-    /// host may have dropped its oldest and printed as many since.
-    pub fn saw(&mut self, meta: &[u16; 10], first: &[u8]) {
+    /// Each new screen passes here.
+    pub fn saw(&mut self, sequence: u64, meta: &[u16; 10]) {
         let (columns, total) = (meta[0], above(meta));
-        let other = first != self.seen.2;
-        let gone = columns != self.seen.0 || total < self.seen.1;
-        if gone {
+        if columns != self.seen.1 || total < self.seen.2 {
             self.rows.clear();
         }
-        self.moved |= gone || total == self.seen.1 && other;
-        self.sure &= !gone && total == self.seen.1 && !other;
-        (self.seen.0, self.seen.1) = (columns, total);
-        if other {
-            self.seen.2 = first.to_vec();
-        }
-    }
-
-    pub fn sure(&self) -> bool {
-        self.sure
+        self.seen = (sequence, columns, total);
     }
 
     /// The page to ask for, as the row it ends before and its length, so that the rows from
-    /// `top` to the last screen become known; `None` if they are.
+    /// `top` to the last screen become known and are right for it; `None` if they are.
+    /// Rows that were compared in another state are compared again by half a page, while
+    /// the other half goes on, first to what is looked at: output without a pause does not
+    /// hold up the reading.
     pub fn next(&mut self, top: u32) -> Option<(u32, u16)> {
-        let total = self.seen.1;
-        if total == 0 {
-            return None;
+        let (sequence, _, total) = self.seen;
+        let right = self.compared == sequence;
+        let overlap = if right { 1 } else { PAGE / 2 };
+        if self.end() > total {
+            self.rows.clear();
         }
-        let before = if self.rows.is_empty() {
+        let before = if total == 0 {
+            return None;
+        } else if self.rows.is_empty() {
             total
-        } else if self.end() < total {
-            total.min(self.end() + PAGE - OVERLAP)
-        } else if !self.sure {
-            self.end()
         } else if top < self.start {
-            self.end().min(self.start + OVERLAP)
+            self.end().min(self.start + overlap)
+        } else if self.end() < total {
+            total.min(self.end() + PAGE - overlap)
+        } else if !right {
+            total
         } else {
             return None;
         };
-        self.moved = false;
         Some((before, PAGE as u16))
     }
 
     /// A page that `next` asked for. Rows that are not what was known at their place mean
-    /// that the numbers have moved: what was known is forgotten, never joined to it. `None`
-    /// where they can have moved since the page was asked for.
-    pub fn take(&mut self, page: &HistoryPage) -> Option<Known> {
-        if self.moved {
-            return None;
-        }
-        self.sure = true;
+    /// that the numbers have moved: what was known is forgotten, never joined to it. So do
+    /// rows that are all alike, as blank ones, since they would fit anywhere.
+    pub fn take(&mut self, page: &HistoryPage) -> Known {
         let rows: Vec<_> = page
             .lines
             .iter()
@@ -99,16 +86,19 @@ impl Earlier {
             .collect();
         let (start, end) = (page.start, page.start + rows.len() as u32);
         let (from, to) = (start.max(self.start), end.min(self.end()));
-        let fits = from < to
-            && rows[(from - start) as usize..(to - start) as usize]
-                == self.rows[(from - self.start) as usize..(to - self.start) as usize];
+        let right = std::mem::replace(&mut self.compared, page.sequence) == page.sequence;
+        let fits = from < to && {
+            let both = &rows[(from - start) as usize..(to - start) as usize];
+            both == &self.rows[(from - self.start) as usize..(to - self.start) as usize]
+                && (right || both.iter().any(|row| row != &both[0]))
+        };
         if !fits {
             (self.start, self.rows) = (start, rows.clone());
-            return Some(Known {
+            return Known {
                 fresh: true,
                 start,
                 rows,
-            });
+            };
         }
         // The page reaches beyond what was known at one of its ends, never at both.
         let (start, new) = if start < self.start {
@@ -121,11 +111,11 @@ impl Earlier {
             self.rows.extend(new.iter().cloned());
             (at, new)
         };
-        Some(Known {
+        Known {
             fresh: false,
             start,
             rows: new,
-        })
+        }
     }
 }
 
@@ -133,185 +123,184 @@ impl Earlier {
 mod tests {
     use super::*;
 
-    /// A host with this output above its screen.
-    struct Host {
-        rows: Vec<String>,
+    /// A host with this output above its screen, and an app that reads it.
+    struct Lab {
+        sequence: u64,
         columns: u16,
         mouse: u16,
-        /// The first row of the screen itself.
-        first: &'static str,
+        rows: Vec<String>,
+        earlier: Earlier,
+        shown: Vec<Option<String>>,
     }
-    impl Host {
-        fn printed(n: usize) -> Self {
-            let rows = (0..n).map(|n| format!("row {n}")).collect();
+    fn printed(rows: std::ops::Range<usize>) -> Vec<String> {
+        rows.map(|n| format!("row {n}")).collect()
+    }
+    impl Lab {
+        fn new(rows: Vec<String>) -> Self {
             Self {
-                rows,
+                sequence: 1,
                 columns: 80,
                 mouse: 0,
-                first: "$",
+                rows,
+                earlier: Earlier::default(),
+                shown: vec![],
             }
         }
-        fn meta(&self) -> [u16; 10] {
-            [
-                self.columns,
-                24,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                self.rows.len() as u16,
-                self.mouse,
-            ]
+        /// The terminal has changed, and its new screen has come.
+        fn screen(&mut self) {
+            self.sequence += 1;
+            self.saw();
+        }
+        fn saw(&mut self) {
+            let total = self.rows.len() as u16;
+            let meta = [self.columns, 24, 0, 0, 0, 1, 0, 0, total, self.mouse];
+            self.earlier.saw(self.sequence, &meta);
         }
         fn page(&self, (before, limit): (u32, u16)) -> HistoryPage {
             let start = before.saturating_sub(limit.into());
             let lines = self.rows[start as usize..before as usize].to_vec();
-            HistoryPage::plain(7, self.rows.len() as u32, start, lines)
+            HistoryPage::plain(self.sequence, self.rows.len() as u32, start, lines)
         }
-    }
-    /// Reads on until the rows from `top` are known, as an app does, and answers what it
-    /// has then with how many pages that took.
-    fn read(
-        earlier: &mut Earlier,
-        host: &Host,
-        top: u32,
-        shown: &mut Vec<Option<String>>,
-    ) -> usize {
-        let mut pages = 0;
-        earlier.saw(&host.meta(), host.first.as_bytes());
-        while let Some(ask) = earlier.next(top) {
-            let known = earlier.take(&host.page(ask)).unwrap();
+        fn ask(&mut self, top: u32) -> HistoryPage {
+            let ask = self.earlier.next(top).unwrap();
+            self.page(ask)
+        }
+        fn take(&mut self, page: &HistoryPage) -> Known {
+            let known = self.earlier.take(page);
             if known.fresh {
-                shown.clear();
+                self.shown.clear();
             }
-            shown.resize(shown.len().max(host.rows.len()), None);
-            for (at, (row, _)) in known.rows.into_iter().enumerate() {
-                let place = &mut shown[known.start as usize + at];
+            self.shown
+                .resize(self.shown.len().max(self.rows.len()), None);
+            for (at, (row, _)) in known.rows.iter().enumerate() {
+                let place = &mut self.shown[known.start as usize + at];
                 assert!(known.fresh || place.is_none(), "row {at} was told twice");
-                *place = Some(row);
+                *place = Some(row.clone());
             }
-            pages += 1;
-            assert!(pages < 100, "it never ends");
+            known
         }
-        assert!(earlier.sure() || host.rows.is_empty());
-        pages
-    }
-    fn all(host: &Host) -> Vec<Option<String>> {
-        host.rows.iter().cloned().map(Some).collect()
+        /// Reads on until the rows from `top` are known, as an app does: in how many pages.
+        fn read(&mut self, top: u32) -> usize {
+            self.saw();
+            for pages in 0..100 {
+                let Some(ask) = self.earlier.next(top) else {
+                    return pages;
+                };
+                self.take(&self.page(ask));
+            }
+            panic!("it never ends");
+        }
+        fn all_right(&self) {
+            let all: Vec<_> = self.rows.iter().cloned().map(Some).collect();
+            assert_eq!(self.shown, all);
+        }
     }
 
     #[test]
     fn only_what_is_looked_at_is_read_and_each_row_is_told_once() {
-        let (mut earlier, host, mut shown) = (Earlier::default(), Host::printed(200), vec![]);
-        assert_eq!(read(&mut earlier, &host, 190, &mut shown), 1);
-        assert_eq!(shown.iter().flatten().count(), 32);
-        assert_eq!(read(&mut earlier, &host, 170, &mut shown), 0);
-        // Four rows of each further page are known already.
-        assert_eq!(read(&mut earlier, &host, 0, &mut shown), 6);
-        assert_eq!(shown, all(&host));
+        let mut lab = Lab::new(printed(0..200));
+        assert_eq!(lab.read(190), 1);
+        assert_eq!(lab.shown.iter().flatten().count(), 32);
+        assert_eq!(lab.read(170), 0);
+        // One row of each further page is known already.
+        assert_eq!(lab.read(0), 6);
+        lab.all_right();
+        assert_eq!(lab.read(0), 0);
         // A shell that has printed less than a page, and one that has printed nothing.
-        let (host, mut shown) = (Host::printed(3), vec![]);
-        assert_eq!(read(&mut Earlier::default(), &host, 0, &mut shown), 1);
-        assert_eq!(shown, all(&host));
-        let mut none = Earlier::default();
-        assert_eq!(read(&mut none, &Host::printed(0), 0, &mut shown), 0);
+        let mut lab = Lab::new(printed(0..3));
+        assert_eq!(lab.read(0), 1);
+        lab.all_right();
+        assert_eq!(Lab::new(vec![]).read(0), 0);
     }
 
     #[test]
     fn new_output_joins_what_is_known_without_a_gap() {
-        let (mut earlier, mut host, mut shown) = (Earlier::default(), Host::printed(50), vec![]);
-        read(&mut earlier, &host, 0, &mut shown);
-        host.rows.extend((50..150).map(|n| format!("row {n}")));
-        assert_eq!(read(&mut earlier, &host, 40, &mut shown), 4);
-        assert_eq!(shown, all(&host));
-    }
-
-    #[test]
-    fn rows_that_have_moved_are_never_joined_to_others() {
-        let (mut earlier, mut host, mut shown) = (Earlier::default(), Host::printed(100), vec![]);
-        read(&mut earlier, &host, 0, &mut shown);
-        // The host dropped its oldest rows and printed more: as many, but others.
-        host.rows.drain(..30);
-        host.rows.extend((100..140).map(|n| format!("row {n}")));
-        read(&mut earlier, &host, 0, &mut shown);
-        assert_eq!(shown, all(&host));
-        // Cleared, and printed again.
-        let host = Host {
-            rows: vec!["new".into(); 5],
-            ..host
-        };
-        read(&mut earlier, &host, 0, &mut shown);
-        assert_eq!(shown[..5], all(&host));
-        // Another width wraps the same number of rows in another way.
-        let host = Host {
-            rows: vec!["ne".into(); 5],
-            columns: 2,
-            ..host
-        };
-        read(&mut earlier, &host, 0, &mut shown);
-        assert_eq!(shown[..5], all(&host));
-    }
-
-    #[test]
-    fn rows_that_moved_without_a_change_in_their_number_are_noticed() {
-        let (mut earlier, mut host, mut shown) = (Earlier::default(), Host::printed(100), vec![]);
-        read(&mut earlier, &host, 0, &mut shown);
-        // The same screen again, or one more row: nothing is compared twice.
-        assert_eq!(read(&mut earlier, &host, 0, &mut shown), 0);
-        host.rows.push("row 100".into());
-        earlier.saw(&host.meta(), host.first.as_bytes());
-        assert!(!earlier.sure());
-        assert_eq!(read(&mut earlier, &host, 0, &mut shown), 1);
-        // A program paints over the first row in place: one look, and nothing is told twice.
-        host.first = "12:00";
-        earlier.saw(&host.meta(), host.first.as_bytes());
-        assert!(!earlier.sure());
-        assert_eq!(read(&mut earlier, &host, 0, &mut shown), 1);
-        assert_eq!(shown, all(&host));
-        // As many rows were dropped as were printed.
-        host.rows.drain(..60);
-        host.rows.extend((101..161).map(|n| format!("row {n}")));
-        host.first = "row 161";
-        read(&mut earlier, &host, 0, &mut shown);
-        assert_eq!(shown, all(&host));
-    }
-
-    #[test]
-    fn after_fewer_rows_nothing_told_before_is_built_upon() {
-        let (mut earlier, mut host, mut shown) = (Earlier::default(), Host::printed(100), vec![]);
-        read(&mut earlier, &host, 0, &mut shown);
-        // `less` came and went. The app has dropped its rows too: all are told again.
-        let less = Host {
-            rows: vec![],
-            mouse: 3,
-            ..Host::printed(0)
-        };
-        earlier.saw(&less.meta(), b"");
-        assert!(!earlier.sure());
-        earlier.saw(&host.meta(), b"$");
-        let ask = earlier.next(0).unwrap();
-        assert!(earlier.take(&host.page(ask)).unwrap().fresh);
-        // A page that was on its way while rows can have moved is of no use.
-        for (rows, first) in [(100, "other"), (99, "other"), (100, "more")] {
-            let page = host.page(earlier.next(0).unwrap());
-            host.rows.resize(rows, "new".into());
-            earlier.saw(&host.meta(), first.as_bytes());
-            // More output alone moves none.
-            assert_eq!(earlier.take(&page).is_some(), first == "more", "{rows}");
+        let mut lab = Lab::new(printed(0..50));
+        lab.read(0);
+        lab.rows.extend(printed(50..150));
+        lab.screen();
+        assert_eq!(lab.read(40), 4);
+        lab.all_right();
+        // Output without a pause: a screen before each page, and still both ends go on.
+        let mut lab = Lab::new(printed(0..200));
+        lab.read(190);
+        for n in 200..220 {
+            lab.rows.push(format!("row {n}"));
+            lab.screen();
+            let page = lab.ask(0);
+            assert!(!lab.take(&page).fresh);
         }
+        assert_eq!((lab.earlier.start, lab.earlier.end()), (0, 220));
+        lab.all_right();
     }
 
     #[test]
-    fn a_program_that_scrolls_by_itself_has_nothing_above() {
-        let host = Host {
-            mouse: 3,
-            ..Host::printed(100)
-        };
-        let mut earlier = Earlier::default();
-        earlier.saw(&host.meta(), b"");
-        assert_eq!((above(&host.meta()), earlier.next(0)), (0, None));
-        assert_eq!(above(&Host::printed(100).meta()), 100);
+    fn rows_are_right_for_the_state_in_which_they_were_compared() {
+        let mut lab = Lab::new(printed(0..100));
+        lab.read(0);
+        // Any new screen: one page is compared, and nothing is told twice.
+        lab.screen();
+        assert_eq!(lab.read(0), 1);
+        lab.all_right();
+        // The host dropped its oldest and printed as many since, or more. Its screen can
+        // look as it did.
+        for more in [60, 70, 110] {
+            let from = lab.rows.len();
+            lab.rows.drain(..60);
+            lab.rows
+                .extend((0..more).map(|n| format!("{more}: {from} {n}")));
+            lab.screen();
+            lab.read(0);
+            lab.all_right();
+        }
+        // Blank rows would fit anywhere, in any number.
+        for blank in [16, 20, 40] {
+            let mut lab = Lab::new(printed(0..100));
+            lab.rows.extend(vec![String::new(); blank]);
+            lab.read(0);
+            let others = (0..100).map(|n| format!("other {n}"));
+            lab.rows.splice(..100, others);
+            lab.rows.extend(vec![String::new(); 30]);
+            lab.screen();
+            lab.read(0);
+            lab.all_right();
+        }
+        // A program that writes in place, or a cursor that moves, while a page is on its way.
+        lab.screen();
+        let page = lab.ask(0);
+        lab.screen();
+        lab.take(&page);
+        assert_eq!(lab.read(0), 1, "it was compared in an older state");
+    }
+
+    #[test]
+    fn after_fewer_rows_or_another_width_all_is_told_again() {
+        let mut lab = Lab::new(printed(0..100));
+        lab.read(0);
+        // `less` comes and goes. The app may have dropped its rows as well.
+        lab.mouse = 3;
+        lab.screen();
+        assert_eq!((lab.earlier.seen.2, lab.read(0)), (0, 0));
+        lab.mouse = 0;
+        lab.screen();
+        let page = lab.ask(0);
+        assert!(lab.take(&page).fresh);
+        lab.read(0);
+        lab.all_right();
+        // Cleared while a page is on its way, which then counts more rows than there are.
+        lab.screen();
+        let page = lab.ask(0);
+        lab.rows = printed(500..505);
+        lab.screen();
+        lab.take(&page);
+        lab.read(0);
+        lab.all_right();
+        // Another width wraps the same number of rows in another way.
+        let mut lab = Lab::new(vec!["ab".into(), "cd".into(), "cd".into()]);
+        lab.read(0);
+        lab.columns = 2;
+        lab.screen();
+        let page = lab.ask(0);
+        assert!(lab.take(&page).fresh);
     }
 }

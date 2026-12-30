@@ -467,6 +467,7 @@ enum PhoneLogicTests {
             // The text page has them where nothing is missing before the screen.
             var screen = Screen()
             (screen.columns, screen.rows, screen.lines, screen.above) = (9, 1, [[Run(x: 0, text: "now")]], 7)
+            screen.sequence = 1
             func text(_ row: Int?, of total: Int = 7) -> String {
                 let whole = above.over(screen, pressed: row, of: total)
                 let word = Reading(whole.screen, at: whole.row.map { .init(row: $0, column: 0) })
@@ -488,24 +489,45 @@ enum PhoneLogicTests {
             func seen(_ yes: Bool) -> Bool {
                 (above.row(0) != nil) == yes && (above.over(Screen(), pressed: -1, of: 1).row == 0) == yes
             }
-            above.saw(sequence: 5, sure: false, reading: false)
+            above.saw(sequence: 5, reading: false)
             above.take(page(0, ["a"], fresh: true, at: 5), columns: 9)
             check(seen(true) && above.sure, "\(above)")
-            // The terminal scrolled while nobody read: not shown until an answer that is as new.
-            above.saw(sequence: 7, sure: false, reading: false)
+            // Another screen while nobody read: not shown until they were compared for it.
+            above.saw(sequence: 7, reading: false)
             check(seen(false) && !above.sure, "\(above)")
-            above.saw(sequence: 8, sure: false, reading: true)
+            above.saw(sequence: 8, reading: true)
             above.take(page(1, [], at: 6), columns: 9)
             check(seen(false) && !above.sure, "an answer from before the reading began")
             above.take(page(1, [], at: 7), columns: 9)
             check(seen(true) && !above.sure, "\(above)")
             above.take(page(1, [], at: 8), columns: 9)
             check(seen(true) && above.sure, "\(above)")
-            // While they are read they stay, and are asked for again.
-            above.saw(sequence: 9, sure: false, reading: true)
+            // While they are read they stay, but are not put before a newer screen.
+            above.saw(sequence: 9, reading: true)
             check(seen(true) && !above.sure, "\(above)")
-            above.saw(sequence: 9, sure: true, reading: false)
-            check(seen(true) && above.sure, "\(above)")
+            var screen = Screen()
+            (screen.columns, screen.rows, screen.lines) = (9, 1, [[Run(x: 0, text: "now")]])
+            (screen.above, screen.sequence) = (1, 8)
+            check(above.over(screen, pressed: nil, of: 1).screen.rows == 2, "\(above)")
+            screen.sequence = 9
+            check(above.over(screen, pressed: nil, of: 1).screen.rows == 1, "\(above)")
+            check(above.over(screen, pressed: -1, of: 1).screen.lines.first?.first?.text == "a", "\(above)")
+        }
+
+        test("the host is asked for rows that are missing, hidden or may have moved, and no others") {
+            var above = Above()
+            above.saw(sequence: 1, reading: false)
+            check(above.asks(from: 60, of: 60, moving: false) && !above.asks(from: 0, of: 0, moving: true), "none known")
+            above.take(page(28, (28..<60).map { "\($0)" }, fresh: true), columns: 9)
+            check(!above.asks(from: 44, of: 60, moving: true), "all there")
+            check(above.asks(from: 43, of: 60, moving: false) && above.asks(from: 44, of: 61, moving: false), "missing")
+            // Another screen while they are read, then one after the reading.
+            above.saw(sequence: 2, reading: true)
+            check(!above.asks(from: 44, of: 60, moving: false) && above.asks(from: 44, of: 60, moving: true), "moved")
+            above.saw(sequence: 3, reading: false)
+            check(above.asks(from: 44, of: 60, moving: false), "hidden")
+            above.take(page(0, (0..<32).map { "\($0)" }, fresh: true, at: 3), columns: 9)
+            check(!above.asks(from: 0, of: 32, moving: true), "from the oldest on")
         }
 
         test("a row of plain text takes the cells it took in the terminal") {
