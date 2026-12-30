@@ -59,11 +59,13 @@ final class ActionLane: @unchecked Sendable {
             switch (prior, action) {
             case (_, .release), (.release, .control), (.release, .takeOver): break
             // A confirmed grant can beat the worker's return from write.
-            case (.control, .key), (.control, .submit), (.control, .resize),
-                (.takeOver, .key), (.takeOver, .submit), (.takeOver, .resize):
+            case (.control, .key), (.control, .submit), (.control, .resize), (.control, .scroll),
+                (.takeOver, .key), (.takeOver, .submit), (.takeOver, .resize), (.takeOver, .scroll):
                 guard control == nil else { throw Failure(why: "Waiting for control.") }
             // Nothing answers a size: what is typed next follows it in order.
-            case (.resize, .key), (.resize, .submit): break
+            case (.resize, .key), (.resize, .submit), (.resize, .scroll): break
+            // Nor a turn of the wheel. The next turn waits, so that turns do not pile up.
+            case (.scroll, .key), (.scroll, .submit), (.scroll, .resize), (.key, .scroll): break
             // So can a receipt, and Return or Tab follows it.
             case (.submit, .key), (.submit, .submit):
                 guard receipt == nil else { throw Failure(why: "Previous action still pending.") }
@@ -95,6 +97,9 @@ final class ActionLane: @unchecked Sendable {
             lock.withLock {
                 inFlight.removeFirst()
                 if inFlight.isEmpty { writing = nil }
+                // The program that scrolled can end under the finger: nothing was sent, and
+                // nothing is lost. A connection that is gone says so itself.
+                if case .scroll = action { return }
                 if case .failure(let error) = result, failure == nil {
                     let why = (error as? Failure)?.why ?? "The session did not accept the action."
                     // submit throws only before admission. Once admitted the
@@ -175,6 +180,35 @@ final class ActionLane: @unchecked Sendable {
     func drainForTest() { queue.sync {} }
 }
 
+/// How far a finger turned a program that scrolls by itself, in whole rows. They are owed
+/// until they are sent, so on a slow connection many go at once, a finger that turns back
+/// takes back its own, and nothing goes on moving long after it.
+struct Turning {
+    /// As many as one send takes (the binding's limit).
+    static let most = 60
+    /// Rows not sent yet, negative for what came earlier.
+    private(set) var owed = 0
+    private var part = 0.0
+    /// Control is asked for once for each touch, not again for each row after a refusal.
+    fileprivate var asks = false
+
+    /// A finger came down, or a key was pressed: what was owed before is not wanted now.
+    mutating func touched() {
+        self = Turning()
+        asks = true
+    }
+
+    mutating func turned(_ rows: Double) {
+        guard rows.isFinite else { return }
+        part += rows
+        let whole = part.rounded(.towardZero)
+        part -= whole
+        owed = min(Turning.most, max(-Turning.most, owed + Int(max(-1e6, min(1e6, whole)))))
+    }
+
+    fileprivate mutating func paid() { owed = 0 }
+}
+
 struct Composing {
     /// Something the person asked to send.
     enum Intent: Equatable {
@@ -227,17 +261,19 @@ struct Composing {
     private var next: Intent?
     /// Return was pressed again while a line was still on its way.
     private var held = false
+    /// The last thing sent only turned the wheel.
+    private var turnedLast = false
     /// The draft was changed within the text that was asked for: what it starts with now
     /// is not that text, even where it reads the same.
     private var replaced = false
     private(set) var status = "Connecting…"
     /// After the connection was lost or could not be made: how many seconds to wait
-    /// before attaching again, or nil where it is not tried again; `.infinity` waits for
-    /// the person to come back to the app. Attaching again only observes: nothing waits
-    /// and nothing is ever sent again.
+    /// before attaching again, or nil once the terminal has ended; `.infinity` waits for
+    /// the person to come back to the app or to ask for it. Attaching again only observes:
+    /// nothing waits and nothing is ever sent again.
     private(set) var again: TimeInterval?
-    /// The connection failed for a reason that trying again does not change, such as another
-    /// key than the pinned one. The person has to read it.
+    /// The connection failed for a reason that trying again does not change by itself, such
+    /// as another key than the pinned one, or no Kajo there. The person has to read it.
     private(set) var gaveUp = false
     /// Tries since the last live screen.
     private var tries = 0
@@ -379,6 +415,26 @@ struct Composing {
         }
     }
 
+    /// Sends what a finger turned. It is typing to the program, so it needs control, and a
+    /// touch asks for that as a tap does. The rows stay owed while the answer or the turn
+    /// before is on its way, and are forgotten where they cannot be sent. Never a warning:
+    /// the person sees whether the screen moves.
+    mutating func turn(_ turning: inout Turning, column: Int, row: Int, act: Act) {
+        guard turning.owed != 0 else { return }
+        guard controller else {
+            if waiting != nil || cancelledRequest { return }
+            guard turning.asks, free else { return turning.paid() }
+            turning.asks = false
+            takeControl(act: act)
+            if waiting == nil { turning.paid() }
+            return
+        }
+        // The host types nothing while a line is on its way.
+        guard free, (try? act(.scroll(turning.owed, column: column, row: row))) != nil else { return }
+        turning.paid()
+        turnedLast = true
+    }
+
     /// What waited for control will not be sent. Where that was nothing, nothing is said.
     private mutating func drop(_ why: String) {
         if waiting == .control { answered() } else if waiting != nil { message = why }
@@ -418,6 +474,7 @@ struct Composing {
 
     @discardableResult
     private mutating func send(_ intent: Intent, id: UInt64, act: Act) -> Bool {
+        turnedLast = false
         do {
             switch intent {
             case .key(let name, let said):
@@ -509,6 +566,11 @@ struct Composing {
                 cancelledRequest = false
                 break
             }
+            // It has just ended, or wants no wheel, or its host is older than the phone.
+            if turnedLast, waiting == nil, event.reason == nil || event.reason == .previous {
+                say("The program did not take the scroll.")
+                break
+            }
             let why = Listing.said(event.why, or: "no reason given")
             // Only a helper that does not know the request says so to it.
             let tooOld = takingOver && event.reason == .busy
@@ -595,7 +657,7 @@ struct Composing {
                 again = nil
             } else {
                 status = "Disconnected: \(Listing.said(event.why, or: "the connection ended"))"
-                if event.retry == .backoff { tryAgain() }
+                if event.retry == .backoff { tryAgain() } else { again = .infinity }
                 gaveUp = event.retry == .stop
             }
             if let sent = sending {
@@ -610,12 +672,13 @@ struct Composing {
             let why = Listing.said(event.why, or: "Could not connect.")
             status = why
             switch event.retry {
-            case .foreground: again = .infinity
             case .backoff: tryAgain()
-            case .stop: again = nil
+            // Trying again by itself would not help. When the person comes back, or asks for
+            // it, something may have changed: a key added there, or Kajo installed.
+            case .foreground, .stop: again = .infinity
             }
             gaveUp = event.retry == .stop
-        case .none:
+        case .earlier, .none:
             break
         }
         return left
@@ -636,6 +699,7 @@ final class Turn: @unchecked Sendable {
     /// try, `.infinity` until the person is back; nil until the screen has decided.
     private var decided: TimeInterval??
     private var hurried = false
+    private var moved = false
 
     var isGone: Bool {
         lock.lock()
@@ -667,6 +731,15 @@ final class Turn: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// The phone is on another network: a wait for a time ends at once, now or the next
+    /// one. A wait for the person does not; what it waits for has nothing to do with it.
+    func move() {
+        lock.lock()
+        moved = true
+        lock.broadcast()
+        lock.unlock()
+    }
+
     /// Called by the session thread once its session has ended: waits for the screen's
     /// word, then for the time it named, and answers whether to attach again.
     func waitToTryAgain() -> Bool {
@@ -680,8 +753,8 @@ final class Turn: @unchecked Sendable {
         decided = nil
         // A return to the front that came while the screen was still deciding counts.
         let until = wait.isFinite ? Date().addingTimeInterval(wait) : Date.distantFuture
-        while !gone, !hurried, lock.wait(until: until) {}
-        hurried = false
+        while !gone, !hurried, !(moved && wait.isFinite), lock.wait(until: until) {}
+        (hurried, moved) = (false, false)
         return !gone
     }
 }
@@ -809,7 +882,11 @@ enum Listing {
             return ([], "The machine's answer was not a list of terminals.", false, false, nil)
         }
         let told = list["work"] is [Any]
-        var (windows, within) = work(list["work"] as? [Any] ?? [])
+        let open = list["work"] as? [Any] ?? []
+        // A machine names at most a hundred. Each is compared with the others, so an answer
+        // with thousands must not hold the page up.
+        let taken = open.prefix(200)
+        var (windows, within) = work(Array(taken))
         let rows: [Listed] = listed.compactMap { entry in
             guard let entry = entry as? [String: Any], let handle = entry["handle"] as? String else { return nil }
             func text(_ key: String, most: Int) -> String { plain(entry[key] as? String ?? "", most: most) }
@@ -825,7 +902,7 @@ enum Listing {
             windows[at].handle = nil
         }
         var notes: [String] = []
-        let unread = (list["work"] as? [Any] ?? []).filter { !($0 is [String: Any]) }.count
+        let unread = open.count - taken.filter { $0 is [String: Any] }.count
         if unread > 0 {
             notes.append("\(unread) more \(unread == 1 ? "is" : "are") open there: the machine did not say what in a way this app reads.")
         }

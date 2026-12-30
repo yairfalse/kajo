@@ -1,5 +1,7 @@
 use crate::{
-    Rpc, bad, io, lease,
+    Rpc, bad,
+    flow::{Flow, Update},
+    io, lease,
     protocol::*,
     registry::{secret, send},
     rpc, rpc_frame, submit, view, wire,
@@ -332,10 +334,20 @@ impl Hosted {
 struct RelayOutput<W> {
     writer: W,
     ended: bool,
+    flow: Flow,
 }
 type Sink = Arc<Mutex<RelayOutput<std::io::Stdout>>>;
 fn emit(out: &Mutex<RelayOutput<impl Write>>, k: u8, n: u64, b: &[u8]) -> Result<()> {
     let mut out = out.lock().map_err(|_| bad("output closed"))?;
+    if k == ROWS {
+        let next = out.flow.offer(n, b, Instant::now()).map_err(bad)?;
+        return update(&mut out, next);
+    }
+    // The last screen comes before the end, whatever was seen.
+    if k == END || k == ERR && n != 0 {
+        let rest = out.flow.rest(Instant::now());
+        update(&mut out, rest)?;
+    }
     // The view and control RPCs race. Order the role with END under the
     // same lock as the frame writes. Receipts can legitimately follow END.
     let payload = if out.ended && k == ACK && b == b"controller" {
@@ -346,6 +358,23 @@ fn emit(out: &Mutex<RelayOutput<impl Write>>, k: u8, n: u64, b: &[u8]) -> Result
     send(&mut out.writer, k, n, payload)?;
     out.ended |= k == END;
     Ok(())
+}
+/// Sends one or several joined updates.
+fn update(out: &mut RelayOutput<impl Write>, next: Option<Update>) -> Result<()> {
+    match next {
+        Some((k, n, p)) => send(&mut out.writer, k, n, &p),
+        None => Ok(()),
+    }
+}
+/// A viewer that can say what it has seen: whether it only asked for that, or did it.
+fn told(out: &Mutex<RelayOutput<impl Write>>, op: u8, seq: u64) -> Result<()> {
+    let mut out = out.lock().map_err(|_| bad("output closed"))?;
+    if op == RENEW {
+        out.flow.listen();
+        return send(&mut out.writer, SEEN, 0, &[]);
+    }
+    let next = out.flow.seen(seq, Instant::now());
+    update(&mut out, next)
 }
 pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Result<()> {
     let query = |op, key, data| rpc(dir, Req { op, key, inc, data });
@@ -371,6 +400,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
     let out = Arc::new(Mutex::new(RelayOutput {
         writer: std::io::stdout(),
         ended: false,
+        flow: Flow::default(),
     }));
     emit(&out, CAPS, seq, PROFILE)?;
     emit(&out, k, seq, &p)?;
@@ -418,9 +448,17 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
         None
     };
     let submitted = tx.clone();
+    let seen = out.clone();
     thread::spawn(move || {
         let mut r = std::io::stdin().lock();
         while let Ok((op, flags, b)) = super::protocol::read_max(&mut r, 8192) {
+            // Not behind the commands: one of them may wait for the owner.
+            if op == SEEN || op == RENEW && flags == ASK_SEEN {
+                if told(&seen, op, flags).is_err() {
+                    break;
+                }
+                continue;
+            }
             if tx.send(Msg::Command(op, flags, b)).is_err() {
                 break;
             }
@@ -793,16 +831,24 @@ fn inert(s: &str) -> bool {
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         })
 }
+/// A name from the SSH settings, or user@address: never an option or a command.
+fn one_machine(alias: &str) -> bool {
+    let plain = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with('-')
+            && (part.bytes()).all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    };
+    let (user, address) = alias.split_once('@').unwrap_or(("me", alias));
+    plain(user) && plain(address)
+}
+/// Runs the helper on a host, for the shell there. A command over SSH often gets a shorter
+/// PATH than a terminal does, so the folders where Kajo is installed come after it.
+const HELPER: &str = r#"/bin/sh -c 'PATH="$PATH:$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$HOME/Applications/Kajo.app/Contents/MacOS:/Applications/Kajo.app/Contents/MacOS"; exec kajo-host "$@"' kajo-host"#;
 /// Starts the relay, on the host over `ssh` or on this machine, with its errors going
 /// to `errors`.
 fn start(alias: Option<&str>, errors: Stdio) -> Result<Child> {
     let mut cmd = if let Some(alias) = alias {
-        if alias.is_empty()
-            || alias.starts_with('-')
-            || !alias
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-        {
+        if !one_machine(alias) {
             return Err(bad("invalid SSH alias"));
         }
         let mut c = Command::new("/usr/bin/ssh");
@@ -835,11 +881,17 @@ fn start(alias: Option<&str>, errors: Stdio) -> Result<Child> {
             "--",
             alias,
         ]);
-        let bin = env::var("KAJO_REMOTE_HOST_BIN").unwrap_or_else(|_| "kajo-host".into());
-        if bin != "kajo-host" && !inert(&bin) {
-            return Err(bad("unsafe remote helper path"));
+        match env::var("KAJO_REMOTE_HOST_BIN") {
+            Ok(bin) if bin != "kajo-host" => {
+                if !inert(&bin) {
+                    return Err(bad("unsafe remote helper path"));
+                }
+                c.arg(bin);
+            }
+            _ => {
+                c.arg(HELPER);
+            }
         }
-        c.arg(bin);
         c
     } else {
         Command::new(env::current_exe()?)
@@ -1952,14 +2004,16 @@ fn link(
     tx: &mpsc::SyncSender<Tagged>,
     notify: &UnixStream,
 ) -> Result<Link> {
-    link_child(
-        start(alias, quiet(alias))?,
-        handle,
-        policy,
-        number,
-        tx,
-        notify,
-    )
+    let child = start(alias, quiet(alias))?;
+    listened_to(link_child(child, handle, policy, number, tx, notify)?)
+}
+
+/// A relay that knows this holds back what goes too far beyond what the viewer has seen.
+fn listened_to(mut link: Link) -> Result<Link> {
+    // Right behind the attachment, not after the first screen: what a busy terminal wrote
+    // meanwhile would be on its way already. If it cannot be sent, reading says why.
+    let _ = send(link.writer(), RENEW, ASK_SEEN, &[]);
+    Ok(link)
 }
 
 fn link_child(
@@ -3050,7 +3104,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
             }
             // History hides live changes. On return we repaint the whole
             // grid, so no old grid is needed for a cell-by-cell diff.
-            if k == ROWS && history.visible().is_none() {
+            if matches!(k, ROWS | JOINED) && history.visible().is_none() {
                 old.get_or_insert_with(|| session.replica.grid().clone());
             }
             match session.frame(attachment, k, n, &p) {
@@ -3138,6 +3192,14 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 }
                 Event::Ignore | Event::Profile => {}
             }
+        }
+        // The relay holds back what goes too far beyond what this view has.
+        if !lost
+            && !write_failed
+            && let Some(seq) = session.seen()
+            && let Some(l) = link.as_mut()
+        {
+            write_failed = send(l.writer(), SEEN, seq, &[]).is_err();
         }
         // The host said it confirms sends after Enter waited for it: send the draft now,
         // if this view still holds control on this connection.
@@ -4034,6 +4096,7 @@ mod relay_status {
         let out = Mutex::new(RelayOutput {
             writer: Vec::new(),
             ended: false,
+            flow: Flow::default(),
         });
         emit(&out, END, 7, b"PTY ended").unwrap();
         emit(&out, ACK, 0, b"controller").unwrap();
@@ -4378,6 +4441,27 @@ mod renewal {
 #[cfg(test)]
 mod phase_tests {
     use super::*;
+
+    #[test]
+    fn a_view_asks_to_be_told_before_the_first_screen_is_there() -> Result<()> {
+        let (tx, rx) = mpsc::sync_channel::<Tagged>(8);
+        let (notify, _wake) = UnixStream::pair()?;
+        // It says what it is told, and never shows a screen.
+        let mut cat = Command::new("/bin/cat");
+        cat.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let link = link_child(cat.spawn()?, "h", "observe", 0, &tx, &notify)?;
+        let mut link = listened_to(link)?;
+        for wanted in [(CAPS, 0), (RENEW, ASK_SEEN)] {
+            let (_, frame) = rx
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| bad("nothing"))?;
+            let (kind, seq, _) = frame?;
+            assert_eq!((kind, seq), wanted);
+        }
+        link.w = None;
+        link.child.wait()?;
+        Ok(())
+    }
 
     fn reattaching(profile: bool, delay: Duration) -> Phase {
         Phase::Reattaching {
@@ -5234,5 +5318,74 @@ mod drafts {
         assert!(!state.is_open());
         assert_eq!(state.bytes(), None);
         assert!(state.status(true, 80, None).is_none());
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+
+    /// What the shell on a host finds, which SSH gives a short PATH.
+    fn found(installed: &[&str], path: &str) -> std::process::Output {
+        let at = crate::io::hex(&crate::io::random::<8>().unwrap());
+        let home = env::temp_dir().join(format!("kajo-helper-{at}"));
+        for folder in installed {
+            let folder = home.join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            let helper = folder.join("kajo-host");
+            // Written by another process: a child that another test starts can hold a file
+            // this one writes, which then cannot be run yet.
+            let write = r#"printf '#!/bin/sh\necho "$0 $*"\n' > "$1" && /bin/chmod 755 "$1""#;
+            let written = Command::new("/bin/sh")
+                .args(["-c", write, "sh"])
+                .arg(&helper)
+                .status();
+            assert!(written.unwrap().success());
+        }
+        let path = path.replace('~', home.to_str().unwrap());
+        // This machine may have a Kajo of its own, in any of these or in /usr/bin: look only in
+        // the same folders under `home`. The shell and the stand-in need no PATH.
+        let helper = HELPER.replace(":/", ":$HOME/");
+        let output = Command::new("/bin/sh")
+            .args(["-c", &format!("{helper} rpc")])
+            .env("HOME", &home)
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+        output
+    }
+
+    #[test]
+    fn the_helper_is_found_where_kajo_is_installed_and_the_path_of_the_host_comes_first() {
+        let said = |installed: &[&str], path: &str| {
+            let output = found(installed, path);
+            assert!(output.status.success(), "{installed:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let app = "Applications/Kajo.app/Contents/MacOS";
+        for folder in [".local/bin", "usr/local/bin", "opt/homebrew/bin", app] {
+            let said = said(&[folder], "~/none");
+            assert!(
+                said.ends_with(&format!("/{folder}/kajo-host rpc\n")),
+                "{said}"
+            );
+        }
+        let said = said(&[".local/bin", "own"], "~/none:~/own");
+        assert!(said.ends_with("/own/kajo-host rpc\n"), "{said}");
+        // Said as "cannot run Kajo's helper", with the reason.
+        assert_eq!(found(&[], "~/none").status.code(), Some(127));
+    }
+
+    #[test]
+    fn a_machine_is_never_an_option_or_a_command() {
+        for good in ["desk", "me@desk", "me@192.0.2.7", "a_b.c-d"] {
+            assert!(one_machine(good), "{good}");
+        }
+        for bad in [
+            "", "-oX", "me@-oX", "-me@desk", "@desk", "me@", "a@b@c", "a b", "a;b", "a\n",
+        ] {
+            assert!(!one_machine(bad), "{bad:?}");
+        }
     }
 }

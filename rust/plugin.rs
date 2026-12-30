@@ -316,9 +316,11 @@ struct Switches {
 
 /// The plugins that come with Kajo: ordinary manifests, built in. Their
 /// programs are installed beside `kajo` and found only there.
-const BUNDLED_MANIFESTS: [&str; 2] = [
+const MACHINES: &str = "kajo.machines";
+const BUNDLED_MANIFESTS: [&str; 3] = [
     include_str!("../plugins/git.json"),
     include_str!("../plugins/workflow.json"),
+    include_str!("../plugins/machines.json"),
 ];
 
 /// The bundled manifests, as declared.
@@ -377,6 +379,8 @@ pub fn load(directory: &Path, kajo: &Path) -> Result<Loaded> {
         .filter(|(manifest, _)| !disabled.contains(&manifest.id))
         .filter_map(|(manifest, bundled)| offer(&manifest, bundled, home).0)
         .collect();
+    // Machines comes after yours, so that it never takes a button from one of them.
+    plugins.sort_by_key(|plugin| plugin.id == MACHINES);
     // The title bar has room for a few; the rest stay in the palette.
     let mut pinned = 0;
     for command in plugins
@@ -1137,6 +1141,12 @@ impl Manifest {
                 command.env(key, value);
             }
         }
+        // Kajo's own programs use the data folder that Kajo uses. No other plugin is told.
+        if is_bundled(&self.id) {
+            if let Some(folder) = std::env::var_os("KAJO_DATA_DIR") {
+                command.env("KAJO_DATA_DIR", folder);
+            }
+        }
         // A worktree command starts in its verified checkout; others in `/`.
         command.current_dir(packet.worktree.as_deref().unwrap_or("/"));
         let output = process::run(
@@ -1196,7 +1206,7 @@ impl Manifest {
         }
     }
 
-    fn validate_view(&self, view: &View) -> Result<()> {
+    pub(crate) fn validate_view(&self, view: &View) -> Result<()> {
         match self.view_problem(view) {
             Some(problem) => Err(Error::new(format!("Invalid plugin view: {problem}."))),
             None => Ok(()),
@@ -1412,7 +1422,7 @@ fn requires_problem(at: &str, tools: &[String]) -> Option<String> {
 }
 
 /// At most `bytes` of `text`, whole characters.
-fn clip(text: &str, bytes: usize) -> String {
+pub(crate) fn clip(text: &str, bytes: usize) -> String {
     let mut end = text.len().min(bytes);
     while !text.is_char_boundary(end) {
         end -= 1;

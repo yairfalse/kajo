@@ -152,6 +152,25 @@ impl History {
         Ok(request)
     }
 
+    /// A page is on its way.
+    pub fn waiting(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// The rows before one of those above a live screen, whose sequence and number of
+    /// earlier rows are a cut of their own.
+    pub fn above(
+        &mut self,
+        (sequence, total): (u64, u32),
+        before: u32,
+        limit: u16,
+    ) -> Result<HistoryRequest, &'static str> {
+        if self.pending.is_none() {
+            (self.cut, self.prefix) = (Some((sequence, total)), None);
+        }
+        self.request(Some((sequence, before)), limit)
+    }
+
     pub fn receive(
         &mut self,
         bytes: &[u8],
@@ -228,6 +247,9 @@ pub struct Session {
     role: Option<Role>,
     released: bool,
     closed: bool,
+    /// The relay listens to what this viewer has seen, and what it was last told.
+    listens: bool,
+    told: u64,
 }
 
 impl Session {
@@ -241,7 +263,19 @@ impl Session {
         self.closed = false;
         self.role = None;
         self.released = false;
+        (self.listens, self.told) = (false, 0);
         self.generation
+    }
+
+    /// The newest update, to tell a relay that listens to it: once each.
+    pub fn seen(&mut self) -> Option<u64> {
+        let Status::Live { seq } = self.replica.status() else {
+            return None;
+        };
+        (self.listens && seq > self.told).then(|| {
+            self.told = seq;
+            seq
+        })
     }
 
     /// Send this probe before any other command: legacy relays reply with
@@ -373,6 +407,10 @@ impl Session {
                 }
             }
             PAGE => Event::Page,
+            SEEN => {
+                self.listens = true;
+                Event::Ignore
+            }
             _ => match self.replica.frame(generation, kind, seq, p) {
                 Err(Refused::Lost(why)) => self.lost(generation, Reason::InvalidStream, &why),
                 _ if kind == ERR && seq == 0 => {
