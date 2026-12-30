@@ -3137,6 +3137,28 @@ fn a_program_that_stops_reading_gets_a_partly_written_receipt() -> R<()> {
 }
 
 #[test]
+fn a_shell_is_told_of_utf_8_and_of_what_was_chosen_for_it() -> R<()> {
+    let l = lab("lu")?;
+    let told = |name: &str, chosen: &[(&str, &str)]| -> R<String> {
+        let made = (l.cmd().env_remove("LANG").envs(chosen.iter().copied()))
+            .args(["create", name, l.d.to_str().unwrap()])
+            .output()?;
+        let id = String::from_utf8(made.stdout)?.trim().to_owned();
+        let say = format!("echo \"$LANG|$LC_CTYPE|$LC_ALL|\" > {name}\n");
+        l.cli(&["send", &id, &say])?;
+        let told = l.file(name)?.trim().to_owned();
+        l.cli(&["stop", &id])?;
+        Ok(told)
+    };
+    // Which of the two names it is depends on the machine.
+    let none = told("none", &[])?;
+    assert!(["|C.UTF-8||", "|en_US.UTF-8||"].contains(&&*none), "{none}");
+    assert_eq!(told("all", &[("LC_ALL", "C")])?, "||C|");
+    assert_eq!(told("lang", &[("LANG", "C")])?, "C|||");
+    Ok(())
+}
+
+#[test]
 fn send_says_what_happened_and_the_relay_refuses_what_it_must() -> R<()> {
     let l = lab("rs")?;
     let id = l.cli(&["create", "send", l.d.to_str().unwrap()])?;
