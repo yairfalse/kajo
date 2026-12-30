@@ -458,10 +458,10 @@ fn a_command_that_ended_badly_says_why() {
 
 #[test]
 fn the_reason_is_there_as_soon_as_the_output_has_ended() {
-    // The output closes first and the exit status comes a little later.
+    // Both outputs close first, which ends them for the app; the status comes later.
     let (_s, _network, connection) = through(
         "last-word",
-        "exec 1>&-; sleep 0.2; echo too late >&2; exit 9",
+        "echo too late >&2; exec 1>&- 2>&-; sleep 0.2; exit 9",
         Duration::ZERO,
     );
     assert!(ends(connection.output).is_some());
