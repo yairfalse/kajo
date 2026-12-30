@@ -586,10 +586,7 @@ impl State {
                     }
                     ControlRefusal::Other => {}
                 }
-                // Each row of a scroll can be refused, and one unread refusal says it all.
-                if code != ControlRefusal::Other || self.pending.back() != Some(&event) {
-                    self.push(event);
-                }
+                self.push(event);
             }
             Event::Lost(reason, why) => self.finish(reason, &clean(why.as_bytes()), sending),
         }
