@@ -3,9 +3,12 @@ import UIKit
 /// What a terminal showed at one moment, as text: to read at a size of one's own, to select
 /// and copy as anywhere on the phone. It does not change while the terminal goes on.
 final class TextController: Page, UITextViewDelegate {
-    private let reading: Reading
+    let reading: Reading
     private let called: String
-    private let taken = Date()
+    /// The time of the screen, or what it is instead of current.
+    let when: String
+    /// Why the screen may be out of date, if it was not live.
+    let old: String?
     let words = UITextView()
     let take = Press("Copy all", .sun)
 
@@ -14,8 +17,8 @@ final class TextController: Page, UITextViewDelegate {
     /// It is the terminal's, so it is on Ink as well.
     override var onPaper: Bool { false }
 
-    init(_ reading: Reading, of called: String) {
-        (self.reading, self.called) = (reading, called)
+    init(_ reading: Reading, of called: String, when: String, old: String?) {
+        (self.reading, self.called, self.when, self.old) = (reading, called, when, old)
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -23,7 +26,7 @@ final class TextController: Page, UITextViewDelegate {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        index.set("Kajo / Text", right: Look.time(taken))
+        index.set("Kajo / Text", right: when)
         let shown = NSMutableAttributedString(
             string: reading.text, attributes: [.font: Look.mono(14), .foregroundColor: Look.text])
         // Only what is written out as a web address; a tap opens it in the browser.
@@ -39,6 +42,7 @@ final class TextController: Page, UITextViewDelegate {
         words.textContainer.lineFragmentPadding = 0
         words.delegate = self
         words.accessibilityLabel = "The text of \(called)"
+        if let old { add(Note(old, edge: Look.signal, color: Look.text)) }
         add(words)
         take.addTarget(self, action: #selector(copyText), for: .touchUpInside)
         addAction(take)

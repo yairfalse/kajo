@@ -438,11 +438,20 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         guard let navigation = navigationController, navigation.transitionCoordinator == nil,
               navigation.topViewController === self
         else { return false }
-        let reading = Reading(drawing.withLock { terminal.model.screen }, at: place)
-        guard !reading.text.isEmpty else { return false }
+        let page = textPage(at: place)
+        guard !page.reading.text.isEmpty else { return false }
+        // As leaving the screen does, and before it slides away: nothing that waits for
+        // control is sent while the terminal is out of sight. The draft stays.
+        giveControlBack()
         if place != nil { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
-        navigation.pushViewController(TextController(reading, of: called), animated: true)
+        navigation.pushViewController(page, animated: true)
         return true
+    }
+
+    private func textPage(at place: GridText.Place?) -> TextController {
+        let when = composing.ended ? "final screen" : isOld ? lastLive.map(Look.time) ?? "not live" : Look.time(Date())
+        return TextController(Reading(drawing.withLock { terminal.model.screen }, at: place),
+                              of: called, when: when, old: isOld ? oldness : nil)
     }
 
     /// A screen from the session thread, on the main thread: its size and last lines.
@@ -562,6 +571,13 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         refresh()
     }
 
+    /// Seen once and not live now: what is shown is an old screen.
+    private var isOld: Bool { !composing.connected && !composing.ended && grid != nil }
+    private var oldness: String {
+        guard let lastLive else { return "This screen is not live; the program may have moved on." }
+        return "This is the screen as it was at \(Look.time(lastLive)); the program may have moved on."
+    }
+
     private func refresh() {
         let role: Role = composing.controller ? .controller : .observer
         let model = terminal.model
@@ -583,18 +599,13 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             draft.resignFirstResponder()
         }
         let live = composing.connected
-        // Seen once and not live now: what is shown is an old screen.
-        let old = !live && !composing.ended && grid != nil
+        let old = isOld
         back(to: writing ? "Terminal" : backName)
         terminal.alpha = old ? 0.5 : 1
         // The bar has one line; what went wrong can take more, so it is said here whole.
         let trouble = !live && !composing.ended && (composing.again != nil || composing.gaveUp)
         var said = [trouble || old ? "\(composing.status)." : ""]
-        if let lastLive, old {
-            said.append("This is the screen as it was at \(Look.time(lastLive)); the program may have moved on.")
-        } else if old {
-            said.append("This screen is not live; the program may have moved on.")
-        }
+        if old { said.append(oldness) }
         stale.text = said.joined(separator: " ")
         show(stale, trouble || old)
         show(keyRow, writing && !composing.ended)
@@ -890,25 +901,33 @@ extension WatchController {
     var isLive: Bool { composing.connected }
     var hasControl: Bool { composing.controller }
     func writeForCheck() { startWriting() }
-    /// For the live check: the text of the screen, with the pressed word selected, all of it
-    /// copied, and back to the terminal as it was.
+    /// For the live check: the text of the screen, with the pressed word selected, copied
+    /// both ways, and back to the terminal as it was. What waited for control is not sent.
     func checkText(_ wait: (String, () -> Bool) async throws -> Void) async throws {
-        let starts = { self.terminal.model.rows.firstIndex { $0.first?.isLetter == true } }
+        // The session thread replaces both while it paints.
+        let rows = { self.drawing.withLock { self.terminal.model.rows } }
+        let starts = { rows().firstIndex { $0.first?.isLetter == true } }
         try await wait("some text") { starts() != nil }
-        let screen = terminal.model.screen
-        guard let row = starts(),
+        try await wait("a free line") { self.composing.ready }
+        composing.ask(.text("not while reading"), id: .random(in: 1...UInt64.max), act: shared.act)
+        guard composing.waiting != nil else { throw Failure(why: "Nothing waits for control: \(composing.outcome)") }
+        guard let row = starts(), let line = Optional(rows()[row]),
               openText(at: .init(row: row, column: 0)), let page = navigationController?.topViewController as? TextController
-        else { throw Failure(why: "The text did not open: \(terminal.model.rows)") }
+        else { throw Failure(why: "The text did not open: \(rows())") }
+        let unsent = "Not sent: you left before control was granted."
+        guard composing.waiting == nil, composing.sending == nil, !composing.controller, composing.outcome == unsent else {
+            throw Failure(why: "A line still waits behind the text: \(composing.outcome)")
+        }
         try await wait("the pressed word") { page.words.selectedRange.length > 0 }
         let (shown, word) = (page.words.text as NSString, page.words.selectedRange)
-        guard terminal.model.rows[row].hasPrefix(shown.substring(with: word)), shown as String == Reading(screen).text else {
+        guard line.hasPrefix(shown.substring(with: word)), shown as String == page.reading.text, page.old == nil else {
             throw Failure(why: "The text is not the screen's: \(shown)")
         }
         for (part, says) in [(word, "Copy selected"), (NSRange(location: 0, length: 0), "Copy all")] {
             page.words.selectedRange = part
             try await wait("the button to say \(says)") { page.take.text == says }
             page.take.sendActions(for: .touchUpInside)
-            guard UIPasteboard.general.string == Reading(screen).copied(part.length > 0 ? part : nil) else {
+            guard UIPasteboard.general.string == page.reading.copied(part.length > 0 ? part : nil) else {
                 throw Failure(why: "\(says): \(UIPasteboard.general.string ?? "")")
             }
         }
@@ -916,7 +935,9 @@ extension WatchController {
         try await wait("the terminal again") {
             self.navigationController?.topViewController === self && self.navigationController?.transitionCoordinator == nil
         }
-        guard composing.connected else { throw Failure(why: "Reading the text lost the connection") }
+        guard composing.connected, composing.outcome == unsent, !rows().contains(where: { $0.contains("not while") }) else {
+            throw Failure(why: "After reading the text: \(composing.outcome), \(rows())")
+        }
     }
 
     var waysOffered: [String] { bar.ways.map(\.name) }
@@ -1258,6 +1279,9 @@ extension WatchController {
         }
         guard !composing.free, !composing.controller else {
             throw Failure(why: "stale cursor or control")
+        }
+        guard let old = textPage(at: nil).old, stale.text.hasSuffix(old) else {
+            throw Failure(why: "The text of an old screen does not say so: \(textPage(at: nil).when)")
         }
         try await wait("reconnect") { composing.connected }
         guard try store.last()?.last == recent else { throw Failure(why: "Reconnect rewrote the shortcut") }

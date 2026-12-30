@@ -5,20 +5,25 @@ struct Reading {
     /// The screen's text: a line that runs on in the next row is one line, and the empty
     /// rows at the end are left out.
     let text: String
-    /// The word at the place that was pressed; a path or an address is one word, without
+    /// The word at the place that was pressed; a path or a web address is one word, without
     /// the comma or full stop of the sentence it stands in.
     let word: NSRange?
+    /// The web addresses that are written out.
+    let links: [(range: NSRange, address: URL)]
 
     init(_ screen: Screen, at place: GridText.Place? = nil) {
         let grid = GridText(screen)
         let whole = grid.text as NSString
         let last = whole.rangeOfCharacter(from: .whitespacesAndNewlines.inverted, options: .backwards)
         let end = last.location == NSNotFound ? 0 : last.upperBound
-        text = whole.substring(to: end)
+        let (text, links) = (whole.substring(to: end), Self.links(in: whole.substring(to: end)))
+        (self.text, self.links) = (text, links)
         word = place.flatMap { place in
             // A place beside the text would find the nearest of it, which nobody pressed.
             guard (0..<screen.rows).contains(place.row), (0..<screen.columns).contains(place.column) else { return nil }
-            var found = grid.word(grid.cell(place))
+            let cell = grid.cell(place)
+            if let link = links.first(where: { NSIntersectionRange($0.range, cell).length > 0 }) { return link.range }
+            var found = grid.word(cell)
             guard found.upperBound <= end else { return nil }
             while found.length > 1, ",.?".contains(whole.substring(with: found).last!) { found.length -= 1 }
             return whole.substring(with: found).allSatisfy(\.isWhitespace) ? nil : found
@@ -36,9 +41,9 @@ struct Reading {
         }.joined(separator: "\n")
     }
 
-    /// The web addresses that are written out. Nothing is guessed: README.md and main.rs
-    /// look like one to the system, as .md and .rs are countries.
-    var links: [(range: NSRange, address: URL)] {
+    /// Nothing is guessed: README.md and main.rs look like a web address to the system, as
+    /// .md and .rs are countries.
+    private static func links(in text: String) -> [(range: NSRange, address: URL)] {
         guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return [] }
         let whole = text as NSString
         return detector.matches(in: text, range: NSRange(location: 0, length: whole.length)).compactMap { found in

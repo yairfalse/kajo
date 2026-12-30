@@ -1702,6 +1702,17 @@ enum PhoneLogicTests {
             ]
             let found = Reading(screen).links.map(\.address.absoluteString)
             check(found == ["https://example.com/login?code=abcdefgh", "http://localhost:3000/a"], "\(found)")
+            // Pressed anywhere, it is selected whole, over the wrap as well; beside it, not.
+            func word(_ row: Int, _ column: Int) -> String? {
+                let reading = Reading(screen, at: .init(row: row, column: column))
+                return reading.word.map { (reading.text as NSString).substring(with: $0) }
+            }
+            for (row, column) in [(1, 5), (1, 10), (1, 12), (1, 30), (2, 3)] {
+                check(word(row, column) == found.first, "\(row), \(column): \(String(describing: word(row, column)))")
+            }
+            check(word(3, 17) == found.last, "\(String(describing: word(3, 17)))")
+            check(word(1, 1) == "Open", "\(String(describing: word(1, 1)))")
+            check(word(2, 7) == "then", "\(String(describing: word(2, 7)))")
         }
 
         test("coming back ends a wait at once, also one that would never end") {
