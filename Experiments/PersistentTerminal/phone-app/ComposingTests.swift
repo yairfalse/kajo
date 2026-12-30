@@ -1653,6 +1653,81 @@ enum PhoneLogicTests {
             check(no?.again == false, "\(String(describing: no))")
         }
 
+        test("a screen reads as lines: rows that run on are joined, the empty end is dropped") {
+            let wrapped = 1 << 15
+            var screen = Screen()
+            (screen.columns, screen.rows) = (10, 6)
+            screen.lines = [
+                [Run(x: 0, text: "cargo test", flags: wrapped)], [Run(x: 1, text: "--lib")],
+                [], [Run(x: 0, text: "ok"), Run(x: 2, text: "    ", flags: 4)], [], [Run(x: 0, text: "  ", flags: 4)],
+            ]
+            let reading = Reading(screen)
+            check(reading.text == "cargo test --lib\n\nok", "\(reading.text.debugDescription)")
+            screen.lines[5] = [Run(x: 0, text: "end")]
+            check(Reading(screen).text == "cargo test --lib\n\nok    \n\nend", "\(Reading(screen).text.debugDescription)")
+            check(Reading(screen).copied() == "cargo test --lib\n\nok\n\nend", "\(Reading(screen).copied().debugDescription)")
+            let part = NSRange(location: 6, length: 16)
+            check(Reading(screen).copied(part) == "test --lib\n\nok", "\(Reading(screen).copied(part).debugDescription)")
+            // A blank that was chosen between words stays; one at the end of a line does not.
+            for (from, length, copied) in [(0, 6, "cargo "), (17, 4, "\nok"), (18, 3, "ok"), (5, 1, " "), (0, 0, "")] {
+                let part = NSRange(location: from, length: length)
+                check(Reading(screen).copied(part) == copied, "\(Reading(screen).copied(part).debugDescription)")
+            }
+            check(Reading(Screen()).text.isEmpty, "an empty screen has text")
+            check(Reading(Screen()).copied().isEmpty, "an empty screen copies something")
+        }
+
+        test("the text of a screen that is not live says so where it cannot be scrolled away") {
+            check(Reading.when(ended: false, old: false, time: "14:03") == "14:03", "live")
+            check(Reading.when(ended: false, old: true, time: "14:03") == "not live since 14:03", "lost")
+            check(Reading.when(ended: false, old: true, time: nil) == "not live", "lost, time unknown")
+            check(Reading.when(ended: true, old: false, time: "14:03") == "final screen", "ended")
+        }
+
+        test("a long press takes the whole word under it, or none") {
+            var screen = Screen()
+            (screen.columns, screen.rows) = (24, 3)
+            screen.lines = [[Run(x: 0, text: "see src/main.rs now")], [], [Run(x: 0, text: "In a/b.rs, why?... , or.")]]
+            func word(_ row: Int, _ column: Int) -> String? {
+                let reading = Reading(screen, at: .init(row: row, column: column))
+                return reading.word.map { (reading.text as NSString).substring(with: $0) }
+            }
+            check(word(0, 7) == "src/main.rs", "\(String(describing: word(0, 7)))")
+            check(word(0, 18) == "now", "\(String(describing: word(0, 18)))")
+            // Without what belongs to the sentence; a mark that stands alone is itself.
+            check(word(2, 4) == "a/b.rs", "\(String(describing: word(2, 4)))")
+            check(word(2, 12) == "why", "\(String(describing: word(2, 12)))")
+            check(word(2, 19) == ",", "\(String(describing: word(2, 19)))")
+            check(word(2, 22) == "or", "\(String(describing: word(2, 22)))")
+            for (row, column) in [(0, 3), (0, 21), (1, 2), (3, 0), (0, -1), (0, 24), (-1, 0)] {
+                check(word(row, column) == nil, "\(row) \(column): \(String(describing: word(row, column)))")
+            }
+        }
+
+        test("only a web address that is written out can be opened") {
+            var screen = Screen()
+            (screen.columns, screen.rows) = (40, 5)
+            let wrapped = 1 << 15
+            screen.lines = [
+                [Run(x: 0, text: "Read README.md, main.rs or example.com.")],
+                [Run(x: 0, text: "Open https://example.com/login?code=abcd", flags: wrapped)], [Run(x: 0, text: "efgh, then go on")],
+                [Run(x: 0, text: "(http://localhost:3000/a) file:///etc/x")], [Run(x: 0, text: "mailto:a@example.com tel:123456789")],
+            ]
+            let found = Reading(screen).links.map(\.address.absoluteString)
+            check(found == ["https://example.com/login?code=abcdefgh", "http://localhost:3000/a"], "\(found)")
+            // Pressed anywhere, it is selected whole, over the wrap as well; beside it, not.
+            func word(_ row: Int, _ column: Int) -> String? {
+                let reading = Reading(screen, at: .init(row: row, column: column))
+                return reading.word.map { (reading.text as NSString).substring(with: $0) }
+            }
+            for (row, column) in [(1, 5), (1, 10), (1, 12), (1, 30), (2, 3)] {
+                check(word(row, column) == found.first, "\(row), \(column): \(String(describing: word(row, column)))")
+            }
+            check(word(3, 17) == found.last, "\(String(describing: word(3, 17)))")
+            check(word(1, 1) == "Open", "\(String(describing: word(1, 1)))")
+            check(word(2, 7) == "then", "\(String(describing: word(2, 7)))")
+        }
+
         test("coming back ends a wait at once, also one that would never end") {
             let turn = Turn()
             let long = waited(turn, limit: 3) {

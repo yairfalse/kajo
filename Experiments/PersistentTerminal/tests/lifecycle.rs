@@ -1526,11 +1526,30 @@ fn pages_of_history_are_of_one_state_also_in_the_middle_of_a_frame() -> R<()> {
     let id = l.cli(&["create", "pages", l.d.to_str().unwrap()])?;
     let _cleanup = Cleanup(&l, &id);
     let mut p = l.attach(&id, "control")?;
+    // It waits without starting a program: an interactive shell can complain about one.
     p.send(
         5,
-        b"seq 1 60; printf '\\033[?2026h'; echo a > one; until test -f go; do sleep .01; done; seq 61 90; echo b > two; sleep 9\n",
+        b"seq 1 60; printf '\\033[?2026hop%s' en; read go; printf more; read go; seq 61 90; echo b > two; sleep 9\n",
     )?;
-    l.file("one")?;
+    wait_for("the frame", || {
+        cells_of(&l, &id).is_ok_and(|s| {
+            let rows = kajo_client_core::view::text(&s);
+            rows.iter().any(|row| row.trim_end() == "open")
+        })
+    })?;
+    // More of it, which nobody has seen: looking would show it. The owner counts what it read.
+    let read = || -> R<u64> {
+        let said = l.cli(&["inspect", &id])?;
+        let count = said
+            .split(" bytes=")
+            .nth(1)
+            .and_then(|it| it.split(' ').next());
+        Ok(count.ok_or("no count")?.parse()?)
+    };
+    let before = read()?;
+    p.send(5, b"\n")?;
+    let more = b"\r\nmore".len() as u64;
+    wait_for("the rest", || read().is_ok_and(|now| now >= before + more))?;
     let page: serde_json::Value = serde_json::from_str(&l.cli(&["history", &id, "0", "4"])?)?;
     let cut = page["sequence"].to_string();
     // Nothing new came, also when the frame has taken too long.
@@ -1538,7 +1557,7 @@ fn pages_of_history_are_of_one_state_also_in_the_middle_of_a_frame() -> R<()> {
         thread::sleep(Duration::from_millis(wait));
         l.cli(&["history", &id, "4", "4", &cut])?;
     }
-    fs::write(l.d.join("go"), b"")?;
+    p.send(5, b"\n")?;
     l.file("two")?;
     let next = l.cli(&["history", &id, "4", "4", &cut]);
     let why = next.unwrap_err().to_string();
