@@ -46,11 +46,22 @@ impl Kajo {
             .unwrap()
     }
 
-    fn json(&self, arguments: &[&str], code: i32) -> Value {
+    fn json(&self, arguments: &[&str]) -> (Value, Option<i32>) {
         let output = self.run(arguments);
         let said = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(code), "{arguments:?}: {said}");
-        serde_json::from_slice(&output.stdout).unwrap()
+        let answer = serde_json::from_slice(&output.stdout);
+        let answer = answer.unwrap_or_else(|error| panic!("{arguments:?}: {error}: {said}"));
+        (answer, output.status.code())
+    }
+
+    /// The answer of `kajo work`, which ends with 4 if a machine lacks something. What the
+    /// machine that runs this test has open is its own, and may be more than is listed.
+    fn work(&self, arguments: &[&str], others_answer: bool) -> Value {
+        let (answer, code) = self.json(arguments);
+        let here = answer["machines"][0]["open"]["partial"] == false;
+        let wanted = if here && others_answer { 0 } else { 4 };
+        assert_eq!(code, Some(wanted), "{arguments:?}: {answer}");
+        answer
     }
 }
 
@@ -71,13 +82,13 @@ fn every_machine_in_the_list_is_asked_and_one_that_sleeps_is_remembered() {
     let mode = fs::metadata(kajo.0.join("data")).unwrap().permissions();
     assert_eq!(mode.mode() & 0o777, 0o700);
     let machine = |answer: &Value| answer["machines"][1].clone();
-    let desk = machine(&kajo.json(&["work", "--all", "--json"], 0));
+    let desk = machine(&kajo.work(&["work", "--all", "--json"], true));
     assert_eq!(desk["machine"], "desk");
     assert_eq!(desk["open"]["who"], "me");
     assert_eq!(desk["open"]["work"][0]["intent"], "fix the shop");
 
     kajo.hosts("echo 'kajo terminal: no connection to desk: timed out' >&2; exit 1");
-    let desk = machine(&kajo.json(&["work", "--all", "--json"], 4));
+    let desk = machine(&kajo.work(&["work", "--all", "--json"], false));
     assert_eq!(desk["error"], "no connection to desk: timed out");
     assert_eq!(desk["before"]["open"]["work"][0]["program"], "claude");
     let text = String::from_utf8(kajo.run(&["work", "--all"]).stdout).unwrap();
@@ -95,7 +106,7 @@ fn a_question_from_another_machine_asks_nobody_else() {
     let kajo = Kajo::new("here");
     assert!(kajo.run(&["machine", "add", "desk"]).status.success());
     kajo.hosts("touch \"${0%/*}/asked\"; exit 1");
-    let here = kajo.json(&["work", "--json"], 0);
+    let here = kajo.work(&["work", "--json"], true);
     assert_eq!(here["machines"].as_array().unwrap().len(), 1, "{here}");
     assert!(!kajo.0.join("asked").exists());
     // It says whose work it is.
@@ -109,7 +120,13 @@ fn the_page_shows_the_same_and_reads_the_same_list() {
     let kajo = Kajo::new("page");
     assert!(kajo.run(&["machine", "add", "desk"]).status.success());
     kajo.hosts(DESK);
-    let page = kajo.json(&["plugin", "run", "kajo.machines", "machines"], 0)["view"].take();
+    let (mut page, code) = kajo.json(&["plugin", "run", "kajo.machines", "machines"]);
+    let page = page["view"].take();
+    // The same here: only what this machine lacks may be missing.
+    let partial = page["partial"].as_str();
+    let wanted = if partial.is_none() { 0 } else { 4 };
+    assert_eq!(code, Some(wanted), "{page}");
+    assert!(!partial.unwrap_or_default().contains("desk"), "{page}");
     assert_eq!(page["title"], "Open Work");
     let rows = page["rows"].as_array().unwrap();
     let desk = (rows.iter()).find(|row| row["group"] == "desk · me");

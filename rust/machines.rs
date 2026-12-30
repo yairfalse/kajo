@@ -4,10 +4,11 @@
 //! shows what was open when it was last seen. No machine tells another about a third.
 
 use crate::plugin::{
-    clip, Mark, Row, Tone, View, DETAIL_BYTES, GROUP_BYTES, PARTIAL_BYTES, ROW_LABEL_BYTES,
-    ROW_LIMIT, VERSION,
+    clip, Mark, Row, Tone, View, DETAIL_BYTES, GROUP_BYTES, PARTIAL_BYTES, REPLY_LIMIT,
+    ROW_LABEL_BYTES, ROW_LIMIT, VERSION,
 };
 use crate::work::{age, Open};
+use crate::workflow::size;
 use crate::{Error, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -45,6 +46,8 @@ pub struct Answer {
     /// `None` for this machine.
     pub machine: Option<String>,
     pub open: Result<Open>,
+    /// When it answered, or did not: one machine can take much longer than another.
+    pub at: u64,
     /// What it answered before, if it does not now.
     pub before: Option<Seen>,
 }
@@ -165,17 +168,18 @@ pub fn ask(machines: &[String], patience: Duration) -> Vec<Answer> {
             .iter()
             .map(|machine| {
                 let ask = move || crate::work::open_on(&crate::lasting::host()?, machine, patience);
-                (machine, scope.spawn(ask))
+                (machine, scope.spawn(move || (ask(), now())))
             })
             .collect();
-        let answer = |machine, open| Answer {
+        let answer = |machine, (open, at)| Answer {
             machine,
             open,
+            at,
             before: None,
         };
-        let mut answers = vec![answer(None, crate::work::open())];
+        let mut answers = vec![answer(None, (crate::work::open(), now()))];
         answers.extend(asked.into_iter().map(|(machine, asked)| {
-            let gone = |_| Err(Error::new("Kajo failed while it asked"));
+            let gone = |_| (Err(Error::new("Kajo failed while it asked")), now());
             answer(Some(machine.clone()), asked.join().unwrap_or_else(gone))
         }));
         answers
@@ -208,8 +212,14 @@ fn keep(data: &Path, answers: &mut [Answer], now: u64) {
         };
         match &answer.open {
             Ok(open) => {
-                let open = open.clone();
-                seen.insert(machine.clone(), Seen { at: now, open });
+                // Another window can have asked later and heard sooner. A time that is still
+                // to come is of a clock that was set back since, and says nothing.
+                let newer = |it: &Seen| it.at > answer.at && it.at <= now;
+                if seen.get(machine).is_some_and(newer) {
+                    continue;
+                }
+                let (at, open) = (answer.at, open.clone());
+                seen.insert(machine.clone(), Seen { at, open });
                 news = true;
             }
             Err(_) => answer.before = seen.get(machine).cloned(),
@@ -285,7 +295,7 @@ fn view(answers: &[Answer], now: u64) -> View {
                     rows.push(row("Nothing is running".into(), String::new(), Vec::new()));
                 }
                 rows.extend(remarks(open, Vec::new()));
-                lacking.extend((open.warnings.iter()).map(|why| format!("{name}: {why}")));
+                lacking.extend((open.lacks().iter()).map(|why| format!("{name}: {why}")));
             }
             Err(error) => {
                 // Not an empty machine: what ran there may run on.
@@ -293,22 +303,30 @@ fn view(answers: &[Answer], now: u64) -> View {
                 let seen = seen.unwrap_or_else(|| "never seen".into());
                 let marks = vec![mark(&seen, Tone::Warn)];
                 rows.push(row("Not reached".into(), format!("{error}."), marks));
+                lacking.push(format!("{name} did not answer."));
                 if let Some(before) = &answer.before {
                     let entries = before.open.entries(before.at).into_iter();
                     let then = || vec![mark("then", Tone::Quiet)];
                     rows.extend(entries.map(|it| row(it.label, it.facts, then())));
                     rows.extend(remarks(&before.open, then()));
+                    let lacks = before.open.lacks().into_iter();
+                    lacking.extend(lacks.map(|why| format!("{name}, when last seen: {why}")));
                 }
-                lacking.push(format!("{name} did not answer."));
             }
         }
     }
-    if rows.len() > ROW_LIMIT {
-        lacking.insert(
-            0,
-            format!("{} more rows are not shown.", rows.len() - ROW_LIMIT),
-        );
-        rows.truncate(ROW_LIMIT);
+    // As many as one reply takes, with room for what stands beside them.
+    let mut room = REPLY_LIMIT - REPLY_LIMIT / 8;
+    let fits = |row: &&Row| {
+        let left = room.checked_sub(size(row));
+        room = left.unwrap_or(0);
+        left.is_some()
+    };
+    let shown = rows.iter().take(ROW_LIMIT).take_while(fits).count();
+    if shown < rows.len() {
+        let more = rows.len() - shown;
+        lacking.insert(0, format!("{more} more rows are not shown."));
+        rows.truncate(shown);
     }
     let machines = match answers.len() {
         1 => "This machine only. Add one that you reach with ssh: kajo machine add NAME".into(),
@@ -357,8 +375,62 @@ mod tests {
         Answer {
             machine: machine.map(Into::into),
             open,
+            at: 0,
             before: None,
         }
+    }
+
+    fn answered(machine: &str, programs: &[&str], at: u64) -> Answer {
+        let answer = answer(Some(machine), Ok(open("me", programs)));
+        Answer { at, ..answer }
+    }
+
+    #[test]
+    fn an_older_answer_never_takes_the_place_of_a_newer_one() {
+        let data = folder();
+        add(&data, "desk").unwrap();
+        let kept = || {
+            let seen: BTreeMap<String, Seen> = read(&data.join(SEEN)).unwrap();
+            let seen = &seen["desk"];
+            (seen.at, seen.open.work[0].program.clone().unwrap())
+        };
+        // One window asks first and waits for another machine; the next one is done before it.
+        keep(&data, &mut [answered("desk", &["new"], 20)], 21);
+        keep(&data, &mut [answered("desk", &["old"], 10)], 30);
+        assert_eq!(kept(), (20, "new".into()));
+        keep(&data, &mut [answered("desk", &["newer"], 40)], 41);
+        assert_eq!(kept(), (40, "newer".into()));
+        // The clock was set back: what is kept is from a time that has not come.
+        keep(&data, &mut [answered("desk", &["now"], 5)], 6);
+        assert_eq!(kept(), (5, "now".into()));
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn what_was_missing_when_a_machine_was_last_seen_is_said_with_it() {
+        let mut then = open("me", &["cargo"]);
+        then.partial = true;
+        let page = |open: &Open| {
+            let mut desk = answer(Some("desk"), Err(Error::new("no connection to desk")));
+            desk.before = Some(Seen {
+                at: 5,
+                open: open.clone(),
+            });
+            view(&[desk], 9).partial.unwrap()
+        };
+        assert_eq!(
+            page(&then),
+            "desk did not answer. desk, when last seen: Something may be missing; it did not say what."
+        );
+        then.warnings = vec!["Two sessions could not be read.".into()];
+        assert_eq!(
+            page(&then),
+            "desk did not answer. desk, when last seen: Two sessions could not be read."
+        );
+        // The same for one that answers.
+        then.warnings.clear();
+        let now = view(&[answer(None, Ok(then))], 9).partial.unwrap();
+        assert!(now.starts_with("This machine: Something may be"), "{now}");
     }
 
     #[test]
@@ -437,7 +509,7 @@ mod tests {
     fn a_machine_that_is_asleep_shows_what_was_open_when_it_was_last_seen() {
         let data = folder();
         add(&data, "desk").unwrap();
-        let mut answers = [answer(Some("desk"), Ok(open("me", &["cargo"])))];
+        let mut answers = [answered("desk", &["cargo"], 4_600)];
         keep(&data, &mut answers, 4_600);
         assert_eq!(answers[0].before, None);
         let mut answers = [
@@ -518,7 +590,14 @@ mod tests {
         let plugins = crate::plugin::bundled();
         let machines = plugins.iter().find(|it| it.id == "kajo.machines").unwrap();
         machines.validate_view(&page).unwrap();
+        let bytes = serde_json::to_vec(&page).unwrap().len();
+        assert!((REPLY_LIMIT / 2..REPLY_LIMIT).contains(&bytes), "{bytes}");
         assert!(page.partial.unwrap().contains("not shown"));
+        // Short ones only meet the limit of rows.
+        let answers = [0; MOST].map(|_| answer(Some("desk"), Ok(open("me", &["x"; 100]))));
+        let page = view(&answers, 5_000);
+        assert_eq!(page.rows.len(), ROW_LIMIT);
+        assert!(page.partial.unwrap().starts_with("600 more rows"));
     }
 
     #[test]

@@ -691,7 +691,7 @@ impl Rows {
 }
 
 /// A row's bytes in a reply: its JSON and a separator.
-fn size(row: &Row) -> usize {
+pub(crate) fn size(row: &Row) -> usize {
     serde_json::to_string(row).map_or(plugin::REPLY_LIMIT, |json| json.len()) + 1
 }
 

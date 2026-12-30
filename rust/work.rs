@@ -706,16 +706,20 @@ impl Open {
     }
 
     /// The list as lines of text, for a person.
+    /// What it says that it lacks.
+    pub fn lacks(&self) -> Vec<String> {
+        match self.warnings.as_slice() {
+            [] if self.partial => vec!["Something may be missing; it did not say what.".into()],
+            warnings => warnings.to_vec(),
+        }
+    }
+
     pub fn lines(&self, now: u64) -> Vec<String> {
         let mut lines: Vec<String> = (self.entries(now).into_iter())
             .flat_map(|entry| [entry.label, format!("  {}", entry.facts)])
             .collect();
         lines.extend(self.quiet());
-        lines.extend(
-            self.warnings
-                .iter()
-                .map(|why| format!("Not complete: {why}")),
-        );
+        lines.extend((self.lacks().iter()).map(|why| format!("Not complete: {why}")));
         match self.remarks.len() {
             0 => {}
             1 => lines.push(format!("Toimija remarks: {}", self.remarks[0])),
