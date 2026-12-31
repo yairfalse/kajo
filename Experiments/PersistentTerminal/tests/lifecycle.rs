@@ -239,18 +239,6 @@ fn a_desk_pane_hears_the_title_the_bell_and_the_cursor() -> R<()> {
     let id = l.cli(&["create", "signs", l.d.to_str().unwrap()])?;
     let _cleanup = Cleanup(&l, &id);
     let mut desk = l.relay(&id, "control", "pane-rpc")?;
-    // A bell counts from when the tab is open. So it knows what rang before, by then.
-    let mut early = l.relay(&id, "control", "pane-rpc")?;
-    let mut told = false;
-    loop {
-        match early.get()?.0 {
-            SIGNS => told = true,
-            ACK => break,
-            _ => (),
-        }
-    }
-    assert!(told, "open, and a bell now would seem to be an old one");
-    drop(early);
     // Beside the screens, and beside the notice that somebody else has control.
     let hear = |desk: &mut Peer| -> R<serde_json::Value> {
         loop {
@@ -259,7 +247,15 @@ fn a_desk_pane_hears_the_title_the_bell_and_the_cursor() -> R<()> {
             }
         }
     };
-    let first = hear(&mut desk)?;
+    // A bell counts from when the tab is open. So by then it knows what rang before.
+    let mut first = serde_json::Value::Null;
+    loop {
+        match desk.get()? {
+            (SIGNS, said) => first = serde_json::from_slice(&said)?,
+            (ACK, _) => break,
+            _ => (),
+        }
+    }
     assert_eq!((&first["title"], &first["bells"]), (&"".into(), &0.into()));
     desk.send(INPUT, b"printf '\\033]2;building\\007\\007\\033[5 q'\r")?;
     let mut said = hear(&mut desk)?;
@@ -480,7 +476,7 @@ fn a_desk_pane_reads_back_while_another_device_types() -> R<()> {
     settles_to(&l, "typed", "onetwo")?;
     let after = look(&mut desk, json!("Stay"))?;
     assert!(after["place"][0].as_u64() >= before["place"][0].as_u64().map(|up| up + 20));
-    assert_eq!(look(&mut desk, json!("Home"))?["place"][0], 0);
+    assert_eq!(look(&mut desk, json!({ "Home": false }))?["place"][0], 0);
     // Nothing selected and the search closed: the running screen again, as everybody has it.
     look(&mut desk, json!("Clear"))?;
     let rest = look(&mut desk, json!({"Find": ["", true]}))?;
