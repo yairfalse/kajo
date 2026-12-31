@@ -333,6 +333,11 @@ fn a_desk_pane_hears_the_title_the_bell_and_the_cursor() -> R<()> {
         drop(pane.w.take());
         assert!(pane.c.wait()?.success());
     }
+    // Whoever opens it after that sees the last screen, and the title that belongs to it.
+    let mut after = l.relay(&id, "control", "pane-rpc")?;
+    assert_eq!(hear(&mut after)?["title"], "done");
+    while after.get()?.0 != END {}
+    assert!(after.c.wait()?.success());
     // The number may be another program's by now.
     let inc = id.split(':').nth(2).unwrap();
     let until = Instant::now() + Duration::from_secs(5);
@@ -448,14 +453,8 @@ fn a_desk_pane_gives_a_program_whole_keys_and_the_mouse_as_it_asks() -> R<()> {
             break;
         }
     }
-    // Control ends with the output, so what comes after that is refused. A pane reads on.
-    loop {
-        match desk.get()? {
-            (END, _) => return Ok(()),
-            (ERR, why) => assert!(String::from_utf8(why)?.contains("controller lease required")),
-            _ => (),
-        }
-    }
+    desk.until(END)?;
+    Ok(())
 }
 
 /// Reading apart and whole keys are between a pane and its owner. A phone may not rely on them.

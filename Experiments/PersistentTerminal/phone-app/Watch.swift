@@ -648,7 +648,8 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         aboveView.frame = CGRect(
             x: TerminalView.margin, y: TerminalView.margin + CGFloat(first - total) * cell.height,
             width: CGFloat(grid.columns) * cell.width, height: CGFloat(last - first) * cell.height)
-        aboveView.show((first..<last).map(above.row), columns: grid.columns, scale: terminal.model.scale)
+        aboveView.show(
+            (first..<last).map(above.row), columns: grid.columns, cell: cell, scale: terminal.model.scale)
         if moving { above.moved() }
         guard composing.connected, above.asks(from: first, of: total) else { return }
         shared.readAbove(from: max(0, first - 48), anew: above.rows.isEmpty)

@@ -3,7 +3,7 @@ use crate::protocol::{HISTORY_BYTES, HistoryPage, scrolls};
 
 /// How many rows of this width to ask for: at most 32 (`HistoryRequest::valid`), and no more
 /// than one answer holds when each cell is a character of four bytes.
-fn page(columns: u16) -> u32 {
+pub fn page(columns: u16) -> u32 {
     ((HISTORY_BYTES as u32 - 21) / (3 + 4 * u32::from(columns))).min(32)
 }
 

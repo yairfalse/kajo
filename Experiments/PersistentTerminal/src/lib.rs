@@ -1157,10 +1157,10 @@ fn serve(dir: &Path, lines: Option<u32>) -> Result<()> {
     fs::set_permissions(dir.join("socket"), fs::Permissions::from_mode(0o600))?;
     io::create(&dir.join("writer"), hex(&key).as_bytes())?;
     let mut exec = Execution::spawn(io::shell(&dir)?)?;
-    if let Some(lines) = lines {
-        exec.term.keep_rows(lines.min(MOST_LINES) as usize)?;
-    }
-    let read = match exec.master.try_clone() {
+    let kept = lines.map_or(Ok(()), |lines| {
+        exec.term.keep_rows(lines.min(MOST_LINES) as usize)
+    });
+    let read = match kept.and_then(|()| exec.master.try_clone()) {
         Ok(p) => p,
         Err(e) => {
             let _ = exec.child.kill();

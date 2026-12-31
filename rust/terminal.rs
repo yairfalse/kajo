@@ -1057,6 +1057,7 @@ impl Deck {
                 | Event::ReadOnly
                 | Event::Again
                 | Event::Refused(_)
+                | Event::Unsure
                 | Event::Ended
                 | Event::Detach => (),
             }
@@ -1099,6 +1100,9 @@ impl Deck {
                 }
                 Event::Again => notice("Press Enter once more to take over."),
                 Event::Refused(why) => notice(&format!("Could not take over: {why}.")),
+                Event::Unsure => notice(
+                    "Your last input may have arrived only in part. Check the line, then press Enter twice to go on.",
+                ),
                 Event::Ended => {
                     connected.set(true);
                     notice("");

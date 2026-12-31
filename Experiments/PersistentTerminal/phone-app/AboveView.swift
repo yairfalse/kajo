@@ -6,6 +6,8 @@ final class AboveView: UIView {
     private var painter: Painter
     private var font: CTFont
     private var shown = Screen()
+    /// One cell of the screen below. The painter's own can be a little larger or smaller.
+    private var cell = CGSize.zero
     /// What stands for a row that is still on its way: never an empty one.
     static let missing = [Run(x: 0, text: "·", fg: RGB(0x6B, 0x66, 0x5C))]
 
@@ -27,12 +29,15 @@ final class AboveView: UIView {
         setNeedsDisplay()
     }
 
-    /// `scale` is the one that the screen below is painted at, so that the cells are as large.
-    func show(_ rows: [[Run]?], columns: Int, scale: CGFloat) {
-        if painter.scale != scale {
-            painter = Painter(font: font, scale: scale, theme: painter.theme)
-            (contentScaleFactor, shown) = (scale, Screen())
+    /// `cell` and `scale` are those of the screen below.
+    func show(_ rows: [[Run]?], columns: Int, cell: CGSize, scale: CGFloat) {
+        let size = CGSize(width: CGFloat(columns) * cell.width, height: CGFloat(rows.count) * cell.height)
+        let fine = Above.scale(scale, for: size)
+        if painter.scale != fine {
+            painter = Painter(font: font, scale: fine, theme: painter.theme)
+            (contentScaleFactor, shown) = (fine, Screen())
         }
+        self.cell = cell
         var next = Screen()
         (next.rows, next.columns, next.lines) = (rows.count, columns, rows.map { $0 ?? Self.missing })
         guard next != shown else { return }
@@ -46,6 +51,10 @@ final class AboveView: UIView {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
         ctx.setFillColor(painter.theme.ground.cg)
         ctx.fill(bounds)
-        painter.paint(shown, role: .observer, in: ctx, redrawing: bounds)
+        let (x, y) = (cell.width / painter.cell.width, cell.height / painter.cell.height)
+        ctx.scaleBy(x: x, y: y)
+        painter.paint(
+            shown, role: .observer, in: ctx,
+            redrawing: CGRect(x: 0, y: 0, width: bounds.width / x, height: bounds.height / y))
     }
 }
