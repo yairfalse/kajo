@@ -558,10 +558,12 @@ impl Inbox {
         let woken = self.ready();
         self.access = Access::ReadOnly;
         for input in std::mem::take(&mut self.pending) {
-            self.unsent |= !input.passes();
+            self.unsent |= !input.passes() && !input.lets_go();
             self.reading |= input.waiting();
         }
         self.resize = None;
+        // Whoever has control by the time that it comes back never heard of these.
+        self.down.clear();
         if woken && !self.ready() {
             socket.read_exact(&mut [0])?;
         }
@@ -602,7 +604,7 @@ impl Inbox {
     }
 
     fn check_detached(&self) -> Result<()> {
-        if self.unsent || self.pending.iter().any(|input| !input.passes()) {
+        if self.unsent || (self.pending.iter()).any(|input| !input.passes() && !input.lets_go()) {
             return Err(Error::other(
                 "Detached with unsent keys. Check the line before continuing.",
             ));
