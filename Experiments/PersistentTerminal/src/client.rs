@@ -274,7 +274,8 @@ pub struct PaneFrame {
     pub refusal: Option<String>,
 }
 
-/// How long a frame may wait for a relay that is behind.
+/// How long a frame may wait for a relay that is behind to read more. One that keeps reading,
+/// however slowly, gets some more of these, as [`crate::io::write_counted`] does.
 const RELAY_WRITE: Duration = Duration::from_millis(250);
 
 impl Hosted {
@@ -3830,10 +3831,11 @@ mod final_frames {
             .unwrap();
         let w = relay.stdin.take();
         let fd = w.as_ref().unwrap().as_raw_fd();
-        assert_ne!(
-            unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) },
-            -1
-        );
+        // As large as they usually are, also for somebody who has very many.
+        unsafe {
+            assert_ne!(libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK), -1);
+            assert!(libc::fcntl(fd, libc::F_SETPIPE_SZ, 65536) >= 65536);
+        }
         let (mut pane, mut push) = hosted(Some(Link { child: relay, w }));
         push(ACK, 0, b"controller".to_vec());
         let frame = pane.read_frame().unwrap().unwrap();
@@ -3881,13 +3883,16 @@ mod final_frames {
                 .stdin(Stdio::piped())
                 .spawn()
                 .unwrap();
-            let w = relay.stdin.take();
+            let mut w = relay.stdin.take();
             let fd = w.as_ref().unwrap().as_raw_fd();
-            // As small as Linux makes them for somebody who has very many.
-            unsafe {
+            // As small as Linux makes them for somebody who has very many. No pipe is smaller
+            // than a page, which can be much more. Then only so much of it is free.
+            let size = unsafe {
                 assert_ne!(libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK), -1);
-                assert_eq!(libc::fcntl(fd, libc::F_SETPIPE_SZ, 8192), 8192);
-            }
+                libc::fcntl(fd, libc::F_SETPIPE_SZ, 8192)
+            };
+            let taken = vec![0; usize::try_from(size).unwrap() - 8192];
+            w.as_mut().unwrap().write_all(&taken).unwrap();
             let (mut pane, mut push) = hosted(Some(Link { child: relay, w }));
             push(ACK, 0, b"controller".to_vec());
             let signs = br#"{"title":"","bells":0,"shape":null,"steady":true,"hand":true}"#;
