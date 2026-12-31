@@ -31,6 +31,7 @@ pub struct Hosted {
     generation: u64,
     renew: Instant,
     notice: Option<String>,
+    unsure: bool,
     /// The relay said once whether this pane has control.
     joined: bool,
     /// Control was asked for although another device has it, and no answer has come.
@@ -98,6 +99,7 @@ impl Hosted {
             generation,
             renew: Instant::now(),
             notice: None,
+            unsure: false,
             joined: false,
             taking: false,
             refusal: None,
@@ -124,6 +126,7 @@ impl Hosted {
             drop(link.w.take());
             #[cfg(target_os = "linux")]
             {
+                self.unsure = true;
                 self.notice = Some("Relay write failed; input delivery unknown.".into());
                 let _ = self.core.intent(Intent::Release);
             }
@@ -191,7 +194,9 @@ impl Hosted {
                 }
                 // The role that came with it says enough.
                 Event::Refusal(ControlRefusal::Busy) if cfg!(target_os = "linux") => (),
-                Event::Refusal(_) => {
+                Event::Refusal(why) => {
+                    // These two say that nothing of it arrived.
+                    self.unsure |= why != ControlRefusal::Lost && p != UNSENT;
                     self.notice = Some(format!("Host input may be partial. {}", clean(&p)));
                 }
                 Event::Lost(_, why) => {
@@ -257,6 +262,8 @@ pub struct PaneFrame {
     pub ended: bool,
     pub read_only: bool,
     pub notice: Option<String>,
+    /// What was typed last may have arrived in part. That ended the control over it.
+    pub unsure: bool,
     /// Why control could not be taken from another device.
     pub refusal: Option<String>,
 }
@@ -302,6 +309,7 @@ impl Hosted {
             marks: self.look.marks,
             read_only: !self.controls(),
             notice,
+            unsure: std::mem::take(&mut self.unsure),
             refusal: self.refusal.take(),
             ..PaneFrame::default()
         };
@@ -3686,6 +3694,7 @@ mod final_frames {
                 generation,
                 renew: Instant::now(),
                 notice: None,
+                unsure: false,
                 joined: false,
                 taking: false,
                 refusal: None,
@@ -3804,6 +3813,7 @@ mod final_frames {
             generation,
             renew: Instant::now(),
             notice: None,
+            unsure: false,
             joined: false,
             taking: false,
             refusal: None,
@@ -3843,7 +3853,20 @@ mod final_frames {
             push(ERR, b"partly written");
             let frame = pane.read_frame().unwrap().unwrap();
             assert!(frame.read_only && frame.notice.is_some() && pane.watching());
+            assert!(
+                frame.unsure,
+                "it reads as if another device had taken control"
+            );
         }
+        // Refused whole, because another device did take it.
+        pane.take_over().unwrap();
+        push(ACK, b"controller");
+        assert!(!pane.read_frame().unwrap().unwrap().unsure);
+        push(ACK, b"observer");
+        push(ERR, lost.as_bytes());
+        push(ERR, UNSENT);
+        let frame = pane.read_frame().unwrap().unwrap();
+        assert!(frame.read_only && !frame.unsure && pane.watching());
         pane.take_over().unwrap();
         push(ERR, b"too old");
         let frame = pane.read_frame().unwrap().unwrap();
