@@ -749,6 +749,7 @@ fn preferences_round_trip_and_preserve_invalid_files() {
         font_family: Some("JetBrains Mono".into()),
         scrollback_lines: 200,
         shell: Some("/bin/sh".into()),
+        lasting_unset: vec!["MY_SOCKET".into()],
         font_size: 16.0,
     };
     customized.save(&fixture.0).unwrap();
@@ -2308,4 +2309,25 @@ fn real_socket_authenticates_applies_and_rejects_bad_publications() {
         &Request::new(Selection::Json, "true".into(), None),
     )
     .unwrap();
+}
+
+#[test]
+fn saving_the_macos_settings_keeps_the_variables_that_it_has_no_field_for() {
+    use crate::bridge::{dispatch, respond};
+    use crate::preferences::Preferences;
+    use serde_json::json;
+    let fixture = Fixture::new();
+    let _data = DataDir::set(&fixture.0);
+    let before = Preferences {
+        lasting_unset: vec!["MY_SOCKET".into()],
+        ..Preferences::default()
+    };
+    before.save(&fixture.0).unwrap();
+    let request =
+        json!({"operation": "save_preferences", "preferences": {"font_size": 17, "theme": "dark"}});
+    let reply = respond(request.to_string().as_bytes(), dispatch);
+    assert!(reply.get("error").is_none(), "{reply}");
+    let after = Preferences::load(&fixture.0).unwrap();
+    assert_eq!(after.font_size, 17.0);
+    assert_eq!(after.lasting_unset, before.lasting_unset);
 }

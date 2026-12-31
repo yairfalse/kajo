@@ -352,7 +352,8 @@ it also needs the pinned [libghostty-vt archive](docs/terminal.md#ghostty-deskto
 `libgtk-4-dev` and `libvte-2.91-gtk4-dev` on Ubuntu 24.04;
 `gtk4-devel` and `vte291-gtk4-devel` on Fedora. It also needs the pinned
 [libghostty-vt library](docs/terminal.md#ghostty-desktop-on-linux), which each release
-has from 0.3.0 on; `make KAJO_ENGINE=vte build` works without it.
+has from 0.3.0 on. Until 0.3.0 is on the [releases page](https://github.com/yairfalse/kajo/releases),
+and without the library, use `make KAJO_ENGINE=vte build`.
 
 ```sh
 make build        # Native app and CLI under .build/
@@ -366,8 +367,8 @@ make probe-views  # Check the bundled overview views and save demo images
                   # to .build/views/ (macOS; personal views are opt-in)
 ```
 
-Use `make test-terminal` on macOS. On Linux, use
-`xvfb-run -a make test-terminal` with Xvfb, xdotool, setxkbmap, zsh, and Vim.
+Use `make test-terminal`. On Linux it needs
+Xvfb, xdotool, setxkbmap, zsh, and Vim, and opens no window on your desktop.
 The Linux probe exercises X11, not Wayland. See the
 [contributor guide](AGENTS.md), [terminal notes](docs/terminal.md), and
 [visual design guide](DESIGN.md).

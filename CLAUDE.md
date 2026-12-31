@@ -22,7 +22,7 @@ make run
 make test           # core lib, Git plugin, plugin host and contract tests; macOS also runs the Swift
                     # bridge harness (2 app files) and type-checks every file in Sources/
 make test-desktop   # GTK/AppKit integration tests; needs a graphical session
-make test-terminal  # PTY probes; Linux: xvfb-run -a make test-terminal (X11 only, not Wayland)
+make test-terminal  # PTY probes; on Linux on an X11 display of their own (Xvfb), not Wayland
 cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings   # required clean
 ```
 
