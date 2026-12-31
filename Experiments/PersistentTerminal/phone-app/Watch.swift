@@ -82,7 +82,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     private lazy var aboveView = AboveView(like: terminal.model.painter, font: Look.terminal as CTFont)
     /// The person looks at rows above the screen, which more output does not move.
     private var reading: Bool = false {
-        didSet { if reading != oldValue { above.begin() } }
+        didSet { if reading != oldValue { above.reads(reading) } }
     }
     /// Where a page key is taking the well, until it has arrived.
     private var goal: CGFloat?
@@ -589,11 +589,8 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             x: TerminalView.margin, y: TerminalView.margin + CGFloat(first - total) * cell.height,
             width: CGFloat(grid.columns) * cell.width, height: CGFloat(last - first) * cell.height)
         aboveView.show((first..<last).map(above.row), columns: grid.columns)
-        readAbove(first, moving: moving)
-    }
-
-    private func readAbove(_ first: Int, moving: Bool = false) {
-        guard composing.connected, above.asks(from: first, of: total, moving: moving) else { return }
+        if moving { above.moved() }
+        guard composing.connected, above.asks(from: first, of: total) else { return }
         shared.readAbove(from: max(0, first - 48), anew: above.rows.isEmpty)
     }
 
@@ -1471,20 +1468,21 @@ extension WatchController {
         let count = total
         /// The page itself has taken that screen in, not only the drawing.
         func others(_ word: String) -> Bool {
-            drawing.withLock { terminal.model.rows }.contains(word) && total == count && !above.sure
+            drawing.withLock { terminal.model.rows }.contains(word) && total == count
+                && above.seen == drawing.withLock { terminal.model.screen.sequence }
         }
         fputs("above: mark\n", stderr)
         try await wait("the mark") { others("mark") }
         for _ in 0..<2 { pressTurn(turnBeside[1]) }
         try await wait("the way back") { goal == nil && !reading && aboveView.isHidden }
         let kept = above.rows.count
-        // An answer can still come then. It is not for the next reading either.
+        // An answer can still come then. It is for nobody.
         take(SessionEvent(["event": "earlier", "status": "ready", "sequence": Int.max, "fresh": true, "newest": true,
                            "start": 0, "lines": ["late"], "wraps": [false]]))
-        pressTurn(turnBeside[0])
-        guard kept == 0, reading, above.rows.isEmpty else {
-            throw Failure(why: "From one reading to the next: \(kept) rows, then \(above.rows.count)")
+        guard kept == 0, above.rows.isEmpty else {
+            throw Failure(why: "After the reading: \(kept) rows, then \(above.rows.count)")
         }
+        pressTurn(turnBeside[0])
         try await wait("the page once more") { goal == nil && whole().map { $0[0] > 200 } == true }
         // And again, but the person stays up there: going on shows that they are others.
         fputs("above: other\n", stderr)
