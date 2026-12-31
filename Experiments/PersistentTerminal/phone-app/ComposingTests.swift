@@ -2325,10 +2325,11 @@ enum PhoneLogicTests {
             }
             check(left(8, nil) == 8 && left(12.4, nil) == 12 && left(19.5, nil) == 20, "all columns are in view anyway")
             // A little wider than the phone: some step makes every column fit.
-            check(left(8, 11.3, 11) == 8 && left(10.9, 11.3, 11) == 10 && left(11.3, 11.3, 11) == 11, "all columns fit")
+            check(left(8, 11.3, 11) == 8 && left(10.4, 11.3, 11) == 10 && left(11.3, 11.3, 11) == 11, "all columns fit")
             check(left(11.6, 11.3, 11) == 12 && left(15.5, 11.3, 11) == 16, "not all of them")
             // Whole pixels make a step a little narrower or wider than its points say.
             check(left(7.82, 7.82, 8) == 8 && left(7.9, 7.82, 8) == 8, "the smallest step fits after all")
+            check(left(8.9, 8.9, 9) == 9 && left(8.4, 8.9, 9) == 8, "the largest step that fits")
             check(left(11.02, 11.02, 10) == 10, "a step that is too wide after all")
             // Much wider: the smallest step does not make it fit.
             check(left(3, 3) == nil && left(5.4, 3) == nil && left(8.02, 8.02) == nil, "the whole width")

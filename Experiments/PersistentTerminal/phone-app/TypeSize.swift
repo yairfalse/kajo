@@ -26,7 +26,7 @@ struct TypeSize: Equatable {
     static func left(at points: CGFloat, whole: CGFloat?, fitting: TypeSize?) -> TypeSize? {
         guard let whole else { return TypeSize(points) }
         if points <= whole + 0.01 {
-            return fitting.map { fits in TypeSize(steps.last { $0 <= min(points, fits.points) } ?? steps[0]) }
+            return fitting.map { TypeSize(min(points, $0.points)) }
         }
         // No step is between the smallest and the whole of it.
         if fitting == nil, points - whole < steps[0] - points { return nil }
