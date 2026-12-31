@@ -132,6 +132,11 @@ window with them. **Neutral Dark** keeps the same roles without the warmth.
   social-source.html`.
 - `assets/branding/diagrams/`: diagrams of running behaviour; update them
   if the depicted contracts change.
+- `assets/branding/salomoniko/`: the tribute picture of 0.3.0, after the film
+  *Salomonico* (1972): his face between a prompt and a cursor, in the colours above.
+  The face is drawn here from plain shapes, after the film's hero as Reuven
+  Bar-Yotam played him; no picture of the film is copied. It is not a
+  logo: do not use it as an icon.
 - `assets/branding/screenshots/`: real app captures. Keep the workflow,
   platform, and disposable data source in the accompanying captions.
 
