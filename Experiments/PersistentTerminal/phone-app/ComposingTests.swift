@@ -447,6 +447,101 @@ enum PhoneLogicTests {
             check(!left.composing.outcome.contains("Not sent"), left.composing.outcome)
         }
 
+        test("control is taken from another device only after that device was named, and by a tap") {
+            let b = Bench.live()
+            check(!b.composing.canTakeOver, "offered though nobody has it")
+            b.composing.takeOver(act: b.act)
+            check(b.acts.isEmpty, "\(b.acts)")
+            b.ask(.text("ls"))
+            b.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            check(b.composing.canTakeOver && b.acts == ["control"], "\(b.acts)")
+            b.composing.takeOver(act: b.act)
+            check(b.acts == ["control", "take-over"] && !b.composing.canTakeOver, "\(b.acts)")
+            b.composing.takeOver(act: b.act)
+            b.granted()
+            // The line that was refused is not sent by it; the person looks and runs it.
+            check(b.acts == ["control", "take-over"] && b.composing.controller, "\(b.acts)")
+            check(b.composing.goesWell && !b.composing.canTakeOver, b.composing.outcome)
+
+            // Taken back at the other device: said, and it can be taken again.
+            b.take(["event": "role", "role": "observer"])
+            b.take(["event": "refused", "reason": "lease-lost", "why": "gone"])
+            check(!b.composing.controller && b.composing.canTakeOver, "\(b.composing.outcome)")
+            check(b.composing.outcome.contains("Another device may have taken it"), b.composing.outcome)
+            // The answer to a key from before that comes late changes none of it.
+            b.take(["event": "refused", "reason": "previous-control", "why": "no longer yours"])
+            check(b.composing.canTakeOver && b.composing.outcome.contains("may have taken it"), b.composing.outcome)
+
+            // A host that cannot do it says why, and it is not offered again.
+            b.composing.takeOver(act: b.act)
+            b.take(["event": "refused", "why": "this terminal was started by an older Kajo"])
+            check(b.composing.outcome.contains("older Kajo") && !b.composing.canTakeOver, b.composing.outcome)
+
+            // Nor by a helper from before it, which hears only that control is asked for.
+            let old = Bench.live()
+            old.composing.takeControl(act: old.act)
+            old.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            old.composing.takeOver(act: old.act)
+            old.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            check(old.composing.outcome.contains("too old") && !old.composing.canTakeOver, old.composing.outcome)
+            // Asked for in the ordinary way again, it is as before.
+            old.composing.takeControl(act: old.act)
+            old.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            check(!old.composing.outcome.contains("too old") && old.composing.canTakeOver, old.composing.outcome)
+
+            // One that was given up does not colour the next refusal.
+            let gone = Bench.live()
+            gone.composing.takeControl(act: gone.act)
+            gone.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            gone.composing.takeOver(act: gone.act)
+            gone.composing.left(act: gone.act)
+            gone.take(["event": "refused", "why": "no"])
+            gone.composing.takeControl(act: gone.act)
+            gone.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            check(!gone.composing.outcome.contains("too old") && gone.composing.canTakeOver, gone.composing.outcome)
+
+            // A warning that a line may have arrived outlives it, granted or not.
+            let warned = Bench.live()
+            warned.ask(.text("ls"))
+            warned.granted()
+            warned.take(["event": "receipt", "state": "partly-written", "written": 1, "of": 2])
+            let warning = warned.composing.outcome
+            check(warned.composing.needsDeliveryReview, warning)
+            for refused in [true, false] {
+                warned.take(["event": "role", "role": "observer"])
+                warned.take(["event": "refused", "reason": "lease-lost", "why": "gone"])
+                check(warned.composing.outcome.hasPrefix(warning)
+                    && warned.composing.outcome.contains("may have taken it"), warned.composing.outcome)
+                warned.composing.takeOver(act: warned.act)
+                if refused { warned.take(["event": "refused", "why": "no"]) } else { warned.granted() }
+                check(warned.composing.needsDeliveryReview && warned.composing.outcome.hasPrefix(warning),
+                      warned.composing.outcome)
+                check(warned.composing.outcome.contains("The host refused: no.") == refused, warned.composing.outcome)
+            }
+
+            // Why it was refused is not said any more once control came in the ordinary way.
+            let later = Bench.live()
+            later.ask(.text("ls"))
+            later.granted()
+            later.take(["event": "receipt", "state": "partly-written", "written": 1, "of": 2])
+            let kept = later.composing.outcome
+            later.take(["event": "role", "role": "observer"])
+            later.take(["event": "refused", "reason": "lease-lost", "why": "gone"])
+            later.composing.takeOver(act: later.act)
+            later.take(["event": "refused", "why": "no"])
+            check(later.composing.outcome != kept, "the refusal is not said")
+            later.composing.takeControl(act: later.act)
+            later.granted()
+            check(later.composing.outcome == kept, later.composing.outcome)
+
+            // Nor on a connection that is gone.
+            let cut = Bench.live()
+            cut.composing.takeControl(act: cut.act)
+            cut.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            cut.take(["event": "disconnected", "why": "gone"])
+            check(!cut.composing.canTakeOver, "offered without a connection")
+        }
+
         func page(_ start: Int, _ lines: [String], fresh: Bool = false, newest: Bool = true, at sequence: Int = 1) -> [String: Any] {
             ["status": "ready", "sequence": sequence, "start": start, "lines": lines, "wraps": lines.map { _ in false },
              "fresh": fresh, "newest": newest]
