@@ -79,10 +79,12 @@ struct Press {
     input: String,
 }
 
-fn history_event(page: std::result::Result<HistoryPage, HistoryError>) -> Value {
+/// `limit` is how many rows a page may have. The next one ends that many further down.
+fn history_event(limit: u32, page: std::result::Result<HistoryPage, HistoryError>) -> Value {
     match page {
         Ok(page) => json!({"status":if page.total == 0 {"empty"} else {"ready"},
             "sequence":page.sequence,"start":page.start,"total":page.total,
+            "newer":(page.start + page.lines.len() as u32 + limit).min(page.total),
             "lines":page.lines,"wraps":page.wraps,"partial":page.partial()}),
         Err(HistoryError::Expired) => json!({"status":"expired"}),
         Err(HistoryError::Unavailable) => json!({"status":"unavailable"}),
@@ -739,7 +741,8 @@ impl Pane {
                     false
                 }
                 Source::Remote(h) => {
-                    let result = match h.core.history.request(older, 32) {
+                    let page = kajo_client_core::earlier::page(h.core.replica.grid().meta[0]);
+                    let result = match h.core.history.request(older, page as u16) {
                         Ok(q) => {
                             // A read must not retire an otherwise healthy attachment if
                             // the non-blocking relay input pipe is full. One atomic write.
@@ -756,7 +759,7 @@ impl Pane {
                         Err(_) => Err(HistoryError::Unavailable),
                     };
                     return Ok(StepStart::Reply(Some(
-                        json!({"history":history_event(result)}),
+                        json!({"history":history_event(page, result)}),
                     )));
                 }
             }
@@ -857,7 +860,7 @@ impl Pane {
                 // PTY and deliver fresh live frames between reads.
                 if let Some(q) = local_page {
                     let data = crate::history_reply(&d.desktop().term, self.history_sequence, q);
-                    page = Some(history_event(q.read(&data)));
+                    page = Some(history_event(q.limit.into(), q.read(&data)));
                 }
                 let lifecycle = (ended && !self.over)
                     || finds.is_some()
@@ -937,7 +940,8 @@ impl Pane {
             Source::Remote(h) => {
                 let ready = h.receive()?;
                 notice = h.notice.take();
-                page = h.page.take().map(history_event);
+                let limit = kajo_client_core::earlier::page(h.core.replica.grid().meta[0]);
+                page = h.page.take().map(|page| history_event(limit, page));
                 if !ready {
                     return Ok((notice.is_some() || page.is_some())
                         .then(|| json!({"notice":notice,"history":page})));
@@ -2162,10 +2166,53 @@ mod tests {
             page: None,
             look: Default::default(),
             signs: Default::default(),
+            room: (0, 0),
             previous: Vec::new(),
         };
         assert!(h.send(INPUT, &vec![b'x'; 1024 * 1024]).is_err());
         assert!(h.link.as_ref().unwrap().w.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn pages_of_a_wide_terminal_follow_each_other_in_both_directions() -> Result<()> {
+        for columns in [80, 512] {
+            let mut term = crate::Engine::new(crate::engine::Config {
+                cols: columns,
+                rows: 5,
+                cell_pixels: (9, 18),
+                palette: crate::palette(),
+                scrollback_bytes: 8 << 20,
+                continuation_bytes: 4096,
+                reply_bytes: 8192,
+            })?;
+            for n in 0..200 {
+                term.feed(format!("line {n}\r\n").as_bytes());
+            }
+            let limit = kajo_client_core::earlier::page(columns);
+            assert_eq!(limit < 32, columns == 512);
+            let read = |before: u32| {
+                let q = HistoryRequest {
+                    ticket: 1,
+                    sequence: 7,
+                    before,
+                    limit: limit as u16,
+                };
+                let page = history_event(limit, q.read(&crate::history_reply(&term, 7, q)));
+                let at = |key: &str| page[key].as_u64().unwrap() as u32;
+                let end = at("start") + page["lines"].as_array().unwrap().len() as u32;
+                (at("start"), end, at("newer"), at("total"))
+            };
+            let (start, _, newer, total) = read(read(150).0);
+            assert_eq!(newer, start + 2 * limit);
+            // Down again to the newest row, and none is left out.
+            let (mut end, mut next) = (start + limit, newer);
+            while end < total {
+                let page = read(next);
+                assert!(page.0 <= end && page.1 > end, "{page:?} after {end}");
+                (end, next) = (page.1, page.2);
+            }
+        }
         Ok(())
     }
 

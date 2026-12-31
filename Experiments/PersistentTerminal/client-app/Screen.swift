@@ -197,8 +197,8 @@ struct Screen: Equatable {
     }
 }
 
-/// The wire crate's HOSTED_LIMIT and LOCAL_LIMIT. Only a local shell, whose
-/// screen never crosses the attachment protocol, may use the larger grid.
+/// The wire crate's HOSTED_LIMIT and LOCAL_LIMIT: how large a grid this app may ask for. It
+/// draws the larger one for a hosted shell too, but does not hear whether its owner takes it.
 func gridLimit(hosted: Bool) -> (columns: Int, rows: Int) { hosted ? (160, 60) : (512, 256) }
 
 /// One accepted native cut. A patch is relative to the frame this session
@@ -276,6 +276,7 @@ final class Painter {
 
     /// Regular, bold, italic, bold italic: indexed by flags bits 0 and 1.
     private let fonts: [CTFont]
+    private let spacing: CGFloat
     private let baseline: CGFloat
     private let thin: CGFloat
     /// A light box-drawing line: an eighth of a cell, so lines weigh about what text does.
@@ -295,7 +296,7 @@ final class Painter {
     init(font: CTFont, scale: CGFloat, theme: Theme = Theme(), spacing: CGFloat = 1) {
         self.theme = theme
         themed = theme.ansi == Theme.ink ? [:] : Dictionary(zip(Theme.ink, theme.ansi)) { first, _ in first }
-        self.scale = scale
+        (self.scale, self.spacing) = (scale, spacing)
         func styled(_ traits: CTFontSymbolicTraits) -> CTFont {
             CTFontCreateCopyWithSymbolicTraits(font, 0, nil, traits, traits) ?? font
         }
@@ -320,6 +321,17 @@ final class Painter {
     /// The size of a screen, in points.
     func size(of screen: Screen) -> CGSize {
         CGSize(width: CGFloat(screen.columns) * cell.width, height: CGFloat(screen.rows) * cell.height)
+    }
+
+    /// This painter, or for a screen of more than `most` pixels the finest one that makes no
+    /// more of them, down to one for each point. `last` is used again if it is that one.
+    func within(_ most: CGFloat, for screen: Screen, last: Painter) -> Painter {
+        let size = size(of: screen)
+        let pixels = size.width * size.height * scale * scale
+        guard pixels > most else { return self }
+        // In halves, so a window that is pulled larger does not change it at every step.
+        let coarse = max(1, (scale * (most / pixels).squareRoot() * 2).rounded(.down) / 2)
+        return last.scale == coarse ? last : Painter(font: fonts[0], scale: coarse, theme: theme, spacing: spacing)
     }
 
     /// Paints `screen` with its top-left corner at the origin of a context whose y axis

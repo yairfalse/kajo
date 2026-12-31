@@ -7,7 +7,7 @@ use kajo_client_core::{
     protocol::{self, CAPS, ControlRefusal, FEATURES, HistoryPage, INPUT, KEY, RENEW, SIZE},
     session::{Event, Intent, Reason, Retry, Role, Session as Core},
     submit::Shown,
-    view,
+    view, wire,
 };
 use serde_json::{Value, json};
 use std::{
@@ -168,7 +168,7 @@ impl Session {
                 closing: AtomicBool::new(false),
             }),
         };
-        session.send(CAPS, &attach)?;
+        session.send_frames(&protocol::frame(CAPS, wire::LARGE, &attach))?;
         let mut asks = protocol::frame(FEATURES, protocol::ASK_HISTORY, protocol::REPEAT_TOTAL_V1);
         asks.extend(protocol::frame(RENEW, protocol::ASK_SEEN, &[]));
         session.send_frames(&asks)?;
@@ -266,11 +266,12 @@ impl Session {
             None
         };
         let limit = match intent.get("limit") {
-            None => 32,
-            Some(v) => v
-                .as_u64()
-                .and_then(|n| u16::try_from(n).ok())
-                .ok_or("invalid history limit")?,
+            None => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .ok_or("invalid history limit")?,
+            ),
         };
         let older = match (intent.get("sequence"), intent.get("before")) {
             (None, None) => None,
@@ -289,6 +290,8 @@ impl Session {
         if st.history.is_some() {
             return Err("read the previous history page first".into());
         }
+        let columns = st.core.replica.grid().meta[0];
+        let limit = limit.unwrap_or_else(|| kajo_client_core::earlier::page(columns) as u16);
         let request = st.core.history.request(older, limit)?;
         (st.above, st.search) = (false, query);
         drop(st);

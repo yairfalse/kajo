@@ -6,6 +6,7 @@ use crate::{
     engine::{Engine, Shape},
     io::bad,
     protocol::{END, SIGNS, frame},
+    wire::{HOSTED_LIMIT, LOCAL_LIMIT},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -26,6 +27,9 @@ pub(crate) struct Signs {
     /// This owner takes whole keys and the mouse (`HAND`).
     #[serde(default)]
     pub hand: bool,
+    /// It takes grids up to `LOCAL_LIMIT`.
+    #[serde(default)]
+    pub large: bool,
 }
 
 /// The owner's side.
@@ -82,6 +86,7 @@ impl Teller {
             shape,
             steady: !blinks,
             hand: true,
+            large: true,
         })
     }
 }
@@ -121,6 +126,14 @@ impl Heeded {
     /// Whether the owner takes whole keys and the mouse.
     pub fn hand(&self) -> bool {
         self.now.as_ref().is_some_and(|now| now.hand)
+    }
+
+    /// The largest grid that the owner takes.
+    pub fn limit(&self) -> [u16; 2] {
+        match &self.now {
+            Some(now) if now.large => LOCAL_LIMIT,
+            _ => HOSTED_LIMIT,
+        }
     }
 
     /// The title, if it changed since the last call.

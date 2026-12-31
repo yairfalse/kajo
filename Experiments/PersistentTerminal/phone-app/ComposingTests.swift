@@ -579,6 +579,17 @@ enum PhoneLogicTests {
             check(above.start == 0 && above.end == 1, "\(above)")
         }
 
+        test("rows above a wide and low screen do not take all the memory") {
+            func pixels(_ size: CGSize) -> CGFloat { size.width * size.height * pow(Above.scale(3, for: size), 2) }
+            check(Above.scale(3, for: CGSize(width: 1344, height: 800)) == 3, "a usual one is painted as finely as its screen")
+            // 512 columns and as many rows as fit on a phone when all of them are in view.
+            for rows in [400, 1000] {
+                let size = CGSize(width: 512 * 8.4, height: CGFloat(rows) * 18)
+                check(pixels(size) <= 16_000_000 && pixels(size) > 4_000_000, "\(rows) rows: \(pixels(size))")
+            }
+            check(Above.scale(3, for: .zero) == 3, "no rows")
+        }
+
         test("rows above the screen are kept only while they are read") {
             var above = Above()
             above.saw(sequence: 5)
@@ -1072,6 +1083,28 @@ enum PhoneLogicTests {
                 }
             }
             check(ink == [1], "only the middle cell has ink")
+        }
+        test("a desktop's screen takes no more memory on a phone than a usual one") {
+            let fine = Painter(font: CTFontCreateWithName("Menlo" as CFString, 14, nil), scale: 3)
+            func pixels(_ painter: Painter, _ screen: Screen) -> CGFloat {
+                let size = painter.size(of: screen)
+                return size.width * size.height * painter.scale * painter.scale
+            }
+            let most: CGFloat = 16_000_000
+            var last = fine
+            for (columns, rows, scale) in [(80, 24, 3), (160, 60, 3), (251, 58, 2.5), (380, 100, 1.5), (512, 256, 1)] {
+                var screen = Screen()
+                (screen.columns, screen.rows) = (columns, rows)
+                let painter = fine.within(most, for: screen, last: last)
+                check(painter.scale == scale, "\(columns) x \(rows) at \(painter.scale), not \(scale)")
+                // A letter's box is whole pixels, so it can take a little more than its share.
+                check(pixels(painter, screen) < most * 1.2, "\(pixels(painter, screen)) pixels")
+                check(fine.within(most, for: screen, last: painter) === painter, "the same one again")
+                check(abs(painter.cell.height - fine.cell.height) <= 1, "about as large on the screen")
+                last = painter
+            }
+            let small = Screen(event: ["columns": 2, "rows": 1, "runs": [[0, "A"]]])
+            check(fine.within(most, for: small, last: last) === fine, "fine again when it is small again")
         }
         test("compact rows preserve one-cell graphemes and distinguish black from default") {
             let accent = "e\u{301}"

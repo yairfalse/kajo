@@ -1,8 +1,11 @@
 //! The rows above a shell's screen, as far as they have been read from its host.
-use crate::protocol::{HistoryPage, scrolls};
+use crate::protocol::{HISTORY_BYTES, HistoryPage, scrolls};
 
-/// The most rows of one page (`HistoryRequest::valid`).
-const PAGE: u32 = 32;
+/// How many rows of this width to ask for: at most 32 (`HistoryRequest::valid`), and no more
+/// than one answer holds when each cell is a character of four bytes.
+pub fn page(columns: u16) -> u32 {
+    ((HISTORY_BYTES as u32 - 21) / (3 + 4 * u32::from(columns))).min(32)
+}
 
 /// One run of rows without a gap, counted as the host counts them: from the oldest it
 /// keeps. More output only adds rows at the end, so the numbers stay, until the host drops
@@ -55,9 +58,10 @@ impl Earlier {
     /// state is compared again by half a page, while the other half goes on, first to what is
     /// looked at: output without a pause does not hold up the reading.
     pub fn next(&mut self, top: u32, anew: bool) -> Option<(u32, u16)> {
-        let (sequence, _, total) = self.seen;
+        let (sequence, columns, total) = self.seen;
+        let page = page(columns);
         let (oldest, newest) = (self.compared.0 == sequence, self.compared.1 == sequence);
-        let overlap = |right| if right { 1 } else { PAGE / 2 };
+        let overlap = |right| if right { 1 } else { page / 2 };
         if anew || self.end() > total {
             self.rows.clear();
         }
@@ -68,13 +72,13 @@ impl Earlier {
         } else if top < self.start {
             self.end().min(self.start + overlap(oldest))
         } else if self.end() < total {
-            total.min(self.end() + PAGE - overlap(newest))
+            total.min(self.end() + page - overlap(newest))
         } else if !newest {
             total
         } else {
             return None;
         };
-        Some((before, PAGE as u16))
+        Some((before, page as u16))
     }
 
     /// A page that `next` asked for. Rows that are not what was known at their place mean
@@ -226,6 +230,20 @@ mod tests {
         assert_eq!(lab.read(0), 1);
         lab.all_right();
         assert_eq!(Lab::new(vec![]).read(0), 0);
+    }
+
+    #[test]
+    fn a_wide_screen_is_read_in_pages_that_fit_into_one_answer() {
+        for (columns, most) in [(80, 32), (255, 32), (256, 31), (512, 15)] {
+            let mut lab = Lab::new(printed(0..100));
+            lab.columns = columns;
+            lab.saw();
+            let (_, rows) = lab.earlier.next(0, true).unwrap();
+            let bytes = 21 + usize::from(rows) * (3 + 4 * usize::from(columns));
+            assert!(rows == most && bytes <= HISTORY_BYTES, "{columns}: {rows}");
+            lab.read(0);
+            lab.all_right();
+        }
     }
 
     #[test]

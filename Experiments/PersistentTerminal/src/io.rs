@@ -1000,7 +1000,7 @@ mod stopping {
         // Observe both calls and the viewer on one queue to catch a spurious END.
         owner
             .views
-            .push((B, tx.clone(), u32::MAX, alive.clone(), None));
+            .push((B, tx.clone(), u32::MAX, alive.clone(), None, false));
         for (op, data) in [(SIZE, vec![90, 0, 28, 0]), (SUBMIT, b"12345678x".to_vec())] {
             let req = Req {
                 op,
