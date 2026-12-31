@@ -14,6 +14,7 @@ mod io;
 mod look;
 mod marks;
 pub use look::Heard;
+mod signs;
 pub use marks::Marked;
 mod registry;
 use engine::Engine;
@@ -128,6 +129,10 @@ enum Action {
 /// A view: its operation, where its frames go, how many it still takes, whether its
 /// connection lives and, once known, the signal that connection gives after each write.
 type View = (u8, Tx, u32, Arc<AtomicBool>, Option<Receiver<()>>);
+const VIEWS: usize = 12;
+/// Each view of a desktop pane listens for signs too. The rest is for what they ask and type:
+/// panes that only watch may never keep the one in control from being heard.
+const CONNECTIONS: usize = VIEWS + signs::Teller::MOST + 4;
 const CALLS: usize = 64;
 const EVENTS: usize = 32;
 /// The most output one event carries.
@@ -135,6 +140,8 @@ const BLOCK: usize = 8192;
 const REAPED: &[u8] = b"stopped; direct child reaped";
 const UNAVAILABLE: &[u8] = b"host unavailable, terminal outcome unknown";
 const STOPPED: &[u8] = b"terminal stopped";
+/// An owner that an older Kajo started says this too.
+pub(crate) const UNSUPPORTED: &str = "unsupported operation";
 const BUSY: &[u8] = b"owner busy; nothing was done; retry";
 
 // Take at most the backlog that could have been present when Stop arrived.
@@ -167,7 +174,7 @@ fn listen(sock: UnixListener, calls: Calls, q: SyncSender<E>) {
                     continue;
                 }
             };
-            if live.fetch_add(1, Ordering::AcqRel) >= 16 {
+            if live.fetch_add(1, Ordering::AcqRel) >= CONNECTIONS {
                 live.fetch_sub(1, Ordering::AcqRel);
                 let _ = s.set_write_timeout(Some(Duration::from_millis(100)));
                 let _ = s.write_all(&frame(ERR, 0, at_capacity(&calls)));
@@ -444,6 +451,7 @@ struct Owner {
     pty_bytes: u64,
     ledger: Ledger,
     readers: look::Readers,
+    teller: signs::Teller,
     /// What readers asked in the middle of a frame, and whom to answer when it is whole.
     looks: Vec<(Vec<u8>, Tx)>,
     /// Bytes written to the terminal for submissions, for `inspect`.
@@ -468,6 +476,7 @@ fn new_owner(exec: Execution, inc: [u8; 16], key: [u8; 32]) -> Owner {
         pty_bytes: 0,
         ledger: Ledger::new(Ledger::IDS),
         readers: look::Readers::default(),
+        teller: signs::Teller::default(),
         looks: vec![],
         submitted: 0,
     }
@@ -528,6 +537,9 @@ impl Owner {
         // An end carries no screen, so it comes after the last one.
         if std::mem::take(&mut self.unseen) && k == END {
             self.event(VT, b"");
+        }
+        if k == END {
+            self.teller.end();
         }
         self.seq += 1;
         let b = if k == END {
@@ -594,7 +606,8 @@ impl Owner {
                     self.show()?;
                 }
                 self.exec.feed(rest);
-                self.show()?
+                self.show()?;
+                self.teller.tell(&mut self.exec.term)?
             }
             E::ReadFailure => return Err(bad("PTY read failure; outcome unknown")),
             E::Eof => {
@@ -855,6 +868,12 @@ impl Owner {
             }
             FEATURES => try_send(tx, frame(ACK, self.seq, RECEIPT_V1)),
             PAGE => self.page(&r, tx)?,
+            SIGNS => {
+                self.teller.begin(&mut self.exec.term, tx, alive)?;
+                if self.exec.eof {
+                    self.teller.end();
+                }
+            }
             LOOK => {
                 self.looks.push((r.data, tx.clone()));
                 if self.held.is_none() {
@@ -904,7 +923,7 @@ impl Owner {
                     ),
                 )
             }
-            _ => return Err(bad("unsupported operation")),
+            _ => return Err(bad(UNSUPPORTED)),
         }
         Ok(Action::Continue)
     }
@@ -1006,7 +1025,7 @@ impl Owner {
         if frames != u32::MAX && !(1..=65536).contains(&frames) {
             return Err(bad("invalid attach frame count"));
         }
-        if self.views.len() >= 12 {
+        if self.views.len() >= VIEWS {
             return Err(bad("subscriber limit"));
         }
         // The whole screen for one takes from what is new for the others.

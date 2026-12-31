@@ -1131,7 +1131,9 @@ impl Deck {
                         }
                     }
                 }
-                Event::Started(_) | Event::Title(_) | Event::Bell | Event::Exited(_) => (),
+                Event::Title(title) => deck.titled(id, &title),
+                Event::Bell => deck.rang(id),
+                Event::Started(_) | Event::Exited(_) => (),
             }
         })
         .map_err(|error| Error::new(format!("Could not open a lasting shell: {error}")))?;

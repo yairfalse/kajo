@@ -1129,6 +1129,12 @@ impl Engine {
             },
         })
     }
+    /// The cursor that the program asks for now, and whether it blinks. The rows that changed
+    /// are still to be drawn.
+    pub fn cursor(&mut self) -> Result<(Option<Shape>, bool)> {
+        unsafe { check(ghostty_render_state_update(self.state, self.term))? };
+        Ok((self.cursor_shape()?, self.cursor_blinks()?))
+    }
     /// Whether the cursor is to blink, as of the last `look`. It does until a program asks
     /// for a steady one.
     pub fn cursor_blinks(&self) -> Result<bool> {

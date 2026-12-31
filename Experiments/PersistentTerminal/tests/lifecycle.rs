@@ -225,6 +225,91 @@ fn look(pane: &mut Peer, act: serde_json::Value) -> R<serde_json::Value> {
     Ok(serde_json::from_slice(head)?)
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_desk_pane_hears_the_title_the_bell_and_the_cursor() -> R<()> {
+    use kajo_client_core::protocol::{ACK, END, INPUT, SIGNS};
+    let l = lab("pfh")?;
+    let id = l.cli(&["create", "signs", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut desk = l.relay(&id, "control", "pane-rpc")?;
+    // Beside the screens, and beside the notice that somebody else has control.
+    let hear = |desk: &mut Peer| -> R<serde_json::Value> {
+        loop {
+            if let (SIGNS, said) = desk.get()? {
+                return Ok(serde_json::from_slice(&said)?);
+            }
+        }
+    };
+    // A bell counts from when the tab is open. So by then it knows what rang before.
+    let mut first = serde_json::Value::Null;
+    loop {
+        match desk.get()? {
+            (SIGNS, said) => first = serde_json::from_slice(&said)?,
+            (ACK, _) => break,
+            _ => (),
+        }
+    }
+    assert_eq!((&first["title"], &first["bells"]), (&"".into(), &0.into()));
+    desk.send(INPUT, b"printf '\\033]2;building\\007\\007\\033[5 q'\r")?;
+    let mut said = hear(&mut desk)?;
+    while said["bells"] == 0 || said["title"] != "building" || said["shape"] != "Bar" {
+        said = hear(&mut desk)?;
+    }
+    assert_eq!(
+        (&said["bells"], &said["steady"]),
+        (&1.into(), &false.into())
+    );
+    // One that comes later learns how it stands, though it has no control.
+    let mut late = l.relay(&id, "control", "pane-rpc")?;
+    assert_eq!(hear(&mut late)?, said);
+    // It is no part of the screens' order, so both still end as they should, and know all.
+    desk.send(INPUT, b"printf '\\033]2;done\\007'; exit\r")?;
+    for pane in [&mut desk, &mut late] {
+        let mut title = String::new();
+        loop {
+            // The second was also told, at some point, that the first has control.
+            match pane.get()? {
+                (END, _) => break,
+                (SIGNS, said) => {
+                    let said: serde_json::Value = serde_json::from_slice(&said)?;
+                    title = said["title"].as_str().unwrap_or_default().into();
+                }
+                _ => (),
+            }
+        }
+        assert_eq!(title, "done");
+        drop(pane.w.take());
+        assert!(pane.c.wait()?.success());
+    }
+    // Whoever opens it after that sees the last screen, and the title that belongs to it.
+    let mut after = l.relay(&id, "control", "pane-rpc")?;
+    assert_eq!(hear(&mut after)?["title"], "done");
+    while after.get()?.0 != END {}
+    assert!(after.c.wait()?.success());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn as_many_desk_panes_as_there_can_be_leave_room_for_the_one_that_types() -> R<()> {
+    use kajo_client_core::protocol::{INPUT, SIGNS};
+    let l = lab("pfm")?;
+    let id = l.cli(&["create", "many", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut panes = Vec::new();
+    for _ in 0..12 {
+        let mut pane = l.relay(&id, "control", "pane-rpc")?;
+        while pane.get()?.0 != SIGNS {}
+        panes.push(pane);
+    }
+    for n in 0..3 {
+        panes[0].send(INPUT, format!("echo {n} > typed-{n}\r").as_bytes())?;
+        assert_eq!(l.file(&format!("typed-{n}"))?.trim(), n.to_string());
+    }
+    Ok(())
+}
+
 /// Reading apart is between a pane and its owner. A phone may not rely on it.
 #[test]
 fn another_computer_cannot_ask_for_a_reader() -> R<()> {

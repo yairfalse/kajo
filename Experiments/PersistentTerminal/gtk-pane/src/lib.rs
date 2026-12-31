@@ -54,7 +54,7 @@ impl Source {
 pub enum Event {
     /// A local shell started, with its process ID.
     Started(u32),
-    /// The program in a local shell set this title, or cleared it.
+    /// The program set this title, or cleared it.
     Title(String),
     /// The terminal bell rang, once or more.
     Bell,
@@ -1153,6 +1153,12 @@ fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStrea
     while host.wait_for_activity(socket.as_fd())? {
         let frame = host.read_frame()?;
         let mut report = false;
+        if let Some(title) = host.take_title() {
+            report |= rx.lock().unwrap().tell(|r| r.title = Some(title));
+        }
+        if host.take_bell() {
+            report |= rx.lock().unwrap().tell(|r| r.bell = true);
+        }
         while let Some(heard) = host.heard() {
             let mut inbox = rx.lock().unwrap();
             match heard {

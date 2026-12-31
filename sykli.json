@@ -531,6 +531,7 @@
         "Experiments/PersistentTerminal/src/io.rs",
         "Experiments/PersistentTerminal/src/lib.rs",
         "Experiments/PersistentTerminal/src/registry.rs",
+        "Experiments/PersistentTerminal/src/signs.rs",
         "Experiments/PersistentTerminal/tests/lifecycle.rs",
         "Experiments/PersistentTerminal/validation/desktop.rs",
         "Experiments/PersistentTerminal/validation/launch.rs",
