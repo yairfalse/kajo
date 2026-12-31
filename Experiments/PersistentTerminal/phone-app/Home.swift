@@ -376,7 +376,7 @@ extension HomeController {
         private let (lock, gate) = (NSLock(), DispatchSemaphore(value: 0))
         private var (next, held) = (false, false)
         var holding: Bool { lock.withLock { held } }
-        func theNext() { lock.withLock { next = true } }
+        func theNext() { lock.withLock { (next, held) = (true, false) } }
         func letGo() { gate.signal() }
         func pass() {
             let mine = lock.withLock {
@@ -490,6 +490,30 @@ extension HomeController {
         guard !work.round.stops.contains(where: stop.isSame), try store.last() == nil,
               store.seen(on)?.rows.first(where: { $0.handle == stop.handle })?.isGone == true
         else { throw Failure(why: "a terminal that is gone is still offered: \(work.round.stops)") }
+
+        // The same from a machine's own page, with a list that was asked for before.
+        navigation.popViewController(animated: false)
+        let home = Date()
+        try await wait("this page's answers once more") { answered(after: home) }
+        guard let once = list.arrangedSubviews.compactMap({ $0 as? Head }).last else { throw Failure(why: "no machine") }
+        once.sendActions(for: .touchUpInside)
+        guard let page = navigation.viewControllers.last as? TerminalsController else { throw Failure(why: "not the machine") }
+        let shown = taken
+        try await wait("the machine's own list") { taken > shown && navigation.transitionCoordinator == nil }
+        hold.theNext()
+        page.askForCheck()
+        // Before one is opened, which asks for the way there as well.
+        try await wait("its question to wait") { hold.holding }
+        guard let left = page.openOneLeft(), let watched = navigation.viewControllers.last as? WatchController else {
+            throw Failure(why: "nothing to open there")
+        }
+        watched.goneForCheck()
+        let heard = taken
+        hold.letGo()
+        try await wait("its late answer") { taken > heard }
+        guard !page.offers(left), !work.round.stops.contains(where: left.isSame) else {
+            throw Failure(why: "a late list brought \(left.name) back")
+        }
     }
 
     /// In sight, the page asks by itself and says nothing of it, also of a machine that is out
