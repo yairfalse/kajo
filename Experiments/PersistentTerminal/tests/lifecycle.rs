@@ -394,15 +394,20 @@ fn a_desk_pane_hears_that_the_shell_ended_while_something_holds_its_terminal() -
 #[cfg(target_os = "linux")]
 #[test]
 fn as_many_desk_panes_as_there_can_be_leave_room_for_the_one_that_types() -> R<()> {
-    use kajo_client_core::protocol::{ACK, INPUT};
+    use kajo_client_core::protocol::{ACK, INPUT, SIGNS};
     let l = lab("pfm")?;
     let id = l.cli(&["create", "many", l.d.to_str().unwrap()])?;
     let _cleanup = Cleanup(&l, &id);
     let mut panes = Vec::new();
     for _ in 0..12 {
         let mut pane = l.relay(&id, "control", "pane-rpc")?;
-        // Open, and the first one has control before the next one asks.
-        while pane.get()?.0 != ACK {}
+        // Open, and the first one has control before the next one asks. The host can also give
+        // every one of them what it follows beside the screen.
+        let (mut open, mut signs) = (false, false);
+        while !(open && signs) {
+            let kind = pane.get()?.0;
+            (open, signs) = (open || kind == ACK, signs || kind == SIGNS);
+        }
         panes.push(pane);
     }
     for n in 0..3 {
