@@ -2874,6 +2874,12 @@ enum PhoneLogicTests {
                 check([home, twin, lab].map { again.isGone("h:1:1", on: $0) } == [true, true, false], "forgotten at a restart")
                 check(again.hosts.map { $0.seen!.gone } == [1, 1, 0] && lines(again.hosts[0]).isEmpty, "\(again.hosts)")
             }
+            // Forgotten under one address it is still known, and under the last it is not.
+            work.know([twin, lab], remembered: { _ in nil })
+            check(work.gone(on: twin) == ["h:1:1"], "\(work.gone(on: twin))")
+            work.know([lab], remembered: { _ in nil })
+            work.know([home, lab], remembered: { _ in nil })
+            check(work.gone(on: home).isEmpty, "kept after it was forgotten")
         }
 
         test("a terminal that is gone stays gone when a later list leaves it out") {
