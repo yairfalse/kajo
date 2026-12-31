@@ -42,7 +42,7 @@ A dash means it is missing.
 | Tells programs that ask the theme's text, ground and cursor | Not tested | Yes, but not in a hosted shell | Not tested | Yes | — |
 | Cursor shape, from the settings and from programs | Yes | Yes; a hosted shell from the settings only | Yes | Yes | Yes |
 | Cursor blinks, unless a program wants it steady | Only with the System cursor (#157) | Yes; a hosted shell always blinks | Yes | Yes | Yes |
-| Line spacing and history size from the settings | Yes | Yes, but a host decides how much history it keeps | Yes | Yes | Line spacing |
+| Line spacing and history size from the settings | Yes | Yes, but a host decides how much history it keeps | Yes | Yes | Yes, but at most 60,000 lines, and as they were when the shell started |
 | Commands on selected text | Yes | Yes, but not in a hosted shell | Yes | Yes | Not tested |
 | Splits of the same kind | Yes | Yes | Yes | Yes | —, adds a shell of the usual kind |
 | Reopened with a saved workspace | Yes | Yes | Yes | Yes | As a shell of the usual kind |

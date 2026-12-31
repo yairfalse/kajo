@@ -57,6 +57,16 @@ impl<'a> Hand<'a> {
         }
     }
 
+    /// Something was typed or clicked. Once a program or its control is gone, only that is
+    /// missing: nobody waits any more to hear that a key went up.
+    pub fn typed(&self) -> bool {
+        match self {
+            Self::Press { action, .. } => *action != 0,
+            Self::Mouse { button, up, .. } => !up && *button < 32,
+            Self::Wheel(_) => false,
+        }
+    }
+
     /// What it sends to the program in front, as that asked. Often nothing.
     pub fn bytes(&self, exec: &Execution) -> Result<Vec<u8>> {
         match self {
@@ -132,6 +142,9 @@ mod tests {
         // As Claude Code asks, and as it leaves.
         assert_eq!(sent("\x1b[>5u", enter()), "\x1b[13;2u");
         assert_eq!(sent("\x1b[<u", enter()), "\r");
+        // Not shown yet, because the program is still drawing.
+        assert_eq!(sent("\x1b[?2026h\x1b[>5u", enter()), "\x1b[13;2u");
+        assert_eq!(sent("\x1b[<u\x1b[?2026l", enter()), "\r");
         assert_eq!(sent("", shift_return(0, None)), "");
         let up = || shift_return(1, Some(Plain::Key(b'A')));
         assert_eq!(sent("", up()), "\x1b[A");
@@ -286,6 +299,8 @@ mod tests {
             ask(&mut owner, &hand, [1; 16])?;
             assert_eq!(answers.try_recv().unwrap()[4], ACK);
         }
+        ask(&mut owner, &shift_return(0, None), [1; 16])?;
+        assert_eq!(answers.try_recv().unwrap()[4], ACK);
         // A click means something, and so does another terminal.
         assert!(ask(&mut owner, &mouse(0, 7), [1; 16]).is_err());
         assert!(ask(&mut owner, &mouse(35, 7), [9; 16]).is_err());
@@ -293,17 +308,21 @@ mod tests {
     }
 
     #[test]
-    fn only_movement_and_the_wheel_may_get_lost() {
-        for (hand, passes) in [
-            (mouse(0, 1), false),
-            (mouse(2 + 16, 1), false),
-            (mouse(32, 1), true),
-            (mouse(35 + 8, 1), true),
-            (mouse(64, 1), true),
-            (Hand::Wheel(3), true),
-            (shift_return(0, None), false),
+    fn only_movement_and_the_wheel_may_get_lost_and_only_what_was_typed_is_missing_later() {
+        let (button, up, x, y) = (0, true, 1, 2);
+        for (hand, passes, typed) in [
+            (mouse(0, 1), false, true),
+            (mouse(2 + 16, 1), false, true),
+            (Hand::Mouse { button, up, x, y }, false, false),
+            (mouse(32, 1), true, false),
+            (mouse(35 + 8, 1), true, false),
+            (mouse(64, 1), true, false),
+            (Hand::Wheel(3), true, false),
+            (shift_return(1, None), false, true),
+            (shift_return(2, None), false, true),
+            (shift_return(0, None), false, false),
         ] {
-            assert_eq!(hand.passes(), passes, "{hand:?}");
+            assert_eq!((hand.passes(), hand.typed()), (passes, typed), "{hand:?}");
         }
     }
 }

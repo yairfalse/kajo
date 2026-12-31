@@ -276,7 +276,7 @@ fn look(pane: &mut Peer, act: serde_json::Value) -> R<serde_json::Value> {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_desk_pane_hears_the_title_the_bell_and_the_cursor() -> R<()> {
-    use kajo_client_core::protocol::{END, ERR, INPUT, SIGNS};
+    use kajo_client_core::protocol::{ACK, END, ERR, INPUT, SIGNS};
     let l = lab("pfh")?;
     let id = l.cli(&["create", "signs", l.d.to_str().unwrap()])?;
     let _cleanup = Cleanup(&l, &id);
@@ -289,7 +289,15 @@ fn a_desk_pane_hears_the_title_the_bell_and_the_cursor() -> R<()> {
             }
         }
     };
-    let first = hear(&mut desk)?;
+    // A bell counts from when the tab is open. So by then it knows what rang before.
+    let mut first = serde_json::Value::Null;
+    loop {
+        match desk.get()? {
+            (SIGNS, said) => first = serde_json::from_slice(&said)?,
+            (ACK, _) => break,
+            _ => (),
+        }
+    }
     assert_eq!((&first["title"], &first["bells"]), (&"".into(), &0.into()));
     desk.send(INPUT, b"printf '\\033]2;building\\007\\007\\033[5 q'\r")?;
     let mut said = hear(&mut desk)?;
@@ -386,14 +394,15 @@ fn a_desk_pane_hears_that_the_shell_ended_while_something_holds_its_terminal() -
 #[cfg(target_os = "linux")]
 #[test]
 fn as_many_desk_panes_as_there_can_be_leave_room_for_the_one_that_types() -> R<()> {
-    use kajo_client_core::protocol::{INPUT, SIGNS};
+    use kajo_client_core::protocol::{ACK, INPUT};
     let l = lab("pfm")?;
     let id = l.cli(&["create", "many", l.d.to_str().unwrap()])?;
     let _cleanup = Cleanup(&l, &id);
     let mut panes = Vec::new();
     for _ in 0..12 {
         let mut pane = l.relay(&id, "control", "pane-rpc")?;
-        while pane.get()?.0 != SIGNS {}
+        // Open, and the first one has control before the next one asks.
+        while pane.get()?.0 != ACK {}
         panes.push(pane);
     }
     for n in 0..3 {
@@ -406,7 +415,7 @@ fn as_many_desk_panes_as_there_can_be_leave_room_for_the_one_that_types() -> R<(
 #[cfg(target_os = "linux")]
 #[test]
 fn a_desk_pane_gives_a_program_whole_keys_and_the_mouse_as_it_asks() -> R<()> {
-    use kajo_client_core::protocol::{END, HAND, INPUT, SIGNS};
+    use kajo_client_core::protocol::{END, ERR, HAND, INPUT, SIGNS};
     use serde_json::json;
     let l = lab("pfw")?;
     let id = l.cli(&["create", "hand", l.d.to_str().unwrap()])?;
@@ -448,12 +457,27 @@ fn a_desk_pane_gives_a_program_whole_keys_and_the_mouse_as_it_asks() -> R<()> {
     assert_eq!(l.file("typed")?.trim(), "on");
     // Nor does moving the mouse over a shell that ends cost the end.
     desk.send(INPUT, b"exit\r")?;
+    let mut up = enter.clone();
+    up["Press"]["action"] = 0.into();
+    up["Press"]["otherwise"] = serde_json::Value::Null;
     for _ in 0..50 {
-        if hand(&mut desk, &mouse(35)).is_err() {
+        if hand(&mut desk, &mouse(35)).is_err() || hand(&mut desk, &up).is_err() {
             break;
         }
     }
-    desk.until(END)?;
+    // Nor is letting go of Return, which the shell did get, input that was lost.
+    loop {
+        match desk.get()? {
+            (END, _) => break,
+            (ERR, why) => return Err(String::from_utf8(why)?.into()),
+            _ => (),
+        }
+    }
+    let _ = hand(&mut desk, &up);
+    drop(desk.w.take());
+    while let Ok((kind, said)) = desk.get() {
+        assert_ne!(kind, ERR, "{}", String::from_utf8_lossy(&said));
+    }
     Ok(())
 }
 
@@ -510,7 +534,7 @@ fn a_desk_pane_reads_back_while_another_device_types() -> R<()> {
     settles_to(&l, "typed", "onetwo")?;
     let after = look(&mut desk, json!("Stay"))?;
     assert!(after["place"][0].as_u64() >= before["place"][0].as_u64().map(|up| up + 20));
-    assert_eq!(look(&mut desk, json!("Home"))?["place"][0], 0);
+    assert_eq!(look(&mut desk, json!({ "Home": false }))?["place"][0], 0);
     // Nothing selected and the search closed: the running screen again, as everybody has it.
     look(&mut desk, json!("Clear"))?;
     let rest = look(&mut desk, json!({"Find": ["", true]}))?;
