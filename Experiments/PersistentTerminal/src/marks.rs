@@ -325,6 +325,24 @@ mod tests {
     }
 
     #[test]
+    fn a_drag_selects_what_stands_in_its_cells_by_then_but_a_word_only_what_was_shown() -> Result<()>
+    {
+        for (word, selected) in [(None, Some("LINE 89")), (Some("line 89"), None)] {
+            let mut d = lines(0..90)?;
+            let (view, _) = see(&mut d)?;
+            // The program writes over the row before the press arrives.
+            write(&mut d, "\rLINE");
+            let at = [(4, 0), if word.is_some() { (4, 6) } else { (4, 0) }];
+            let text = word.map(str::to_owned);
+            d.mark(Mark::From { view, at, text })?;
+            let at = [(4, 6); 2];
+            d.mark(Mark::To { view, at })?;
+            assert_eq!(d.marked_text()?.as_deref(), selected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_selection_goes_on_above_the_view_and_moves_with_its_text() -> Result<()> {
         let mut d = lines(0..90)?;
         let (view, _) = see(&mut d)?;

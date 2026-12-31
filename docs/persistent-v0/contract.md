@@ -89,8 +89,10 @@ A desktop pane asks through its relay; one request is on its way at a time. The 
 select, copy or leave. A press names the view it was made on, by the sequence of a live frame or
 by the number of an earlier answer, because output may have moved the text since. The owner
 remembers where the running screen stood in its last eight positions; a press on anything older,
-on another size or on the other screen selects nothing. It also brings the text that was shown
-there, and selects nothing if that changed. A text too long for one request goes ahead in parts.
+on another size or on the other screen selects nothing. A press that selects a word or a line
+also brings the text that was shown there, and selects nothing if that changed. A text too long
+for one request goes ahead in parts. A press that a drag may follow brings none: as in an
+ordinary tab, the drag selects what stands in its cells by then, and the view shows which.
 
 The answer is JSON with the place, the match, the selection and the text of a copy, and then the
 whole view in the cell codec, with one row more if the view stands between two rows. A viewer
