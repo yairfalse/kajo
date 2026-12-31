@@ -288,7 +288,8 @@ mod tests {
         let ours = |name| std::env::var(name).unwrap_or_else(|_| "unset".into());
         let given = std::fs::read_to_string(format!("{}.env", fake.host().display())).unwrap();
         let [color, git] = ["NO_COLOR", "GIT_NO_REPLACE_OBJECTS"].map(ours);
-        assert_eq!(given.trim(), format!("/opt/fish {color} {git}"));
+        // One of them can be there and empty.
+        assert_eq!(given, format!("/opt/fish {color} {git}\n"));
         assert_eq!(fake.log(), "create a b / --lines 500\n");
         let odd = Fake::new("lasting-odd", "echo started");
         assert!(create(&odd.host(), "/bin/sh", "a", "/", 500, &[]).is_err());

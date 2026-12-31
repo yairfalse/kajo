@@ -265,8 +265,8 @@ pub fn open(window: &gtk::ApplicationWindow, deck: Deck, data: PathBuf) -> gtk::
     let hint = gtk::Label::new(Some(if cfg!(feature = "ghostty-pane") {
         "Open panes preview appearance as you change it; Cancel restores the saved look. \
          Reducing scrollback can discard older lines, but an open lasting shell keeps the \
-         number it started with. The shell executable and the variables to leave out apply \
-         only to new terminals."
+         number it started with, which is at most 60,000. The shell executable and the \
+         variables to leave out apply only to new terminals."
     } else {
         "Open panes preview appearance as you change it; Cancel restores the saved look. \
          Reducing scrollback can discard older lines; the shell executable applies only \
