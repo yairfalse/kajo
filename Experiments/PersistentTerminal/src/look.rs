@@ -24,7 +24,9 @@ pub(crate) const NAME: usize = 16;
 /// most, and quoting can make two bytes of one.
 const TEXT: usize = 3500;
 
-/// How long one answer may search. The owner reads and writes nothing meanwhile.
+/// How long one answer goes on searching. The owner reads and writes nothing meanwhile. No
+/// step begins after that, and one step is as short as in an ordinary tab, which pays for it
+/// in the same way.
 pub(crate) const SEARCH: Duration = Duration::from_millis(6);
 
 /// The view that a cell is in, as its viewer knows it.
@@ -249,6 +251,8 @@ impl Act {
             Self::Stay | Self::Begin(_) | Self::Leave => (),
             Self::Scroll(by) => drop(reading.scroll(term, by)?),
             Self::Place(up) => drop(reading.scroll_to(term, up)?),
+            // To the screen of the program that runs. If that fills it, the shell's place waits
+            // behind it, as it does in an ordinary tab: it is not where the person types.
             Self::Home => {
                 reading.stop_finding();
                 reading.scroll(term, i32::MAX)?;
@@ -1240,6 +1244,35 @@ mod tests {
             pressed(&mut host, &mut desk, now).as_deref(),
             Some("line 090")
         );
+    }
+
+    #[test]
+    fn typing_in_a_full_screen_program_leaves_the_place_in_the_shell_as_in_an_ordinary_tab() {
+        let mut host = Host::new();
+        let mut desk = Desk::new(1, &mut host);
+        let both = |host: &mut Host, desk: &mut Desk, bytes: &str| {
+            host.term.feed(bytes.as_bytes());
+            desk.own.feed(bytes.as_bytes());
+            host.draw(false);
+            desk.compare(host, bytes);
+        };
+        let lines = (0..200).map(|n| format!("line {n:03}\r\n"));
+        both(&mut host, &mut desk, &lines.collect::<String>());
+        let up = -20 * crate::execution::ROW;
+        desk.look.ask(Act::Scroll(up));
+        desk.reading.scroll(&mut desk.own, up).unwrap();
+        desk.compare(&mut host, "above the shell");
+        both(&mut host, &mut desk, "\x1b[?1049h");
+        desk.look.ask(Act::Home);
+        desk.reading.scroll(&mut desk.own, i32::MAX).unwrap();
+        desk.compare(&mut host, "typed in the program");
+        both(&mut host, &mut desk, "\x1b[?1049l");
+        assert_eq!(desk.look.sight.as_ref().unwrap().place.0, 20);
+        // Typing in the shell itself goes back.
+        desk.look.ask(Act::Home);
+        desk.reading.scroll(&mut desk.own, i32::MAX).unwrap();
+        desk.compare(&mut host, "typed in the shell");
+        assert!(desk.look.sight.is_none());
     }
 
     #[test]
