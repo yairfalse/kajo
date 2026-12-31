@@ -78,7 +78,8 @@ char *kajo_client_ssh(const char *request);
 // only while a person reads, since later they can be others, even if as many are there. It
 // needs no control.
 //
-// {"act": "control"} | {"act": "release"} | {"act": "submit", "id": N, "text": "..."}
+// {"act": "control"} | {"act": "take-over"} | {"act": "release"}
+// | {"act": "submit", "id": N, "text": "..."}
 // | {"act": "key", "key": "interrupt" | "tab" | "escape" | "backspace" | "up" | "down" | "left"
 // | "right"}.
 // | {"act": "scroll", "rows": N, "column": X, "row": Y}: turns the wheel for a program that
@@ -90,6 +91,9 @@ char *kajo_client_ssh(const char *request);
 // | {"act": "resize", "cols": N, "rows": N}: the terminal takes this shape for everyone who
 // watches it, so it needs control, like typing. The next screens have the new size.
 // Answers {"ok": true} or {"error": "..."}; the outcome arrives later as an event.
+// "control" is refused ("control-busy") while another device has it. "take-over" gets it
+// from that device, which can then only watch, and nothing it still sends is typed. Send it
+// only when a person asked for exactly that. A host too old for it refuses.
 // A key needs control and has no receipt: ok means it was sent, and a host that did
 // not take it answers with a "refused" event. No other key name is sent.
 // Give each new submission a fresh random id. The same id again writes nothing: it

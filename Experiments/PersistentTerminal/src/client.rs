@@ -437,7 +437,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
         return final_view();
     }
     let mut token = if policy == "control" {
-        match lease(dir, inc, secret(dir)?, LEASE_MS) {
+        match lease(dir, inc, secret(dir)?, LEASE_MS, false) {
             Ok(key) => Some(key),
             // EOF can win between INSPECT and ACQUIRE. Do not lose the
             // final rows or turn a live owner's refusal into an attachment.
@@ -499,7 +499,8 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
                     let action = (|| -> Result<()> {
                         match op {
                             ACQUIRE if policy != "observe" && token.is_none() => {
-                                token = Some(lease(dir, inc, secret(dir)?, LEASE_MS)?);
+                                let over = b == TAKE_OVER;
+                                token = Some(lease(dir, inc, secret(dir)?, LEASE_MS, over)?);
                                 last_renewal = Instant::now();
                                 emit(&out, ACK, 0, b"controller")?;
                             }

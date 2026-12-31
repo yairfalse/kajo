@@ -60,6 +60,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     private let hint = Look.label("tap to type", font: Look.mono(16), color: Look.quiet)
     private let type = Press("type", .key)
     private let retry = Press("Try now", .outline)
+    private let takeOver = Press("Take over", .outline)
     private let enter = Press("Run", .go)
     private let mic = Press("mic", .key)
     private let copying = Press("copy", .key)
@@ -250,10 +251,13 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         inputRow.alignment = .bottom
         enter.widthAnchor.constraint(equalToConstant: 56).isActive = true
         retry.addTarget(self, action: #selector(cameBack), for: .touchUpInside)
+        takeOver.said = "Take control from the other device"
+        takeOver.addTarget(self, action: #selector(takeItOver), for: .touchUpInside)
         copying.said = "Read and copy the text"
         copying.addTarget(self, action: #selector(openAllText), for: .touchUpInside)
         read.addTarget(self, action: #selector(openAllText), for: .touchUpInside)
         add(outcome)
+        add(takeOver)
         add(retry)
         // Nothing is under it once the terminal has ended, so it keeps off the edge itself.
         ending.isLayoutMarginsRelativeArrangement = true
@@ -763,6 +767,11 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         if !composing.ended { startWriting() }
     }
 
+    @objc private func takeItOver() {
+        composing.takeOver(act: shared.act)
+        refresh()
+    }
+
     @objc private func startWriting() {
         composing.takeControl(act: shared.act)
         guard !writing else {
@@ -870,6 +879,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         show(typing, !composing.ended || !(draft.text ?? "").isEmpty)
         hint.isHidden = writing || !(draft.text ?? "").isEmpty
         show(retry, composing.again != nil)
+        show(takeOver, composing.canTakeOver)
         // While it runs, the way to the text is among the keys, or a long press.
         show(ending, composing.ended && grid != nil)
         let warning = visit.error.map { "Could not save the last-terminal shortcut. \(machineStoreMessage($0))" }
@@ -941,7 +951,9 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     private func revealOutcome() {
         guard !outcome.text.isEmpty, scroll.bounds.height > 0 else { return }
         scroll.layoutIfNeeded()
-        let rect = outcome.convert(outcome.bounds, to: scroll)
+        var rect = outcome.convert(outcome.bounds, to: scroll)
+        // With what can be done about it.
+        if composing.canTakeOver { rect = rect.union(takeOver.convert(takeOver.bounds, to: scroll)) }
         let end = rect.maxY - scroll.bounds.height
         let y = max(0, composing.addsToWarning ? end : min(rect.minY, end))
         if !scroll.bounds.contains(rect), abs(y - scroll.contentOffset.y) > 0.5 {
@@ -1767,6 +1779,25 @@ extension WatchController {
         try await check(true)
         fputs("watch: shaped \(grid?.columns ?? 0) x \(grid?.rows ?? 0)\n", stderr)
         try await wait("the test to look") { FileManager.default.fileExists(atPath: released + ".shaped") }
+        // The desk takes control while this phone has it, and a tap takes it back.
+        func offered() -> Bool { takeOver.superview?.isHidden == false }
+        guard !offered() else { throw Failure(why: "Taking over is offered to whom has control") }
+        fputs("watch: holding\n", stderr)
+        try await wait("the desk to take control") { !composing.controller }
+        try await wait("what happened, and a way to go on") {
+            composing.outcome.contains("Another device may have taken it") && offered()
+        }
+        view.layoutIfNeeded()
+        let place = takeOver.convert(takeOver.bounds, to: scroll)
+        guard place.height >= 44, scroll.bounds.contains(place) else {
+            throw Failure(why: "The way to take over is not in sight: \(place) of \(scroll.bounds)")
+        }
+        try await check(false)
+        takeOver.sendActions(for: .touchUpInside)
+        try await wait("control taken back") { composing.controller }
+        guard !offered() else { throw Failure(why: "Still offered with control") }
+        try await check(true)
+        fputs("watch: took\n", stderr)
         giveControlBack()
         try await check(false)
         ask(tab)
@@ -1841,7 +1872,7 @@ extension WatchController {
         giveControlBack()
         try await check(false, hidden: true)
         let grant = "Live · You have control", release = "Live · Read only"
-        guard announcements == [grant, release, grant, "Control lost. Read only.", grant, release] else {
+        guard announcements == [grant, release, grant, release, grant, "Control lost. Read only.", grant, release] else {
             throw Failure(why: "Unexpected control announcements: \(announcements)")
         }
         draft.text = "not sent yet"

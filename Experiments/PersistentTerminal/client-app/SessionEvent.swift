@@ -3,7 +3,8 @@
 import Foundation
 
 enum SessionAction {
-    case control, release, key(String), submit(UInt64, String), resize(Int, Int)
+    /// `takeOver` asks for control also while another device has it.
+    case control, takeOver, release, key(String), submit(UInt64, String), resize(Int, Int)
     /// Rows of the wheel, negative for what came earlier, at a cell counted from one.
     case scroll(Int, column: Int, row: Int)
     /// Reads the rows above the screen, from this one on, `anew` if none are held. It needs
@@ -13,6 +14,7 @@ enum SessionAction {
     var request: [String: Any] {
         switch self {
         case .control: return ["act": "control"]
+        case .takeOver: return ["act": "take-over"]
         case .release: return ["act": "release"]
         case .key(let name): return ["act": "key", "key": name]
         case .submit(let id, let text): return ["act": "submit", "id": id, "text": text]

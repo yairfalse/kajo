@@ -39,8 +39,13 @@ impl Reason {
 
 pub enum Intent<'a> {
     Control,
+    /// Control, also from the device that has it now.
+    TakeOver,
     Release,
-    Submit { id: u64, text: &'a [u8] },
+    Submit {
+        id: u64,
+        text: &'a [u8],
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -304,14 +309,15 @@ impl Session {
             return Err(Blocked::Closed);
         }
         match intent {
-            Intent::Control => {
+            Intent::Control | Intent::TakeOver => {
                 // Older relays can drop the token without an observer ACK.
                 // A new grant must not look like a duplicate of the old one.
                 if self.released && self.role == Some(Role::Controller) {
                     self.role = None;
                 }
                 self.released = false;
-                Ok((ACQUIRE, vec![]))
+                let over = matches!(intent, Intent::TakeOver);
+                Ok((ACQUIRE, if over { TAKE_OVER.to_vec() } else { vec![] }))
             }
             Intent::Release => {
                 // Still deliver an in-flight grant to settle a cancellation,
@@ -561,5 +567,7 @@ mod tests {
         assert!(!s.controls());
         assert!(matches!(s.replica.status(), Status::Live { .. }));
         assert_eq!(s.intent(Intent::Control), Ok((ACQUIRE, vec![])));
+        let over = Ok((ACQUIRE, TAKE_OVER.to_vec()));
+        assert_eq!(s.intent(Intent::TakeOver), over);
     }
 }
