@@ -2,14 +2,14 @@ import AppKit
 
 /// `kajo --views-probe`: opens each bundled plugin view on a disposable demo
 /// repository (a merge, a tag, an unmerged branch and an agent's worktree):
-/// Git Graph, and the Workflow plugin's Work, Proof Status, Knowledge and
-/// Digest where their tools are installed. Each must open with rows. With
+/// Git Graph, Open Work, and the Workflow plugin's Work, Proof Status,
+/// Knowledge and Digest where their tools are installed. Each must open with rows. With
 /// KAJO_PROBE_IMAGES set to an absolute folder, it also renders its own
 /// window to `<view>.png` there, the way the window draws itself: it never
 /// captures the screen, so it needs no screen-recording permission. Views
-/// whose tool is not installed are skipped and said so. Knowledge and Digest
-/// show the person's own data (their knowledge, their pull requests and
-/// sessions), so their images are written only with KAJO_PROBE_PERSONAL=1.
+/// whose tool is not installed are skipped and said so. Open Work, Knowledge
+/// and Digest show the person's own data (what runs on this Mac, their
+/// knowledge, their pull requests and sessions), so their images are written only with KAJO_PROBE_PERSONAL=1.
 extension KajoApp {
     @MainActor
     func runViewsProbe(_ window: NSWindow) {
@@ -135,6 +135,7 @@ extension KajoApp {
         }
         try await show("kajo.git", "history", title: "Git: History", name: "git-graph")
         try await show("kajo.workflow", "work", title: "Toimija: Work", name: "work")
+        try await show("kajo.machines", "machines", title: "Open Work", name: "machines", personal: true)
         try await show("kajo.workflow", "proof", title: "Sykli: Proof Status", name: "proof-status")
         try await show("kajo.workflow", "knowledge", title: "Ohjaa: Knowledge", name: "knowledge", personal: true)
         try await show("kajo.workflow", "digest", title: "Vessa: Digest", name: "digest", personal: true)

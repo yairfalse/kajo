@@ -1,7 +1,7 @@
 //! Experimental AppKit adapter. One background thread owns this value from
 //! open through drop. Only decoded rows cross into the native view.
 use super::*;
-use crate::execution::FrameClock;
+use crate::execution::{FrameClock, LINE_LOOK};
 use crate::{Direct, Mark, Shape, wire::RowSet};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -201,10 +201,17 @@ impl Source {
                 }
                 (
                     e.master.as_raw_fd(),
-                    frames.timeout(now, if replies { 5 } else { 500 }),
+                    frames.timeout(now, d.patience(if replies { 5 } else { 500 })),
                 )
             }
             Self::Remote(h) => (h.wake.as_raw_fd(), 500),
+        };
+        // The terminal takes bytes all the time, but the program is not ready for them.
+        let waits = pending && matches!(self, Self::Local(d) if d.line_waits());
+        let timeout = if waits {
+            timeout.min(LINE_LOOK)
+        } else {
+            timeout
         };
         // A search goes on between two looks at the terminal and the viewer.
         let searching = matches!(self, Self::Local(d) if d.searching());
@@ -215,7 +222,9 @@ impl Source {
             revents: 0,
         });
         if pending {
-            fds[0].events |= libc::POLLOUT;
+            if !waits {
+                fds[0].events |= libc::POLLOUT;
+            }
             // Do not spin on more input behind an unwritten suffix. Closing
             // the wake pipe still interrupts the wait with POLLHUP.
             fds[1].events = 0;
@@ -821,7 +830,7 @@ impl Pane {
             Source::Local(d) => {
                 let running = d.desktop().status.is_none();
                 let mut wrote = false;
-                let mut changed = dirty || self.serial == 0;
+                let mut moved = dirty || self.serial == 0;
                 if !self.pending.is_empty() {
                     match d.try_input(self.pending.make_contiguous()) {
                         Ok(written) => {
@@ -833,15 +842,15 @@ impl Pane {
                                 return Err(e);
                             }
                             self.pending.clear();
-                            changed = true;
+                            moved = true;
                         }
                     }
                 }
-                changed |= drain.read(d, &mut self.frames)?;
+                let output = drain.read(d, &mut self.frames)?;
                 finds = d.find_step()?;
-                changed |= finds.is_some();
+                moved |= finds.is_some();
                 let ended = d.ended();
-                if changed {
+                if output || moved {
                     self.history_sequence += 1;
                 }
                 // Even an uninterrupted run of page requests must drain the
@@ -853,6 +862,7 @@ impl Pane {
                 let lifecycle = (ended && !self.over)
                     || finds.is_some()
                     || running != d.desktop().status.is_none();
+                let changed = d.shows(output, moved)?;
                 let now = Instant::now();
                 let present = if wrote && !lifecycle {
                     self.frames.after_write(now, changed)
@@ -2182,6 +2192,68 @@ mod tests {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(1));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_pane_shows_only_whole_frames_and_rests_while_one_is_drawn() -> Result<()> {
+        let mut p = pane(shell(
+            "sleep .1; for n in 1 2 3 4 5 6; do printf '\\033[?2026h\\033[HTOP%s\\n' $n; sleep .03; \
+             printf 'END%s\\033[?2026l' $n; done; sleep .03; \
+             printf '\\033[?2026h\\033[Hstuck'; sleep 1.5",
+        )?);
+        let (reader, _writer) = UnixStream::pair()?;
+        let mut rows = vec![String::new(); 2];
+        let (mut whole, mut stuck, mut steps) = (String::new(), false, 0);
+        loop {
+            steps += 1;
+            let Some(frame) = p.step(reader.as_raw_fd(), None)? else {
+                continue;
+            };
+            for (i, text) in frame["text"].as_array().unwrap().iter().enumerate() {
+                let y = frame["changed"]
+                    .get(i)
+                    .map_or(i as u64, |y| y.as_u64().unwrap());
+                if let Some(row) = rows.get_mut(y as usize) {
+                    *row = text.as_str().unwrap().to_owned();
+                }
+            }
+            if frame["status"] == "ended" {
+                break;
+            }
+            stuck |= rows[0].starts_with("stuck");
+            if let Some(n) = rows[0].strip_prefix("TOP") {
+                assert_eq!(rows[1], format!("END{n}"), "half of a frame");
+                if !whole.ends_with(n) {
+                    whole += n;
+                }
+            }
+        }
+        // A busy machine can miss one, but never the last.
+        assert!(whole.len() >= 3 && whole.ends_with('6'), "{whole}");
+        assert!(stuck, "a frame that never ends was not shown");
+        assert!(steps < 150, "{steps} steps");
+        Ok(())
+    }
+
+    #[test]
+    fn a_pane_waits_with_a_long_line_for_a_program_that_is_still_starting() -> Result<()> {
+        let mut p = pane(shell(
+            "sleep .4; stty raw -echo; head -c 3001 | wc -c; sleep 9",
+        )?);
+        let (reader, _writer) = UnixStream::pair()?;
+        let line = [vec![b'a'; 3000], vec![b'\r']].concat();
+        p.pending = line.into();
+        let (start, mut steps, mut shown) = (Instant::now(), 0, String::new());
+        while !shown.contains("3001") {
+            assert!(start.elapsed() < Duration::from_secs(3), "{shown}");
+            steps += 1;
+            if let Some(frame) = p.step(reader.as_raw_fd(), None)? {
+                shown = frame["text"].to_string();
+            }
+        }
+        // It looks often enough to go soon, but does nothing else meanwhile.
+        assert!((12..200).contains(&steps), "{steps} steps");
         Ok(())
     }
 

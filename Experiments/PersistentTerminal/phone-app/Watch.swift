@@ -1,10 +1,12 @@
+import Network
 import UIKit
 
 /// One terminal: the host's screen as it is, read only until the person writes
 /// (docs/mobile-companion.md). The host's columns are never resized for the phone: the
 /// screen is shown at a size that can be read, with the cursor's row in view, to be
 /// dragged sideways; a double tap shows all of it small, and a pinch sets any size
-/// between. Its last written lines are what VoiceOver reads of it.
+/// between. Its last written lines are what VoiceOver reads of it. A long press opens its
+/// text, to read, select and copy (TextPage.swift).
 ///
 /// A tap on the screen or "Write a follow-up" opens a command line over the keyboard, with
 /// the terminal still above it and the extra keys in two rows between. Writing is a local
@@ -18,6 +20,8 @@ import UIKit
 /// is made again by itself, to observe only.
 final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UIScrollViewDelegate {
     private let machine: Machine
+    private let network = NWPathMonitor()
+    private var path: NWPath?
     private let store: MachineStore
     private var visit = ShortcutVisit()
     private let handle: String
@@ -59,6 +63,31 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     private let takeOver = Press("Take over", .outline)
     private let enter = Press("Run", .go)
     private let mic = Press("mic", .key)
+    private let copying = Press("copy", .key)
+    /// The same as a finger over a program that scrolls by itself: among the keys while the
+    /// person writes, beside the line otherwise.
+    private let turnKeys = WatchController.turnPresses(), turnBeside = WatchController.turnPresses()
+    private lazy var beside = Page.pair(turnBeside, spacing: 0)
+    private let runway = Runway()
+    private var turning = Turning()
+    private var turnedAt = (column: 1, row: 1)
+    /// Sends what is still owed when nothing else would: the finger rests, the grant came.
+    private var paying: Task<Void, Never>?
+    /// The program scrolls by itself, so what came earlier is the program's to show.
+    private var scrolls = false
+    /// What came earlier in a shell: how many rows the host keeps above the screen, those
+    /// that were read, and the ones in view.
+    private var total = 0
+    private var above = Above()
+    private lazy var aboveView = AboveView(like: terminal.model.painter, font: Look.terminal as CTFont)
+    /// The person looks at rows above the screen, which more output does not move.
+    private var reading: Bool = false {
+        didSet { if reading != oldValue { above.begin() } }
+    }
+    /// Where a page key is taking the well, until it has arrived.
+    private var goal: CGFloat?
+    private let read = Press("Read and copy the text", .outline)
+    private let ending = UIStackView()
     private let shared = Shared()
     // Screens arrive on the session thread. Local release and role changes
     // run on main. Serialize the two paints, never a network operation.
@@ -109,6 +138,8 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         well.indicatorStyle = .white
         well.delegate = self
         well.bouncesZoom = false
+        // A tap on the status bar would jump over a thousand rows that are not read yet.
+        well.scrollsToTop = false
         well.addSubview(terminal)
         well.isAccessibilityElement = true
         well.accessibilityLabel = "The terminal's screen"
@@ -121,6 +152,17 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         let once = UITapGestureRecognizer(target: self, action: #selector(typeHere))
         once.require(toFail: twice)
         well.addGestureRecognizer(once)
+        well.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(held(_:))))
+        // It goes before the page and before the screen itself, wherever it takes the finger.
+        well.addSubview(runway)
+        // Inside the terminal, so that it takes part in its size, though outside its bounds.
+        terminal.addSubview(aboveView)
+        well.addGestureRecognizer(runway.panGestureRecognizer)
+        well.panGestureRecognizer.require(toFail: runway.panGestureRecognizer)
+        scroll.panGestureRecognizer.require(toFail: runway.panGestureRecognizer)
+        runway.takes = { [weak self] in self?.isForProgram($0) ?? false }
+        runway.touched = { [weak self] in self?.touchedRunway() }
+        runway.moved = { [weak self] in self?.turned($0) }
         wellHeight = well.heightAnchor.constraint(equalToConstant: 120)
         wellHeight?.isActive = true
         add(well, bleed: true)
@@ -178,7 +220,11 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         }
         // One row: what a phone's keyboard lacks, then the other ways to send. It scrolls
         // where a phone is too narrow for all of them.
-        let keys = Page.pair(keyButtons + [type, mic], spacing: 0)
+        for (at, key) in (turnKeys + turnBeside).enumerated() {
+            key.tag = at % 2 == 0 ? -1 : 1
+            key.addTarget(self, action: #selector(pressTurn(_:)), for: .touchUpInside)
+        }
+        let keys = Page.pair(keyButtons + turnKeys + [type, mic, copying], spacing: 0)
         keys.translatesAutoresizingMaskIntoConstraints = false
         keyRow.showsHorizontalScrollIndicator = false
         keyRow.addSubview(keys)
@@ -190,7 +236,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             keys.heightAnchor.constraint(equalTo: keyRow.heightAnchor),
             keys.widthAnchor.constraint(greaterThanOrEqualTo: keyRow.frameLayoutGuide.widthAnchor),
         ])
-        for key in keyButtons + [type, mic] {
+        for key in keyButtons + turnKeys + turnBeside + [type, mic, copying] {
             key.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
         }
         type.said = "Type the draft without Return"
@@ -200,16 +246,24 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         // The command line: the draft and what runs it. It sits on the keyboard, under the
         // keys, and grows upward with the draft; turned on its side, the phone has no
         // height for two rows, so the keys stand beside it.
-        inputRow = UIStackView(arrangedSubviews: [draftBox, enter])
+        inputRow = UIStackView(arrangedSubviews: [draftBox, beside, enter])
         inputRow.axis = .horizontal
         inputRow.alignment = .bottom
         enter.widthAnchor.constraint(equalToConstant: 56).isActive = true
         retry.addTarget(self, action: #selector(cameBack), for: .touchUpInside)
         takeOver.said = "Take control from the other device"
         takeOver.addTarget(self, action: #selector(takeItOver), for: .touchUpInside)
+        copying.said = "Read and copy the text"
+        copying.addTarget(self, action: #selector(openAllText), for: .touchUpInside)
+        read.addTarget(self, action: #selector(openAllText), for: .touchUpInside)
         add(outcome)
         add(takeOver)
         add(retry)
+        // Nothing is under it once the terminal has ended, so it keeps off the edge itself.
+        ending.isLayoutMarginsRelativeArrangement = true
+        ending.directionalLayoutMargins = .init(top: 0, leading: 0, bottom: 12, trailing: 0)
+        ending.addArrangedSubview(read)
+        add(ending)
         typing.addArrangedSubview(keyRow)
         typing.addArrangedSubview(inputRow)
         addAction(Look.rule())
@@ -235,6 +289,10 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         NotificationCenter.default.addObserver(
             self, selector: #selector(cameBack), name: UIApplication.willEnterForegroundNotification,
             object: nil)
+        network.pathUpdateHandler = { [weak self] path in
+            DispatchQueue.main.async { self?.moved(to: path) }
+        }
+        network.start(queue: .main)
         NotificationCenter.default.addObserver(
             self, selector: #selector(bringDraftUp), name: UIResponder.keyboardDidShowNotification, object: nil)
         refresh()
@@ -243,6 +301,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
 
     /// However the screen goes, its session thread ends with it.
     deinit {
+        network.cancel()
         shared.leave()
     }
 
@@ -272,9 +331,10 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             }
         }
         defer { reshape() }
-        guard painted.width > 0, well.bounds.width > 0 else { return }
+        guard painted.width > 0 else { return }
+        // First: in the page's very first pass, only this gives the well a width.
         let room = max(writing ? 88 : 160, room(for: well))
-        guard well.bounds.width != wellWidth || abs(room - wellRoom) > 0.5 else { return }
+        guard well.bounds.width > 0, well.bounds.width != wellWidth || abs(room - wellRoom) > 0.5 else { return }
         (wellWidth, wellRoom) = (well.bounds.width, room)
         let whole = min(1, wellWidth / painted.width)
         well.minimumZoomScale = whole
@@ -355,6 +415,11 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         let rows = CGFloat(max(grid?.rows ?? 1, 1))
         let below = (TerminalView.margin + (painted.height - 2 * TerminalView.margin) * CGFloat(cursorRow + 2) / rows) * well.zoomScale
         let most = max(0, well.contentSize.height - well.bounds.height)
+        if follows {
+            reading = false
+            if goal != nil { well.setContentOffset(well.contentOffset, animated: false) }
+            goal = nil
+        }
         // Once the person moved the screen, they chose where to look: only kept inside it.
         well.contentOffset = CGPoint(
             x: min(well.contentOffset.x, max(0, well.contentSize.width - well.bounds.width)),
@@ -371,7 +436,30 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        if scrollView === well { columnsInView() }
+        guard scrollView === well else { return }
+        columnsInView()
+        if well.isDragging || well.isDecelerating { lookedAbove() }
+        placeAbove(moving: true)
+    }
+
+    func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+        guard scrollView === well else { return }
+        // The end of a way that another key or more output has replaced is no arrival.
+        if let goal, abs(goal - well.contentOffset.y) > 1 { return }
+        goal = nil
+        lookedAbove()
+        placeAbove()
+    }
+
+    private func lookedAbove() {
+        let now = well.contentOffset.y < -1
+        // Back at the screen: it is followed again.
+        if now { follows = false } else if reading { follows = true }
+        reading = now
+    }
+
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        if scrollView === well { roomAbove() }
     }
 
     /// A pinch or a pan by hand: the size and the place are the person's from here.
@@ -411,9 +499,209 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         refresh()
     }
 
+    /// A long press: the text of the screen as it is now, with the word under it selected.
+    @objc private func held(_ press: UILongPressGestureRecognizer) {
+        guard press.state == .began else { return }
+        let (at, cell) = (press.location(in: terminal), terminal.model.painter.cell)
+        openText(at: .init(row: Int(((at.y - TerminalView.margin) / cell.height).rounded(.down)),
+                           column: Int(((at.x - TerminalView.margin) / cell.width).rounded(.down))))
+    }
+
+    @objc private func openAllText() { openText(at: nil) }
+
+    // A program that scrolls by itself.
+
+    private static func turnPresses() -> [Press] {
+        [("pg↑", "Scroll up"), ("pg↓", "Scroll down")].map { shows, said in
+            let key = Press(shows, .key)
+            key.said = said
+            return key
+        }
+    }
+
+    /// A finger that goes up or down is for the program, once the part of its screen that is
+    /// out of view on that side has been reached.
+    private func isForProgram(_ way: CGPoint) -> Bool {
+        guard scrolls, composing.connected, abs(way.y) > abs(way.x) else { return false }
+        let most = max(0, well.contentSize.height - well.bounds.height)
+        return way.y > 0 ? well.contentOffset.y <= 0.5 : well.contentOffset.y >= most - 0.5
+    }
+
+    private func touchedRunway() {
+        revealingOutcome = false
+        turning.touched()
+        let (at, cell) = (runway.panGestureRecognizer.location(in: terminal), terminal.model.painter.cell)
+        guard cell.width > 0, cell.height > 0, at.x.isFinite, at.y.isFinite else { return }
+        turnedAt = (max(1, Int((at.x - TerminalView.margin) / cell.width) + 1),
+                    max(1, Int((at.y - TerminalView.margin) / cell.height) + 1))
+    }
+
+    private func turned(_ points: CGFloat) {
+        guard scrolls else { return }
+        turning.turned(Double(points / max(1, terminal.model.painter.cell.height * well.zoomScale)))
+        turn()
+    }
+
+    /// One press: a third of the screen, as many programs go three lines for each row.
+    @objc private func pressTurn(_ key: UIControl) { turnPage(key.tag) }
+    @discardableResult
+    private func turnPage(_ way: Int) -> Bool {
+        guard scrolls else { return pageAbove(way) }
+        guard composing.connected, let grid else { return false }
+        runway.stop()
+        turning.touched()
+        turnedAt = (grid.columns / 2 + 1, grid.rows / 2 + 1)
+        turning.turned(Double(way * max(1, grid.rows / 3)))
+        turn()
+        return true
+    }
+
+    /// The rows above that can be reached: all, or without a connection those that were read
+    /// where nothing is missing between them and the screen.
+    private var reach: Int {
+        composing.connected ? total : above.end == total ? above.rows.count : 0
+    }
+
+    private var rowHeight: CGFloat { terminal.model.painter.cell.height * well.zoomScale }
+
+    /// Gives the well room above the screen and shows what is in view there.
+    private func roomAbove() {
+        let room = CGFloat(reach) * rowHeight
+        if abs(well.contentInset.top - room) > 0.5 {
+            let at = well.contentOffset
+            well.contentInset.top = room
+            if well.contentOffset != at { well.contentOffset = at }
+        }
+        placeAbove()
+    }
+
+    private func placeAbove(moving: Bool = false) {
+        let cell = terminal.model.painter.cell
+        let top = (well.contentOffset.y / well.zoomScale - TerminalView.margin) / cell.height
+        // Only where a person has gone: UIKit moves the well for a moment too, while its
+        // room or its size changes.
+        guard reading, reach > 0, top < 0, let grid else { return aboveView.isHidden = true }
+        let first = max(total - reach, total + Int(top.rounded(.down)))
+        let last = min(total, first + Int((well.bounds.height / rowHeight).rounded(.up)) + 1)
+        guard first < last else { return aboveView.isHidden = true }
+        aboveView.isHidden = false
+        aboveView.frame = CGRect(
+            x: TerminalView.margin, y: TerminalView.margin + CGFloat(first - total) * cell.height,
+            width: CGFloat(grid.columns) * cell.width, height: CGFloat(last - first) * cell.height)
+        aboveView.show((first..<last).map(above.row), columns: grid.columns)
+        readAbove(first, moving: moving)
+    }
+
+    private func readAbove(_ first: Int, moving: Bool = false) {
+        guard composing.connected, above.asks(from: first, of: total, moving: moving) else { return }
+        shared.readAbove(from: max(0, first - 48), anew: above.rows.isEmpty)
+    }
+
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        guard scrollView === well else { return }
+        goal = nil
+    }
+
+    private func pageAbove(_ way: Int) -> Bool {
+        guard reach > 0 else { return false }
+        let most = max(0, well.contentSize.height - well.bounds.height)
+        let step = max(rowHeight, well.bounds.height - 2 * rowHeight)
+        // From where the key before this one is still going: two make two pages.
+        let y = min(most, max(-well.contentInset.top, (goal ?? well.contentOffset.y) + CGFloat(way) * step))
+        // On the way back the rows stay until it has arrived.
+        if y < -1 { (reading, follows) = (true, false) }
+        head(for: y)
+        return true
+    }
+
+    private func head(for y: CGFloat) {
+        let moves = !UIAccessibility.isReduceMotionEnabled && abs(y - well.contentOffset.y) > 1
+        goal = moves ? y : nil
+        well.setContentOffset(CGPoint(x: well.contentOffset.x, y: y), animated: moves)
+        // At the oldest row there is nowhere to go, but the person asked to.
+        if !moves {
+            lookedAbove()
+            placeAbove(moving: true)
+        }
+    }
+
+    /// More output puts rows above the screen. Who reads there goes on with the same ones.
+    private func sawAbove(_ count: Int, sameWidth: Bool) {
+        guard count != total || !sameWidth else { return }
+        let grown = count - total
+        total = count
+        if !sameWidth || grown < 0 {
+            // The host dropped its oldest rows, or the terminal was cleared: what was being
+            // read is somewhere else, or gone.
+            if reading {
+                follows = true
+                settle()
+            }
+        }
+        let at = well.contentOffset
+        roomAbove()
+        if reading {
+            let rows = CGFloat(grown) * rowHeight
+            // A page on its way goes on, to the same rows; the way back still ends at the screen.
+            let next = goal.map { $0 < -1 ? $0 - rows : $0 }
+            if next != nil { well.setContentOffset(at, animated: false) }
+            well.contentOffset = CGPoint(x: at.x, y: at.y - rows)
+            if let next { head(for: next) }
+        }
+        if count == 0 || grown == count { refresh() }
+    }
+
+    private func turn() {
+        let waited = composing.waiting
+        composing.turn(&turning, column: turnedAt.column, row: turnedAt.row, act: shared.act)
+        if composing.waiting != waited || !composing.goesWell { refresh() }
+        // While control or a receipt is awaited, that event goes on with it (`take`).
+        guard turning.owed != 0, composing.controller, composing.free, paying == nil else { return }
+        paying = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(16))
+            self?.paying = nil
+            self?.turn()
+        }
+    }
+
+    @discardableResult
+    private func openText(at place: GridText.Place?) -> Bool {
+        guard let navigation = navigationController, navigation.transitionCoordinator == nil,
+              navigation.topViewController === self
+        else { return false }
+        let page = textPage(at: place)
+        guard !page.reading.text.isEmpty else { return false }
+        // As leaving the screen does, and before it slides away: nothing that waits for
+        // control is sent while the terminal is out of sight. The draft stays.
+        giveControlBack()
+        if place != nil { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
+        navigation.pushViewController(page, animated: true)
+        return true
+    }
+
+    private func textPage(at place: GridText.Place?) -> TextController {
+        let when = Reading.when(ended: composing.ended, old: isOld, time: (isOld ? lastLive : Date()).map(Look.time))
+        // With the rows above it that were read.
+        let whole = above.over(drawing.withLock { terminal.model.screen }, pressed: place?.row, of: total)
+        let pressed = place.flatMap { place in whole.row.map { GridText.Place(row: $0, column: place.column) } }
+        return TextController(Reading(whole.screen, at: pressed),
+                              of: called, when: when, old: isOld ? oldness : nil)
+    }
+
     /// A screen from the session thread, on the main thread: its size and last lines.
-    private func saw(columns: Int, rows: Int, cursorRow: Int, lines: [String], live: Bool) {
+    private func saw(
+        columns: Int, rows: Int, cursorRow: Int, lines: [String], live: Bool, scrolls: Bool,
+        above count: Int, sequence: Int
+    ) {
+        let sameWidth = grid?.columns == columns
         grid = (columns, rows)
+        above.saw(sequence: sequence)
+        sawAbove(count, sameWidth: sameWidth)
+        if scrolls != self.scrolls {
+            self.scrolls = scrolls
+            runway.on = scrolls
+            refresh()
+        }
         if cursorRow != self.cursorRow {
             self.cursorRow = cursorRow
             if follows { settle() }
@@ -477,6 +765,8 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     }
 
     @objc private func typeHere() {
+        // As anywhere on the phone, a tap on what still runs on only stops it.
+        if runway.stop() { return }
         if !composing.ended { startWriting() }
     }
 
@@ -519,7 +809,14 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
 
     /// Back in front, or "Try now": a wait before the next try to connect ends now.
     @objc private func cameBack() {
-        shared.turn.hurry()
+        shared.hurry()
+    }
+
+    /// Another Wi-Fi, or none and the mobile network: a connection seldom outlives that,
+    /// and nothing tells it so. The first path is only the one there is.
+    private func moved(to path: NWPath) {
+        defer { self.path = path }
+        if let before = self.path, before != path { shared.move() }
     }
 
     /// Closing the app or locking the phone: control goes back and listening stops. A
@@ -531,6 +828,13 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         }
         composing.left(act: shared.act)
         refresh()
+    }
+
+    /// Seen once and not live now: what is shown is an old screen.
+    private var isOld: Bool { !composing.connected && !composing.ended && grid != nil }
+    private var oldness: String {
+        guard let lastLive else { return "This screen is not live; the program may have moved on." }
+        return "This is the screen as it was at \(Look.time(lastLive)); the program may have moved on."
     }
 
     private func refresh() {
@@ -554,30 +858,37 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             draft.resignFirstResponder()
         }
         let live = composing.connected
-        // Seen once and not live now: what is shown is an old screen.
-        let old = !live && !composing.ended && grid != nil
+        let old = isOld
         back(to: writing ? "Terminal" : backName)
         terminal.alpha = old ? 0.5 : 1
         // The bar has one line; what went wrong can take more, so it is said here whole.
         let trouble = !live && !composing.ended && (composing.again != nil || composing.gaveUp)
         var said = [trouble || old ? "\(composing.status)." : ""]
-        if let lastLive, old {
-            said.append("This is the screen as it was at \(Look.time(lastLive)); the program may have moved on.")
-        } else if old {
-            said.append("This screen is not live; the program may have moved on.")
-        }
+        if old { said.append(oldness) }
         stale.text = said.joined(separator: " ")
         show(stale, trouble || old)
         show(keyRow, writing && !composing.ended)
         show(enter, writing && !composing.ended)
+        roomAbove()
+        let turns = (scrolls || total > 0) && live
+        turnKeys.forEach { $0.isHidden = !turns }
+        beside.isHidden = !turns || writing
+        well.accessibilityCustomActions = [
+            UIAccessibilityCustomAction(name: "Read and copy the text") { [weak self] _ in self?.openText(at: nil) ?? false }
+        ] + (turns ? [("Scroll up", -1), ("Scroll down", 1)] : []).map { name, way in
+            UIAccessibilityCustomAction(name: name) { [weak self] _ in self?.turnPage(way) ?? false }
+        }
         // A draft outlives its terminal, so that it can be copied.
         show(typing, !composing.ended || !(draft.text ?? "").isEmpty)
         hint.isHidden = writing || !(draft.text ?? "").isEmpty
         show(retry, composing.again != nil)
         show(takeOver, composing.canTakeOver)
+        // While it runs, the way to the text is among the keys, or a long press.
+        show(ending, composing.ended && grid != nil)
         let warning = visit.error.map { "Could not save the last-terminal shortcut. \(machineStoreMessage($0))" }
-        // Over a draft, what the terminal shows anyway would only push it about.
-        let message = writing && composing.goesWell ? "" : composing.outcome
+        // Over a draft or under a finger that scrolls, what the terminal shows anyway would
+        // only push it about.
+        let message = (writing || composing.waiting == .control) && composing.goesWell ? "" : composing.outcome
         outcome.text = warning.map { message.isEmpty ? $0 : "\(message)\n\($0)" } ?? message
         show(outcome, !message.isEmpty || warning != nil)
         // What is shown changed, so the room for the terminal may have: measured again.
@@ -785,6 +1096,13 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
 
     /// An event from the session thread, on the main thread.
     private func take(_ event: SessionEvent) {
+        if event.kind == .earlier {
+            above.take(event.raw, columns: grid?.columns ?? 0)
+            // What is in view decides whether to ask on, also after an answer that came too
+            // late: the terminal had printed again.
+            if event.raw["status"] as? String != "unavailable" { placeAbove() }
+            return
+        }
         let previous = composing.outcome
         let left = composing.take(
             event, draft: draft.text ?? "", inFront: UIApplication.shared.applicationState != .background,
@@ -808,6 +1126,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         refresh()
         if composing.outcome != previous { reportOutcome() }
         if composing.takeHeld() { runLine() }
+        if turning.owed != 0 { turn() }
         reshape()
     }
 
@@ -828,7 +1147,8 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             saw: { [weak self] screen, lines in
                 self?.saw(
                     columns: screen.columns, rows: screen.rows, cursorRow: screen.cursorY, lines: lines,
-                    live: screen.live)
+                    live: screen.live, scrolls: screen.scrolls, above: screen.above,
+                    sequence: screen.sequence)
             },
             trying: { [weak self] in self?.trying() })
     }
@@ -862,6 +1182,45 @@ extension WatchController {
     var isLive: Bool { composing.connected }
     var hasControl: Bool { composing.controller }
     func writeForCheck() { startWriting() }
+    /// For the live check: the text of the screen, with the pressed word selected, copied
+    /// both ways, and back to the terminal as it was. What waited for control is not sent.
+    func checkText(_ wait: (String, () -> Bool) async throws -> Void) async throws {
+        // The session thread replaces both while it paints.
+        let rows = { self.drawing.withLock { self.terminal.model.rows } }
+        let starts = { rows().firstIndex { $0.first?.isLetter == true } }
+        try await wait("some text") { starts() != nil }
+        try await wait("a free line") { self.composing.ready }
+        composing.ask(.text("not while reading"), id: .random(in: 1...UInt64.max), act: shared.act)
+        guard composing.waiting != nil else { throw Failure(why: "Nothing waits for control: \(composing.outcome)") }
+        guard let row = starts(), let line = Optional(rows()[row]),
+              openText(at: .init(row: row, column: 0)), let page = navigationController?.topViewController as? TextController
+        else { throw Failure(why: "The text did not open: \(rows())") }
+        let unsent = "Not sent: you left before control was granted."
+        guard composing.waiting == nil, composing.sending == nil, !composing.controller, composing.outcome == unsent else {
+            throw Failure(why: "A line still waits behind the text: \(composing.outcome)")
+        }
+        try await wait("the pressed word") { page.words.selectedRange.length > 0 }
+        let (shown, word) = (page.words.text as NSString, page.words.selectedRange)
+        guard line.hasPrefix(shown.substring(with: word)), shown as String == page.reading.text, page.old == nil else {
+            throw Failure(why: "The text is not the screen's: \(shown)")
+        }
+        for (part, says) in [(word, "Copy selected"), (NSRange(location: 0, length: 0), "Copy all")] {
+            page.words.selectedRange = part
+            try await wait("the button to say \(says)") { page.take.text == says }
+            page.take.sendActions(for: .touchUpInside)
+            guard UIPasteboard.general.string == page.reading.copied(part.length > 0 ? part : nil) else {
+                throw Failure(why: "\(says): \(UIPasteboard.general.string ?? "")")
+            }
+        }
+        page.wayBack()
+        try await wait("the terminal again") {
+            self.navigationController?.topViewController === self && self.navigationController?.transitionCoordinator == nil
+        }
+        guard composing.connected, composing.outcome == unsent, !rows().contains(where: { $0.contains("not while") }) else {
+            throw Failure(why: "After reading the text: \(composing.outcome), \(rows())")
+        }
+    }
+
     var waysOffered: [String] { bar.ways.map(\.name) }
     var opened: String { handle }
     var draftForCheck: String {
@@ -903,6 +1262,16 @@ extension WatchController {
                 guard try store.last()?.last.handle == "previous" else {
                     throw Failure(why: "Opening a terminal replaced the shortcut before its first screen")
                 }
+                if a[1] == "--above-probe" {
+                    try await page.checkAbove(answers: a[5])
+                    fputs("above: passed\n", stderr)
+                    exit(0)
+                }
+                if a[1] == "--scroll-probe" {
+                    try await page.checkScroll(answers: a[5])
+                    fputs("scroll: passed\n", stderr)
+                    exit(0)
+                }
                 try await page.checkControl(released: a[5] + ".released")
                 fputs("watch: passed\n", stderr)
             } catch {
@@ -911,6 +1280,230 @@ extension WatchController {
             }
             exit(0)
         }
+    }
+
+    /// A finger and the keys over a program that scrolls by itself, and then over the shell
+    /// it leaves. The test compares what is said here with what the program got.
+    private func checkScroll(answers: String) async throws {
+        func wait(_ what: String, _ ready: () -> Bool) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(12))
+            while !ready() {
+                guard ContinuousClock.now < deadline else {
+                    throw Failure(why: "Waiting for \(what): \(composing.status), \(composing.outcome)")
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        func tell(_ word: String, _ more: String) async throws {
+            fputs("scroll: \(word) \(more)\n", stderr)
+            try await wait("the test to look at the \(word)") {
+                FileManager.default.fileExists(atPath: "\(answers).\(word)")
+            }
+        }
+        /// As UIKit tells it: a finger that comes down and goes this many rows.
+        func drag(_ rows: CGFloat) {
+            runway.scrollViewWillBeginDragging(runway)
+            runway.contentOffset.y += rows * terminal.model.painter.cell.height * well.zoomScale
+            runway.scrollViewDidEndDragging(runway, willDecelerate: false)
+        }
+        let (down, sideways) = (CGPoint(x: 40, y: 300), CGPoint(x: 300, y: 40))
+        try await wait("the program's screen") { composing.connected && scrolls }
+        view.layoutIfNeeded()
+        guard isForProgram(down), !isForProgram(sideways) else {
+            throw Failure(why: "Which way is the program's: \(isForProgram(down)), \(isForProgram(sideways))")
+        }
+        guard !beside.isHidden, turnBeside.allSatisfy({ $0.bounds.width >= 44 && $0.bounds.height >= 44 }) else {
+            throw Failure(why: "No keys to scroll with beside the line: \(turnBeside.map(\.bounds))")
+        }
+        guard well.accessibilityCustomActions?.map(\.name) == ["Read and copy the text", "Scroll up", "Scroll down"] else {
+            throw Failure(why: "VoiceOver cannot scroll")
+        }
+        // The finger's recognizer is on the well and still asks the runway which way is its.
+        let (pan, takes) = (runway.panGestureRecognizer, runway.takes)
+        var asked = 0
+        for answer in [true, false] {
+            runway.takes = { _ in asked += 1; return answer }
+            guard pan.view === well, pan.delegate?.gestureRecognizerShouldBegin?(pan) == answer else {
+                throw Failure(why: "A finger is the program's whichever way it goes")
+            }
+        }
+        runway.takes = takes
+        guard asked == 2, pan.isEnabled, runway.contentSize.width > runway.bounds.width else {
+            throw Failure(why: "The runway was asked \(asked) times, or not about every way")
+        }
+        drag(-3.5)
+        guard composing.waiting == .control, turning.owed == -3 else {
+            throw Failure(why: "A finger did not ask for control: \(turning.owed) rows, \(composing.outcome)")
+        }
+        try await wait("the finger's rows to go") { composing.controller && turning.owed == 0 }
+        guard !draft.isFirstResponder, composing.outcome.isEmpty else {
+            throw Failure(why: "Scrolling opened the keyboard or said \(composing.outcome)")
+        }
+        try await tell("finger", "\(turnedAt.column);\(turnedAt.row)")
+        try await wait("the phone's shape") { hasItsShape }
+        guard let grid else { throw Failure(why: "No screen") }
+        pressTurn(turnBeside[1])
+        try await wait("the key's rows to go") { turning.owed == 0 }
+        try await tell("key", "\(grid.columns / 2 + 1);\(grid.rows / 2 + 1);\(grid.rows / 3)")
+        try await wait("the shell") { !scrolls }
+        view.layoutIfNeeded()
+        guard beside.isHidden, turnKeys.allSatisfy(\.isHidden), !isForProgram(down), !pan.isEnabled else {
+            throw Failure(why: "The ways to scroll stay for a shell")
+        }
+        drag(-3)
+        pressTurn(turnBeside[0])
+        guard turning.owed == 0 else { throw Failure(why: "A shell is owed \(turning.owed) rows") }
+        ask(.key(name: "escape", said: "Escape"))
+        try await wait("the key to go") { composing.free && composing.outcome.contains("Escape") }
+        try await Task.sleep(for: .milliseconds(300))
+    }
+
+    /// A shell that has printed `row 1` to `row 300`: they are read above the screen, stay
+    /// where they are while it prints more, and typing goes back to the screen.
+    private func checkAbove(answers: String) async throws {
+        func wait(_ what: String, _ ready: () -> Bool) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(12))
+            while !ready() {
+                guard ContinuousClock.now < deadline else {
+                    throw Failure(why: "Waiting for \(what): \(composing.status), \(total) above, \(above.start) to "
+                        + "\(above.end) known, at \(well.contentOffset), in view \(aboveView.lines), then "
+                        + "\(drawing.withLock { terminal.model.rows })")
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        func number(_ line: String) -> Int? { line.hasPrefix("row ") ? Int(line.dropFirst(4)) : nil }
+        /// What is in view above the screen: rows that follow each other, none missing.
+        func whole() -> [Int]? {
+            guard !aboveView.isHidden, !aboveView.lines.isEmpty else { return nil }
+            let rows = aboveView.lines.compactMap(number)
+            guard rows.count == aboveView.lines.count, zip(rows, rows.dropFirst()).allSatisfy({ $1 == $0 + 1 }) else { return nil }
+            return rows
+        }
+        // A screen that comes before the page was laid out for the first time has its size
+        // after that one pass: nothing asks for another.
+        fit(CGSize(width: 680, height: 452))
+        view.layoutIfNeeded()
+        guard well.bounds.width > 0, wellWidth == well.bounds.width, well.zoomScale == fitted, fitted < 1 else {
+            throw Failure(why: "Not sized in the first pass: \(well.bounds.size) at \(well.zoomScale), not \(fitted)")
+        }
+        func onScreen() -> Int? { drawing.withLock { terminal.model.rows }.first.flatMap(number) }
+        try await wait("the shell's rows") { composing.connected && total > 200 }
+        view.layoutIfNeeded()
+        guard !beside.isHidden, !scrolls, aboveView.isHidden, above.rows.isEmpty else {
+            throw Failure(why: "Before anybody looks: \(above.rows.count) rows were read")
+        }
+        let shape = grid?.columns
+        pressTurn(turnBeside[0])
+        try await wait("a page above") { goal == nil && whole() != nil }
+        let page = well.contentOffset.y
+        // All that is in view of them belongs right above the screen's first row.
+        let edge = above.row(total - 1)?.first?.text
+        guard let edge, let last = number(edge), onScreen() == last + 1 else {
+            throw Failure(why: "Between \(edge ?? "nothing") and \(onScreen() ?? 0) rows are missing")
+        }
+        // Two keys at once are two pages, and the end of the first way is not the way back.
+        for _ in 0..<2 { pressTurn(turnBeside[0]) }
+        try await wait("two more pages") { goal == nil && whole() != nil }
+        guard let before = whole(), reading, !follows, abs(well.contentOffset.y - 3 * page) < 2 else {
+            throw Failure(why: "Two more pages: at \(well.contentOffset.y) after \(page), \(aboveView.lines)")
+        }
+        let (had, place) = (total, terminal.convert(aboveView.frame.origin, to: view))
+        fputs("above: reading\n", stderr)
+        try await wait("more output") { total >= had + 50 }
+        try await Task.sleep(for: .milliseconds(300))
+        // The same rows at the same place, then those that were still on the screen before.
+        let moved = terminal.convert(aboveView.frame.origin, to: view)
+        guard let now = whole(), now.starts(with: before), abs(moved.y - place.y) < 1 else {
+            throw Failure(why: "Output moved \(before) at \(place) to \(aboveView.lines) at \(moved)")
+        }
+        // To the oldest: there is an end, and a dot is never what stays.
+        for _ in 0..<60 where well.contentOffset.y > -well.contentInset.top + 1 {
+            pressTurn(turnBeside[0])
+            try await Task.sleep(for: .milliseconds(350))
+        }
+        try await wait("the oldest rows") {
+            above.start == 0 && !aboveView.isHidden && !aboveView.lines.contains(AboveView.missing[0].text)
+        }
+        try await wait("the newest rows") { above.end == total }
+        let text = textPage(at: nil).reading.text
+        guard let first = text.range(of: "row 1\n"), let last = text.range(of: "row 350"), first.upperBound < last.lowerBound,
+              text.components(separatedBy: "\n").compactMap(number) == Array(1...350) else {
+            throw Failure(why: "The text page has other rows: \(text.prefix(300))")
+        }
+        let fifth = textPage(at: .init(row: 4 - total, column: 4)).reading
+        guard let word = fifth.word, (fifth.text as NSString).substring(with: word) == "5" else {
+            throw Failure(why: "Not the word that was pressed: \(String(describing: fifth.word))")
+        }
+        guard !composing.controller, composing.waiting == nil, grid?.columns == shape else {
+            throw Failure(why: "Reading took control")
+        }
+        // So much that the host drops its oldest rows, hundreds at once: what is above then
+        // still belongs there.
+        fputs("above: full\n", stderr)
+        try await wait("the last row") { drawing.withLock { terminal.model.rows }.contains("row 3000") }
+        try await Task.sleep(for: .milliseconds(300))
+        guard total < 2000 else { throw Failure(why: "The terminal is not full with \(total) rows") }
+        for _ in 0..<2 { pressTurn(turnBeside[0]) }
+        try await wait("the rows of a full terminal") { goal == nil && whole() != nil && above.end == total }
+        guard let edge = above.row(total - 1)?.first?.text, let last = number(edge), onScreen() == last + 1 else {
+            throw Failure(why: "In a full terminal, \(above.rows.suffix(2)) is above \(onScreen() ?? 0)")
+        }
+        // Cleared while they are read: back at the screen, not in the empty room they leave.
+        fputs("above: clear\n", stderr)
+        try await wait("the rows to go") { total == 0 }
+        guard !reading, aboveView.isHidden, well.contentOffset.y >= -0.5 else {
+            throw Failure(why: "Left at \(well.contentOffset.y) after the rows were cleared")
+        }
+        fputs("above: again\n", stderr)
+        try await wait("rows to be printed again") { total > 60 }
+        pressTurn(turnBeside[0])
+        try await wait("a page of them") { goal == nil && whole() != nil }
+        // A program such as `less` comes and goes. The rows are the same as before.
+        fputs("above: program\n", stderr)
+        try await wait("the program") { scrolls && !reading }
+        fputs("above: shell\n", stderr)
+        try await wait("the shell") { !scrolls && total > 60 }
+        pressTurn(turnBeside[0])
+        try await wait("the page again") { goal == nil && whole() != nil }
+        // As many other rows are printed while these are read. Back at the screen and up
+        // again, the old ones are gone.
+        let count = total
+        /// The page itself has taken that screen in, not only the drawing.
+        func others(_ word: String) -> Bool {
+            drawing.withLock { terminal.model.rows }.contains(word) && total == count && !above.sure
+        }
+        fputs("above: mark\n", stderr)
+        try await wait("the mark") { others("mark") }
+        for _ in 0..<2 { pressTurn(turnBeside[1]) }
+        try await wait("the way back") { goal == nil && !reading && aboveView.isHidden }
+        let kept = above.rows.count
+        // An answer can still come then. It is not for the next reading either.
+        take(SessionEvent(["event": "earlier", "status": "ready", "sequence": Int.max, "fresh": true, "newest": true,
+                           "start": 0, "lines": ["late"], "wraps": [false]]))
+        pressTurn(turnBeside[0])
+        guard kept == 0, reading, above.rows.isEmpty else {
+            throw Failure(why: "From one reading to the next: \(kept) rows, then \(above.rows.count)")
+        }
+        try await wait("the page once more") { goal == nil && whole().map { $0[0] > 200 } == true }
+        // And again, but the person stays up there: going on shows that they are others.
+        fputs("above: other\n", stderr)
+        try await wait("the other rows") { others("other") }
+        pressTurn(turnBeside[0])
+        try await wait("the other rows above") { goal == nil && whole().map { $0[0] > 400 } == true }
+        guard reading else { throw Failure(why: "Going on led back to the screen") }
+        // Once more at the oldest row, from where a key can go no further.
+        for _ in 0..<60 where well.contentOffset.y > -well.contentInset.top + 1 {
+            pressTurn(turnBeside[0])
+            try await wait("the way up") { goal == nil }
+        }
+        fputs("above: last\n", stderr)
+        try await wait("the last rows") { others("last") }
+        pressTurn(turnBeside[0])
+        try await wait("the last rows above") { goal == nil && whole().map { $0[0] > 600 } == true }
+        startWriting()
+        try await wait("the screen again") { well.contentOffset.y >= -0.5 && aboveView.isHidden && !reading }
+        fputs("above: read \(total) rows\n", stderr)
     }
 
     /// What iOS counts against the app, in MiB.
@@ -1034,8 +1627,9 @@ extension WatchController {
                 + "\(ms(longest)) ms, \(Int(before)) MiB before and \(Int(after)) after\n", stderr)
     }
 
-    /// A machine that shows another key than the pinned one is final, and the whole reason
-    /// is on the screen: nobody should have to guess it from the start of a line.
+    /// A machine that shows another key than the pinned one is not tried again by itself.
+    /// The whole reason is on the screen, as nobody should have to guess it from the start
+    /// of a line, and so is the way to try again.
     private func checkRefusedKey(in window: UIWindow) async throws {
         window.rootViewController = self
         loadViewIfNeeded()
@@ -1047,7 +1641,8 @@ extension WatchController {
         view.layoutIfNeeded()
         let note = stale.convert(stale.bounds, to: view)
         guard composing.status.contains("key"), stale.text == "\(composing.status).", stale.superview?.isHidden == false,
-              view.bounds.contains(note), note.height > 0, bar.shown.mode == "FAILED", composing.again == nil
+              view.bounds.contains(note), note.height > 0, bar.shown.mode == "FAILED", composing.again == .infinity,
+              retry.superview?.isHidden == false, view.bounds.contains(retry.convert(retry.bounds, to: view))
         else { throw Failure(why: "Another key: \(bar.shown), the note at \(note) says “\(stale.text)”") }
     }
 
@@ -1225,6 +1820,10 @@ extension WatchController {
         try await check(true)
         fputs("watch: cut\n", stderr)
         try await wait("loss") { !composing.connected }
+        let text = textPage(at: nil)
+        guard text.when.hasPrefix("not live"), text.old != nil else {
+            throw Failure(why: "The text of a lost screen looks live: \(text.when)")
+        }
         try await wait("stale cursor to disappear") { pixels() == 0 }
         view.layoutIfNeeded()
         guard scroll.bounds.height >= 44, stale.text.hasPrefix("\(composing.status)."), stale.superview?.isHidden == false,
@@ -1234,7 +1833,28 @@ extension WatchController {
         guard !composing.free, !composing.controller else {
             throw Failure(why: "stale cursor or control")
         }
+        guard let old = textPage(at: nil).old, stale.text.hasSuffix(old) else {
+            throw Failure(why: "The text of an old screen does not say so: \(textPage(at: nil).when)")
+        }
         try await wait("reconnect") { composing.connected }
+        // The network goes silent while the app is away, then because it is another one.
+        // The app does not take the old screen for a live one until the connection gives
+        // up by itself. What the system says of a new network cannot be made here.
+        for reason in ["away", "moved"] {
+            fputs("watch: silent \(reason)\n", stderr)
+            try await wait("the silence") { FileManager.default.fileExists(atPath: "\(released).\(reason)") }
+            guard composing.connected else { throw Failure(why: "The silence was no silence") }
+            let doubt = ContinuousClock.now
+            if reason == "away" {
+                NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+            } else {
+                shared.move()
+            }
+            try await wait("the silence to be noticed, \(reason)") { !composing.connected }
+            guard ContinuousClock.now - doubt < .seconds(6) else { throw Failure(why: "Noticed late, \(reason)") }
+            fputs("watch: noticed \(reason)\n", stderr)
+            try await wait("reconnect after the silence") { composing.connected }
+        }
         guard try store.last()?.last == recent else { throw Failure(why: "Reconnect rewrote the shortcut") }
         try await check(false)
         // A pasted line break makes the draft taller, over no key, and runs nothing.
