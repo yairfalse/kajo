@@ -365,7 +365,8 @@ impl Hosted {
     /// Something was typed: back to the running screen, whatever was looked for.
     pub fn home(&mut self) {
         if self.look.away() {
-            self.look(Act::Home);
+            let full = self.core.replica.grid().meta[4] != 0;
+            self.look(Act::Home(full));
         }
     }
 
