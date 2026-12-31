@@ -119,6 +119,12 @@ struct Seen: Codable, Equatable {
     /// One line of the page: a terminal, or work in a window.
     enum Item: Equatable { case terminal(Listed), window(Doing) }
 
+    /// This terminal is gone, and so is the way to all work in it.
+    mutating func lose(_ handle: String) {
+        for at in rows.indices where rows[at].handle == handle { rows[at].state = "gone" }
+        windows?.removeAll { $0.handle == handle }
+    }
+
     /// How many are gone. They are no work, and the machine's own page names them.
     var gone: Int { rows.filter(\.isGone).count }
 
@@ -213,6 +219,9 @@ struct Work {
     /// Addresses whose saved keys disagree. They are not asked, and not left out either.
     private(set) var unsettled: [String] = []
     private var questions = 0
+    /// Terminals whose machine said that they are gone when one was opened: its key and their
+    /// handles. A list that was asked for before that can still have them.
+    private var lost: [String: Set<String>] = [:]
 
     /// The saved machines, with what is remembered of each. A machine that was already
     /// here keeps what it said; one that is gone, or has another key, is forgotten.
@@ -240,14 +249,24 @@ struct Work {
         hosts[at].current = read.listed
         // No list is not an empty list: what was seen last stays, as that.
         guard read.listed else { return nil }
-        let seen = Seen(
+        var seen = Seen(
             rows: read.rows.sorted(by: Listed.before), whole: read.whole, at: now,
             windows: read.windows?.sorted { a, b in
                 let (one, other) = (a.since ?? .distantPast, b.since ?? .distantPast)
                 return one == other ? a.key < b.key : one > other
             })
+        lost[hosts[at].machine.hostKey]?.forEach { seen.lose($0) }
         hosts[at].seen = seen
         return (hosts[at].machine, seen)
+    }
+
+    /// Whoever opened this terminal was told that it is gone. Returns what to remember.
+    mutating func lose(_ stop: Stop) -> [(machine: Machine, seen: Seen)] {
+        lost[stop.machine.hostKey, default: []].insert(stop.handle)
+        return hosts.indices.filter { hosts[$0].machine.hostKey == stop.machine.hostKey }.compactMap { at in
+            hosts[at].seen?.lose(stop.handle)
+            return hosts[at].seen.map { (hosts[at].machine, $0) }
+        }
     }
 
     /// Whether its own machine has said that this one is gone, which stays so, or has just

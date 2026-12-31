@@ -31,6 +31,8 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     private let route: @Sendable (Machine) throws -> [String: Any]
     /// The terminals of the page this one was opened from, for a swipe to the next.
     private let round: () -> Round
+    /// Told when the machine says that this terminal is gone.
+    private var lost: (Stop) -> Void
     private var here: Stop { Stop(machine: machine, on: on, handle: handle, name: called) }
     private let well = UIScrollView()
     private let terminal: TerminalView
@@ -129,10 +131,10 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     init(
         _ stop: Stop, store: MachineStore = machineStore(),
         route: @escaping @Sendable (Machine) throws -> [String: Any] = { try $0.route() },
-        round: @escaping () -> Round = { Round() }
+        round: @escaping () -> Round = { Round() }, lost: @escaping (Stop) -> Void = { _ in }
     ) {
         (machine, on, handle, called) = (stop.machine, stop.on, stop.handle, stop.name)
-        (self.store, self.route, self.round) = (store, route, round)
+        (self.store, self.route, self.round, self.lost) = (store, route, round, lost)
         typeSize = store.typeSize(usual: Look.usualType)
         typeUsed = typeSize
         terminal = TerminalView(
@@ -835,7 +837,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             return false
         }
         guard let stop = round().next(step, from: here) else { return false }
-        let next = WatchController(stop, store: store, route: route, round: round)
+        let next = WatchController(stop, store: store, route: route, round: round, lost: lost)
         let slide = CATransition()
         slide.duration = 0.28
         slide.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -1204,6 +1206,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             event, draft: draft.text ?? "", inFront: UIApplication.shared.applicationState != .background,
             id: WatchController.freshID(), act: shared.act)
         if let left, left != draft.text { draft.text = left }
+        if event.reason == .gone, composing.gone { lost(here) }
         // The keys go with the terminal, and the way to stop listening is one of them.
         if over, dictation.isListening {
             dictation.stop()
@@ -1818,15 +1821,22 @@ extension WatchController {
         func inSight(_ part: UIView) -> Bool { sequence(first: part, next: \.superview).allSatisfy { !$0.isHidden } }
         guard inSight(retry), inSight(hint) else { throw Failure(why: "Nothing to try or to type into before it was gone") }
         composing.trying()
+        var told: [Stop] = []
+        lost = { told.append($0) }
         take(SessionEvent(["event": "disconnected", "retry": "stop", "reason": "terminal-gone", "why": "its machine started again"]))
         view.layoutIfNeeded()
-        guard bar.shown.mode == "GONE", bar.shown.text.contains(called), composing.again == nil,
+        guard bar.shown.mode == "GONE", bar.shown.text.contains(called), composing.again == nil, told == [here],
               stale.text == "This terminal is gone: its machine started again.", stale.superview?.isHidden == false,
               !inSight(retry), !inSight(draft), !draft.isFirstResponder
         else {
             throw Failure(why: "A terminal that is gone: \(bar.shown), “\(stale.text)”, again \(String(describing: composing.again)), "
                 + "retry \(inSight(retry)), a line to type \(inSight(draft))")
         }
+    }
+
+    /// As if the machine said that this terminal is gone (Home.swift).
+    func goneForCheck() {
+        take(SessionEvent(["event": "disconnected", "retry": "stop", "reason": "terminal-gone", "why": "x"]))
     }
 
     /// Whether the terminal's columns and rows are the ones this screen has room for.

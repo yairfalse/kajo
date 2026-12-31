@@ -10,6 +10,8 @@ final class TerminalsController: Page {
     /// Told when the machine is asked; what it gives back hears the answer, a failure as
     /// well, also when this page was left meanwhile.
     var asks: () -> ([String: Any]) -> Void = { { _ in } }
+    /// Told when a terminal that was opened from here turns out to be gone.
+    var lost: (Stop) -> Void = { _ in }
     private var rows: [Listed] = []
     private let list = UIStackView()
     private let count = Line()
@@ -168,6 +170,9 @@ final class TerminalsController: Page {
         let page = WatchController(stop(rows[row.tag]), store: store, route: route, round: { [weak self] in
             guard let self else { return Round() }
             return Round(rows.map { (self.stop($0), $0.state) })
+        }, lost: { [weak self, lost] stop in
+            for at in self?.rows.indices ?? 0..<0 where self?.rows[at].handle == stop.handle { self?.rows[at].state = "gone" }
+            lost(stop)
         })
         navigationController?.pushViewController(page, animated: true)
     }
