@@ -35,13 +35,14 @@ pub struct Deck {
     notices: Rc<RefCell<Notices>>,
 }
 
-/// What the status line says about one pane, for as long as that is the open one. Whatever
-/// else the line says stays.
+/// What the status line says about one pane, for as long as that is the open one. What others
+/// said there comes back after it.
 #[derive(Default)]
 struct Notices {
     line: glib::WeakRef<gtk::Label>,
     of: HashMap<PaneId, String>,
-    shown: Option<(PaneId, String)>,
+    /// The pane whose notice is in the line, the notice, and what was there before.
+    shown: Option<(PaneId, String, String)>,
 }
 
 impl Notices {
@@ -60,22 +61,24 @@ impl Notices {
 
     /// This pane is the open one now.
     fn show(&mut self, id: PaneId) {
-        let own = self.of.get(&id).map(|text| (id, text.clone()));
-        let was = std::mem::replace(&mut self.shown, own);
+        let was = self.shown.take();
         let Some(line) = self.line.upgrade() else {
             return;
         };
-        match (&self.shown, was) {
-            (Some((_, own)), _) => line.set_text(own),
-            (None, Some((_, was))) if line.text() == was => line.set_text(""),
-            _ => (),
-        }
+        let now = line.text();
+        let before = match was {
+            Some((_, own, before)) if now == own => before,
+            _ => now.into(),
+        };
+        let own = self.of.get(&id);
+        line.set_text(own.unwrap_or(&before));
+        self.shown = own.map(|own| (id, own.clone(), before));
     }
 
     /// This pane is closed. Another one need not be open after it.
     fn forget(&mut self, id: PaneId) {
         self.of.remove(&id);
-        if self.shown.as_ref().is_some_and(|(shown, _)| *shown == id) {
+        if self.shown.as_ref().is_some_and(|(shown, ..)| *shown == id) {
             self.show(id);
         }
     }
@@ -2170,8 +2173,13 @@ mod tests {
             line.set_text("Workspace saved.");
             notices.show(shell);
             assert_eq!(line.text(), "Workspace saved.");
-            notices.set(lasting, &line, "", false);
+            // And comes back when a notice was over it.
             notices.show(lasting);
+            assert_eq!(line.text(), "Another device has control.");
+            notices.show(shell);
+            assert_eq!(line.text(), "Workspace saved.");
+            notices.show(lasting);
+            notices.set(lasting, &line, "", true);
             assert_eq!(line.text(), "Workspace saved.");
             // A closed tab takes its own notice along, and not the same one of another.
             for id in [shell, lasting] {
@@ -2180,7 +2188,7 @@ mod tests {
             notices.forget(shell);
             assert_eq!(line.text(), "Another device has control.");
             notices.forget(lasting);
-            assert_eq!(line.text(), "");
+            assert_eq!(line.text(), "Workspace saved.");
             assert!(notices.of.is_empty());
         });
     }

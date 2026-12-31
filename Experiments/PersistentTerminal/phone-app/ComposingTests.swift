@@ -468,6 +468,9 @@ enum PhoneLogicTests {
             b.take(["event": "refused", "reason": "lease-lost", "why": "gone"])
             check(!b.composing.controller && b.composing.canTakeOver, "\(b.composing.outcome)")
             check(b.composing.outcome.contains("Another device may have taken it"), b.composing.outcome)
+            // The answer to a key from before that comes late changes none of it.
+            b.take(["event": "refused", "reason": "previous-control", "why": "no longer yours"])
+            check(b.composing.canTakeOver && b.composing.outcome.contains("may have taken it"), b.composing.outcome)
 
             // A host that cannot do it says why, and it is not offered again.
             b.composing.takeOver(act: b.act)
@@ -507,6 +510,8 @@ enum PhoneLogicTests {
             for refused in [true, false] {
                 warned.take(["event": "role", "role": "observer"])
                 warned.take(["event": "refused", "reason": "lease-lost", "why": "gone"])
+                check(warned.composing.outcome.hasPrefix(warning)
+                    && warned.composing.outcome.contains("may have taken it"), warned.composing.outcome)
                 warned.composing.takeOver(act: warned.act)
                 if refused { warned.take(["event": "refused", "why": "no"]) } else { warned.granted() }
                 check(warned.composing.needsDeliveryReview && warned.composing.outcome.hasPrefix(warning),

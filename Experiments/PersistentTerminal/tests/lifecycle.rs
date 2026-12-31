@@ -271,18 +271,23 @@ fn a_desk_pane_hears_the_title_the_bell_and_the_cursor() -> R<()> {
     // One that comes later learns how it stands, though it has no control.
     let mut late = l.relay(&id, "control", "pane-rpc")?;
     assert_eq!(hear(&mut late)?, said);
-    // It is no part of the screens' order, so both still end as they should.
-    desk.send(INPUT, b"exit\r")?;
-    // The second was also told, before or after that, that the first has control.
-    loop {
-        match late.get()? {
-            (END, _) => break,
-            (ERR, why) => assert!(String::from_utf8(why)?.contains("controller busy")),
-            _ => (),
-        }
-    }
-    desk.until(END)?;
+    // It is no part of the screens' order, so both still end as they should, and know all.
+    desk.send(INPUT, b"printf '\\033]2;done\\007'; exit\r")?;
     for pane in [&mut desk, &mut late] {
+        let mut title = String::new();
+        loop {
+            match pane.get()? {
+                (END, _) => break,
+                // The second was also told, at some point, that the first has control.
+                (ERR, why) => assert!(String::from_utf8(why)?.contains("controller busy")),
+                (SIGNS, said) => {
+                    let said: serde_json::Value = serde_json::from_slice(&said)?;
+                    title = said["title"].as_str().unwrap_or_default().into();
+                }
+                _ => (),
+            }
+        }
+        assert_eq!(title, "done");
         drop(pane.w.take());
         assert!(pane.c.wait()?.success());
     }
@@ -775,8 +780,10 @@ fn a_terminal_keeps_as_many_lines_as_it_was_told_when_it_began() -> R<()> {
         );
     }
     assert!(!l.cli(&["list"])?.contains("wrong"));
-    // A folder may be called something like it, and its shell has the folder's name.
-    assert_eq!(kept("--lines-demo", &["--lines", "0"], 100)?.0, 0);
+    // A name can begin alike, as that of a folder.
+    let id = l.cli(&["create", "--lines-demo", here, "--lines-too"])?;
+    let _cleanup = Cleanup(&l, &id);
+    assert!(l.cli(&["list"])?.contains("--lines-demo"));
     Ok(())
 }
 #[test]

@@ -385,11 +385,15 @@ pub(crate) struct Looking {
     /// An answer came, or it is known that none will.
     pub fresh: bool,
     /// The views that were shown last, by their numbers for the pane.
-    views: VecDeque<(u32, Seen, [u16; 4])>,
+    views: VecDeque<(u32, Seen)>,
     number: u32,
 }
 
 impl Looking {
+    /// How many views a press can still mean: some seconds of a program that draws all the
+    /// time.
+    const VIEWS: usize = 1024;
+
     /// Ask whether the owner knows how.
     pub fn new() -> Self {
         Self {
@@ -422,8 +426,8 @@ impl Looking {
     /// A change to the selection, by its number for the pane.
     pub fn mark(&mut self, number: u32, mark: Mark) {
         let seen = |view| {
-            let known = self.views.iter().find(|(number, ..)| *number == view);
-            known.map_or(Seen::View(0), |(_, seen, _)| *seen)
+            let known = self.views.iter().find(|(number, _)| *number == view);
+            known.map_or(Seen::View(0), |(_, seen)| *seen)
         };
         let act = match mark {
             Mark::From { view, at, text } => Act::From {
@@ -506,7 +510,10 @@ impl Looking {
         }
         if let Some(matches) = answer.matches {
             self.finds = self.finds.wrapping_add(1);
-            self.heard.push_back(Heard::Found(matches));
+            // The count of a search is not that of the next one, which is still to be asked.
+            if !(self.asks.iter()).any(|(act, _)| matches!(act, Act::Find(..))) {
+                self.heard.push_back(Heard::Found(matches));
+            }
         }
     }
 
@@ -518,29 +525,24 @@ impl Looking {
 
     /// The number for the pane of the view that it gets now. `live` is the last frame of the
     /// running screen.
-    pub fn view(&mut self, live: u64, meta: &[u16; 10]) -> u32 {
+    pub fn view(&mut self, live: u64) -> u32 {
         if !self.can {
             return 0;
         }
+        // Every frame is another view, as nothing here tells one that scrolled: a full history
+        // stays as long as it is. The owner knows which frames stood at the same place.
         let seen = match &self.sight {
             Some(sight) => Seen::View(sight.number),
             None => Seen::Live(live),
         };
-        // The running screen stands where it did unless one of these changed.
-        let place = [meta[0], meta[1], meta[4], meta[8]];
-        if let Some((number, last, was)) = self.views.back_mut() {
-            let same = match (&*last, seen) {
-                (Seen::Live(_), Seen::Live(_)) => *was == place,
-                (last, seen) => *last == seen,
-            };
-            if same {
-                *last = seen;
-                return *number;
-            }
+        if let Some((number, last)) = self.views.back()
+            && *last == seen
+        {
+            return *number;
         }
         self.number = self.number.wrapping_add(1).max(1);
-        self.views.push_back((self.number, seen, place));
-        if self.views.len() > Marks::VIEWS {
+        self.views.push_back((self.number, seen));
+        if self.views.len() > Self::VIEWS {
             self.views.pop_front();
         }
         self.number
@@ -643,7 +645,7 @@ mod tests {
 
         fn compare(&mut self, host: &mut Host, what: &str) {
             self.settle(host);
-            let number = self.look.view(host.frame, &host.live.meta);
+            let number = self.look.view(host.frame);
             let own = self.reading.show(&mut self.own).unwrap();
             let painted = |view: &View, y| Arc::new(PaintedRow::at(view, y).unwrap());
             let mut rows: Vec<_> = (0..own.grid.rows.len())
@@ -843,7 +845,7 @@ mod tests {
         );
         assert!(!look.away() && look.changed());
         // Without a number the pane selects by itself, as it did.
-        assert_eq!(look.view(3, &[80, 24, 0, 0, 0, 0, 0, 0, 9, 0]), 0);
+        assert_eq!(look.view(3), 0);
     }
 
     #[test]
@@ -976,7 +978,7 @@ mod tests {
             host.term.feed(long.as_bytes());
             host.draw(false);
             let mut desk = Desk::new(1, &mut host);
-            let view = desk.look.view(host.frame, &host.live.meta);
+            let view = desk.look.view(host.frame);
             let at = [(0, 0), (46, 159)];
             let text = host.term.text(
                 &host.term.track((0, 0)).unwrap(),
@@ -1013,15 +1015,17 @@ mod tests {
         host.term.feed(lines(0..50).as_bytes());
         host.draw(false);
         let mut desk = Desk::new(1, &mut host);
-        let shown = desk.look.view(host.frame, &host.live.meta);
-        // A change in place is the same view. Output that scrolls is not.
-        host.term.feed(b"prompt");
-        host.draw(false);
-        assert_eq!(desk.look.view(host.frame, &host.live.meta), shown);
+        let shown = desk.look.view(host.frame);
+        // A program can change the screen in place all the time.
+        for n in 0..100 {
+            host.term.feed(format!("\rprompt {n}").as_bytes());
+            host.draw(false);
+            desk.look.view(host.frame);
+        }
         host.term.feed(b"\r");
         host.term.feed(lines(50..57).as_bytes());
         host.draw(false);
-        let later = desk.look.view(host.frame, &host.live.meta);
+        let later = desk.look.view(host.frame);
         assert_ne!(later, shown);
         for (view, line) in [(shown, "line 30."), (later, "line 37.")] {
             let at = [(3, 0), (3, 7)];
@@ -1031,6 +1035,91 @@ mod tests {
             desk.settle(&mut host);
             let copied = Heard::Copied(Some(line.to_owned()));
             assert_eq!(desk.look.heard.pop_front(), Some(copied));
+        }
+    }
+
+    #[test]
+    fn a_reader_gets_a_frame_once_it_is_whole_or_the_program_has_ended() -> Result<()> {
+        use crate::{ACK, E, Req, Tx, mpsc, protocol::LOOK};
+        use std::{os::unix::net::UnixStream, sync::atomic::AtomicBool};
+        for end in ["\x1b[?2026l", ""] {
+            let exec = crate::Execution::spawn(std::process::Command::new("/bin/cat"))?;
+            let mut owner = crate::new_owner(exec, [1; 16], [2; 32]);
+            let (queue, answers) = mpsc::sync_channel(4);
+            let (signal, _peer) = UnixStream::pair()?;
+            let signal = Arc::new(signal);
+            let tx = Tx { queue, signal };
+            // With all of it selected, a reader gets the screen.
+            let ask = |owner: &mut crate::Owner| {
+                let mut data = [7; NAME].to_vec();
+                data.extend(serde_json::to_vec(&Act::All)?);
+                let req = Req {
+                    op: LOOK,
+                    inc: [1; 16],
+                    key: [0; 32],
+                    data,
+                };
+                owner.call(req, &tx, Arc::new(AtomicBool::new(true)), None)
+            };
+            let read = || -> Option<String> {
+                let packet = answers.try_recv().ok()?;
+                let (kind, _, answer) = crate::protocol::read(&mut &packet[..]).unwrap();
+                assert_eq!(kind, ACK, "{}", String::from_utf8_lossy(&answer));
+                let sight = decode(&answer).unwrap().1.unwrap();
+                Some(sight.rows[0].text.trim_end().to_owned())
+            };
+            owner.absorb(E::Bytes(b"old".to_vec()))?;
+            ask(&mut owner)?;
+            assert_eq!(read().as_deref(), Some("old"));
+            owner.absorb(E::Bytes(b"\x1b[?2026h\x1b[Hha".to_vec()))?;
+            ask(&mut owner)?;
+            assert_eq!(read(), None, "half a frame");
+            owner.absorb(E::Bytes(format!("lf{end}").into_bytes()))?;
+            if end.is_empty() {
+                assert_eq!(read(), None, "half a frame");
+                owner.absorb(E::Eof)?;
+            }
+            assert_eq!(read().as_deref(), Some("half"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_press_on_a_line_that_a_full_history_dropped_selects_no_other() {
+        let mut host = Host::new();
+        let above = |host: &Host| host.term.scrolled().unwrap().1;
+        let mut count = 0;
+        let mut print = |host: &mut Host| {
+            host.term.feed(format!("line {count:05}.\r\n").as_bytes());
+            count += 1;
+            count
+        };
+        // The oldest rows go many at a time.
+        let mut before = 0;
+        while above(&host) >= before {
+            before = above(&host);
+            assert!(print(&mut host) < 50_000, "it keeps everything");
+        }
+        host.draw(false);
+        let mut desk = Desk::new(1, &mut host);
+        let (shown, kept) = (desk.look.view(host.frame), above(&host));
+        let mut printed = print(&mut host);
+        while above(&host) != kept {
+            printed = print(&mut host);
+            assert!(printed < 100_000, "never as many again");
+        }
+        host.draw(false);
+        let now = desk.look.view(host.frame);
+        // The cursor is in the last of 24 rows, below what was printed.
+        let line = format!("line {:05}", printed - 23 + 3);
+        for (view, line) in [(shown, None), (now, Some(line))] {
+            let (at, text) = ([(3, 0); 2], None);
+            desk.look.mark(1, Mark::From { view, at, text });
+            let at = [(3, 9); 2];
+            desk.look.mark(2, Mark::To { view, at });
+            desk.look.ask(Act::Copy);
+            desk.settle(&mut host);
+            assert_eq!(desk.look.heard.pop_front(), Some(Heard::Copied(line)));
         }
     }
 
@@ -1057,7 +1146,7 @@ mod tests {
     fn an_answer_between_the_parts_of_a_long_press_does_not_pass_for_the_press() {
         let mut host = Host::new();
         let mut desk = Desk::new(1, &mut host);
-        let (view, at) = (desk.look.view(host.frame, &host.live.meta), [(0, 0); 2]);
+        let (view, at) = (desk.look.view(host.frame), [(0, 0); 2]);
         desk.look.mark(4, Mark::Clear);
         desk.settle(&mut host);
         assert_eq!(desk.look.marks, 4);
@@ -1093,7 +1182,7 @@ mod tests {
         host.term.feed("some words\r\n".repeat(50).as_bytes());
         host.draw(false);
         let mut desk = Desk::new(1, &mut host);
-        let shown = |host: &Host, desk: &mut Desk| desk.look.view(host.frame, &host.live.meta);
+        let shown = |host: &Host, desk: &mut Desk| desk.look.view(host.frame);
         let before = shown(&host, &mut desk);
         assert_eq!(
             pressed(&mut host, &mut desk, before).as_deref(),
@@ -1128,7 +1217,7 @@ mod tests {
             host.term.feed("some words\r\n".repeat(50).as_bytes());
             host.draw(false);
             let mut desk = Desk::new(1, &mut host);
-            let view = desk.look.view(host.frame, &host.live.meta);
+            let view = desk.look.view(host.frame);
             assert!(pressed(&mut host, &mut desk, view).is_some());
             host.term.feed(output.as_bytes());
             host.resize(40, 24);
@@ -1173,6 +1262,26 @@ mod tests {
             let up = look.sight.map_or(0, |sight| sight.place.0);
             assert_eq!(up > 800, !typed, "{up}");
         }
+    }
+
+    #[test]
+    fn the_count_of_a_search_is_not_told_once_there_is_a_newer_one() {
+        let mut host = Host::new();
+        host.term.feed(b"one two two\r\n");
+        host.draw(false);
+        let mut desk = Desk::new(1, &mut host);
+        desk.look.find("one".into(), true);
+        let ask = [&[1; NAME][..], &desk.look.next().unwrap()].concat();
+        let answer = host.readers.answer(&mut host.term, &ask, SEARCH).unwrap();
+        // It is typed on while the answer is on its way.
+        desk.look.find("two".into(), true);
+        desk.look.hear(&answer);
+        desk.settle(&mut host);
+        let heard: Vec<_> = desk.look.heard.drain(..).collect();
+        assert!(
+            matches!(heard[..], [Heard::Found(Matches { total: 2, .. })]),
+            "{heard:?}"
+        );
     }
 
     #[test]
