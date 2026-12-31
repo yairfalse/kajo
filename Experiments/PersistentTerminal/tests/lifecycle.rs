@@ -361,7 +361,7 @@ fn a_desk_pane_reads_back_while_another_device_types() -> R<()> {
     settles_to(&l, "typed", "onetwo")?;
     let after = look(&mut desk, json!("Stay"))?;
     assert!(after["place"][0].as_u64() >= before["place"][0].as_u64().map(|up| up + 20));
-    assert_eq!(look(&mut desk, json!("Home"))?["place"][0], 0);
+    assert_eq!(look(&mut desk, json!({ "Home": false }))?["place"][0], 0);
     // Nothing selected and the search closed: the running screen again, as everybody has it.
     look(&mut desk, json!("Clear"))?;
     let rest = look(&mut desk, json!({"Find": ["", true]}))?;
