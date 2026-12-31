@@ -152,8 +152,10 @@ final class HomeController: Page {
         guard !waits else { return }
         waits = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-            self?.waits = false
-            self?.fillWhenFree()
+            // Drawn meanwhile, it has nothing left to wait for, and what the bar says stays.
+            guard let self, waits else { return }
+            waits = false
+            fillWhenFree()
         }
     }
 
@@ -163,6 +165,7 @@ final class HomeController: Page {
 
     /// Draws the page again from what is known.
     private func fill() {
+        waits = false
         list.arrangedSubviews.forEach { $0.removeFromSuperview() }
         if storageError == nil { whereYouWere() }
         let none = work.machines == 0 && storageError == nil
@@ -522,14 +525,24 @@ extension HomeController {
         }
     }
 
-    /// A row that a finger is on while its terminal turns out to be gone opens nothing.
+    private final class Held: UIControl { override var isTracking: Bool { true } }
+
+    /// A row that a finger is on while its terminal turns out to be gone opens nothing, and
+    /// the page says so for longer than an answer waits to be drawn.
     private func checkHeld(_ navigation: UINavigationController, _ wait: (String, () -> Bool) async throws -> Void) async throws {
         guard let stop = work.round.stops.first,
               let row = list.arrangedSubviews.compactMap({ $0 as? Row }).first(where: { $0.accessibilityLabel?.contains(stop.name) == true })
         else { throw Failure(why: "nothing to hold") }
         _ = work.lose(stop)
+        list.addArrangedSubview(Held())
+        fillWhenFree()
+        guard waits else { throw Failure(why: "drawn anew under a finger") }
         row.sendActions(for: .touchUpInside)
         guard navigation.topViewController === self else { throw Failure(why: "\(stop.name) is gone, and its row opened it") }
+        try await Task.sleep(for: .milliseconds(500))
+        guard bar.accessibilityLabel?.contains("gone") == true else {
+            throw Failure(why: "why it did not open was gone at once: \(bar.accessibilityLabel ?? "")")
+        }
         // It was not, so all is asked for once more.
         work = Work()
         askAll()
@@ -539,7 +552,6 @@ extension HomeController {
     /// In sight, the page asks every machine by itself and says nothing of it, also one that is
     /// out of reach. What a finger is on stays until it lets go.
     private func checkClock(_ wait: (String, () -> Bool) async throws -> Void) async throws {
-        final class Held: UIControl { override var isTracking: Bool { true } }
         let finger = Held()
         // The questions to each of them: a third one says that two had their answers.
         var questions = [[Int]](repeating: [], count: work.hosts.count)
