@@ -378,11 +378,18 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         UIAccessibility.post(notification: .announcement, argument: "\(Int(size.points)) points")
     }
 
+    /// The column and the row at the top left, and how far into them. The margin around them has
+    /// one size for every type.
+    private var corner: CGPoint {
+        let (at, cell, margin) = (well.contentOffset, terminal.model.cell, TerminalView.margin)
+        return CGPoint(
+            x: (at.x / well.zoomScale - margin) / cell.width, y: (at.y / well.zoomScale - margin) / cell.height)
+    }
+
     /// Paints in the size that was set, as far as this screen can have it.
     private func retype() {
         let used = grid.map { typeSize.within(columns: $0.columns, rows: $0.rows) } ?? typeSize
-        let old = terminal.model.cell, scale = well.zoomScale, stays = !follows
-        let corner = CGPoint(x: well.contentOffset.x / scale / old.width, y: well.contentOffset.y / scale / old.height)
+        let corner = self.corner, stays = !follows
         if used != typeUsed {
             typeUsed = used
             let font = Look.terminal(used) as CTFont
@@ -395,10 +402,11 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         view.layoutIfNeeded()
         roomAbove()
         if stays {
-            let cell = terminal.model.cell
+            let (cell, margin) = (terminal.model.cell, TerminalView.margin)
+            let (x, y) = (corner.x * cell.width + margin, corner.y * cell.height + margin)
             well.contentOffset = CGPoint(
-                x: min(max(0, corner.x * cell.width), max(0, well.contentSize.width - well.bounds.width)),
-                y: min(max(-well.contentInset.top, corner.y * cell.height), max(0, well.contentSize.height - well.bounds.height)))
+                x: min(max(0, x), max(0, well.contentSize.width - well.bounds.width)),
+                y: min(max(-well.contentInset.top, y), max(0, well.contentSize.height - well.bounds.height)))
             lookedAbove()
         }
         refresh()
@@ -1416,18 +1424,23 @@ extension WatchController {
     }
 
     /// While rows above the screen are read, `top` the first: the size of the type changes with
-    /// a key and with two fingers, that row stays, and the next terminal has the size too.
+    /// a key and with two fingers, the next terminal has it too, and the row that was the first
+    /// then, or when the fingers let go, stays that.
     private func checkType(top: () -> Int?) throws {
-        let (usual, row) = (typeSize, top())
+        let usual = typeSize
+        var row = corner.y
+        let first = (top() ?? 0) - Int(row.rounded(.down))
         func expect(_ size: TypeSize?, _ what: String) throws {
             view.layoutIfNeeded()
             let cell = Painter(font: Look.terminal(typeUsed) as CTFont, scale: UIScreen.main.scale).cell
             guard let size, typeSize == size, typeUsed == size, store.typeSize(usual: 1) == size,
                   terminal.model.cell == cell, well.zoomScale == 1, abs(rowHeight - cell.height) < 0.01,
-                  painted.width == terminal.model.painted!.size.width + 2 * TerminalView.margin, reading, row != nil, top() == row
+                  painted.width == terminal.model.painted!.size.width + 2 * TerminalView.margin, reading,
+                  // A display has no finer place than one pixel.
+                  abs(corner.y - row) < 0.1, top() == first + Int(corner.y.rounded(.down))
             else {
                 throw Failure(why: "\(what): \(typeSize), not \(size?.points ?? 0), at \(well.zoomScale), \(painted), "
-                    + "row \(top() ?? 0), not \(row ?? 0)")
+                    + "row \(corner.y), not \(row), as \(top() ?? 0) from \(first)")
             }
         }
         pressType(larger)
@@ -1437,6 +1450,7 @@ extension WatchController {
         try expect(usual.stepped(-1), "A key for smaller type")
         // Two fingers let go between two steps.
         well.zoomScale = 17.8 / typeUsed.points
+        row = corner.y
         scrollViewDidEndZooming(well, with: terminal, atScale: well.zoomScale)
         try expect(TypeSize(18), "Two fingers")
         // As far as they go: the whole width, and that is not remembered.
@@ -1445,6 +1459,7 @@ extension WatchController {
         guard whole < 1, abs(painted.width * well.zoomScale - well.bounds.width) < 1, typeSize == TypeSize(18) else {
             throw Failure(why: "Not the whole width: \(painted.width) at \(well.zoomScale) in \(well.bounds.width)")
         }
+        row = corner.y
         setType(usual)
         try expect(usual, "The size from before")
     }
@@ -1496,10 +1511,11 @@ extension WatchController {
         // Two keys at once are two pages, and the end of the first way is not the way back.
         for _ in 0..<2 { pressTurn(turnBeside[0]) }
         try await wait("two more pages") { goal == nil && whole() != nil }
-        guard let before = whole(), reading, !follows, abs(well.contentOffset.y - 3 * page) < 2 else {
+        guard whole() != nil, reading, !follows, abs(well.contentOffset.y - 3 * page) < 2 else {
             throw Failure(why: "Two more pages: at \(well.contentOffset.y) after \(page), \(aboveView.lines)")
         }
         try checkType(top: { aboveView.lines.first.flatMap(number) })
+        guard let before = whole() else { throw Failure(why: "Not all rows: \(aboveView.lines)") }
         let (had, place) = (total, terminal.convert(aboveView.frame.origin, to: view))
         fputs("above: reading\n", stderr)
         try await wait("more output") { total >= had + 50 }
@@ -1758,13 +1774,16 @@ extension WatchController {
                 try await Task.sleep(for: .milliseconds(20))
             }
         }
-        let painter = terminal.model.painter
-        let area = Int(painter.cell.width * painter.scale * painter.cell.height * painter.scale)
+        // It has another size with other type.
+        func area() -> Int {
+            let painter = terminal.model.painter
+            return Int(painter.cell.width * painter.scale * painter.cell.height * painter.scale)
+        }
         // Inspect the view's layer after UIKit has had a chance to draw. A
         // correct model without an invalidation must not pass this check.
         func pixels() -> Int {
             let format = UIGraphicsImageRendererFormat()
-            format.scale = painter.scale
+            format.scale = terminal.model.painter.scale
             let view = UIGraphicsImageRenderer(bounds: terminal.bounds, format: format).image {
                 terminal.layer.render(in: $0.cgContext)
             }
@@ -1774,7 +1793,7 @@ extension WatchController {
             let expected = control ? "Live · You have control" : "Live · Read only"
             try await wait("cursor for \(expected), hidden=\(hidden)") {
                 let count = pixels()
-                return hidden ? count == 0 : (control ? count == area : count > 0 && count < area / 2)
+                return hidden ? count == 0 : (control ? count == area() : count > 0 && count < area() / 2)
             }
             let role = control ? "you have control" : "read only"
             guard !bar.isHidden, bar.accessibilityLabel?.lowercased().contains(role) == true,
@@ -1875,8 +1894,9 @@ extension WatchController {
         // Larger type leaves fewer columns, and the program gets those.
         let columns = grid?.columns ?? 0
         pressType(larger)
-        try await wait("fewer columns") { self.hasItsShape && (self.grid?.columns ?? .max) < columns }
-        guard well.zoomScale == 1, whole == 1 else { throw Failure(why: "\(well.zoomScale) of \(whole)") }
+        try await wait("fewer columns, which fit") {
+            self.hasItsShape && (self.grid?.columns ?? .max) < columns && self.well.zoomScale == 1 && self.whole == 1
+        }
         fputs("watch: shaped \(grid?.columns ?? 0) x \(grid?.rows ?? 0)\n", stderr)
         try await wait("the test to look") { FileManager.default.fileExists(atPath: released + ".shaped") }
         // The desk takes control while this phone has it, and a tap takes it back.
