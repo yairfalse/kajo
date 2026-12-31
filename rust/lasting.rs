@@ -69,9 +69,10 @@ pub fn name_for(directory: &str) -> String {
         .and_then(|name| name.to_str())
         .and_then(crate::deck::clean_title)
         .unwrap_or_default();
-    // The helper would take one with a dash for an option.
-    let name = match name.trim_start_matches('-') {
+    let name = match name.as_str() {
         "" => "shell",
+        // The helper would take it for its option.
+        name if name == "--lines" || name.starts_with("--lines=") => &name[2..],
         name => name,
     };
     let end = (0..=name.len().min(NAME_LIMIT))
@@ -296,7 +297,9 @@ mod tests {
         assert_eq!(name_for("/work/kajo"), "kajo");
         assert_eq!(name_for("/"), "shell");
         assert_eq!(name_for("/work/--lines"), "lines");
-        assert_eq!(name_for("/work/--"), "shell");
+        assert_eq!(name_for("/work/--lines=5"), "lines=5");
+        assert_eq!(name_for("/work/--lines-demo"), "--lines-demo");
+        assert_eq!(name_for("/work/-work"), "-work");
         let long = name_for(&format!("/{}", "é".repeat(80)));
         assert!(long.len() <= NAME_LIMIT && long.starts_with('é'));
     }
