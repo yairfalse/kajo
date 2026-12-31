@@ -399,8 +399,9 @@ the other device has let go of it.
 
 A lasting tab scrolls, searches, selects and copies like any other, also while
 another window or device has control. Its place in the output is its own: nobody else's
-screen moves. It keeps the number of lines that Terminal Settings had when it started, at
-most 60,000, and after its shell ends only the last screen. A shell that an older Kajo started shows its running screen only.
+screen moves. That place waits behind a full-screen program, as in any tab. It keeps the number
+of lines that Terminal Settings had when it started, at most 60,000, and after its shell ends
+only the last screen. A shell that an older Kajo started shows its running screen only.
 
 A lasting tab is as large as its window, up to 512 × 256 like any other. In a shell that an
 older Kajo started it stays at 160 × 60. Only a Kajo from before this, also on
