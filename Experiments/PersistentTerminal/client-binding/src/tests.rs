@@ -765,6 +765,7 @@ fn a_named_key_goes_as_typing_and_an_unknown_one_is_not_sent() {
     for (key, kind, bytes) in [
         ("interrupt", INPUT, &b"\x03"[..]),
         ("tab", INPUT, b"\t"),
+        ("backtab", INPUT, b"\x1b[Z"),
         ("escape", INPUT, b"\x1b"),
         ("backspace", INPUT, b"\x7f"),
         ("up", KEY, b"A"),
@@ -788,7 +789,7 @@ fn a_named_key_goes_as_typing_and_an_unknown_one_is_not_sent() {
     ] {
         assert_eq!(
             act(s, json!({"act": "key", "key": bad})),
-            json!({"error": "unknown key: use interrupt, tab, escape, backspace, up, down, left or right"})
+            json!({"error": "unknown key: use interrupt, tab, backtab, escape, backspace, up, down, left or right"})
         );
     }
     // The refused ones sent nothing: the next request is the one made now.

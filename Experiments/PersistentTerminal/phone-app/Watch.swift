@@ -62,18 +62,18 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     private var inputRow = UIStackView()
     private let outcome = Note("", edge: Look.quiet)
     private var revealingOutcome = false
-    private let hint = Look.label("tap to type", font: Look.mono(16), color: Look.quiet)
+    private let hint = Look.label("tap to type", font: Look.mono(18), color: Look.quiet)
     private let type = Press("type", .key)
     private let retry = Press("Try now", .outline)
     private let takeOver = Press("Take over", .outline)
     private let enter = Press("Run", .go)
     private let mic = Press("mic", .key)
     private let copying = Press("copy", .key)
-    private let smaller = Press("A−", .key), larger = Press("A+", .key)
-    /// The same as a finger over a program that scrolls by itself: among the keys while the
-    /// person writes, beside the line otherwise.
+    /// Smaller and larger type, and the same as a finger over a program that scrolls by
+    /// itself: among the keys while the person writes, beside the line otherwise.
+    private let typeKeys = WatchController.typePresses(), typeBeside = WatchController.typePresses()
     private let turnKeys = WatchController.turnPresses(), turnBeside = WatchController.turnPresses()
-    private lazy var beside = Page.pair(turnBeside, spacing: 0)
+    private lazy var beside = Page.pair(typeBeside + turnBeside, spacing: 0)
     private let runway = Runway()
     private var turning = Turning()
     private var turnedAt = (column: 1, row: 1)
@@ -181,11 +181,14 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         add(span, bleed: true)
         add(stale)
 
-        let prompt = Look.label("›", font: Look.mono(18, .semibold), color: Look.sun)
+        let prompt = Look.label("›", font: Look.mono(20, .semibold), color: Look.sun)
         prompt.isAccessibilityElement = false
         hint.isAccessibilityElement = false
         hint.isUserInteractionEnabled = false
-        draft.font = Look.mono(16)
+        hint.numberOfLines = 1
+        hint.adjustsFontSizeToFitWidth = true
+        hint.minimumScaleFactor = 0.5
+        draft.font = Look.mono(18)
         draft.textColor = Look.text
         draft.tintColor = Look.signal
         draft.backgroundColor = .clear
@@ -214,6 +217,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             prompt.firstBaselineAnchor.constraint(equalTo: hint.firstBaselineAnchor),
             hint.leadingAnchor.constraint(equalTo: draft.leadingAnchor, constant: 5),
             hint.topAnchor.constraint(equalTo: draft.topAnchor, constant: 12),
+            hint.trailingAnchor.constraint(lessThanOrEqualTo: draftBox.trailingAnchor),
             draft.leadingAnchor.constraint(equalTo: prompt.trailingAnchor, constant: 6),
             draft.trailingAnchor.constraint(equalTo: draftBox.trailingAnchor),
             draft.topAnchor.constraint(equalTo: draftBox.topAnchor),
@@ -236,11 +240,11 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             key.tag = at % 2 == 0 ? -1 : 1
             key.addTarget(self, action: #selector(pressTurn(_:)), for: .touchUpInside)
         }
-        for (key, way) in [(smaller, -1), (larger, 1)] {
-            key.tag = way
+        for (at, key) in (typeKeys + typeBeside).enumerated() {
+            key.tag = at % 2 == 0 ? -1 : 1
             key.addTarget(self, action: #selector(pressType(_:)), for: .touchUpInside)
         }
-        let keys = Page.pair(keyButtons + turnKeys + [type, mic, copying, smaller, larger], spacing: 0)
+        let keys = Page.pair(keyButtons + turnKeys + typeKeys + [type, mic, copying], spacing: 0)
         keys.translatesAutoresizingMaskIntoConstraints = false
         keyRow.showsHorizontalScrollIndicator = false
         keyRow.addSubview(keys)
@@ -252,7 +256,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             keys.heightAnchor.constraint(equalTo: keyRow.heightAnchor),
             keys.widthAnchor.constraint(greaterThanOrEqualTo: keyRow.frameLayoutGuide.widthAnchor),
         ])
-        for key in keyButtons + turnKeys + turnBeside + [type, mic, copying, smaller, larger] {
+        for key in keyButtons + turnKeys + turnBeside + typeKeys + typeBeside + [type, mic, copying] {
             key.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
         }
         type.said = "Type the draft without Return"
@@ -269,7 +273,6 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         retry.addTarget(self, action: #selector(cameBack), for: .touchUpInside)
         takeOver.said = "Take control from the other device"
         takeOver.addTarget(self, action: #selector(takeItOver), for: .touchUpInside)
-        (smaller.said, larger.said) = ("Smaller text", "Larger text")
         copying.said = "Read and copy the text"
         copying.addTarget(self, action: #selector(openAllText), for: .touchUpInside)
         read.addTarget(self, action: #selector(openAllText), for: .touchUpInside)
@@ -589,8 +592,10 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
 
     // A program that scrolls by itself.
 
-    private static func turnPresses() -> [Press] {
-        [("pg↑", "Scroll up"), ("pg↓", "Scroll down")].map { shows, said in
+    private static func typePresses() -> [Press] { presses([("A−", "Smaller text"), ("A+", "Larger text")]) }
+    private static func turnPresses() -> [Press] { presses([("pg↑", "Scroll up"), ("pg↓", "Scroll down")]) }
+    private static func presses(_ keys: [(shows: String, said: String)]) -> [Press] {
+        keys.map { shows, said in
             let key = Press(shows, .key)
             key.said = said
             return key
@@ -958,8 +963,8 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         show(enter, writing && !composing.ended)
         roomAbove()
         let turns = (scrolls || total > 0) && live
-        turnKeys.forEach { $0.isHidden = !turns }
-        beside.isHidden = !turns || writing
+        (turnKeys + turnBeside).forEach { $0.isHidden = !turns }
+        beside.isHidden = writing
         well.accessibilityCustomActions = [
             UIAccessibilityCustomAction(name: "Read and copy the text") { [weak self] _ in self?.openText(at: nil) ?? false }
         ] + (turns ? [("Scroll up", -1), ("Scroll down", 1)] : []).map { name, way in
@@ -987,7 +992,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         enter.isEnabled = composing.connected
         enter.said = empty ? "Press Return in the terminal" : "Run the draft"
         keyButtons.forEach { $0.isEnabled = composing.ready }
-        for key in [smaller, larger] { key.isEnabled = typeSize.stepped(key.tag) != nil }
+        for key in typeKeys + typeBeside { key.isEnabled = typeSize.stepped(key.tag) != nil }
         // Speaking only fills the draft, so it needs no connection and no control. Not
         // while something is on its way: its text is still in the draft.
         mic.isEnabled = dictation.isListening || (composing.sending == nil && [nil, .control].contains(composing.waiting))
@@ -1408,7 +1413,7 @@ extension WatchController {
         guard isForProgram(down), !isForProgram(sideways) else {
             throw Failure(why: "Which way is the program's: \(isForProgram(down)), \(isForProgram(sideways))")
         }
-        guard !beside.isHidden, turnBeside.allSatisfy({ $0.bounds.width >= 44 && $0.bounds.height >= 44 }) else {
+        guard !beside.isHidden, (typeBeside + turnBeside).allSatisfy({ !$0.isHidden && $0.bounds.width >= 44 && $0.bounds.height >= 44 }) else {
             throw Failure(why: "No keys to scroll with beside the line: \(turnBeside.map(\.bounds))")
         }
         guard well.accessibilityCustomActions?.map(\.name) == ["Read and copy the text", "Scroll up", "Scroll down"] else {
@@ -1443,7 +1448,7 @@ extension WatchController {
         try await tell("key", "\(grid.columns / 2 + 1);\(grid.rows / 2 + 1);\(grid.rows / 3)")
         try await wait("the shell") { !scrolls }
         view.layoutIfNeeded()
-        guard beside.isHidden, turnKeys.allSatisfy(\.isHidden), !isForProgram(down), !pan.isEnabled else {
+        guard (turnBeside + turnKeys).allSatisfy(\.isHidden), !isForProgram(down), !pan.isEnabled else {
             throw Failure(why: "The ways to scroll stay for a shell")
         }
         drag(-3)
@@ -1474,10 +1479,10 @@ extension WatchController {
                     + "row \(corner.y), not \(row), as \(top() ?? 0) from \(first)")
             }
         }
-        pressType(larger)
+        pressType(typeKeys[1])
         try expect(usual.stepped(1), "A key for larger type")
-        pressType(smaller)
-        pressType(smaller)
+        pressType(typeKeys[0])
+        pressType(typeKeys[0])
         try expect(usual.stepped(-1), "A key for smaller type")
         // Two fingers let go between two steps.
         well.zoomScale = 17.8 / typeUsed.points
@@ -1547,7 +1552,7 @@ extension WatchController {
         func onScreen() -> Int? { drawing.withLock { terminal.model.rows }.first.flatMap(number) }
         try await wait("the shell's rows") { composing.connected && total > 200 }
         view.layoutIfNeeded()
-        guard !beside.isHidden, !scrolls, aboveView.isHidden, above.rows.isEmpty else {
+        guard !beside.isHidden, turnBeside.allSatisfy({ !$0.isHidden }), !scrolls, aboveView.isHidden, above.rows.isEmpty else {
             throw Failure(why: "Before anybody looks: \(above.rows.count) rows were read")
         }
         let shape = grid?.columns
@@ -1929,6 +1934,7 @@ extension WatchController {
         try outcomeInView("Control refusal")
         try await rotate(landscape: false)
         try Self.checkBarWords()
+        try Self.checkSymbols()
         try await check(false)
         fputs("watch: busy\n", stderr)
         try await wait("desk release") { FileManager.default.fileExists(atPath: released) }
@@ -1944,7 +1950,7 @@ extension WatchController {
         try await check(true)
         // Larger type leaves fewer columns, and the program gets those.
         let columns = grid?.columns ?? 0
-        pressType(larger)
+        pressType(typeKeys[1])
         try await wait("fewer columns, which fit") {
             self.hasItsShape && (self.grid?.columns ?? .max) < columns && self.well.zoomScale == 1 && self.whole == 1
         }
@@ -2101,6 +2107,31 @@ extension WatchController {
         textViewDidChange(draft)
         guard !inSight() else { throw Failure(why: "An ended terminal still offers a command line") }
         guard !draft.isFirstResponder else { throw Failure(why: "The keyboard stays over an ended terminal") }
+    }
+
+    /// A symbol that is text by default has the colour of its text. Only a phone's fallback
+    /// takes the picture for it, so this is seen here and not in the tests on a Mac.
+    private static func checkSymbols() throws {
+        let painter = Painter(font: Look.terminal(TypeSize(16)) as CTFont, scale: 2)
+        for (text, picture) in [("⏺", false), ("⏸", false), ("ℹ", false), ("🚀", true)] {
+            let screen = Screen(event: ["columns": 2, "rows": 1, "runs": [[6, 0, text, 0, 0, 0xFF0000, -1]]])
+            guard let image = painter.image(screen, role: .observer), let data = image.dataProvider?.data as Data? else {
+                throw Failure(why: "\(text) was not painted")
+            }
+            var (ink, other) = (0, 0)
+            // Pixel by pixel: a row can be longer in memory than the picture is wide.
+            for y in 0..<image.height {
+                for x in 0..<image.width {
+                    let at = y * image.bytesPerRow + x * 4
+                    if data[at..<(at + 4)] == data.prefix(4) { continue }
+                    // Red has no more blue or green than the dark ground under it.
+                    if data[at] > data[0] + 2 || data[at + 1] > data[1] + 2 { other += 1 } else { ink += 1 }
+                }
+            }
+            guard ink + other > 20, (other > 0) == picture else {
+                throw Failure(why: "\(text) is painted with \(ink) pixels of its colour and \(other) of others")
+            }
+        }
     }
 
     /// The status bar never hides which terminal a draft goes to, whatever text size the

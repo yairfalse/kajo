@@ -650,8 +650,12 @@ final class Painter {
             return kept
         }
         let units = Array(String(scalar).utf16)
+        // Unicode shows many symbols as text unless a program asks for the picture, but the
+        // system's fallback takes the picture for them: a coloured key for Claude's ⏺.
+        let known = scalar.properties
+        let asked = String(scalar) + (known.isEmoji && !known.isEmojiPresentation ? "\u{FE0E}" : "")
         var found: (CTFont, CGGlyph, CGFloat)?
-        for candidate in [font, CTFontCreateForString(font, String(scalar) as CFString, CFRange(location: 0, length: units.count))] {
+        for candidate in [font, CTFontCreateForString(font, asked as CFString, CFRange(location: 0, length: asked.utf16.count))] {
             var g = [CGGlyph](repeating: 0, count: units.count)
             if CTFontGetGlyphsForCharacters(candidate, units, &g, units.count), g[0] != 0 {
                 var advance = CGSize.zero
