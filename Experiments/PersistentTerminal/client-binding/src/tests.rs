@@ -4,8 +4,8 @@
 use super::*;
 use kajo_client_core::{
     protocol::{
-        self, ACK, ACQUIRE, CAPS, END, ERR, FEATURES, INPUT, KEY, Outcome, PROFILE, RECEIPT,
-        RELEASE, RENEW, ROWS, Receipt, SUBMIT,
+        self, ACK, ACQUIRE, CAPS, END, ERR, FEATURES, INPUT, KEY, MOUSE, Outcome, PROFILE, RECEIPT,
+        RELEASE, RENEW, ROWS, Receipt, SIZE, SUBMIT,
     },
     wire,
 };
@@ -124,6 +124,137 @@ fn history_browse_does_not_require_a_matching_live_frame() {
             }
         }
     }
+    kajo_client_close(s);
+}
+
+#[test]
+fn rows_above_the_screen_are_read_page_by_page_and_told_once() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1,history-v1"));
+    let screen = |relay: &mut UnixStream, seq, above: u16| {
+        let meta = [2, 2, 0, 0, 0, 0, 0, 0, above, 0];
+        say(relay, ROWS, seq, &wire::delta(meta, &[]));
+        let screen = next(s);
+        assert_eq!(
+            (&screen["sequence"], &screen["above"]),
+            (&json!(seq), &json!(above)),
+        );
+    };
+    let ok = json!({"ok": true});
+    let ask = |from: u32| assert_eq!(act(s, json!({"act":"earlier", "from":from})), ok);
+    // What the host is asked, and what it answers: its rows are named by their number.
+    let page = |relay: &mut UnixStream, seq: u64, total: u32, before: u32, first: char| {
+        let asked = protocol::HistoryRequest::decode(&expect(relay, protocol::PAGE)).unwrap();
+        assert_eq!(
+            (asked.sequence, asked.before, asked.limit),
+            (seq, before, 32)
+        );
+        let mut reply = asked.ticket.to_le_bytes().to_vec();
+        reply.push(0);
+        reply.extend(seq.to_le_bytes());
+        reply.extend(total.to_le_bytes());
+        for row in before.saturating_sub(32)..before {
+            let line = format!("{first}{row}");
+            reply.extend([u8::from(row == 39), line.len() as u8, 0]);
+            reply.extend(line.as_bytes());
+        }
+        say(relay, protocol::PAGE, 0, &reply);
+        next(s)
+    };
+    screen(&mut relay, 6, 40);
+    ask(0);
+    // One at a time: a second wish waits for the page.
+    ask(0);
+    let newest = page(&mut relay, 6, 40, 40, 'r');
+    assert_eq!(
+        (&newest["event"], &newest["fresh"]),
+        (&json!("earlier"), &json!(true))
+    );
+    assert_eq!(
+        (&newest["start"], &newest["lines"][31]),
+        (&json!(8), &json!("r39"))
+    );
+    assert_eq!(
+        (&newest["wraps"][30], &newest["wraps"][31]),
+        (&json!(false), &json!(true))
+    );
+    ask(0);
+    let oldest = page(&mut relay, 6, 40, 9, 'r');
+    assert_eq!(
+        (&oldest["start"], &oldest["fresh"]),
+        (&json!(0), &json!(false))
+    );
+    assert_eq!(oldest["lines"].as_array().unwrap().len(), 8);
+    assert_eq!(
+        (&newest["newest"], &oldest["newest"]),
+        (&json!(true), &json!(false))
+    );
+    // All of it is known: nothing is asked. More is printed, and only that is read.
+    ask(0);
+    screen(&mut relay, 7, 42);
+    ask(30);
+    let more = page(&mut relay, 7, 42, 42, 'r');
+    assert_eq!(
+        (&more["start"], &more["lines"]),
+        (&json!(40), &json!(["r40", "r41"]))
+    );
+    // It printed again before the page was read. Then other rows stand at these numbers.
+    screen(&mut relay, 8, 43);
+    ask(30);
+    let asked = protocol::HistoryRequest::decode(&expect(&mut relay, protocol::PAGE)).unwrap();
+    say(
+        &mut relay,
+        protocol::PAGE,
+        0,
+        &asked.failure(protocol::HistoryError::Expired),
+    );
+    assert_eq!(next(s), json!({"event":"earlier", "status":"expired"}));
+    screen(&mut relay, 9, 44);
+    ask(30);
+    let moved = page(&mut relay, 9, 44, 44, 'n');
+    assert_eq!(
+        (&moved["fresh"], &moved["start"]),
+        (&json!(true), &json!(12))
+    );
+    // Another screen above which as many rows are: they are compared, and stay if they fit.
+    screen(&mut relay, 10, 44);
+    ask(30);
+    let same = page(&mut relay, 10, 44, 44, 'n');
+    assert_eq!(
+        (&same["fresh"], &same["lines"], &same["sequence"]),
+        (&json!(false), &json!([]), &json!(10))
+    );
+    ask(30);
+    screen(&mut relay, 11, 44);
+    ask(30);
+    let others = page(&mut relay, 11, 44, 44, 'o');
+    assert_eq!(
+        (&others["fresh"], &others["start"]),
+        (&json!(true), &json!(12))
+    );
+    // The app begins to read again and holds none, though nothing has changed here.
+    let anew = json!({"act":"earlier", "from":30, "anew":true});
+    assert_eq!(act(s, anew), ok);
+    let anew = page(&mut relay, 11, 44, 44, 'o');
+    assert_eq!(
+        (&anew["fresh"], &anew["newest"], &anew["start"]),
+        (&json!(true), &json!(true), &json!(12))
+    );
+    // `less` comes and goes, and the app keeps nothing over it: all is told again.
+    let less = wire::delta([2, 2, 0, 0, 1, 0, 0, 0, 0, 0], &[]);
+    say(&mut relay, ROWS, 12, &less);
+    assert_eq!(next(s)["above"], 0);
+    screen(&mut relay, 13, 44);
+    ask(30);
+    let again = page(&mut relay, 13, 44, 44, 'o');
+    assert_eq!(
+        (&again["fresh"], &again["start"]),
+        (&json!(true), &json!(12))
+    );
+    assert_eq!(
+        act(s, json!({"act":"earlier"}))["error"],
+        "the first row of interest is missing"
+    );
     kajo_client_close(s);
 }
 
@@ -524,15 +655,119 @@ fn bad_requests_get_an_error_and_never_crash() {
 }
 
 #[test]
+fn a_size_goes_as_columns_and_rows_and_a_senseless_one_is_not_sent() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"controller", Some(b"receipt-v1"));
+    assert_eq!(
+        act(s, json!({"act": "resize", "cols": 50, "rows": 300})),
+        json!({"ok": true})
+    );
+    assert_eq!(expect(&mut relay, SIZE), [50, 0, 44, 1]);
+    for (cols, rows) in [
+        (json!(0), json!(24)),
+        (json!(50), json!(0)),
+        (json!(70000), json!(24)),
+        (json!("50"), json!(24)),
+        (Value::Null, json!(24)),
+    ] {
+        assert_eq!(
+            act(s, json!({"act": "resize", "cols": cols, "rows": rows})),
+            json!({"error": "a size needs cols and rows"})
+        );
+    }
+    // The refused ones sent nothing: the next request is the one made now.
+    act(s, json!({"act": "key", "key": "tab"}));
+    assert_eq!(expect(&mut relay, INPUT), b"\t");
+}
+
+/// A 2x2 screen of a program that fills the screen, follows the mouse, or neither.
+fn program(alternate: u16, mouse: u16) -> Vec<u8> {
+    wire::delta([2, 2, 0, 0, alternate, 0, 0, 0, 0, mouse], &[])
+}
+
+#[test]
+fn a_program_that_scrolls_by_itself_gets_the_wheel_as_from_a_desktop() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"controller", Some(b"receipt-v1"));
+    let scroll = |rows: i64, at: Value| {
+        let mut intent = json!({"act": "scroll", "rows": rows});
+        if let Some(at) = at.as_array() {
+            (intent["column"], intent["row"]) = (at[0].clone(), at[1].clone());
+        }
+        act(s, intent)
+    };
+    let mut seq = 5;
+    let mut show = |relay: &mut UnixStream, alternate, mouse| {
+        seq += 1;
+        say(relay, ROWS, seq, &program(alternate, mouse));
+        let screen = next(s);
+        assert_eq!(screen["sequence"], seq, "{screen}");
+        screen["scrolls"].clone()
+    };
+    let ok = json!({"ok": true});
+    // It follows the mouse, on the whole screen or not: a wheel event for each row, all in
+    // order, where the finger is or in the middle, and never outside of the screen.
+    for alternate in [1, 0] {
+        assert_eq!(show(&mut relay, alternate, 3), true);
+        assert_eq!(scroll(-2, json!([1, 2])), ok);
+        assert_eq!(expect(&mut relay, MOUSE), [64, 0, 1, 0, 2, 0]);
+        assert_eq!(expect(&mut relay, MOUSE), [64, 0, 1, 0, 2, 0]);
+        assert_eq!(scroll(1, json!([900, 0])), ok);
+        assert_eq!(expect(&mut relay, MOUSE), [65, 0, 2, 0, 1, 0]);
+        assert_eq!(scroll(1, Value::Null), ok);
+        assert_eq!(expect(&mut relay, MOUSE), [65, 0, 2, 0, 2, 0]);
+    }
+    // It fills the screen without the mouse, as less does. What it wants instead is for the
+    // host to know: an arrow key from here could reach the shell the program has just left.
+    assert_eq!(show(&mut relay, 1, 0), true);
+    assert_eq!(scroll(-1, Value::Null), ok);
+    assert_eq!(expect(&mut relay, MOUSE), [64, 0, 2, 0, 2, 0]);
+    for rows in [0, 61, -61, i64::MIN] {
+        assert_eq!(
+            scroll(rows, Value::Null),
+            json!({"error": "a scroll needs a number of rows"})
+        );
+    }
+    // The program ends, and the host refuses each row it still gets: each is an event, also
+    // where two are alike. Both have been heard once the shell's screen, sent after them,
+    // has. Over a shell nothing is sent.
+    say(&mut relay, ERR, 0, b"no wheel");
+    say(&mut relay, ERR, 0, b"no wheel");
+    say(&mut relay, ROWS, 9, &program(0, 0));
+    let shell = json!({"error": "this program does not scroll by itself: ask for history"});
+    let mut sent = 0;
+    while scroll(-1, Value::Null) != shell {
+        (sent, _) = (sent + 1, std::thread::sleep(Duration::from_millis(1)));
+        assert!(sent < 5000, "the shell's screen never came");
+    }
+    for _ in 0..sent {
+        expect(&mut relay, MOUSE);
+    }
+    let refused = json!({"event": "refused", "why": "no wheel", "reason": "previous-control"});
+    assert_eq!([next(s), next(s)], [refused.clone(), refused]);
+    let screen = next(s);
+    assert_eq!(
+        (&screen["sequence"], &screen["scrolls"]),
+        (&json!(9), &json!(false))
+    );
+    // The refused ones sent nothing: the next request is the one made now.
+    act(s, json!({"act": "key", "key": "tab"}));
+    assert_eq!(expect(&mut relay, INPUT), b"\t");
+    kajo_client_close(s);
+}
+
+#[test]
 fn a_named_key_goes_as_typing_and_an_unknown_one_is_not_sent() {
     let (s, mut relay) = session();
     attached(s, &mut relay, b"controller", Some(b"receipt-v1"));
-    // Keys a phone keyboard lacks. Interrupt, Tab and Escape are single bytes; the
+    // Keys a phone keyboard lacks. Interrupt, Tab, Escape and Backspace are single bytes; the
     // arrows go by name, because the host knows which form the program asked for.
     for (key, kind, bytes) in [
         ("interrupt", INPUT, &b"\x03"[..]),
         ("tab", INPUT, b"\t"),
+        ("backtab", INPUT, b"\x1b[Z"),
         ("escape", INPUT, b"\x1b"),
+        ("backspace", INPUT, b"\x7f"),
         ("up", KEY, b"A"),
         ("down", KEY, b"B"),
         ("right", KEY, b"C"),
@@ -554,7 +789,7 @@ fn a_named_key_goes_as_typing_and_an_unknown_one_is_not_sent() {
     ] {
         assert_eq!(
             act(s, json!({"act": "key", "key": bad})),
-            json!({"error": "unknown key: use interrupt, tab, escape, up, down, left or right"})
+            json!({"error": "unknown key: use interrupt, tab, backtab, escape, backspace, up, down, left or right"})
         );
     }
     // The refused ones sent nothing: the next request is the one made now.
@@ -681,6 +916,9 @@ fn a_gap_on_an_open_relay_disconnects_once_and_a_fresh_view_observes_without_rep
     assert_eq!(live["status"], "live");
     assert_eq!(live["sequence"], 40);
     assert_eq!(live["text"], json!(["xy", "zz"]));
+    // An observer renews nothing. It only asked whether the relay listens.
+    let (kind, seq, _) = protocol::read(&mut other).unwrap();
+    assert_eq!((kind, seq), (RENEW, protocol::ASK_SEEN));
     // Leave both sockets open across a renewal interval, then check both directions.
     relay
         .set_read_timeout(Some(Duration::from_millis(2500)))
@@ -1058,6 +1296,110 @@ impl Write for FailsAfter {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+#[test]
+fn a_relay_that_listens_hears_what_the_viewer_has_and_may_join_updates() {
+    let (s, mut relay) = session();
+    attached(s, &mut relay, b"observer", Some(b"receipt-v1"));
+    relay
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let (kind, seq, _) = protocol::read(&mut relay).unwrap();
+    assert_eq!((kind, seq), (RENEW, protocol::ASK_SEEN));
+    // Nothing is said to one that does not listen.
+    say(&mut relay, ROWS, 6, &viewport("ab", "ef"));
+    assert_eq!(next(s)["sequence"], 6);
+    assert!(protocol::read(&mut relay).is_err());
+    say(&mut relay, protocol::SEEN, 0, &[]);
+    let (kind, seq, _) = protocol::read(&mut relay).unwrap();
+    assert_eq!((kind, seq), (protocol::SEEN, 6));
+    let joined = |first: u64, top: &str| [&first.to_le_bytes()[..], &viewport(top, "gh")].concat();
+    say(&mut relay, protocol::JOINED, 20, &joined(7, "xy"));
+    let screen = next(s);
+    assert_eq!(screen["sequence"], 20);
+    assert_eq!(screen["text"], json!(["xy", "gh"]));
+    let (kind, seq, _) = protocol::read(&mut relay).unwrap();
+    assert_eq!((kind, seq), (protocol::SEEN, 20));
+    // One that leaves an update out is a loss like any other.
+    say(&mut relay, protocol::JOINED, 30, &joined(22, "no"));
+    let lost = next(s);
+    assert_ne!(lost["status"], "live", "{lost}");
+    assert_ne!(lost["text"], json!(["no", "gh"]), "{lost}");
+    kajo_client_close(s);
+}
+
+/// A request side that takes so many writes, and then none for as long as the other end
+/// of its channel is there.
+struct StuckAfter(usize, std::sync::mpsc::Receiver<()>);
+impl Write for StuckAfter {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.0 == 0 {
+            let _ = self.1.recv();
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        self.0 -= 1;
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn what_arrives_is_shown_while_a_request_is_still_on_its_way() {
+    let (ours, mut relay) = UnixStream::pair().unwrap();
+    let (stuck, until) = std::sync::mpsc::channel();
+    let s = Session::open("h", ours, StuckAfter(2, until)).unwrap();
+    say(&mut relay, CAPS, 0, PROFILE);
+    say(&mut relay, ROWS, 5, &first_screen());
+    say(&mut relay, ACK, 0, b"observer");
+    say(&mut relay, protocol::SEEN, 0, &[]);
+    for (seq, top) in [(6, "xy"), (7, "zz")] {
+        // What it has seen of the one before waits, and this one is shown.
+        std::thread::sleep(Duration::from_millis(50));
+        say(&mut relay, ROWS, seq, &viewport(top, "gh"));
+        let begun = std::time::Instant::now();
+        while s.next(Duration::from_millis(100))["text"] != json!([top, "gh"]) {
+            assert!(begun.elapsed() < Duration::from_secs(3), "{top} never came");
+        }
+    }
+    say(&mut relay, END, 8, b"PTY ended");
+    let begun = std::time::Instant::now();
+    while s.next(Duration::from_millis(100))["status"] != "ended" {
+        assert!(begun.elapsed() < Duration::from_secs(3), "no end");
+    }
+    drop(stuck);
+}
+
+#[test]
+fn what_arrived_is_shown_even_if_the_relay_no_longer_hears() {
+    let (ours, mut relay) = UnixStream::pair().unwrap();
+    // The attach request and the questions arrive, and nothing after them.
+    let s = Session::open("h", ours, FailsAfter(2)).unwrap();
+    say(&mut relay, CAPS, 0, PROFILE);
+    say(&mut relay, ROWS, 5, &first_screen());
+    say(&mut relay, ACK, 0, b"observer");
+    say(&mut relay, protocol::SEEN, 0, &[]);
+    // Each of these would be answered. Then it ends, as after an exit.
+    for (seq, top) in [(6, "xy"), (7, "zz")] {
+        say(&mut relay, ROWS, seq, &viewport(top, "gh"));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    say(&mut relay, END, 8, b"PTY ended");
+    std::thread::sleep(Duration::from_millis(100));
+    drop(relay);
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    let last = loop {
+        assert!(std::time::Instant::now() < until, "no end");
+        let e = s.next(Duration::from_millis(500));
+        assert_ne!(e["status"], "last-seen", "{e}");
+        if e["status"] == "ended" {
+            break e;
+        }
+    };
+    assert_eq!(last["text"], json!(["zz", "gh"]), "{last}");
+    s.close();
 }
 
 #[test]
@@ -1611,6 +1953,15 @@ fn relay_answering(kind: u8, body: &str) -> String {
     format!("head -c 25 >/dev/null; printf '{frame}%s' '{body}'")
 }
 
+/// A relay from before `work`: it refuses that request as it did, and answers `list`.
+#[cfg(feature = "ssh")]
+fn older_relay(list: &str) -> String {
+    let refusal = "expected create, list, inspect, attach, stop, remove, history or result";
+    let say = |kind, body| relay_answering(kind, body).replace("head -c 25 >/dev/null; ", "");
+    let (refuse, answer) = (say(0, refusal), say(10, list));
+    format!("case $(head -c 25 | tail -c 8) in *work*) {refuse};; *list*) {answer};; esac")
+}
+
 #[cfg(feature = "ssh")]
 #[test]
 fn a_hosts_terminals_are_asked_over_ipv6_with_the_seed_key_and_a_refusal_is_said() {
@@ -1642,6 +1993,25 @@ fn a_hosts_terminals_are_asked_over_ipv6_with_the_seed_key_and_a_refusal_is_said
     assert_eq!(v["list"]["partial"], false);
     let v = ask(json!({"ask": "terminals", "ssh": route(relay_answering(0, "no store"))}));
     assert_eq!(v["error"], "the host refused: no store");
+    // An older host is asked for its terminals alone, and does not seem to have no work.
+    let v = ask(json!({"ask": "terminals", "ssh": route(older_relay(list))}));
+    assert_eq!(v["list"]["terminals"][0]["name"], "demo", "{v}");
+    assert!(v["list"].get("work").is_none(), "{v}");
+    // A hundred pieces of work with long reasons and folders, and a hundred warnings, fit.
+    let long = "x".repeat(6000);
+    let work = vec![json!({"intent": long, "directory": long}); 60];
+    let full = json!({"work": work, "terminals": []}).to_string();
+    let file = s.dir.join("full");
+    std::fs::write(&file, &full).unwrap();
+    let head = relay_answering(10, &full).replace(&format!("'{full}'"), "''");
+    let v = ask(json!({"ask": "terminals",
+        "ssh": route(format!("{head}; cat {}", file.display()))}));
+    assert_eq!(
+        v["list"]["work"].as_array().map(Vec::len),
+        Some(60),
+        "{}",
+        v["error"]
+    );
     // The host's words are shown without control characters and cut at 256.
     let noisy = format!("no\tst\u{7f}ore{}", "x".repeat(300));
     let v = ask(json!({"ask": "terminals", "ssh": route(relay_answering(0, &noisy))}));

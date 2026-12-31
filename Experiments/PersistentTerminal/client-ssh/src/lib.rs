@@ -34,6 +34,16 @@ use std::{
 /// channel is closed anyway: a command that ignores the end of its input must not keep
 /// the connection, its thread and the socket alive.
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
+/// After the end of a command's output, how long the host has to report how it ended.
+const LAST_WORD: Duration = Duration::from_millis(500);
+
+/// A network can go silent without an error. After this long without a byte from the host
+/// it is asked for a sign of life, and as long after that again. If nothing came by the
+/// third time the connection ends: 15 seconds in all.
+const QUIET: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5000 });
+/// How long the host has to answer [`HangUp::check`]. What still arrives before the answer
+/// starts it again: on a slow connection the answer waits behind it.
+const ANSWER: Duration = Duration::from_millis(if cfg!(test) { 600 } else { 3000 });
 
 /// Where and how to reach a host.
 pub struct Route {
@@ -291,6 +301,58 @@ pub struct Connection {
     pub input: PipeWriter,
     /// Ends the connection, gracefully if it can.
     pub hang_up: HangUp,
+    /// Why the command ended, once its output has.
+    pub ending: Ending,
+}
+
+/// What the host reported about a command that ended: its exit status, and the end of
+/// what it wrote to its error output.
+#[derive(Clone, Default)]
+pub struct Ending(Arc<Mutex<(Option<u32>, Vec<u8>)>>);
+
+/// Why a command ended without doing what it was asked.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Why {
+    /// The host has no such program, or may not run it: trying again changes nothing.
+    CannotRun(String),
+    Failed(String),
+}
+
+impl Ending {
+    /// The most of the error output that is kept.
+    const KEPT: usize = 4 * 1024;
+
+    /// Nothing if the host gave no reason: the connection was lost, or all went well.
+    pub fn why(&self) -> Option<Why> {
+        let ending = self.lock();
+        let exit = ending.0.filter(|exit| *exit != 0)?;
+        let said = String::from_utf8_lossy(&ending.1);
+        let last = said
+            .lines()
+            .map(|line| line.chars().filter(|c| !c.is_control()).take(256).collect())
+            .rfind(|line: &String| !line.trim().is_empty())
+            .unwrap_or_else(|| format!("exit status {exit}"));
+        // What every shell answers for a program it cannot run or cannot find.
+        Some(match exit {
+            126 | 127 => Why::CannotRun(last),
+            _ => Why::Failed(last),
+        })
+    }
+
+    fn said(&self, bytes: &[u8]) {
+        let said = &mut self.lock().1;
+        said.extend_from_slice(bytes);
+        let over = said.len().saturating_sub(Self::KEPT);
+        said.drain(..over);
+    }
+
+    fn exited(&self, status: u32) {
+        self.lock().0 = Some(status);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, (Option<u32>, Vec<u8>)> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 /// Gives the command `CLOSE_GRACE` to end; then the connection is given up, whatever
@@ -298,10 +360,21 @@ pub struct Connection {
 /// queued before it has been taken, which a host that stops reading can prevent: to be
 /// sure, hang up (the binding always does when a session closes).
 #[derive(Clone)]
-pub struct HangUp(Arc<tokio::sync::Notify>);
+pub struct HangUp(Arc<Asked>);
+#[derive(Default)]
+struct Asked {
+    end: tokio::sync::Notify,
+    check: tokio::sync::Notify,
+}
 impl HangUp {
     pub fn hang_up(&self) {
-        self.0.notify_one();
+        self.0.end.notify_one();
+    }
+    /// Asks the host for a sign of life and ends the connection if none comes soon. For
+    /// when the app has a reason to doubt it: it was away, or the network changed.
+    /// Returns at once.
+    pub fn check(&self) {
+        self.0.check.notify_one();
     }
 }
 
@@ -335,7 +408,11 @@ impl From<String> for ConnectError {
     }
 }
 
-fn relay_started(reply: Option<ChannelMsg>, early: &mut Vec<u8>) -> Result<bool, ConnectError> {
+fn relay_started(
+    reply: Option<ChannelMsg>,
+    early: &mut Vec<u8>,
+    ending: &Ending,
+) -> Result<bool, ConnectError> {
     match reply {
         Some(ChannelMsg::Success) => return Ok(true),
         Some(ChannelMsg::Failure) => {
@@ -344,6 +421,7 @@ fn relay_started(reply: Option<ChannelMsg>, early: &mut Vec<u8>) -> Result<bool,
             ));
         }
         Some(ChannelMsg::Data { data }) => early.extend_from_slice(&data),
+        Some(ChannelMsg::ExtendedData { data, .. }) => ending.said(&data),
         Some(ChannelMsg::Eof | ChannelMsg::Close) | None => {
             return Err(ConnectError::Transport(
                 "the connection ended before the relay started".into(),
@@ -377,8 +455,10 @@ pub fn connect_classified(route: &Route, timeout: Duration) -> Result<Connection
     let (output, to_app) = std::io::pipe().map_err(|e| e.to_string())?;
     let (from_app, input) = std::io::pipe().map_err(|e| e.to_string())?;
     let (ready, started) = mpsc::channel();
-    let hang_up = HangUp(Arc::new(tokio::sync::Notify::new()));
-    let ending = hang_up.0.clone();
+    let hang_up = HangUp(Arc::default());
+    let asked = hang_up.0.clone();
+    let ending = Ending::default();
+    let reported = ending.clone();
     let setup = Setup {
         address: route.address.clone(),
         user: route.user.clone(),
@@ -397,7 +477,7 @@ pub fn connect_classified(route: &Route, timeout: Duration) -> Result<Connection
                 Ok(r) => r,
                 Err(e) => return drop(ready.send(Err(e.to_string().into()))),
             };
-            runtime.block_on(run(setup, ready, to_app, from_app, ending));
+            runtime.block_on(run(setup, ready, to_app, from_app, asked, reported));
         })
         .map_err(|e| format!("could not start a thread: {e}"))?;
     match started.recv_timeout(timeout + Duration::from_secs(1)) {
@@ -405,6 +485,7 @@ pub fn connect_classified(route: &Route, timeout: Duration) -> Result<Connection
             output,
             input,
             hang_up,
+            ending,
         }),
         Ok(Err(why)) => Err(why),
         Err(_) => Err(ConnectError::Transport(
@@ -427,7 +508,8 @@ async fn run(
     ready: mpsc::Sender<Result<(), ConnectError>>,
     mut to_app: PipeWriter,
     mut from_app: PipeReader,
-    hang_up: Arc<tokio::sync::Notify>,
+    asked: Arc<Asked>,
+    ending: Ending,
 ) {
     let refused = Arc::new(AtomicBool::new(false));
     let handler = Pinned {
@@ -436,8 +518,8 @@ async fn run(
     };
     let started = tokio::time::timeout(setup.timeout, async {
         let config = Arc::new(Config {
-            keepalive_interval: Some(Duration::from_secs(10)),
-            keepalive_max: 3,
+            keepalive_interval: Some(QUIET),
+            keepalive_max: 2,
             nodelay: true,
             ..Default::default()
         });
@@ -469,7 +551,7 @@ async fn run(
         // Its first answer says whether the host runs it; output may come first.
         let mut early = Vec::new();
         loop {
-            if relay_started(channel.wait().await, &mut early)? {
+            if relay_started(channel.wait().await, &mut early, &ending)? {
                 break;
             }
         }
@@ -490,7 +572,7 @@ async fn run(
     }
     // The app's input, read on a thread of its own: a pipe read blocks.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
-    let input_ended = hang_up.clone();
+    let input_ended = asked.clone();
     let reading = thread::Builder::new()
         .name("kajo-ssh-input".into())
         .spawn(move || {
@@ -507,7 +589,7 @@ async fn run(
                     Err(_) => break,
                 }
             }
-            input_ended.notify_one();
+            input_ended.end.notify_one();
         });
     if reading.is_err() {
         return;
@@ -530,6 +612,9 @@ async fn run(
     // that stops reading) or a command still running (the host closes a channel only
     // once the command's output closes).
     let mut deadline: Option<tokio::time::Instant> = None;
+    // The answer that a check waits for, and until when.
+    let mut answer = None;
+    let mut until = tokio::time::Instant::now();
     loop {
         let grace = async {
             match deadline {
@@ -544,19 +629,36 @@ async fn run(
                     if to_app.write_all(&data).is_err() {
                         break;
                     }
+                    until = tokio::time::Instant::now() + ANSWER;
                 }
-                Some(ChannelMsg::Eof | ChannelMsg::Close) | None => break,
+                Some(ChannelMsg::ExtendedData { data, .. }) => ending.said(&data),
+                Some(ChannelMsg::ExitStatus { exit_status }) => ending.exited(exit_status),
+                // The exit status may come after the end of the output.
+                Some(ChannelMsg::Eof) => {
+                    let last = tokio::time::Instant::now() + LAST_WORD;
+                    deadline = Some(deadline.map_or(last, |d| d.min(last)));
+                }
+                Some(ChannelMsg::Close) | None => break,
                 Some(_) => {}
             },
             _ = give_up.notified() => break,
-            _ = hang_up.notified(), if deadline.is_none() => {
+            _ = asked.end.notified(), if deadline.is_none() => {
                 deadline = Some(tokio::time::Instant::now() + CLOSE_GRACE);
             }
+            _ = asked.check.notified(), if answer.is_none() => {
+                answer = Some(Box::pin(session.send_ping()));
+                until = tokio::time::Instant::now() + ANSWER;
+            }
+            _ = async { answer.as_mut().expect("asked").await }, if answer.is_some() => {
+                answer = None;
+            }
+            _ = tokio::time::sleep_until(until), if answer.is_some() => break,
             _ = grace => break,
         }
     }
     // The app sees the end of the output; the host sees the connection go.
     drop(to_app);
+    drop(answer);
     sending.abort();
     let _ = session
         .disconnect(russh::Disconnect::ByApplication, "", "")

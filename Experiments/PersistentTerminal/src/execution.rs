@@ -1,5 +1,8 @@
 //! Single-threaded PTY and Ghostty state. No registry, lease, socket or renderer.
-use super::{Engine, PTY_WRITE, REPLY_FAILED, REPLY_PENDING, RETRY_MIN, bad, engine, io, terminal};
+use super::{
+    Engine, Hand, PTY_WRITE, REPLY_FAILED, REPLY_PENDING, RETRY_MIN, TOO_LONG, bad, engine, io,
+    terminal,
+};
 use crate::wire::{LOCAL_LIMIT, RowSet};
 use std::{
     fs::File,
@@ -35,6 +38,8 @@ pub(super) struct Execution {
     pub retired: bool,
     reply_failed: bool,
     pub retry_delay: Duration,
+    /// What was written of an unfinished line, for a program that reads whole lines.
+    pub line: io::Line,
 }
 
 impl Execution {
@@ -54,6 +59,7 @@ impl Execution {
             retired: false,
             reply_failed: false,
             retry_delay: RETRY_MIN,
+            line: Default::default(),
         }
     }
     pub fn feed(&mut self, data: &[u8]) {
@@ -79,8 +85,11 @@ impl Execution {
             return;
         }
         if !self.eof && !self.retired && !self.reply_failed {
-            let (done, error) =
-                io::write_counted(&self.master, &self.term.pending_replies(), Duration::ZERO);
+            let keys = io::line_keys(&self.master);
+            let replies = self.term.pending_replies();
+            let (done, error) = io::write_counted(&self.master, &replies, Duration::ZERO);
+            self.line.wrote(&replies[..done], keys.as_ref());
+            drop(replies);
             self.term.consume_replies(done);
             if error.is_none() {
                 self.retry_delay = if done > 0 {
@@ -112,7 +121,13 @@ impl Execution {
 
     pub fn input(&mut self, bytes: &[u8]) -> Result<()> {
         self.before_input().map_err(bad)?;
-        io::write_within(&self.master, bytes, PTY_WRITE)
+        let keys = io::line_keys(&self.master);
+        if (keys.as_ref()).is_some_and(|keys| !self.line.takes(bytes, keys)) {
+            return Err(bad(TOO_LONG));
+        }
+        let (done, error) = io::write_counted(&self.master, bytes, PTY_WRITE);
+        self.line.wrote(&bytes[..done], keys.as_ref());
+        io::all_written(done, bytes.len(), error)
     }
 
     pub fn key(&mut self, key: &[u8]) -> Result<()> {
@@ -145,8 +160,85 @@ impl Execution {
         Ok(bytes)
     }
 
+    /// What a key sends to a program that asked for the Kitty keyboard protocol, or
+    /// `None` if the program in front did not.
+    pub(super) fn press_bytes(&self, key: &super::Key) -> Result<Option<Vec<u8>>> {
+        if self.term.keyboard()? == 0 {
+            return Ok(None);
+        }
+        self.term.key(key).map(Some)
+    }
+
+    /// What a pointer event sends to a program that follows the mouse, in
+    /// xterm's button codes. Nothing if the program did not ask for this
+    /// kind: a queued event may outlive the program or its grid.
+    pub(super) fn pointer_bytes(&self, button: u8, up: bool, x: u16, y: u16) -> Result<Vec<u8>> {
+        let screen = self.term.screen()?;
+        let needed = match button & !28 {
+            35 => 3,
+            32..=34 => 2,
+            _ => 1,
+        };
+        if screen.tracking < needed || x > screen.cols || y > screen.rows {
+            return Ok(Vec::new());
+        }
+        self.mouse_bytes(button, up.into(), x, y)
+    }
+
+    /// The arrow keys that stand for `rows` turned on the wheel, up when
+    /// negative, in a full-screen program that does not follow the mouse. A program may have
+    /// begun to since the wheel was turned.
+    pub(super) fn wheel_bytes(&self, rows: i32) -> Result<Vec<u8>> {
+        let key = self.wheel_key(rows < 0)?.unwrap_or_default();
+        Ok(key.repeat(rows.unsigned_abs().min(60) as usize))
+    }
+
+    /// Say to the program what a pane's keys and mouse did. What only passes is dropped if the
+    /// program does not read. Anything else was typed, and fails as that does.
+    pub(super) fn hand(&mut self, hand: &Hand) -> Result<()> {
+        let bytes = hand.bytes(self)?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if !hand.passes() {
+            return self.input(&bytes);
+        }
+        if !matches!(self.input_ready(), Ok(true)) {
+            return Ok(());
+        }
+        // Movement alone must not fill a line that the program reads as a whole.
+        let keys = io::line_keys(&self.master);
+        if (keys.as_ref()).is_some_and(|keys| !self.line.takes(&bytes, keys)) {
+            return Ok(());
+        }
+        // What is wrong with the terminal, whoever types next hears.
+        let (done, _) = io::write_counted(&self.master, &bytes, Duration::ZERO);
+        self.line.wrote(&bytes[..done], keys.as_ref());
+        if done > 0 {
+            // Half of it would garble what comes after it.
+            self.term.owe(&bytes[done..]);
+        }
+        Ok(())
+    }
+
+    /// A pointer event of a viewer. Only here is it known what the program wants at the
+    /// moment the wheel arrives: a viewer that sent arrow keys itself could type them into
+    /// the shell a program has just left.
     pub fn mouse(&mut self, button: u8, end: u8, x: u16, y: u16) -> Result<()> {
+        if let (64 | 65, 0, Some(key)) = (button, end, self.wheel_key(button == 64)?) {
+            return self.input(&key);
+        }
         self.input(&self.mouse_bytes(button, end, x, y)?)
+    }
+
+    /// The arrow key that stands for one row of the wheel in a full-screen program that does
+    /// not follow the mouse, unless it wants none (mode 1007).
+    fn wheel_key(&self, up: bool) -> Result<Option<Vec<u8>>> {
+        let screen = self.term.screen()?;
+        if screen.tracking != 0 || !screen.alternate || !self.term.alternate_scroll()? {
+            return Ok(None);
+        }
+        self.key_bytes(if up { b"A" } else { b"B" }).map(Some)
     }
 
     pub(super) fn mouse_bytes(&self, button: u8, end: u8, x: u16, y: u16) -> Result<Vec<u8>> {
@@ -182,6 +274,10 @@ impl Execution {
         Ok(bytes)
     }
 
+    /// The process ID of the shell, until it is known to have ended.
+    pub(super) fn shell(&self) -> Option<u32> {
+        self.status.is_none().then(|| self.child.id())
+    }
     pub fn resize(&mut self, c: u16, rows: u16, limit: [u16; 2]) -> Result<()> {
         if !(10..=limit[0]).contains(&c) || !(2..=limit[1]).contains(&rows) {
             return Err(bad("size outside limits"));
@@ -288,7 +384,7 @@ pub enum Mark {
 }
 
 /// Where a search stands. Zeros if it found nothing.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Matches {
     /// Which match is selected, counted from the newest.
     pub at: usize,
@@ -329,12 +425,21 @@ struct Surface {
     marks: super::marks::Marks,
     view: u32,
     marked: Option<super::Marked>,
+    /// What the engine looked at and `take` did not read yet: the state of the grid, and
+    /// of the row below it.
+    seen: Option<[[u16; 10]; 2]>,
 }
 
 impl Surface {
     fn refresh(&mut self, term: &mut Engine) -> Result<()> {
+        self.look(term)?;
+        self.take(term)
+    }
+
+    /// Keeps the view as it is now, to be read by `take` after more output. That costs a
+    /// program little that draws many more frames than anyone can see.
+    fn look(&mut self, term: &mut Engine) -> Result<()> {
         self.found = found(term)?;
-        let old = self.grid.meta;
         let mut meta = super::metadata(&term.screen()?);
         // The engine places the cursor on the running screen. Move it with a
         // view that is scrolled up, until it leaves the grid.
@@ -359,10 +464,26 @@ impl Surface {
                 next
             }
         };
+        term.look()?;
+        let shown = usize::from(meta[1]) + usize::from(self.part > 0);
+        (self.view, self.marked) = self.marks.show(term, shown, meta[0])?;
+        self.seen = Some([meta, next]);
+        if self.part > 0 {
+            // The row below is only there now.
+            self.take(term)?;
+        }
+        Ok(())
+    }
+
+    fn take(&mut self, term: &mut Engine) -> Result<()> {
+        let Some([meta, next]) = self.seen.take() else {
+            return Ok(());
+        };
+        let old = self.grid.meta;
         // Extracting rows consumes the engine's dirty flags. On any failure
         // rebuild from a full cut, never apply a delta to a stale base.
         let full = !std::mem::take(&mut self.valid) || old[..2] != meta[..2] || old[4] != meta[4];
-        let rows = term.rows(full, super::row_capacity(meta[0]), super::append_cell)?;
+        let rows = term.seen_rows(full, super::row_capacity(meta[0]), super::append_cell)?;
         if full && rows.len() != usize::from(meta[1]) {
             return Err(bad("incomplete viewport"));
         }
@@ -397,7 +518,6 @@ impl Surface {
                 self.below = Some(below);
             }
         }
-        (self.view, self.marked) = self.marks.show(term, &self.grid, self.below.as_ref())?;
         Ok(())
     }
 
@@ -451,6 +571,55 @@ impl FrameClock {
     }
 }
 
+/// How long a program can take for a frame that it wants shown only as a whole.
+pub(super) const WHOLE: Duration = Duration::from_secs(1);
+const FRAME_BEGINS: &[u8] = b"\x1b[?2026h";
+
+/// Where the last such frame begins in this output.
+pub(super) fn last_frame(output: &[u8]) -> Option<usize> {
+    let size = FRAME_BEGINS.len();
+    output
+        .windows(size)
+        .rposition(|bytes| bytes == FRAME_BEGINS)
+}
+
+/// A frame that the program has not finished.
+#[derive(Default)]
+struct Held {
+    since: Option<Instant>,
+    /// The surface has the screen from before it, which was not presented yet.
+    whole: bool,
+    /// The same, and the viewer was not told.
+    fresh: bool,
+    /// There is output that the viewer was not told of.
+    withheld: bool,
+    /// The end of the last block, as the mark can be cut in two.
+    tail: Vec<u8>,
+}
+
+impl Held {
+    /// Where to stop feeding this block to look at a whole screen.
+    fn begins(&mut self, block: &[u8]) -> Option<usize> {
+        let most = FRAME_BEGINS.len() - 1;
+        let head = &block[..block.len().min(most)];
+        self.tail.extend(head);
+        let cut = last_frame(&self.tail).map(|_| 0);
+        if block.len() >= most {
+            self.tail.clear();
+            self.tail.extend(&block[block.len() - most..]);
+        } else {
+            self.tail.drain(..self.tail.len().saturating_sub(most));
+        }
+        last_frame(block).or(cut)
+    }
+}
+
+/// How long a line that the terminal would cut waits for a shell to start. A program that
+/// reads whole lines for good then gets what the system leaves of it, as anywhere else.
+const LINE_PATIENCE: Duration = Duration::from_secs(3);
+/// How often to look whether it can go.
+pub(super) const LINE_LOOK: i32 = 10;
+
 /// Where the selected match is in the view, cut to its first row.
 fn found(term: &mut Engine) -> Result<Option<Found>> {
     let Some([from, to]) = term.searched()? else {
@@ -465,13 +634,11 @@ fn found(term: &mut Engine) -> Result<Option<Found>> {
     Ok(Some([start, (end, to.1)]))
 }
 
-/// A local terminal owned by one desktop worker. Construct, pump, write and
-/// drop it on that worker, never on a UI thread. There is no detached owner.
-/// Give this worker sole responsibility for waiting on its child.
-pub struct Direct {
+/// How one viewer reads a terminal: where its view is, what it selected and what it looks
+/// for. None of it reaches the program.
+#[derive(Default)]
+pub(crate) struct Reading {
     surface: Surface,
-    clock: FrameClock,
-    deferred: bool,
     /// Which ways to go, up or down, once the running search has seen enough.
     finding: Vec<bool>,
     /// What the search is for, and whether it has seen everything.
@@ -480,10 +647,197 @@ pub struct Direct {
     /// above the running screen, of how many, and the part of one.
     #[cfg(target_os = "macos")]
     unseen: Option<((usize, usize), u16)>,
+}
+
+impl Reading {
+    pub(crate) fn before_resize(&mut self, term: &Engine) -> Result<()> {
+        // The engine begins its search again.
+        self.sought.1 = false;
+        self.surface.marks.end_if_changed(term)
+    }
+
+    pub(crate) fn resized(&mut self, term: &Engine) -> Result<()> {
+        self.surface.marks.resized(term)
+    }
+
+    /// Forget the searches without an answer, so that none moves the view later.
+    pub(crate) fn stop_finding(&mut self) {
+        self.finding.clear();
+    }
+
+    /// It sees the running screen as everybody does: it stands there, and has selected
+    /// nothing and looks for nothing.
+    pub(crate) fn rests(&self, term: &Engine) -> Result<bool> {
+        let marks = self.surface.marks.any();
+        Ok(!marks && self.sought.0.is_empty() && term.scrolled()?.0 == 0)
+    }
+
+    /// See [`Marks::number`].
+    pub(crate) fn number(&mut self) -> &mut u32 {
+        self.surface.marks.number()
+    }
+
+    /// The number here of a view that was shown elsewhere, by its first row now.
+    pub(crate) fn adopt(&mut self, term: &Engine, first: (usize, usize)) -> Result<u32> {
+        self.surface.marks.adopt(term, first)
+    }
+
+    /// The whole view, for a viewer that cannot be told of changes alone.
+    pub(crate) fn show(&mut self, term: &mut Engine) -> Result<Presentation<'_>> {
+        self.surface.valid = false;
+        self.surface.refresh(term)?;
+        Ok(self.surface.present())
+    }
+
+    /// Scroll the view by parts of a [`ROW`], up when negative. True if it
+    /// moved. Works after the shell has ended, because it sends nothing.
+    pub(crate) fn scroll(&mut self, term: &mut Engine, by: i32) -> Result<bool> {
+        self.move_view(term, |from| from - i64::from(by))
+    }
+
+    /// Move the view to a place above the running screen, in parts of a [`ROW`].
+    pub(crate) fn scroll_to(&mut self, term: &mut Engine, up: i64) -> Result<bool> {
+        self.move_view(term, |_| up)
+    }
+
+    fn move_view(&mut self, term: &mut Engine, to: impl FnOnce(i64) -> i64) -> Result<bool> {
+        let row = i64::from(ROW);
+        let (up, most) = term.scrolled()?;
+        // The engine stands on the row at the top edge, or the one just above
+        // it. So even a view less than a row up is held still.
+        let part = if up == 0 { 0 } else { self.surface.part };
+        let from = up as i64 * row - i64::from(part);
+        let to = to(from).clamp(0, most as i64 * row);
+        let rows = (to + row - 1) / row;
+        term.scroll((up as i64 - rows) as i32)?;
+        self.surface.part = (rows * row - to) as u16;
+        // Every row may show another line now.
+        self.surface.valid &= to == from;
+        Ok(to != from)
+    }
+
+    /// Change what is selected. The next view shows it.
+    pub(crate) fn mark(&mut self, term: &Engine, mark: Mark) -> Result<()> {
+        let marks = &mut self.surface.marks;
+        match mark {
+            Mark::From { view, at, text } => marks.begin(term, view, at, text.as_deref()),
+            Mark::To { view, at } => marks.extend(term, view, at),
+            Mark::All => marks.all(term),
+            Mark::Clear => {
+                marks.clear();
+                Ok(())
+            }
+        }
+    }
+
+    /// The selected text, with what is not in view.
+    pub(crate) fn marked_text(&mut self, term: &Engine) -> Result<Option<String>> {
+        self.surface.marks.text(term)
+    }
+
+    /// Go to the next match of `text`, up or down, once `find_step` has looked
+    /// far enough. Asking again before that goes further. An empty text ends
+    /// the search.
+    pub(crate) fn find(&mut self, term: &mut Engine, text: &str, up: bool) -> Result<()> {
+        term.search(text)?;
+        if self.sought.0 != text {
+            term.search_anew();
+            self.sought = (text.to_owned(), false);
+            self.finding.clear();
+        }
+        if !text.is_empty() {
+            self.finding.push(up);
+        }
+        Ok(())
+    }
+
+    /// A search has no answer yet: `find_step` is due.
+    pub(crate) fn searching(&self) -> bool {
+        !self.finding.is_empty()
+    }
+
+    /// Go back to where the view was before the answers that the viewer never showed.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn go_back(&mut self, term: &mut Engine) -> Result<()> {
+        if let Some(((up, most), part)) = self.unseen.take() {
+            let (now, all) = term.scrolled()?;
+            // Output since then is below a view that was scrolled up.
+            let to = if up == 0 {
+                0
+            } else {
+                (up + all).saturating_sub(most)
+            };
+            term.scroll((now as i64 - to as i64) as i32)?;
+            self.surface.part = part;
+            self.surface.valid = false;
+        }
+        Ok(())
+    }
+
+    /// Search for a moment. When that ends the search, the answer is where
+    /// it stands now.
+    pub(crate) fn find_step(&mut self, term: &mut Engine) -> Result<Option<Matches>> {
+        if self.finding.is_empty() {
+            return Ok(None);
+        }
+        let start = Instant::now();
+        // It learns only here that there is more output, or a new width. After that this can
+        // be None until the search has come that far.
+        term.search_feed()?;
+        let at = term.search_at()?;
+        loop {
+            // The total can be less than before.
+            let ahead = at.map(|at| term.search_total().map(|total| total.saturating_sub(at)));
+            if ahead
+                .transpose()?
+                .is_some_and(|ahead| ahead > AHEAD.max(self.finding.len()))
+            {
+                break;
+            }
+            if term.search_step()? {
+                self.sought.1 = true;
+                break;
+            }
+            if start.elapsed() > Duration::from_millis(2) {
+                return Ok(None);
+            }
+        }
+        let before = term.scrolled()?;
+        #[cfg(target_os = "macos")]
+        self.unseen.get_or_insert((before, self.surface.part));
+        // This also looks at what arrived since.
+        let ways = std::mem::take(&mut self.finding);
+        let (at, total, moved) = term.search_go(&ways, self.sought.1)?;
+        if moved {
+            // Rows line up with the top edge, so none of the match is cut off.
+            self.surface.part = 0;
+            self.surface.valid = false;
+            // With its surroundings, rather than at the edge.
+            if term.scrolled()? != before
+                && let Some([(y, _), _]) = found(term)?
+            {
+                term.scroll(y as i32 - i32::from(term.screen()?.rows / 2))?;
+            }
+        }
+        let more = !self.sought.1;
+        Ok(Some(Matches { at, total, more }))
+    }
+}
+
+/// A local terminal owned by one desktop worker. Construct, pump, write and
+/// drop it on that worker, never on a UI thread. There is no detached owner.
+/// Give this worker sole responsibility for waiting on its child.
+pub struct Direct {
+    reading: Reading,
+    clock: FrameClock,
+    deferred: bool,
+    held: Held,
     // Taken only on drop, to close the master before waiting for the child.
     inner: Option<Execution>,
     // Keep reports behind a partial input, without owning a second copy.
     remaining: usize,
+    /// Since when input waits because a line of it is too long.
+    long: Option<Instant>,
 }
 
 /// Whether nothing but shells runs in this process group, as at a prompt. A pager in a
@@ -525,14 +879,12 @@ impl Direct {
     pub fn spawn(cmd: Command) -> Result<Self> {
         Ok(Self {
             inner: Some(Execution::spawn(cmd)?),
-            surface: Surface::default(),
+            reading: Reading::default(),
             clock: FrameClock::default(),
             deferred: false,
-            finding: Vec::new(),
-            sought: Default::default(),
-            #[cfg(target_os = "macos")]
-            unseen: None,
+            held: Held::default(),
             remaining: 0,
+            long: None,
         })
     }
     pub fn pid(&self) -> u32 {
@@ -602,18 +954,26 @@ impl Direct {
         listen: bool,
     ) -> Result<bool> {
         let ended = self.ended();
+        let patience = self.patience(500);
+        // The terminal takes bytes all the time, but the program is not ready for them.
+        let waits = writing && self.line_waits();
         let e = self.inner.as_mut().unwrap();
         let replies = self.remaining == 0 && !e.term.pending_replies().is_empty();
         // A descendant can hold the PTY open silently after leader exit.
         // Keep reaping bounded, but don't wake for queued keys behind a suffix.
         let timeout = if replies {
-            e.retry_delay.as_millis() as i32
+            patience.min(e.retry_delay.as_millis() as i32)
         } else {
-            500
+            patience
         };
         let timeout = self.clock.timeout(Instant::now(), self.deferred, timeout);
+        let timeout = if waits {
+            timeout.min(LINE_LOOK)
+        } else {
+            timeout
+        };
         // A search goes on between two looks at the terminal and the viewer.
-        let timeout = match self.finding.is_empty() {
+        let timeout = match self.reading.finding.is_empty() {
             // Only the viewer can want something now.
             true if ended => -1,
             true => timeout,
@@ -623,7 +983,7 @@ impl Direct {
             libc::pollfd {
                 fd: if ended { -1 } else { e.master.as_raw_fd() },
                 events: libc::POLLIN
-                    | if writing && !replies {
+                    | if writing && !replies && !waits {
                         libc::POLLOUT
                     } else {
                         0
@@ -722,9 +1082,29 @@ impl Direct {
         )
         .inspect_err(|_| e.retired = true)?;
         match block {
-            Some(0) => e.end(),
-            Some(n) if self.remaining != 0 => e.term.feed(&buf[..n]),
-            Some(n) => e.feed(&buf[..n]),
+            Some(0) => {
+                e.end();
+                (self.held.whole, self.held.fresh) = (false, false);
+            }
+            Some(n) => {
+                let begins = self.held.begins(&buf[..n]);
+                let (seen, rest) = buf[..n].split_at(begins.unwrap_or(0));
+                e.term.feed(seen);
+                if begins.is_some() && !e.term.held()? {
+                    // One that draws without a rest is never seen between two frames.
+                    self.reading.surface.look(&mut e.term)?;
+                    self.held.since = None;
+                    (self.held.whole, self.held.fresh) = (true, true);
+                }
+                e.term.feed(rest);
+                if self.held.whole && !e.term.held()? {
+                    // There is a newer whole one.
+                    (self.held.whole, self.held.fresh) = (false, false);
+                }
+                if self.remaining == 0 {
+                    e.flush_replies();
+                }
+            }
             None if self.remaining == 0 => e.flush_replies(),
             None => (),
         }
@@ -745,10 +1125,8 @@ impl Direct {
         self.live()
     }
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
-        // The engine begins its search again.
-        self.sought.1 = false;
-        let (marks, e) = (&mut self.surface.marks, self.inner.as_mut().unwrap());
-        marks.end_if_changed(&e.term)?;
+        let (reading, e) = (&mut self.reading, self.inner.as_mut().unwrap());
+        reading.before_resize(&e.term)?;
         let gone = |e: &Execution| e.eof || e.status.is_some() && !e.retired;
         if !gone(e) {
             let told = if self.remaining != 0 {
@@ -759,7 +1137,7 @@ impl Direct {
                 e.resize(cols, rows, LOCAL_LIMIT)
             };
             if told.is_ok() {
-                return marks.resized(&e.term);
+                return reading.resized(&e.term);
             }
             // The shell can end at any moment, also just now.
             e.reap()?;
@@ -777,7 +1155,7 @@ impl Direct {
             let _ = io::size(&e.master, cols, rows);
         }
         e.term.resize(cols, rows)?;
-        marks.resized(&e.term)
+        reading.resized(&e.term)
     }
 
     /// After the end: let go of the terminal and of its program, and keep what it left to
@@ -804,17 +1182,34 @@ impl Direct {
         if remaining == 0 && !e.input_ready().map_err(bad)? {
             return Ok(0);
         }
+        let keys = io::line_keys(&e.master);
+        // A line that is too long already has waited once.
+        let too_long = |keys| !e.line.cut && !e.line.takes(bytes, keys);
+        if remaining == 0 && keys.as_ref().is_some_and(too_long) {
+            let since = *self.long.get_or_insert_with(Instant::now);
+            if since.elapsed() < LINE_PATIENCE {
+                return Ok(0);
+            }
+        }
+        let e = self.live()?;
         let written = match (&e.master).write(bytes) {
             Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
                 return Ok(0);
             }
             result => result?,
         };
+        e.line.wrote(&bytes[..written], keys.as_ref());
         if written == bytes.len() {
             e.flush_replies();
         }
         self.remaining = bytes.len() - written;
+        // Not before: the terminal can be full, and the wait does not begin again.
+        self.long = None;
         Ok(written)
+    }
+    /// Whether the input waits until the program can take a line of its length.
+    pub(super) fn line_waits(&self) -> bool {
+        self.long.is_some()
     }
     /// Encode the entire paste for one try_input sequence. A mode change
     /// during the paste must not remove its closing delimiter.
@@ -837,11 +1232,7 @@ impl Direct {
     /// What a key sends to a program that asked for the Kitty keyboard protocol, or
     /// `None` if the program in front did not.
     pub fn press_bytes(&mut self, key: &super::Key) -> Result<Option<Vec<u8>>> {
-        let term = &self.idle()?.term;
-        if term.keyboard()? == 0 {
-            return Ok(None);
-        }
-        term.key(key).map(Some)
+        self.idle()?.press_bytes(key)
     }
 
     /// A cursor key (A/B/C/D/H/F).
@@ -854,31 +1245,14 @@ impl Direct {
     pub fn mouse(&mut self, button: u8, release: bool, x: u16, y: u16) -> Result<()> {
         self.idle()?.mouse(button, release.into(), x, y)
     }
-    /// What a pointer event sends to a program that follows the mouse, in
-    /// xterm's button codes. Nothing if the program did not ask for this
-    /// kind: a queued event may outlive the program or its grid.
+    /// What a pointer event sends to the program, in xterm's button codes. Often nothing.
     pub fn pointer_bytes(&mut self, button: u8, up: bool, x: u16, y: u16) -> Result<Vec<u8>> {
         let e = self.inner.as_ref().unwrap();
-        let screen = e.term.screen()?;
-        let needed = match button & !28 {
-            35 => 3,
-            32..=34 => 2,
-            _ => 1,
-        };
-        if screen.tracking < needed || x > screen.cols || y > screen.rows {
-            return Ok(Vec::new());
-        }
-        e.mouse_bytes(button, up.into(), x, y)
+        e.pointer_bytes(button, up, x, y)
     }
-    /// The arrow keys that stand for `rows` turned on the wheel, up when
-    /// negative, in a full-screen program that does not follow the mouse.
+    /// What turning the wheel sends to a program that does not follow the mouse.
     pub fn wheel_bytes(&mut self, rows: i32) -> Result<Vec<u8>> {
-        let e = self.inner.as_ref().unwrap();
-        if !e.term.screen()?.alternate || !e.term.alternate_scroll()? {
-            return Ok(Vec::new());
-        }
-        let key = e.key_bytes(if rows < 0 { b"A" } else { b"B" })?;
-        Ok(key.repeat(rows.unsigned_abs().min(60) as usize))
+        self.inner.as_ref().unwrap().wheel_bytes(rows)
     }
     /// Tell programs that ask what the view's text, ground and cursor look like.
     pub fn show_in(&mut self, colors: [[u8; 3]; 3]) -> Result<()> {
@@ -889,158 +1263,76 @@ impl Direct {
     /// drops the oldest at once.
     pub fn keep_rows(&mut self, rows: usize) -> Result<()> {
         // A view of dropped rows now shows others.
-        self.surface.valid = false;
+        self.reading.surface.valid = false;
         self.inner.as_mut().unwrap().term.keep_rows(rows)
+    }
+
+    fn read(&mut self) -> (&mut Reading, &mut Engine) {
+        (&mut self.reading, &mut self.inner.as_mut().unwrap().term)
     }
 
     /// Scroll the view by parts of a [`ROW`], up when negative. True if it
     /// moved. Works after the shell has ended, because it sends nothing.
     pub fn scroll(&mut self, by: i32) -> Result<bool> {
-        self.move_view(|from| from - i64::from(by))
+        let (reading, term) = self.read();
+        reading.scroll(term, by)
     }
 
     /// Move the view to a place above the running screen, in parts of a [`ROW`].
     pub fn scroll_to(&mut self, up: i64) -> Result<bool> {
-        self.move_view(|_| up)
-    }
-
-    fn move_view(&mut self, to: impl FnOnce(i64) -> i64) -> Result<bool> {
-        let term = &mut self.inner.as_mut().unwrap().term;
-        let row = i64::from(ROW);
-        let (up, most) = term.scrolled()?;
-        // The engine stands on the row at the top edge, or the one just above
-        // it. So even a view less than a row up is held still.
-        let part = if up == 0 { 0 } else { self.surface.part };
-        let from = up as i64 * row - i64::from(part);
-        let to = to(from).clamp(0, most as i64 * row);
-        let rows = (to + row - 1) / row;
-        term.scroll((up as i64 - rows) as i32)?;
-        self.surface.part = (rows * row - to) as u16;
-        // Every row may show another line now.
-        self.surface.valid &= to == from;
-        Ok(to != from)
+        let (reading, term) = self.read();
+        reading.scroll_to(term, up)
     }
 
     /// Change what is selected. The next view shows it.
     pub fn mark(&mut self, mark: Mark) -> Result<()> {
-        let (marks, term) = (&mut self.surface.marks, &self.inner.as_ref().unwrap().term);
-        match mark {
-            Mark::From { view, at, text } => marks.begin(term, view, at, text.as_deref()),
-            Mark::To { view, at } => marks.extend(term, view, at),
-            Mark::All => marks.all(term),
-            Mark::Clear => {
-                marks.clear();
-                Ok(())
-            }
-        }
+        let (reading, term) = self.read();
+        reading.mark(term, mark)
     }
 
     /// The selected text, with what is not in view.
     pub fn marked_text(&mut self) -> Result<Option<String>> {
-        let term = &self.inner.as_ref().unwrap().term;
-        self.surface.marks.text(term)
+        let (reading, term) = self.read();
+        reading.marked_text(term)
     }
 
     /// Go to the next match of `text`, up or down, once `find_step` has looked
     /// far enough. Asking again before that goes further. An empty text ends
     /// the search.
     pub fn find(&mut self, text: &str, up: bool) -> Result<()> {
-        self.inner.as_mut().unwrap().term.search(text)?;
-        if self.sought.0 != text {
-            self.inner.as_mut().unwrap().term.search_anew();
-            self.sought = (text.to_owned(), false);
-            self.finding.clear();
-        }
-        if !text.is_empty() {
-            self.finding.push(up);
-        }
-        Ok(())
+        let (reading, term) = self.read();
+        reading.find(term, text, up)
     }
 
     /// A search has no answer yet: `find_step` is due.
     #[cfg(target_os = "macos")]
     pub(crate) fn searching(&self) -> bool {
-        !self.finding.is_empty()
+        self.reading.searching()
     }
 
     /// The viewer has shown every answer up to now.
     #[cfg(target_os = "macos")]
     pub(crate) fn seen(&mut self) {
-        self.unseen = None;
+        self.reading.unseen = None;
     }
 
     /// Go back to where the view was before the answers that the viewer never showed.
     #[cfg(target_os = "macos")]
     pub(crate) fn go_back(&mut self) -> Result<()> {
-        if let Some(((up, most), part)) = self.unseen.take() {
-            let term = &mut self.inner.as_mut().unwrap().term;
-            let (now, all) = term.scrolled()?;
-            // Output since then is below a view that was scrolled up.
-            let to = if up == 0 {
-                0
-            } else {
-                (up + all).saturating_sub(most)
-            };
-            term.scroll((now as i64 - to as i64) as i32)?;
-            self.surface.part = part;
-            self.surface.valid = false;
-        }
-        Ok(())
+        let (reading, term) = self.read();
+        reading.go_back(term)
     }
 
     /// Forget the searches without an answer, so that none moves the view later.
     pub fn stop_finding(&mut self) {
-        self.finding.clear();
+        self.reading.stop_finding();
     }
 
     /// Search for a moment. When that ends the search, the answer is where
     /// it stands now.
     pub fn find_step(&mut self) -> Result<Option<Matches>> {
-        if self.finding.is_empty() {
-            return Ok(None);
-        }
-        let term = &mut self.inner.as_mut().unwrap().term;
-        let start = Instant::now();
-        // It learns only here that there is more output, or a new width. After that this can
-        // be None until the search has come that far.
-        term.search_feed()?;
-        let at = term.search_at()?;
-        loop {
-            // The total can be less than before.
-            let ahead = at.map(|at| term.search_total().map(|total| total.saturating_sub(at)));
-            if ahead
-                .transpose()?
-                .is_some_and(|ahead| ahead > AHEAD.max(self.finding.len()))
-            {
-                break;
-            }
-            if term.search_step()? {
-                self.sought.1 = true;
-                break;
-            }
-            if start.elapsed() > Duration::from_millis(2) {
-                return Ok(None);
-            }
-        }
-        let before = term.scrolled()?;
-        #[cfg(target_os = "macos")]
-        self.unseen.get_or_insert((before, self.surface.part));
-        // This also looks at what arrived since.
-        let ways = std::mem::take(&mut self.finding);
-        let (at, total, moved) = term.search_go(&ways, self.sought.1)?;
-        if moved {
-            // Rows line up with the top edge, so none of the match is cut off.
-            self.surface.part = 0;
-            self.surface.valid = false;
-            // With its surroundings, rather than at the edge.
-            if term.scrolled()? != before
-                && let Some([(y, _), _]) = found(term)?
-            {
-                term.scroll(y as i32 - i32::from(term.screen()?.rows / 2))?;
-            }
-        }
-        let more = !self.sought.1;
-        Ok(Some(Matches { at, total, more }))
+        let (reading, term) = self.read();
+        reading.find_step(term)
     }
 
     fn refresh(&mut self) -> Result<()> {
@@ -1048,7 +1340,40 @@ impl Direct {
         if e.retired {
             return Err(bad("terminal unavailable"));
         }
-        self.surface.refresh(&mut e.term)
+        self.reading.surface.refresh(&mut e.term)
+    }
+
+    /// Whether there is something to present, after a read that brought `output` and with
+    /// `view` if the user moved or marked the view. Output waits for the end of its frame.
+    /// One that takes longer than `WHOLE` is shown as it is, as a program can forget to
+    /// end it.
+    pub fn shows(&mut self, output: bool, view: bool) -> Result<bool> {
+        self.held.withheld |= output;
+        let e = self.inner.as_mut().unwrap();
+        let mut held = !e.eof && !e.retired && e.term.held()?;
+        if held {
+            let since = self.held.since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= WHOLE {
+                e.term.let_go()?;
+                held = false;
+            }
+        }
+        if held && !view {
+            return Ok(std::mem::take(&mut self.held.fresh));
+        }
+        if !held {
+            self.held.since = None;
+        }
+        (self.held.whole, self.held.fresh) = (false, false);
+        Ok(std::mem::take(&mut self.held.withheld) || view)
+    }
+
+    /// How many milliseconds to wait, `normal` at most, if a frame is not finished.
+    pub(super) fn patience(&self, normal: i32) -> i32 {
+        self.held.since.map_or(normal, |since| {
+            let left = WHOLE.saturating_sub(since.elapsed()).as_nanos();
+            normal.min(left.div_ceil(1_000_000) as i32)
+        })
     }
 
     /// For a viewer that drains before handling input. Flush on interaction and EOF;
@@ -1069,14 +1394,24 @@ impl Direct {
 
     /// One local painter consumes accumulated damage; no packet or grid copy.
     pub fn present(&mut self) -> Result<Presentation<'_>> {
-        self.refresh()?;
-        Ok(self.surface.present())
+        self.read_view()?;
+        self.held.whole = false;
+        Ok(self.reading.surface.present())
+    }
+
+    /// The whole screen from before an unfinished frame, if that was not presented yet.
+    fn read_view(&mut self) -> Result<()> {
+        if self.held.whole {
+            let (reading, term) = self.read();
+            return reading.surface.take(term);
+        }
+        self.refresh()
     }
 
     /// Independent owned snapshot. Reading it never consumes paint damage.
     pub fn snapshot(&mut self) -> Result<super::wire::View> {
-        self.refresh()?;
-        Ok(self.surface.grid.clone())
+        self.read_view()?;
+        Ok(self.reading.surface.grid.clone())
     }
 }
 
@@ -1496,6 +1831,54 @@ fn the_wheel_is_arrow_keys_only_in_a_full_screen_program() -> Result<()> {
     // less and vim ask for the other form of the arrows.
     assert_eq!(sent("\x1b[?1h", 2), "\x1bOB\x1bOB");
     assert_eq!(sent("\x1b[?1007l", 2), "");
+    Ok(())
+}
+
+/// What a program gets that writes down its input, for each turn of a viewer's wheel.
+#[test]
+fn a_viewers_wheel_is_what_the_program_wants_when_it_arrives() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("kajo-wheel-{}", std::process::id()));
+    let _ = std::fs::remove_file(&dir);
+    let mut program = Command::new("/bin/sh");
+    program
+        .args(["-c", "stty raw -echo; echo ready; exec cat > \"$0\""])
+        .arg(&dir);
+    let mut d = Direct::spawn(program)?;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !dir.exists() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let mut want = String::new();
+    let mut turn = |modes: &str, button, bytes: Option<&str>| {
+        let e = d.inner.as_mut().unwrap();
+        e.term.feed(modes.as_bytes());
+        assert_eq!(
+            e.mouse(button, 0, 3, 2).is_ok(),
+            bytes.is_some(),
+            "{modes:?}"
+        );
+        want += bytes.unwrap_or_default();
+    };
+    // A shell: the arrow would bring back an old command.
+    turn("", 64, None);
+    turn("\x1b[?1049h", 64, Some("\x1b[A"));
+    turn("\x1b[?1h", 65, Some("\x1bOB"));
+    // Only the wheel stands for arrows, and not where the program wants none.
+    turn("", 0, None);
+    turn("\x1b[?1007l", 64, None);
+    turn(
+        "\x1b[?1007h\x1b[?1000h\x1b[?1006h",
+        64,
+        Some("\x1b[<64;3;2M"),
+    );
+    turn("\x1b[?1000l\x1b[?1049l", 64, None);
+    let got = || std::fs::read_to_string(&dir).unwrap_or_default();
+    while got().len() < want.len() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(got(), want);
+    let _ = std::fs::remove_file(&dir);
     Ok(())
 }
 
@@ -2182,7 +2565,7 @@ fn a_program_chooses_its_cursor_and_gives_the_choice_back() -> Result<()> {
         ("\x1b[0 q", None, true),
     ] {
         d.inner.as_mut().unwrap().term.feed(sent.as_bytes());
-        let before = d.surface.shape;
+        let before = d.reading.surface.shape;
         let cut = d.present()?;
         assert_eq!((cut.shape, cut.blinks), (shape, blinks), "{sent:?}");
         // A viewer that repaints only what changed must draw it anew.
@@ -2258,5 +2641,449 @@ fn a_program_that_asks_hears_which_key_was_pressed() -> Result<()> {
 
     term.feed(b"\x1b[<u");
     assert_eq!(term.keyboard()?, 0, "and gives the keyboard back");
+    Ok(())
+}
+
+/// What a tab shows of `line`, as its first two rows, and how many turns that took.
+#[cfg(test)]
+fn turns(line: &str, typing: bool) -> Result<(Vec<[String; 2]>, usize)> {
+    use std::os::{fd::AsFd, unix::net::UnixStream};
+    let mut d = Direct::spawn({
+        let mut sh = Command::new("/bin/sh");
+        sh.args(["-c", line]);
+        sh
+    })?;
+    let (wake, _writer) = UnixStream::pair()?;
+    let (mut seen, mut turns) = (vec![], 0);
+    while !d.ended() {
+        turns += 1;
+        let output = d.drain_desktop()?;
+        let changed = d.shows(output, false)?;
+        if let Some(cut) = d.present_if_due(changed, typing)? {
+            let rows = super::view::text(cut.grid);
+            seen.push([rows[0].clone(), rows[1].clone()]);
+        }
+        // After the end it would wait for the viewer alone.
+        if !d.ended() {
+            assert!(d.wait_for_activity(wake.as_fd(), false, true)?);
+        }
+    }
+    Ok((seen, turns))
+}
+
+#[test]
+fn a_tab_shows_only_whole_frames_of_a_program_that_marks_them() -> Result<()> {
+    // With a rest after each frame, with the next one right behind it, and with a mark
+    // that comes in two parts. The user can type all the time.
+    for (rest, begin) in [
+        ("sleep .03", "'\\033[?2026h'"),
+        (":", "'\\033[?2026h'"),
+        (":", "'\\033[?20'; sleep .02; printf '26h'"),
+    ] {
+        for typing in [false, true] {
+            let (seen, turns) = turns(
+                &format!(
+                    "for n in 1 2 3 4 5 6; do printf {begin}; printf '\\033[HTOP%s\\n' $n; sleep .03; \
+                     printf 'END%s\\033[?2026l' $n; {rest}; done; sleep .03"
+                ),
+                typing,
+            )?;
+            let mut whole = String::new();
+            for [top, end] in seen {
+                if let Some(n) = top.strip_prefix("TOP") {
+                    assert_eq!(end, format!("END{n}"), "half of a frame: {rest} {begin}");
+                    if !whole.ends_with(n) {
+                        whole += n;
+                    }
+                }
+            }
+            // A busy machine can miss one, but never the last.
+            let enough = whole.len() >= 3 && whole.ends_with('6');
+            assert!(enough, "{whole}: {rest} {begin}");
+            assert!(turns < 150, "{turns} turns");
+        }
+    }
+    Ok(())
+}
+
+/// Sends `lines` one after another to `script` as a desktop does, and gives the first rows
+/// of the last screen, how long it took and in how many turns.
+#[cfg(test)]
+fn sends(script: &str, lines: &[Vec<u8>], done: &str) -> Result<(Vec<String>, Duration, usize)> {
+    use std::os::{fd::AsFd, unix::net::UnixStream};
+    let mut d = Direct::spawn({
+        let mut sh = Command::new("/bin/sh");
+        sh.args(["-c", script]);
+        sh
+    })?;
+    let (wake, _writer) = UnixStream::pair()?;
+    let (start, mut turns) = (Instant::now(), 0);
+    let mut lines = lines.iter();
+    let mut rest: &[u8] = lines.next().unwrap();
+    loop {
+        turns += 1;
+        d.drain_desktop()?;
+        if rest.is_empty() {
+            rest = lines.next().map_or(&[], |line| line);
+        }
+        if !rest.is_empty() {
+            rest = &rest[d.try_input(rest)?..];
+        }
+        let rows = super::view::text(&d.snapshot()?);
+        if rows.iter().any(|row| row.contains(done)) || start.elapsed() > Duration::from_secs(8) {
+            return Ok((rows, start.elapsed(), turns));
+        }
+        assert!(d.wait_for_activity(wake.as_fd(), !rest.is_empty(), true)?);
+    }
+}
+
+#[test]
+fn a_long_line_waits_for_a_program_that_is_still_starting() -> Result<()> {
+    let long = [vec![b'a'; 6000], vec![b'\r']].concat();
+    let script = "sleep .4; stty raw -echo; head -c 6001 | wc -c; echo done";
+    let (rows, took, turns) = sends(script, &[long], "done")?;
+    assert!(rows[0].contains("6001"), "{rows:?}");
+    assert!(took < LINE_PATIENCE, "{took:?}");
+    // It looks often enough to go soon, but does nothing else meanwhile.
+    assert!((12..200).contains(&turns), "{turns} turns");
+    Ok(())
+}
+
+#[test]
+fn a_program_that_reads_whole_lines_holds_up_a_long_one_only_for_a_while() -> Result<()> {
+    let long = [vec![b'a'; 6000], vec![b'\r']].concat();
+    // Ctrl-U first: what is left of a long line fills the terminal on macOS, which then
+    // drops Return as well.
+    let next = b"\x15next\r".to_vec();
+    let script = "stty -echo; while read -r line; do case $line in next) echo done;; esac; done";
+    let (rows, took, turns) = sends(script, &[long, next], "done")?;
+    assert!(rows.iter().any(|row| row == "done"), "{rows:?}");
+    assert!(took >= LINE_PATIENCE, "{took:?}");
+    assert!(turns < 1000, "{turns} turns");
+    // One that fits goes at once.
+    let (_, took, _) = sends(script, &[b"next\r".to_vec()], "done")?;
+    assert!(took < LINE_PATIENCE, "{took:?}");
+    Ok(())
+}
+
+/// Changes how the terminal reads, as a program does.
+#[cfg(test)]
+fn mode(e: &Execution, change: impl Fn(&mut libc::termios)) -> Result<()> {
+    let fd = e.master.as_raw_fd();
+    // SAFETY: the master is open and the structure is filled before it is used.
+    unsafe {
+        let mut mode: libc::termios = std::mem::zeroed();
+        assert_eq!(libc::tcgetattr(fd, &mut mode), 0);
+        change(&mut mode);
+        assert_eq!(libc::tcsetattr(fd, libc::TCSANOW, &mode), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn the_begin_of_a_frame_is_found_wherever_a_read_cuts_it() {
+    let output = b"\x1b[?2026hone\x1b[?2026l\x1b[?2026htwo";
+    assert_eq!(last_frame(output), Some(19));
+    for cut in 20..27 {
+        let mut held = Held::default();
+        assert_eq!(held.begins(&output[..cut]), Some(0), "{cut}");
+        assert_eq!(held.begins(&output[cut..]), Some(0), "{cut}");
+        assert_eq!(held.begins(b"three"), None, "{cut}");
+    }
+    let mut held = Held::default();
+    let found: Vec<_> = (output.chunks(1).enumerate())
+        .filter_map(|(at, byte)| held.begins(byte).map(|_| at))
+        .collect();
+    assert_eq!(found, [7, 26]);
+}
+
+#[test]
+fn a_view_that_is_read_later_is_the_one_that_was_looked_at() -> Result<()> {
+    let (mut term, mut reference) = (terminal()?, terminal()?);
+    let (mut kept, mut drawn) = (Surface::default(), super::wire::View::default());
+    let mut wanted = super::view::text(&drawn);
+    let mut number = 7u32;
+    let mut random = |below: u32| {
+        number = number.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        (number >> 16) % below
+    };
+    for step in 0..3000 {
+        let output = match random(8) {
+            0 => format!("\r\nline {step}"),
+            1 => "\x1b[2J".into(),
+            2 => format!("\x1b[?1049{}", if random(2) == 0 { 'h' } else { 'l' }),
+            3 => format!("\x1b[{};{}r", 1 + random(5), 8 + random(9)),
+            _ => format!("\x1b[{};{}Hat {step}\x1b[K", 1 + random(24), 1 + random(60)),
+        };
+        term.feed(output.as_bytes());
+        reference.feed(output.as_bytes());
+        // Some views are never read: a newer one takes their place.
+        if random(3) == 0 {
+            kept.look(&mut term)?;
+            let mut now = Surface::default();
+            now.refresh(&mut reference)?;
+            wanted = super::view::text(&now.grid);
+        }
+        if random(4) == 0 && kept.seen.is_some() {
+            kept.take(&mut term)?;
+            // What a viewer has that repaints only the damaged rows.
+            let cut = kept.present();
+            drawn.rows.resize(cut.grid.rows.len(), Default::default());
+            drawn.meta = cut.grid.meta;
+            for y in cut.repaint() {
+                drawn.rows[y] = cut.grid.rows[y].clone();
+            }
+            assert_eq!(super::view::text(&drawn), wanted, "step {step}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_finished_frame_is_presented_even_if_nobody_asked_whether_to() -> Result<()> {
+    // Also one that ends with its program.
+    for end in ["\\033[?2026l", ""] {
+        let mut d = Direct::spawn({
+            let mut sh = Command::new("/bin/sh");
+            let line = format!("printf '\\033[?2026hhalf'; sleep .2; printf ' and half{end}'");
+            sh.args(["-c", &line]);
+            sh
+        })?;
+        while !d.ended() {
+            d.pump(Duration::from_millis(10))?;
+        }
+        assert_eq!(super::view::text(d.present()?.grid)[0], "half and half");
+    }
+    // And one that begins and ends in a single read, while the program goes on.
+    use std::io::Write;
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    let (master, mut program) = std::os::unix::net::UnixStream::pair()?;
+    master.set_nonblocking(true)?;
+    let master = std::os::fd::OwnedFd::from(master).into();
+    let _real = std::mem::replace(&mut d.inner.as_mut().unwrap().master, master);
+    program.write_all(b"old\x1b[?2026h and new\x1b[?2026l")?;
+    assert!(d.pump(Duration::from_secs(1))?);
+    assert_eq!(super::view::text(d.present()?.grid)[0], "old and new");
+    // A snapshot leaves the whole screen from before a frame for whoever presents it.
+    program.write_all(b"\x1b[Hnext\x1b[K\x1b[?2026h\x1b[Hha")?;
+    assert!(d.pump(Duration::from_secs(1))? && d.shows(true, false)?);
+    assert_eq!(super::view::text(&d.snapshot()?)[0], "next");
+    let cut = d.present()?;
+    assert_eq!(super::view::text(cut.grid)[0], "next");
+    assert_eq!(cut.repaint().next(), Some(0));
+    Ok(())
+}
+
+#[test]
+fn the_last_of_many_quick_frames_is_shown_while_the_next_one_takes_its_time() -> Result<()> {
+    let quick: String = (100..160)
+        .map(|n| format!("\\033[?2026h\\033[HTOP{n}\\nEND{n}\\033[?2026l"))
+        .collect();
+    for _ in 0..5 {
+        let line = format!("sleep .05; printf '{quick}\\033[?2026h\\033[Hslow'; sleep .2");
+        let (seen, _) = turns(&line, false)?;
+        assert!(
+            seen.contains(&["TOP159", "END159"].map(String::from)),
+            "{seen:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_tab_shows_a_frame_that_never_ends_after_a_second() -> Result<()> {
+    let begun = Instant::now();
+    let (seen, turns) = turns(
+        "printf '\\033[?2026hstuck'; sleep 1.6; printf ' end'",
+        false,
+    )?;
+    assert!(begun.elapsed() > Duration::from_millis(1500));
+    assert!(seen.iter().any(|[top, _]| top == "stuck"), "{seen:?}");
+    assert!(turns < 50, "{turns} turns");
+    // At the end there is nothing to wait for.
+    let begun = Instant::now();
+    let mut d = Direct::spawn({
+        let mut sh = Command::new("/bin/sh");
+        sh.args(["-c", "printf '\\033[?2026hlast'"]);
+        sh
+    })?;
+    while !d.ended() {
+        d.pump(Duration::from_millis(10))?;
+    }
+    assert!(d.shows(true, false)?);
+    assert_eq!(super::view::text(d.present()?.grid)[0], "last");
+    assert!(begun.elapsed() < WHOLE);
+    Ok(())
+}
+
+#[test]
+fn a_host_refuses_a_line_that_the_terminal_would_cut() -> Result<()> {
+    // It says nothing, as nobody reads that here.
+    let mut e = Execution::spawn({
+        let mut sh = Command::new("/bin/sh");
+        sh.args(["-c", "exec cat > /dev/null"]);
+        sh
+    })?;
+    mode(&e, |mode| mode.c_lflag &= !libc::ECHO)?;
+    let most = io::LINE;
+    let line = |n: usize| [vec![b'a'; n], vec![b'\r']].concat();
+    let why = e.input(&line(most)).unwrap_err().to_string();
+    assert!(why.contains("nothing was written"), "{why}");
+    e.input(&line(most - 1))?;
+    // Many short ones are no long one, whatever ends them.
+    e.input(&b"short\nand short\r".repeat(20))?;
+    // What came before in the same line counts, until it is finished or taken back.
+    e.input(&vec![b'a'; most / 2])?;
+    assert!(e.input(&vec![b'a'; most / 2]).is_err());
+    e.input(b"\x15")?;
+    e.input(&vec![b'a'; most / 2])?;
+    e.input(b"\r")?;
+    // Where Return is a character like others, it ends nothing.
+    let two = [line(most / 2), line(most / 2)].concat();
+    e.input(&two)?;
+    mode(&e, |mode| mode.c_iflag &= !libc::ICRNL)?;
+    assert!(e.input(&two).is_err());
+    e.input(&line(most / 2))?;
+    assert!(e.input(&line(most / 2)).is_err());
+    e.input(b"\n")?;
+    // So does Ctrl-U once another key takes a line back.
+    mode(&e, |mode| mode.c_cc[libc::VKILL] = 24)?;
+    e.input(&vec![b'a'; most / 2])?;
+    e.input(b"\x15")?;
+    assert!(e.input(&vec![b'a'; most / 2]).is_err());
+    e.input(b"\x18")?;
+    // A program that reads keys takes everything, and nothing of it counts later.
+    e.input(&vec![b'a'; most / 2])?;
+    mode(&e, |mode| mode.c_lflag &= !libc::ICANON)?;
+    e.input(&line(most))?;
+    e.input(&vec![b'a'; most])?;
+    mode(&e, |mode| mode.c_lflag |= libc::ICANON)?;
+    e.input(&vec![b'a'; most / 2])?;
+    // What only finishes a line is never refused.
+    e.line.cut = true;
+    e.input(b"\x03")?;
+    Ok(())
+}
+
+#[test]
+fn a_line_can_be_corrected_for_as_long_as_it_takes() -> Result<()> {
+    let mut e = Execution::spawn({
+        let mut sh = Command::new("/bin/sh");
+        sh.args(["-c", "exec cat > /dev/null"]);
+        sh
+    })?;
+    mode(&e, |mode| {
+        mode.c_lflag = mode.c_lflag & !libc::ECHO | libc::IEXTEN;
+        mode.c_iflag |= libc::IUTF8;
+        for (key, byte) in [(libc::VERASE, 127), (libc::VWERASE, 23), (libc::VLNEXT, 22)] {
+            mode.c_cc[key] = byte;
+        }
+    })?;
+    let full = vec![b'a'; io::LINE - 1];
+    e.input(&full)?;
+    assert!(e.input(b"a").is_err());
+    // A character for each Backspace, and never more than there is.
+    e.input(b"\x7f")?;
+    e.input(b"b")?;
+    assert!(e.input(b"b").is_err());
+    e.input(&vec![127; 2 * io::LINE])?;
+    e.input(&full)?;
+    e.input(&vec![127; io::LINE])?;
+    // One of several bytes is one character.
+    e.input("ü".repeat(io::LINE / 2 - 1).as_bytes())?;
+    e.input(&vec![127; io::LINE / 2 - 1])?;
+    e.input(&full)?;
+    // Ctrl-W takes the last word and the spaces behind it.
+    e.input(b"\x15")?;
+    e.input(&[&full[..io::LINE / 2], b" ", &full[..io::LINE / 2 - 3], b" "].concat())?;
+    e.input(b"\x17")?;
+    e.input(&full[..io::LINE / 2 - 2])?;
+    assert!(e.input(b"a").is_err());
+    // After Ctrl-V the end of a line is a character like others.
+    e.input(b"\x15")?;
+    e.input(&full[..io::LINE / 2])?;
+    e.input(b"\x16\x15")?;
+    assert!(e.input(&full[..io::LINE / 2]).is_err());
+    e.input(b"\n")?;
+    // What the terminal answers is in the same line.
+    e.input(&full[..io::LINE - 3])?;
+    e.feed(b"\x1b[6n");
+    assert!(e.input(b"aa").is_err());
+    Ok(())
+}
+
+#[test]
+fn moving_the_view_does_not_wait_for_a_frame() -> Result<()> {
+    let mut d = Direct::spawn(Command::new("/bin/cat"))?;
+    d.engine().feed(b"\x1b[?2026hhalf");
+    assert_eq!(d.patience(5000), 5000);
+    assert!(!d.shows(true, false)?);
+    // Nothing but time can end it, so the next look comes when that is up.
+    assert!((500..=1000).contains(&d.patience(5000)));
+    assert_eq!(d.patience(5), 5);
+    assert!(d.shows(false, true)?);
+    assert_eq!(super::view::text(d.present()?.grid)[0], "half");
+    // The rest comes with the end, and only once.
+    d.engine().feed(b" and half\x1b[?2026l");
+    assert!(d.shows(true, false)?);
+    assert_eq!(super::view::text(d.present()?.grid)[0], "half and half");
+    assert_eq!(d.patience(5000), 5000);
+    assert!(!d.shows(false, false)?);
+    Ok(())
+}
+
+#[test]
+fn what_did_not_reach_the_terminal_does_not_count() -> Result<()> {
+    let mut e = Execution::spawn({
+        let mut sleep = Command::new("/bin/sleep");
+        sleep.arg("9");
+        sleep
+    })?;
+    // Finished lines that nobody reads.
+    while e.input(b"\n").is_ok() {}
+    let keys = io::line_keys(&e.master).unwrap();
+    let most = [b'a'; io::LINE - 1];
+    e.line.wrote(&most[..most.len() - 5], Some(&keys));
+    assert!(e.input(&[b'a'; 3]).is_err());
+    assert!(e.input(b"\n").is_err());
+    assert!(e.line.takes(&[b'a'; 5], &keys) && !e.line.takes(&[b'a'; 6], &keys));
+    Ok(())
+}
+
+#[test]
+fn a_line_that_waited_once_does_not_hold_up_the_next_keys() -> Result<()> {
+    let mut d = Direct::spawn({
+        let mut sh = Command::new("/bin/sh");
+        sh.args(["-c", "exec cat > /dev/null"]);
+        sh
+    })?;
+    d.long = Instant::now().checked_sub(LINE_PATIENCE);
+    let (long, mut sent) = ([b'a'; 6000], 0);
+    let start = Instant::now();
+    while sent < long.len() {
+        assert!(start.elapsed() < LINE_PATIENCE, "{sent} went");
+        match d.try_input(&long[sent..])? {
+            0 => assert!(d.long.is_none() || sent == 0, "it waits again"),
+            n => sent += n,
+        }
+        d.pump(Duration::from_millis(1))?;
+    }
+    assert_eq!(d.try_input(b"a")?, 1);
+    Ok(())
+}
+
+#[test]
+fn a_full_terminal_does_not_make_a_long_line_wait_again() -> Result<()> {
+    let mut d = Direct::spawn({
+        let mut sleep = Command::new("/bin/sleep");
+        sleep.arg("9");
+        sleep
+    })?;
+    // Finished lines that nobody reads.
+    while d.try_input(b"\r")? == 1 {}
+    let since = Instant::now().checked_sub(LINE_PATIENCE);
+    d.long = since;
+    assert_eq!(d.try_input(&[b'a'; 6000])?, 0);
+    assert_eq!(d.long, since);
     Ok(())
 }

@@ -3,14 +3,25 @@
 import Foundation
 
 enum SessionAction {
-    case control, release, key(String), submit(UInt64, String)
+    /// `takeOver` asks for control also while another device has it.
+    case control, takeOver, release, key(String), submit(UInt64, String), resize(Int, Int)
+    /// Rows of the wheel, negative for what came earlier, at a cell counted from one.
+    case scroll(Int, column: Int, row: Int)
+    /// Reads the rows above the screen, from this one on, `anew` if none are held. It needs
+    /// no control.
+    case earlier(Int, anew: Bool)
 
     var request: [String: Any] {
         switch self {
         case .control: return ["act": "control"]
+        case .takeOver: return ["act": "take-over"]
         case .release: return ["act": "release"]
         case .key(let name): return ["act": "key", "key": name]
         case .submit(let id, let text): return ["act": "submit", "id": id, "text": text]
+        case .resize(let columns, let rows): return ["act": "resize", "cols": columns, "rows": rows]
+        case .scroll(let rows, let column, let row):
+            return ["act": "scroll", "rows": rows, "column": column, "row": row]
+        case .earlier(let from, let anew): return ["act": "earlier", "from": from, "anew": anew]
         }
     }
 }
@@ -18,7 +29,7 @@ enum SessionAction {
 enum Retry: String { case foreground, backoff, stop }
 
 struct SessionEvent {
-    enum Kind: String { case screen, role, receipt, refused, disconnected, failed, none }
+    enum Kind: String { case screen, role, receipt, refused, earlier, disconnected, failed, none }
     enum ScreenState: String {
         case live, ended, lastSeen = "last-seen", synchronizing, unavailable, disconnected
     }

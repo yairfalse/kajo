@@ -251,8 +251,7 @@ pub(crate) enum Watch {
     Until(Instant),
 }
 
-/// Run a tool, keeping at most `limit` bytes of its stdout as `keep` says
-/// and the first `PREVIEW_LIMIT` bytes of its stderr.
+/// Run a tool to read what it says: plain text, without colours.
 pub(crate) fn capture(
     executable: &Path,
     args: &[&str],
@@ -261,8 +260,6 @@ pub(crate) fn capture(
     limit: usize,
     watch: Watch,
 ) -> Result<ToolOutput> {
-    let (out_read, out_write) = io::pipe()?;
-    let (err_read, err_write) = io::pipe()?;
     let mut command = Command::new(executable);
     command
         .args(args)
@@ -271,7 +268,21 @@ pub(crate) fn capture(
         .env("TERM", "dumb")
         // A tool that runs Git reads the repository as Kajo's own Git does
         // (`--no-replace-objects`): never through replacement refs.
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1");
+    run(command, keep, limit, watch)
+}
+
+/// Run `command`, keeping at most `limit` bytes of its stdout as `keep` says
+/// and the first `PREVIEW_LIMIT` bytes of its stderr.
+pub(crate) fn run(
+    mut command: Command,
+    keep: Keep,
+    limit: usize,
+    watch: Watch,
+) -> Result<ToolOutput> {
+    let (out_read, out_write) = io::pipe()?;
+    let (err_read, err_write) = io::pipe()?;
+    command
         .stdin(Stdio::null())
         .stdout(out_write)
         .stderr(err_write);
@@ -385,6 +396,10 @@ pub struct WorkSession {
     pub intent: Option<String>,
     pub scope: Vec<String>,
     pub started_at: u64,
+    /// The system's record of when `pid` started. Toimija leaves out a session whose `pid`
+    /// started at another time; one without this record it cannot tell from its successor.
+    #[serde(default, skip_serializing)]
+    pub pid_start: Option<u64>,
     pub liveness: String,
     pub pid_check: String,
 }

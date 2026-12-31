@@ -123,9 +123,14 @@ PHONE_BINDING = $(CARGO_TARGET_DIR)/$(PHONE_RUST_$(PHONE_FOR))/release/libkajo_c
 .PHONY: phone-app phone-device
 # Screen decoding and the composer's decisions: no simulator and no host.
 PHONE_LOGIC = Experiments/PersistentTerminal/client-app/Screen.swift \
+	Experiments/PersistentTerminal/client-app/GridText.swift \
 	Experiments/PersistentTerminal/client-app/SessionEvent.swift \
 	Experiments/PersistentTerminal/phone-app/MachineStore.swift \
 	Experiments/PersistentTerminal/phone-app/Composing.swift \
+	Experiments/PersistentTerminal/phone-app/Work.swift \
+	Experiments/PersistentTerminal/phone-app/Reading.swift \
+	Experiments/PersistentTerminal/phone-app/Above.swift \
+	Experiments/PersistentTerminal/phone-app/TypeSize.swift \
 	Experiments/PersistentTerminal/phone-app/ComposingTests.swift
 .PHONY: phone-logic-test
 phone-logic-test:
@@ -164,10 +169,18 @@ phone-app: $(if $(filter simulator,$(PHONE_FOR)),phone-logic-test)
 		Experiments/PersistentTerminal/phone-app/MachineStore.swift \
 		Experiments/PersistentTerminal/phone-app/SSH.swift \
 		Experiments/PersistentTerminal/phone-app/Home.swift \
+		Experiments/PersistentTerminal/phone-app/Work.swift \
 		Experiments/PersistentTerminal/phone-app/AddMachine.swift \
 		Experiments/PersistentTerminal/phone-app/Terminals.swift \
 		Experiments/PersistentTerminal/phone-app/Attachment.swift \
 		Experiments/PersistentTerminal/phone-app/Watch.swift \
+		Experiments/PersistentTerminal/phone-app/Runway.swift \
+		Experiments/PersistentTerminal/phone-app/Reading.swift \
+		Experiments/PersistentTerminal/phone-app/Above.swift \
+		Experiments/PersistentTerminal/phone-app/TypeSize.swift \
+		Experiments/PersistentTerminal/phone-app/AboveView.swift \
+		Experiments/PersistentTerminal/phone-app/TextPage.swift \
+		Experiments/PersistentTerminal/client-app/GridText.swift \
 		Experiments/PersistentTerminal/phone-app/Composing.swift \
 		Experiments/PersistentTerminal/phone-app/Dictation.swift \
 		Experiments/PersistentTerminal/client-app/SessionEvent.swift \
@@ -202,6 +215,7 @@ phone-device: phone-logic-test
 .PHONY: phone-test
 phone-test: phone-app
 	@test -n "$(KAJO_VT_LIB_DIR)" || { echo 'Provision .build/persistent-vt with the verified engine first.' >&2; exit 2; }
+	$(CARGO) build --locked --bin kajo
 	$(CARGO) test --locked --manifest-path Experiments/PersistentTerminal/Cargo.toml --test lifecycle -- --ignored --nocapture the_phone_app
 
 # The client core (docs/platform-boundary.md): its tests pass, it builds for iOS, and it
@@ -401,7 +415,7 @@ mac-pane: $(APP_EXECUTABLE) persistent
 	$(CARGO) rustc --release --locked --manifest-path Experiments/PersistentTerminal/Cargo.toml --lib --crate-type staticlib
 	xcrun swiftc -target $(TARGET) -swift-version 5 -warnings-as-errors -O -whole-module-optimization -D KAJO_NATIVE \
 		-I include -I "$(SWIFT_BUILD)/release" -import-objc-header $(PANE_DIR)/pane.h \
-		$(MAC_SOURCES) $(PANE_DIR)/*.swift Experiments/PersistentTerminal/client-app/Screen.swift \
+		$(MAC_SOURCES) $(PANE_DIR)/*.swift Experiments/PersistentTerminal/client-app/GridText.swift Experiments/PersistentTerminal/client-app/Screen.swift \
 		"$(SWIFT_BUILD)/release/SwiftTerm.o" "$(RUST_CORE)" "$(CARGO_TARGET_DIR)/release/libkajo_host.a" \
 		-o .build/kajo-mac-pane
 
@@ -465,7 +479,7 @@ typecheck-swift:
 	xcrun swiftc -target $(TARGET) -swift-version 5 -warnings-as-errors -typecheck -I include \
 		-I "$$(xcrun swift build --scratch-path "$(SWIFT_BUILD)" --disable-automatic-resolution --show-bin-path)" \
 		-D KAJO_NATIVE -import-objc-header $(PANE_DIR)/pane.h $(MAC_SOURCES) \
-		$(PANE_DIR)/*.swift Experiments/PersistentTerminal/client-app/Screen.swift
+		$(PANE_DIR)/*.swift Experiments/PersistentTerminal/client-app/GridText.swift Experiments/PersistentTerminal/client-app/Screen.swift
 
 test-core: .build/kajo-tests
 	.build/kajo-tests --core-only
@@ -532,7 +546,7 @@ package: build
 		mv "$$archive" ".build/kajo-$(VERSION)-macos-$(ARCH)$(ARCHIVE_SUFFIX).tar.gz"
 
 # The pane's text and places need no window.
-GRID_SOURCES = $(PANE_DIR)/GridText.swift $(PANE_DIR)/KeyboardLayout.swift Experiments/PersistentTerminal/client-app/Screen.swift
+GRID_SOURCES = Experiments/PersistentTerminal/client-app/GridText.swift $(PANE_DIR)/PaneTheme.swift $(PANE_DIR)/KeyboardLayout.swift Experiments/PersistentTerminal/client-app/Screen.swift
 .build/kajo-tests: $(CORE_SOURCES) $(GRID_SOURCES) Tests/main.swift include/kajo.h include/module.modulemap $(RUST_CORE) $(GIT_PLUGIN) Makefile
 	mkdir -p .build
 	xcrun swiftc -target $(TARGET) -warnings-as-errors -I include $(CORE_SOURCES) $(GRID_SOURCES) Tests/main.swift "$(RUST_CORE)" -o $@

@@ -270,14 +270,14 @@ cell and is not changed.
 
 # A visual pass over the plugin views (macOS)
 
-`kajo --views-probe` (`make probe-views`) opens Git Graph, Toimija: Work,
+`kajo --views-probe` (`make probe-views`) opens Git Graph, Open Work, Toimija: Work,
 Sykli: Proof Status, Ohjaa: Knowledge and Vessa: Digest on a disposable demo
 repository (a merge, a tag, an unmerged branch, an agent's worktree) and
 checks that each available view opens with rows. Missing tools are reported
 as skips. `make probe-views` saves images to `.build/views/<view>.png`.
 When invoking the probe directly, set `KAJO_PROBE_IMAGES` to an absolute
 directory to save images; otherwise it only checks the views.
-Knowledge and Digest can show personal data, so the probe only saves their
+Open Work, Knowledge and Digest can show personal data, so the probe only saves their
 images if you explicitly set `KAJO_PROBE_PERSONAL=1`.
 It draws only its own window with `cacheDisplay`, so it needs no
 screen-recording permission; the terminal itself, drawn with Metal, renders

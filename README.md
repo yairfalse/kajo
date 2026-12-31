@@ -11,6 +11,7 @@ view beside it, and focus stays where you were typing. Local only: no
 account, no daemon, no cloud. Agents are welcome, never required.
 
 [Install](#install) · [Try it](#try-it-in-one-minute) · [What it does](#what-it-does) ·
+[Salomoniko](#salomoniko-one-terminal-several-screens) ·
 [Instruments](#instruments--plugins) · [Agents](#agent-workflows) · [Philosophy](#philosophy) ·
 [Contributing](#contributing)
 
@@ -74,6 +75,43 @@ The rest is in the palette, and in [all shortcuts](docs/shortcuts.md).
 | **Kajo Paper.** The same scene, printed. | **The palette** floats over the terminal and is ready to type in. |
 
 *Screens are real Kajo windows with disposable demo repositories.*
+
+## Salomoniko: one terminal, several screens
+
+![A large terminal prompt points into a round portrait of the actor Reuven Bar-Yotam, printed in dots, one half yellow and one half red. Beside it, a yellow half circle on blue and a red cursor.](assets/branding/salomoniko/salomoniko.png)
+
+*A tribute to* Salomonico *(1972), Alfred Steinhardt's film about a worker in the
+port of Tel Aviv, played by Reuven Bar-Yotam. The shapes are Bauhaus, like the city.
+Photo: Fritz Cohen, 1970, National Photo Collection of Israel, [public domain](https://commons.wikimedia.org/wiki/File:Reuven_Bar_Yotam,_1970.jpg).*
+
+Salomoniko is the idea behind Kajo 0.3.0: the work stays up while you change
+screens. A window is only a view. Close it, sit down somewhere else, and carry on
+in the same terminal.
+
+- **The load is not put down.** A lasting shell runs in a small process of its
+  own. It goes on when its tab or Kajo closes. It does not survive a restart
+  of the computer, and Kajo does not pretend that it did.
+- **Looking disturbs nobody.** Another screen shows the terminal as it is now. It
+  does not take the keyboard or change the size.
+- **One carries, the others watch.** One screen types at a time. Taking over is
+  something you do on purpose, never something that happens to you by a stray key.
+- **The same terminal, or it says so.** Each run has an identity of its own. A new
+  shell with an old name is never shown as the old one.
+- **Sent, refused, or not known.** When a connection breaks as you send a line,
+  the phone app says that it may have been sent. It never sends it again by itself.
+- **Your machines, your SSH.** There is no server between them and no account.
+
+An ordinary tab is still an ordinary shell and needs none of this. Until 0.3.0 is
+released, what follows needs a build from source; the downloads are 0.2.1.
+
+| Where | Today |
+| --- | --- |
+| Linux app | **New Lasting Shell** and **Open Lasting Shell** in the palette ([how they work](docs/terminal.md#lasting-shells-in-the-linux-app)) |
+| Command line, macOS and Linux | `kajo terminal new`, `list` and `attach`, also over SSH to a Linux host. [Experimental](docs/persistent-v0/README.md) |
+| Phone | An experimental iPhone app, built from source. [The design](docs/mobile-companion.md) |
+| macOS app | Not in the app's own menus yet; use the command line |
+
+[The design behind it](docs/salomoniko.md) · [When is it the same terminal?](docs/execution-backbone.md)
 
 ## Install
 
@@ -242,6 +280,11 @@ says when it notifies.
 For a review, `kajo review 'Two tests passed'` puts the tool's summary,
 the live worktree diff, and the originating terminal in one Return entry.
 You can [attach a saved diagnostic](docs/return.md#leave-a-review-in-one-place).
+
+**Open Work** shows what runs in the terminals of this machine
+and of each one you added with `kajo machine add NAME`, over your own SSH.
+[Open work, on every machine](docs/workspaces.md#open-work-on-every-machine)
+says what it reads.
 
 The bundled **Workflow** plugin adds a command for each of these tools it
 finds. **Toimija: Work**, pinned beside **Git Graph**, shows where the work

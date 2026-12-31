@@ -28,7 +28,9 @@ use std::{
 
 /// Each session owns one cancellation signal for both directions of its route.
 type Ending = Box<dyn FnOnce() + Send>;
-type Open = BTreeMap<u64, (Arc<Session>, Option<Ending>)>;
+/// Asks whether the other side still answers; only a route of our own can.
+type Check = Box<dyn Fn() + Send>;
+type Open = BTreeMap<u64, (Arc<Session>, Option<Ending>, Option<Check>)>;
 static SESSIONS: Mutex<Open> = Mutex::new(BTreeMap::new());
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
@@ -189,7 +191,7 @@ unsafe fn open(request: *const c_char) -> Result<u64, OpenFailure> {
         Session::open(handle, reader, writer).map_err(|e| OpenFailure(Reason::Transport, e))?;
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let ending: Ending = Box::new(move || drop(cancel));
-    sessions().insert(id, (Arc::new(session), Some(ending)));
+    sessions().insert(id, (Arc::new(session), Some(ending), None));
     Ok(id)
 }
 
@@ -230,10 +232,35 @@ fn route(ssh: &Value) -> Result<kajo_client_ssh::Route, String> {
     })
 }
 
-/// The host's own list of its terminals, asked of the relay over `route`: one request,
-/// one answer, and the connection ends.
+/// The host's own list of its terminals and of all work that is open there. A host whose
+/// Kajo does not know that question yet is asked for its terminals alone.
 #[cfg(feature = "ssh")]
 fn terminals(route: &kajo_client_ssh::Route) -> Result<Value, String> {
+    match request(route, br#"["work"]"#) {
+        Err(why) if why.contains("expected create, list") => request(route, br#"["list"]"#),
+        answer => answer,
+    }
+}
+
+/// Why the relay ended, in words for the person, and whether trying again can help.
+#[cfg(feature = "ssh")]
+fn explain(why: kajo_client_ssh::Why) -> (Reason, String) {
+    use kajo_client_ssh::Why;
+    match why {
+        Why::CannotRun(said) => (
+            Reason::Configuration,
+            format!("Kajo is not installed there, or its helper cannot run: {said}"),
+        ),
+        Why::Failed(said) => (
+            Reason::Transport,
+            format!("Kajo's helper there ended: {said}"),
+        ),
+    }
+}
+
+/// One request to the relay over `route`, one answer, and the connection ends.
+#[cfg(feature = "ssh")]
+fn request(route: &kajo_client_ssh::Route, question: &[u8]) -> Result<Value, String> {
     use kajo_client_core::protocol::{ACK, CAPS, ERR, frame, read_max};
     use std::io::Write;
     // SAFETY: signal() with a valid signal number and SIG_IGN.
@@ -252,11 +279,13 @@ fn terminals(route: &kajo_client_ssh::Route) -> Result<Value, String> {
     });
     let asked = connection
         .input
-        .write_all(&frame(CAPS, 0, br#"["list"]"#))
+        .write_all(&frame(CAPS, 0, question))
         .map_err(|e| format!("could not ask the host: {e}"))
         .and_then(|()| {
-            read_max(&mut connection.output, LIST_MAX)
-                .map_err(|e| format!("the host's answer could not be read: {e}"))
+            read_max(&mut connection.output, LIST_MAX).map_err(|e| {
+                let why = connection.ending.why().map(|why| explain(why).1);
+                why.unwrap_or_else(|| format!("the host's answer could not be read: {e}"))
+            })
         });
     drop(answered);
     hang_up.hang_up();
@@ -281,9 +310,10 @@ fn terminals(route: &kajo_client_ssh::Route) -> Result<Value, String> {
 /// How long a connected relay may take to answer with its list.
 #[cfg(feature = "ssh")]
 const LIST_WAIT: Duration = Duration::from_secs(5);
-/// The most a host's list of terminals may take.
+/// The most a host's list of its work and terminals may take. The host sends at most 100
+/// pieces of work and as many warnings, each with a reason or a folder of up to 4 KiB.
 #[cfg(feature = "ssh")]
-const LIST_MAX: usize = 256 * 1024;
+const LIST_MAX: usize = 1024 * 1024;
 
 /// What an app asks before it has a route: see include/kajo_client.h.
 #[cfg(feature = "ssh")]
@@ -347,13 +377,20 @@ fn open_ssh(r: &Value) -> Result<u64, OpenFailure> {
             OpenFailure(reason, error.message())
         })?;
     let hang_up = connection.hang_up.clone();
-    let session = Session::open(handle, connection.output, connection.input)
+    let ending = connection.ending;
+    let ended = move || ending.why().map(explain);
+    let session = Session::open_over(handle, connection.output, connection.input, ended)
         .map_err(|e| OpenFailure(Reason::Transport, e))
         .inspect_err(|_| hang_up.hang_up())?;
+    let doubted = hang_up.clone();
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     sessions().insert(
         id,
-        (Arc::new(session), Some(Box::new(move || hang_up.hang_up()))),
+        (
+            Arc::new(session),
+            Some(Box::new(move || hang_up.hang_up())),
+            Some(Box::new(move || doubted.check())),
+        ),
     );
     Ok(id)
 }
@@ -412,12 +449,21 @@ fn next_event(session: u64, timeout_ms: u32, lines: session::Lines) -> *mut c_ch
     })
 }
 
+/// For when the app doubts the connection. See include/kajo_client.h.
+#[unsafe(no_mangle)]
+pub extern "C" fn kajo_client_check(session: u64) {
+    // Only sets a mark for the route's own thread, so the lock is held for a moment.
+    if let Some((_, _, Some(check))) = sessions().get(&session) {
+        check();
+    }
+}
+
 /// Interrupt transport, preserving pending events until the reader closes.
 #[unsafe(no_mangle)]
 pub extern "C" fn kajo_client_cancel(session: u64) {
     let route = sessions()
         .get_mut(&session)
-        .map(|(s, ending)| (s.clone(), ending.take()));
+        .map(|(s, ending, _)| (s.clone(), ending.take()));
     if let Some((s, ending)) = route {
         if let Some(end) = ending {
             end();
@@ -430,7 +476,7 @@ pub extern "C" fn kajo_client_cancel(session: u64) {
 /// Closing an unknown session does nothing.
 #[unsafe(no_mangle)]
 pub extern "C" fn kajo_client_close(session: u64) {
-    let Some((s, ending)) = sessions().remove(&session) else {
+    let Some((s, ending, _)) = sessions().remove(&session) else {
         return;
     };
     // First the route, so a write stuck on it fails now and the reader sees the end.
@@ -473,7 +519,7 @@ fn fd(v: &Value) -> Result<c_int, String> {
 fn find(session: u64) -> Result<Arc<Session>, String> {
     sessions()
         .get(&session)
-        .map(|(s, _)| s.clone())
+        .map(|(s, ..)| s.clone())
         .ok_or_else(|| "no such session".into())
 }
 
