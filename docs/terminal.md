@@ -771,7 +771,7 @@ timestamps and event counts in memory. It does not save key identities
 or terminal text.
 
 `make test-terminal` checks keyboard-driven splitting, resizing and focus on
-real PTYs. On Linux use `xvfb-run -a make test-terminal`; this covers X11, not
+real PTYs. On Linux it runs on an X11 display of its own; this covers X11, not
 Wayland, and verifies Unicode clipboard bytes and bracketed-paste framing.
 The Linux terminal probe and the macOS `make test-desktop` probe check Git and
 JSON focus. Publication preserves the operator's focus, and dismissing a
