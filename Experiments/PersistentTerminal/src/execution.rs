@@ -206,8 +206,12 @@ impl Execution {
         if !matches!(self.input_ready(), Ok(true)) {
             return Ok(());
         }
-        // What is wrong with the terminal, whoever types next hears.
+        // Movement alone must not fill a line that the program reads as a whole.
         let keys = io::line_keys(&self.master);
+        if (keys.as_ref()).is_some_and(|keys| !self.line.takes(&bytes, keys)) {
+            return Ok(());
+        }
+        // What is wrong with the terminal, whoever types next hears.
         let (done, _) = io::write_counted(&self.master, &bytes, Duration::ZERO);
         self.line.wrote(&bytes[..done], keys.as_ref());
         if done > 0 {

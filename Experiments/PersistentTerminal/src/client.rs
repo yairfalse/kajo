@@ -277,6 +277,8 @@ pub struct PaneFrame {
 /// How long a frame may wait for a relay that is behind to read more. One that keeps reading,
 /// however slowly, gets some more of these, as [`crate::io::write_counted`] does.
 const RELAY_WRITE: Duration = Duration::from_millis(250);
+/// The same for a request about the view. It types nothing, so it can be given up sooner.
+const LOOK_WRITE: Duration = Duration::from_millis(50);
 
 impl Hosted {
     pub fn controls(&self) -> bool {
@@ -403,9 +405,10 @@ impl Hosted {
         };
         let bytes = frame(LOOK, 0, &ask);
         let link = self.link.as_mut().unwrap();
-        let written = link.w.as_mut().map_or(0, |writer| {
-            io::write_counted(writer, &bytes, Duration::from_millis(50)).0
-        });
+        let written = link
+            .w
+            .as_mut()
+            .map_or(0, |writer| io::write_counted(writer, &bytes, LOOK_WRITE).0);
         if written < bytes.len() {
             // It types nothing, so a full pipe alone is no reason to end the attachment. After
             // a part of a frame nothing else can follow.
