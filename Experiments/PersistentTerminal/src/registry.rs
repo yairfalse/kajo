@@ -331,7 +331,7 @@ fn lines(rest: &[String]) -> Result<(&[String], Option<u32>)> {
         _ => (rest, None),
     };
     // One that is left has no number, or is not at the end. It is no name of anything.
-    if names.iter().any(|word| word.starts_with("--lines")) {
+    if (names.iter()).any(|word| word == "--lines" || word.starts_with("--lines=")) {
         return Err(bad("--lines needs a number of lines, from 0, at the end"));
     }
     Ok((names, lines))

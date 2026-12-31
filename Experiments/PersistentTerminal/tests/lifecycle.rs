@@ -711,6 +711,10 @@ fn a_terminal_keeps_as_many_lines_as_it_was_told_when_it_began() -> R<()> {
         );
     }
     assert!(!l.cli(&["list"])?.contains("wrong"));
+    // A name can begin alike, as that of a folder.
+    let id = l.cli(&["create", "--lines-demo", here, "--lines-too"])?;
+    let _cleanup = Cleanup(&l, &id);
+    assert!(l.cli(&["list"])?.contains("--lines-demo"));
     Ok(())
 }
 #[test]
