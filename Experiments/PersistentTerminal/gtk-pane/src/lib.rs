@@ -1,6 +1,6 @@
 //! Linux terminal pane drawn from Kajo screen state. No VTE parser or generated VT stream.
 //! A pane is one widget. Its caller owns the window, the main loop and what a finish means.
-use gtk::{gdk, glib, pango, prelude::*};
+use gtk::{gdk, gio, glib, pango, prelude::*};
 use kajo_client_core::protocol::LOCAL_PASTE;
 use kajo_client_core::reader::in_word;
 use kajo_client_core::view::PaintedRow;
@@ -2516,6 +2516,11 @@ impl Viewport {
         self.text()
     }
 
+    /// Whether a copy would take anything.
+    fn selects(&self) -> bool {
+        self.marking || self.selection.is_some()
+    }
+
     /// Put the selected text on a clipboard, now or when the engine told it.
     fn copy(&mut self, tx: &Viewer, widget: &gtk::Widget, primary: bool) {
         if let Some(text) = self.whole() {
@@ -4770,6 +4775,28 @@ fn check_clipboard_controls(
     assert!(matches!(take(), Some(Input::Paste(v)) if v == b"different"));
     drive("click 2");
     assert!(matches!(take(), Some(Input::Paste(v)) if v == "b界".as_bytes()));
+    // The same by a right click. The menu goes away again, and the pane has the keyboard.
+    let menu = || area.first_child().and_downcast::<gtk::PopoverMenu>();
+    let shown = || menu().is_some_and(|menu| menu.is_mapped());
+    let old = area.clipboard().content();
+    drive("click 3");
+    pump(&shown);
+    drive("key c");
+    pump(&|| area.clipboard().content() != old && menu().is_none());
+    assert_eq!(read(area.clipboard()).unwrap(), "b界".as_bytes());
+    assert!(visible.borrow().selection.is_some() && area.has_focus());
+    area.clipboard().set_text("chosen");
+    drive("click 3");
+    pump(&shown);
+    drive("key p");
+    assert!(matches!(take(), Some(Input::Paste(v)) if v == b"chosen"));
+    pump(&|| menu().is_none());
+    // Looked at and left again, it does nothing.
+    drive("click 3");
+    pump(&shown);
+    drive("key Escape");
+    pump(&|| menu().is_none());
+    assert!(!viewer.input.lock().unwrap().ready());
     // A double click takes the word and a triple click the line. Each goes to
     // the primary selection, and a plain click clears it from the screen.
     area.primary_clipboard().set_text("old");
@@ -5213,6 +5240,73 @@ fn paste(clipboard: gdk::Clipboard, sender: &Rc<Viewer>, banner: &gtk::Button) {
     });
 }
 
+/// Copy and Paste on a right click. A program that follows the mouse gets the click itself,
+/// unless Shift is held.
+fn menu(
+    visible: &Rc<RefCell<Viewport>>,
+    tx: &Rc<Viewer>,
+    resume: &gtk::Button,
+) -> gtk::GestureClick {
+    let click = gtk::GestureClick::new();
+    click.set_button(3);
+    let (view, sender, banner) = (visible.clone(), tx.clone(), resume.clone());
+    click.connect_pressed(move |gesture, _, x, y| {
+        let Some(area) = gesture.widget() else {
+            return;
+        };
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+        area.grab_focus();
+        let copy = gio::SimpleAction::new("copy", None);
+        copy.set_enabled(view.borrow().selects());
+        let (from, tx, widget) = (view.clone(), sender.clone(), area.downgrade());
+        copy.connect_activate(move |_, _| {
+            if let Some(widget) = widget.upgrade() {
+                from.borrow_mut().copy(&tx, &widget, false);
+            }
+        });
+        let into = gio::SimpleAction::new("paste", None);
+        let writable = sender.input.lock().unwrap().access == Access::Writable;
+        into.set_enabled(writable && !is_empty(&area.clipboard()));
+        let (tx, banner, widget) = (sender.clone(), banner.clone(), area.downgrade());
+        into.connect_activate(move |_, _| {
+            if let Some(widget) = widget.upgrade() {
+                paste(widget.clipboard(), &tx, &banner);
+            }
+        });
+        let actions = gio::SimpleActionGroup::new();
+        actions.add_action(&copy);
+        actions.add_action(&into);
+        let items = gio::Menu::new();
+        for (name, action, keys) in [
+            ("_Copy", "pane.copy", "<Control><Shift>c"),
+            ("_Paste", "pane.paste", "<Control><Shift>v"),
+        ] {
+            let item = gio::MenuItem::new(Some(name), Some(action));
+            item.set_attribute_value("accel", Some(&keys.to_variant()));
+            items.append_item(&item);
+        }
+        let menu = gtk::PopoverMenu::from_model(Some(&items));
+        menu.insert_action_group("pane", Some(&actions));
+        menu.set_has_arrow(false);
+        menu.set_halign(gtk::Align::Start);
+        menu.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        menu.set_parent(&area);
+        menu.connect_closed(|menu| {
+            // Its choice runs after this, and needs it to be there.
+            let menu = menu.clone();
+            glib::idle_add_local_once(move || {
+                let area = menu.parent();
+                menu.unparent();
+                if let Some(area) = area {
+                    area.grab_focus();
+                }
+            });
+        });
+        menu.popup();
+    });
+    click
+}
+
 fn clipboard_controls(
     area: &gtk::DrawingArea,
     visible: &Rc<RefCell<Viewport>>,
@@ -5230,6 +5324,7 @@ fn clipboard_controls(
         }
     });
     area.add_controller(middle);
+    area.add_controller(menu(visible, tx, resume));
     // The IM must filter events before either clipboard or terminal keys.
     let keys = gtk::EventControllerKey::new();
     let im = gtk::IMMulticontext::new();
