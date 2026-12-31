@@ -406,7 +406,7 @@ fn as_many_desk_panes_as_there_can_be_leave_room_for_the_one_that_types() -> R<(
 #[cfg(target_os = "linux")]
 #[test]
 fn a_desk_pane_gives_a_program_whole_keys_and_the_mouse_as_it_asks() -> R<()> {
-    use kajo_client_core::protocol::{END, ERR, HAND, INPUT, SIGNS};
+    use kajo_client_core::protocol::{END, HAND, INPUT, SIGNS};
     use serde_json::json;
     let l = lab("pfw")?;
     let id = l.cli(&["create", "hand", l.d.to_str().unwrap()])?;
