@@ -276,6 +276,12 @@ final class HomeController: Page {
     }
 
     private func open(_ stop: Stop) {
+        // What a finger is on is not drawn anew, so it can be older than what is known.
+        guard !work.isGone(stop.handle, on: stop.machine) else {
+            fill()
+            bar.set("Work", firstOf: ["\(stop.name) on \(stop.on) is gone", "It is gone"], attention: true)
+            return
+        }
         let page = WatchController(
             stop, store: store, route: route, round: { [weak self] in self?.work.round ?? Round() },
             lost: { [weak self] in self?.lose($0) })
@@ -410,12 +416,15 @@ extension HomeController {
         try await answer("cut")
         askAll()
         try await wait("the one that is out of reach") { work.hosts.allSatisfy { $0.asked == nil } }
+        try await checkClock(wait)
+        guard work.hosts.contains(where: \.stale) else { throw Failure(why: "none was out of reach") }
         tell("cut")
         try await answer("back")
         askAll()
         try await wait("both again") { work.hosts.allSatisfy { !$0.stale && $0.asked == nil } }
         tell("back")
         try await checkClock(wait)
+        try await checkHeld(navigation, wait)
 
         // From the first to the last, on both machines, and no further.
         let rows = list.arrangedSubviews.compactMap { $0 as? Row }
@@ -513,11 +522,27 @@ extension HomeController {
         }
     }
 
-    /// In sight, the page asks by itself and says nothing of it, also of a machine that is out
-    /// of reach. What a finger is on stays until it lets go.
+    /// A row that a finger is on while its terminal turns out to be gone opens nothing.
+    private func checkHeld(_ navigation: UINavigationController, _ wait: (String, () -> Bool) async throws -> Void) async throws {
+        guard let stop = work.round.stops.first,
+              let row = list.arrangedSubviews.compactMap({ $0 as? Row }).first(where: { $0.accessibilityLabel?.contains(stop.name) == true })
+        else { throw Failure(why: "nothing to hold") }
+        _ = work.lose(stop)
+        row.sendActions(for: .touchUpInside)
+        guard navigation.topViewController === self else { throw Failure(why: "\(stop.name) is gone, and its row opened it") }
+        // It was not, so all is asked for once more.
+        work = Work()
+        askAll()
+        try await wait("all of them, after the held row") { work.hosts.allSatisfy { !$0.stale && $0.asked == nil } }
+    }
+
+    /// In sight, the page asks every machine by itself and says nothing of it, also one that is
+    /// out of reach. What a finger is on stays until it lets go.
     private func checkClock(_ wait: (String, () -> Bool) async throws -> Void) async throws {
         final class Held: UIControl { override var isTracking: Bool { true } }
-        let (finger, before) = (Held(), taken)
+        let finger = Held()
+        // The questions to each of them: a third one says that two had their answers.
+        var questions = [[Int]](repeating: [], count: work.hosts.count)
         list.addArrangedSubview(finger)
         every = 0.3
         runClock()
@@ -528,7 +553,10 @@ extension HomeController {
         var said = Set<String>()
         try await wait("answers nobody asked for") {
             said.formUnion(work.hosts.map { $0.age(Look.time) } + work.summary.words)
-            return taken >= before + 2 * work.hosts.count
+            for (at, host) in work.hosts.enumerated() {
+                if let asked = host.asked, questions[at].last != asked { questions[at].append(asked) }
+            }
+            return questions.allSatisfy { $0.count > 2 }
         }
         guard !said.contains(where: { $0.contains("asking") }) else { throw Failure(why: "asked by itself, and said so: \(said)") }
         guard finger.superview === list, waits else { throw Failure(why: "drawn anew under a finger") }
