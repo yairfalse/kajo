@@ -183,7 +183,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             self.window = window
             return
         }
-        if ["--watch-probe", "--stall-probe"].contains(CommandLine.arguments.dropFirst().first) {
+        if ["--watch-probe", "--stall-probe", "--scroll-probe", "--above-probe"].contains(CommandLine.arguments.dropFirst().first) {
             WatchController.probe(in: window, arguments: CommandLine.arguments)
             window.makeKeyAndVisible()
             self.window = window

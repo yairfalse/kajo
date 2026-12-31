@@ -164,8 +164,8 @@ names the field and the rule, such as
 
 | What | Limit |
 | --- | --- |
-| Your plugins in the plugins folder | 32, plus bundled Git and Workflow |
-| Pinned commands | 1 per manifest; Kajo shows 3, bundled first |
+| Your plugins in the plugins folder | 32, plus bundled Git, Workflow and Machines |
+| Pinned commands | 1 per manifest; Kajo shows 3: Git and Workflow, then yours, then Machines |
 | `requires` | at most 16 tools per manifest and per command |
 | `environment` | at most 32 names, not `PATH` and none starting with `KAJO_` |
 | View `partial` | 1–8192 bytes, not blank |
