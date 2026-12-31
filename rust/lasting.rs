@@ -69,7 +69,12 @@ pub fn name_for(directory: &str) -> String {
         .file_name()
         .and_then(|name| name.to_str())
         .and_then(crate::deck::clean_title)
-        .unwrap_or_else(|| "shell".into());
+        .unwrap_or_default();
+    // The helper would take one with a dash for an option.
+    let name = match name.trim_start_matches('-') {
+        "" => "shell",
+        name => name,
+    };
     let end = (0..=name.len().min(NAME_LIMIT))
         .rev()
         .find(|end| name.is_char_boundary(*end))
@@ -311,6 +316,8 @@ mod tests {
     fn names_come_from_the_folder_and_fit_the_host() {
         assert_eq!(name_for("/work/kajo"), "kajo");
         assert_eq!(name_for("/"), "shell");
+        assert_eq!(name_for("/work/--lines"), "lines");
+        assert_eq!(name_for("/work/--"), "shell");
         let long = name_for(&format!("/{}", "é".repeat(80)));
         assert!(long.len() <= NAME_LIMIT && long.starts_with('é'));
     }

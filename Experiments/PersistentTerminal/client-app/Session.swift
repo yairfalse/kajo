@@ -127,14 +127,13 @@ final class ScreenModel {
         return brush.cell
     }
 
-    /// The size of the last painted screen, in points, and its scale; nil before the first.
-    /// Both at once: the next screen may have another scale.
+    /// The size of the last painted screen in points, with its scale; nil before the first.
     var painted: (size: CGSize, scale: CGFloat)? {
         lock.lock()
         defer { lock.unlock() }
         guard let canvas else { return nil }
-        let size = CGSize(width: CGFloat(canvas.width) / brush.scale, height: CGFloat(canvas.height) / brush.scale)
-        return (size, brush.scale)
+        let scale = brush.scale
+        return (CGSize(width: CGFloat(canvas.width) / scale, height: CGFloat(canvas.height) / scale), scale)
     }
 
     /// The last painted screen, for a view to draw. Taken when drawing, not after each
