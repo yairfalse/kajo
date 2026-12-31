@@ -247,7 +247,9 @@ struct Composing {
     private var elsewhere = false
     /// Control was asked for by taking it over.
     private var takingOver = false
-    var canTakeOver: Bool { elsewhere && !granted && free }
+    /// Why that failed, as it was said. With control it is no longer true.
+    private var refusal: String?
+    var canTakeOver: Bool { elsewhere && free }
     // The relay answers requests in order but does not tag grants with an
     // intent. Consume the cancelled request's answer before accepting another.
     private var cancelledRequest = false
@@ -538,6 +540,8 @@ struct Composing {
             sayRole()
             guard granted else { break }
             (elsewhere, takingOver) = (false, false)
+            if since == refusal { since = nil }
+            refusal = nil
             if !inFront {
                 // Granted while the app is not in front: given straight back, nothing sent.
                 drop("Not sent: you left before control was granted.")
@@ -587,7 +591,10 @@ struct Composing {
             case .text, .enter: message = "\(reason) Your draft was not sent."
             case nil: message = reason
             }
-            if takingOver { say(message) }
+            if takingOver {
+                say(message)
+                refusal = message
+            }
             (waiting, takingOver) = (nil, false)
         case .receipt:
             guard let sent = sending else { break }

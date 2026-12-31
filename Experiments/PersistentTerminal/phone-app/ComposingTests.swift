@@ -519,6 +519,21 @@ enum PhoneLogicTests {
                 check(warned.composing.outcome.contains("The host refused: no.") == refused, warned.composing.outcome)
             }
 
+            // Why it was refused is not said any more once control came in the ordinary way.
+            let later = Bench.live()
+            later.ask(.text("ls"))
+            later.granted()
+            later.take(["event": "receipt", "state": "partly-written", "written": 1, "of": 2])
+            let kept = later.composing.outcome
+            later.take(["event": "role", "role": "observer"])
+            later.take(["event": "refused", "reason": "lease-lost", "why": "gone"])
+            later.composing.takeOver(act: later.act)
+            later.take(["event": "refused", "why": "no"])
+            check(later.composing.outcome != kept, "the refusal is not said")
+            later.composing.takeControl(act: later.act)
+            later.granted()
+            check(later.composing.outcome == kept, later.composing.outcome)
+
             // Nor on a connection that is gone.
             let cut = Bench.live()
             cut.composing.takeControl(act: cut.act)
