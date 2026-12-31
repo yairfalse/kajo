@@ -411,7 +411,9 @@ A lasting tab has the name of the folder it started in until a program sets a ti
 bell marks it, like any other tab. Its cursor looks as the program asks. All three also while
 another window or device has control. A bell from before the tab was opened does not count.
 On Linux a new tab starts in the
-folder where its shell is then, and Return, Git Graph and saved workspaces find it there. Its shell starts with a clean environment, so `kajo attention` and
+folder where its shell is then, and Git Graph and saved workspaces find it there. Return keeps
+it under the workspace it started in, as it does with any tab.
+Its shell starts with a clean environment, so `kajo attention` and
 `kajo review` do not work in it. A saved workspace reopens it as a shell of the usual kind.
 
 A program in it gets the mouse, the wheel and whole keys such as Shift+Return as it asks for
