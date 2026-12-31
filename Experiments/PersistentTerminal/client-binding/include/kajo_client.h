@@ -80,8 +80,8 @@ char *kajo_client_ssh(const char *request);
 //
 // {"act": "control"} | {"act": "take-over"} | {"act": "release"}
 // | {"act": "submit", "id": N, "text": "..."}
-// | {"act": "key", "key": "interrupt" | "tab" | "escape" | "backspace" | "up" | "down" | "left"
-// | "right"}.
+// | {"act": "key", "key": "interrupt" | "tab" | "backtab" | "escape" | "backspace" | "up"
+// | "down" | "left" | "right"}. "backtab" is Shift-Tab.
 // | {"act": "scroll", "rows": N, "column": X, "row": Y}: turns the wheel for a program that
 // scrolls by itself (the screen's "scrolls"), 1..60 rows, negative for what came earlier.
 // The cell, counted from one, is where the finger is; without it, the middle. It is typing:

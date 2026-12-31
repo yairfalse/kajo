@@ -55,10 +55,13 @@ enum Look {
 
     /// Mono for everything a machine says and every label; follows the person's text
     /// size, or the one in `traits`.
-    static func mono(_ size: CGFloat, _ weight: UIFont.Weight = .regular, for traits: UITraitCollection? = nil) -> UIFont {
+    /// `most` is how large the person's text size may make it, half as large again unless told.
+    static func mono(
+        _ size: CGFloat, _ weight: UIFont.Weight = .regular, for traits: UITraitCollection? = nil, most: CGFloat? = nil
+    ) -> UIFont {
         UIFontMetrics(forTextStyle: .body).scaledFont(
             for: face("GeistMono-Regular", size, weight, else: .monospacedSystemFont(ofSize: size, weight: weight)),
-            maximumPointSize: size * 1.5, compatibleWith: traits)
+            maximumPointSize: most ?? size * 1.5, compatibleWith: traits)
     }
 
     static func sans(_ size: CGFloat, _ weight: UIFont.Weight = .regular) -> UIFont {
@@ -451,7 +454,11 @@ final class Row: UIControl {
 final class StatusLine: UIView {
     let back = Press("‹", .back)
     private let top: Bool
-    private var size: CGFloat { top ? 14 : 13 }
+    /// No larger than this, so that a warning and a name still fit on the narrowest phone
+    /// with the largest text.
+    private func words(_ weight: UIFont.Weight = .regular) -> UIFont {
+        Look.mono(top ? 14 : 13, weight, for: traits, most: top ? 18 : 16.5)
+    }
     private let plate = UIView()
     private let mode = UILabel()
     private let block = Look.block()
@@ -530,7 +537,7 @@ final class StatusLine: UIView {
     func set(_ mode: String, firstOf choices: [String], attention: Bool = false, strong: String = "", typing: Bool = false) {
         self.mode.attributedText = NSAttributedString(
             string: mode.uppercased(),
-            attributes: [.font: Look.mono(13, top ? .regular : .semibold, for: traits), .kern: 0.5,
+            attributes: [.font: Look.mono(13, top ? .regular : .semibold, for: traits, most: 16.5), .kern: 0.5,
                          .foregroundColor: top ? Look.quiet : Look.ground])
         (self.choices, self.strong) = (choices, strong)
         // The block and its colour say it to the eye.
@@ -564,14 +571,13 @@ final class StatusLine: UIView {
     }
 
     private func choose() {
-        let words = choices.first(where: fits) ?? choices.last ?? ""
+        let choice = choices.first(where: fits) ?? choices.last ?? ""
         let text = NSMutableAttributedString(
-            string: words,
-            attributes: [.font: Look.mono(size, for: traits), .kern: 0.4, .foregroundColor: strong.isEmpty ? Look.text : Look.quiet])
+            string: choice,
+            attributes: [.font: words(), .kern: 0.4, .foregroundColor: strong.isEmpty ? Look.text : Look.quiet])
         // Both weights of the face are as wide, so what fits does not depend on it.
-        if let name = words.range(of: strong) {
-            text.addAttributes([.font: Look.mono(size, .semibold, for: traits), .foregroundColor: Look.text],
-                               range: NSRange(name, in: words))
+        if let name = choice.range(of: strong) {
+            text.addAttributes([.font: words(.semibold), .foregroundColor: Look.text], range: NSRange(name, in: choice))
         }
         // Setting it lays this line out again, so only when the words or their size change.
         guard text != chosen else { return }
@@ -587,7 +593,7 @@ final class StatusLine: UIView {
     }
 
     private func fits(_ text: String) -> Bool {
-        let wide = NSAttributedString(string: text, attributes: [.font: Look.mono(size, for: traits), .kern: 0.4]).size().width
+        let wide = NSAttributedString(string: text, attributes: [.font: words(), .kern: 0.4]).size().width
         return ceil(wide) <= (top ? mode.frame.minX : safeAreaLayoutGuide.layoutFrame.maxX) - rest.frame.minX - 10
     }
 }
