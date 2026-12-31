@@ -214,6 +214,43 @@ mod tests {
     }
 
     #[test]
+    fn moving_the_mouse_counts_in_a_line_that_the_program_reads_as_a_whole() -> Result<()> {
+        for typed in [4000, 0] {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "stty -echo; echo ready; exec cat"]);
+            let mut exec = Execution::spawn(cmd)?;
+            let mut said = Vec::new();
+            let mut listen = |exec: &mut Execution, end: &[u8]| {
+                let until = Instant::now() + Duration::from_secs(10);
+                while !said.ends_with(end) {
+                    assert!(Instant::now() < until, "{} bytes", said.len());
+                    let mut some = [0; 4096];
+                    match exec.master.read(&mut some) {
+                        Ok(n) => said.extend(&some[..n]),
+                        Err(_) => std::thread::sleep(Duration::from_millis(1)),
+                    }
+                }
+                std::mem::take(&mut said)
+            };
+            listen(&mut exec, b"ready\r\n");
+            exec.term.feed(b"\x1b[?1003h\x1b[?1006h");
+            for _ in 0..if typed > 0 { 30 } else { 1000 } {
+                exec.hand(&mouse(35, 7))?;
+            }
+            if typed > 0 {
+                // It fits by itself, and not behind them.
+                assert!(exec.input(&vec![b'x'; typed]).is_err());
+            }
+            exec.input(b"\n")?;
+            let line = String::from_utf8(listen(&mut exec, b"\r\n")).unwrap();
+            let events = line.strip_suffix("\r\n").unwrap();
+            assert!(!events.is_empty());
+            assert_eq!(events.replace("\x1b[<35;7;2M", ""), "", "one was cut");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn only_movement_and_the_wheel_may_get_lost() {
         for (hand, passes) in [
             (mouse(0, 1), false),
