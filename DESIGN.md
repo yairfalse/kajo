@@ -12,8 +12,24 @@ explaining; the oddness has one place to land.
 [`kajo-master.png`](assets/branding/kajo-master.png) is the approved transparent
 raster original. Preserve its eye, circle, prompt, cursor, beam, paper, and
 transparent exterior. Do not trace it, redraw it, recolour it, crop it, or
-stretch it. The supplied square derivatives are the production icons. If a
-small icon needs optical work, propose a separate variant for review.
+stretch it. If a small icon needs optical work, propose a separate variant for
+review.
+
+## The app icon
+
+The icon is half a face and two shapes: the prompt over a photograph printed in dots
+on Sun, beside a Machine circle that rests a little on a Signal square. It has three
+drawings. [`kajo-icon.svg`](assets/branding/kajo-icon.svg) is the icon, with the outline
+Apple uses. Below 64 px the photograph would blur, so
+[`kajo-icon-plain.svg`](assets/branding/kajo-icon-plain.svg) has only the shapes, and
+[`kajo-icon-small.svg`](assets/branding/kajo-icon-small.svg) puts their edges on whole
+pixels for 16 and 32 px on Linux. Change the drawings, not the PNG files made from
+them. The master above stays Kajo's picture, on the social card.
+
+The photograph is of the actor Reuven Bar-Yotam, by Fritz Cohen, 1970, from the National
+Photo Collection of Israel. [Wikimedia
+Commons](https://commons.wikimedia.org/wiki/File:Reuven_Bar_Yotam,_1970.jpg) lists it as
+public domain.
 
 The identity should survive without the logo. Use asymmetrical composition
 on a strict left-aligned grid, solid planes, purposeful spacing, and one
@@ -113,19 +129,21 @@ window with them. **Neutral Dark** keeps the same roles without the warmth.
 
 ## Asset map and upkeep
 
-- `assets/branding/kajo-master.png`: immutable source artwork. The supplied
-  `kajo-{16,32,48,64,128,256,512,1024}.png` are approved raster sizes;
-  `kajo.icns` is the macOS bundle asset. Linux installs the supported
+- `assets/branding/kajo-master.png`: immutable source artwork, on the social card.
+- `assets/branding/kajo-icon.svg`, `kajo-icon-plain.svg` and `kajo-icon-small.svg`:
+  the app icon. `kajo-{64,128,256,512,1024}.png` are made from the first, `kajo-48.png`
+  from the second and `kajo-{16,32}.png` from the third. `kajo.icns`, the macOS bundle
+  asset, has the second at 32 px and the first above. Linux installs the supported
   hicolor sizes under the application ID. There is no Windows target.
 - `assets/branding/github/`: the 2:1 card that opens the README and is
   the repository's social preview. It carries its own background and uses
-  a supplied derivative. Do not add a stock illustration or a second
+  the master. Do not add a stock illustration or a second
   master. The card follows the False Systems site's cards: paper `#f1ebdc`, ink
   `#171715`, oxide `#c75b36`, Geist and Geist Mono, the unchanged False
-  Systems logo, and the supplied 512 px icon on an ink panel. To
+  Systems logo, and the master on an ink panel. To
   regenerate `social-preview.png`, render `social-source.html` at
   1280 × 640 with headless Chrome; it loads the fonts from Google Fonts
-  and the icon by relative path: `"/Applications/Google
+  and the master by relative path: `"/Applications/Google
   Chrome.app/Contents/MacOS/Google Chrome" --headless --hide-scrollbars
   --window-size=1280,640 --force-device-scale-factor=1
   --virtual-time-budget=4000 --screenshot=social-preview.png
