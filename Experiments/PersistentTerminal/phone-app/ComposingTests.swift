@@ -529,6 +529,7 @@ enum PhoneLogicTests {
 
         test("rows above the screen join what is known, and only a fresh page replaces it") {
             var above = Above()
+            above.reads(true)
             above.take(page(4, ["e", "f"], fresh: true), columns: 9)
             above.take(page(2, ["c", "d"]), columns: 9)
             above.take(page(6, ["g"]), columns: 9)
@@ -561,17 +562,19 @@ enum PhoneLogicTests {
         test("rows above the screen are kept only while they are read") {
             var above = Above()
             above.saw(sequence: 5)
-            above.begin()
+            above.take(page(0, ["a"], fresh: true, at: 5), columns: 9)
+            check(above.rows.isEmpty, "nobody reads")
+            above.reads(true)
             above.take(page(0, ["a"], fresh: true, at: 4), columns: 9)
             check(above.rows.isEmpty, "an answer from before the reading")
             above.take(page(0, ["a"], at: 5), columns: 9)
             check(above.rows.isEmpty, "an answer that goes on with rows of the reading before")
             above.take(page(0, ["a"], fresh: true, at: 5), columns: 9)
-            check(above.row(0) != nil && above.sure, "\(above)")
+            check(above.row(0) != nil, "\(above)")
             // More output does not take them away, but they are not put before its screen
             // until they were found to fit.
             above.saw(sequence: 6)
-            check(above.row(0) != nil && !above.sure, "\(above)")
+            check(above.row(0) != nil, "\(above)")
             func text(_ sequence: Int, pressed: Int? = nil) -> String {
                 var screen = Screen()
                 (screen.columns, screen.rows, screen.lines) = (9, 1, [[Run(x: 0, text: "now")]])
@@ -580,24 +583,35 @@ enum PhoneLogicTests {
             }
             check(text(5) == "a\nnow" && text(6) == "now" && text(6, pressed: -1) == "a", text(6))
             above.take(page(1, [], newest: false, at: 6), columns: 9)
-            check(!above.sure && text(6) == "now", "older rows say nothing about the newest")
+            check(text(6) == "now", "older rows say nothing about the newest")
             above.take(page(1, [], at: 6), columns: 9)
-            check(above.sure && text(6) == "a\nnow", "\(above)")
-            above.begin()
-            check(above.rows.isEmpty && !above.sure && text(6, pressed: -1) == "now", "\(above)")
+            check(text(6) == "a\nnow", "\(above)")
+            above.reads(false)
+            check(above.rows.isEmpty && text(6, pressed: -1) == "now", "\(above)")
+            above.take(page(0, ["a"], fresh: true, at: 7), columns: 9)
+            check(above.rows.isEmpty, "an answer after the reading")
         }
 
         test("the host is asked for rows that are missing or may have moved, and no others") {
             var above = Above()
             above.saw(sequence: 1)
-            check(above.asks(from: 60, of: 60, moving: false) && !above.asks(from: 0, of: 0, moving: true), "none known")
+            above.reads(true)
+            check(above.asks(from: 60, of: 60) && !above.asks(from: 0, of: 0), "none known")
             above.take(page(28, (28..<60).map { "\($0)" }, fresh: true), columns: 9)
-            check(!above.asks(from: 44, of: 60, moving: true), "all there")
-            check(above.asks(from: 43, of: 60, moving: false) && above.asks(from: 44, of: 61, moving: false), "missing")
+            above.moved()
+            check(!above.asks(from: 44, of: 60), "all there")
+            check(above.asks(from: 43, of: 60) && above.asks(from: 44, of: 61), "missing")
+            // Another screen costs nothing until the person goes on. Then older rows that are
+            // as they were do not settle it, only the newest do, also if another came since.
             above.saw(sequence: 2)
-            check(!above.asks(from: 44, of: 60, moving: false) && above.asks(from: 44, of: 60, moving: true), "moved")
-            above.take(page(0, (0..<32).map { "\($0)" }, fresh: true, at: 2), columns: 9)
-            check(!above.asks(from: 0, of: 32, moving: true), "from the oldest on")
+            check(!above.asks(from: 44, of: 60), "nobody went on")
+            above.moved()
+            check(above.asks(from: 44, of: 60), "moved")
+            above.take(page(0, (0..<28).map { "\($0)" }, newest: false, at: 2), columns: 9)
+            check(above.asks(from: 44, of: 60), "the older rows settled it")
+            above.saw(sequence: 3)
+            above.take(page(60, [], at: 2), columns: 9)
+            check(!above.asks(from: 0, of: 60), "asked without end")
         }
 
         test("a row of plain text takes the cells it took in the terminal") {
