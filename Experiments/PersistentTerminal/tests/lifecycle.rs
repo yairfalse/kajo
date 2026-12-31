@@ -291,6 +291,11 @@ fn a_desk_pane_hears_the_title_the_bell_and_the_cursor() -> R<()> {
         drop(pane.w.take());
         assert!(pane.c.wait()?.success());
     }
+    // Whoever opens it after that sees the last screen, and the title that belongs to it.
+    let mut after = l.relay(&id, "control", "pane-rpc")?;
+    assert_eq!(hear(&mut after)?["title"], "done");
+    while after.get()?.0 != END {}
+    assert!(after.c.wait()?.success());
     // The number may be another program's by now.
     let inc = id.split(':').nth(2).unwrap();
     let until = Instant::now() + Duration::from_secs(5);
