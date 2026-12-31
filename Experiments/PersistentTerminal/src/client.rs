@@ -5040,7 +5040,7 @@ mod phase_tests {
         cat.stdin(Stdio::piped()).stdout(Stdio::piped());
         let link = link_child(cat.spawn()?, "h", "observe", 0, &tx, &notify)?;
         let mut link = listened_to(link)?;
-        for wanted in [(CAPS, 0), (RENEW, ASK_SEEN)] {
+        for wanted in [(CAPS, wire::LARGE), (RENEW, ASK_SEEN)] {
             let (_, frame) = rx
                 .recv_timeout(Duration::from_secs(5))
                 .map_err(|_| bad("nothing"))?;
