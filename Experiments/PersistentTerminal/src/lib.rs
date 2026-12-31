@@ -2,6 +2,7 @@
 mod client;
 mod engine;
 mod execution;
+mod flow;
 pub use client::{Hosted, PaneFrame};
 pub use engine::{Key, Shape};
 use execution::Execution;
@@ -20,6 +21,7 @@ use io::{bad, hex};
 use kajo_client_core::{protocol, submit, view, wire};
 use protocol::*;
 use std::{
+    collections::VecDeque,
     fs,
     io::{Read, Result, Write},
     os::unix::{
@@ -36,7 +38,8 @@ use std::{
     time::{Duration, Instant},
 };
 type Packet = Arc<Vec<u8>>;
-/// How long one write may wait for a program that is not reading its terminal.
+/// How long one write may wait for a program that is not reading its terminal. In all it
+/// takes less than the caller waits for its answer (`PATIENCE`).
 const PTY_WRITE: Duration = Duration::from_millis(250);
 /// Every request id this terminal session has answered, so that a repeat is never
 /// written again: it gets its original receipt while one of the last 64 is kept, and
@@ -44,7 +47,7 @@ const PTY_WRITE: Duration = Duration::from_millis(250);
 /// session, and so the ledger, ends with its owner.
 struct Ledger {
     limit: usize,
-    receipts: std::collections::VecDeque<Receipt>,
+    receipts: VecDeque<Receipt>,
     ids: std::collections::HashSet<u64>,
 }
 impl Ledger {
@@ -53,7 +56,7 @@ impl Ledger {
     fn new(limit: usize) -> Self {
         Self {
             limit,
-            receipts: std::collections::VecDeque::with_capacity(Self::RECEIPTS),
+            receipts: VecDeque::with_capacity(Self::RECEIPTS),
             ids: Default::default(),
         }
     }
@@ -83,6 +86,7 @@ impl Ledger {
 }
 const REPLY_PENDING: &str = "terminal reply pending; no input written";
 const REPLY_FAILED: &str = "terminal reply failed; input disabled";
+const TOO_LONG: &str = "a line of this text is too long for a program that reads whole lines, as a shell does while it starts; nothing was written";
 const RETRY_MIN: Duration = Duration::from_millis(5);
 #[derive(Clone)]
 struct Tx {
@@ -126,6 +130,8 @@ enum Action {
 type View = (u8, Tx, u32, Arc<AtomicBool>, Option<Receiver<()>>);
 const CALLS: usize = 64;
 const EVENTS: usize = 32;
+/// The most output one event carries.
+const BLOCK: usize = 8192;
 const REAPED: &[u8] = b"stopped; direct child reaped";
 const UNAVAILABLE: &[u8] = b"host unavailable, terminal outcome unknown";
 const STOPPED: &[u8] = b"terminal stopped";
@@ -416,6 +422,10 @@ fn history_reply(term: &Engine, sequence: u64, q: HistoryRequest) -> Vec<u8> {
 
 struct Owner {
     exec: Execution,
+    /// Since when the program is in the middle of a frame, also if a part of it was shown.
+    held: Option<Instant>,
+    /// There is output that viewers have not seen.
+    unseen: bool,
     reader_failed: Arc<AtomicBool>,
     stop_outcome: Option<&'static [u8]>,
     seq: u64,
@@ -440,6 +450,8 @@ struct Owner {
 fn new_owner(exec: Execution, inc: [u8; 16], key: [u8; 32]) -> Owner {
     Owner {
         exec,
+        held: None,
+        unseen: false,
         reader_failed: Arc::new(AtomicBool::new(false)),
         stop_outcome: None,
         seq: 0,
@@ -473,7 +485,35 @@ impl Owner {
         self.readers.shown(&self.exec.term, self.seq)?;
         Ok(b)
     }
+    /// Shows what arrived, unless it is a part of a frame. One that takes longer than
+    /// `execution::WHOLE` is shown as it is, as a program can forget to end it.
+    fn show(&mut self) -> Result<()> {
+        self.unseen = true;
+        self.show_whole()
+    }
+    /// Shows what is left to show if no frame is being drawn, or for too long.
+    fn show_whole(&mut self) -> Result<()> {
+        if self.exec.term.held()? {
+            if self.held.get_or_insert_with(Instant::now).elapsed() < execution::WHOLE {
+                return Ok(());
+            }
+            self.exec.term.let_go()?;
+        }
+        self.held = None;
+        self.show_part();
+        Ok(())
+    }
+    /// Shows a frame that is not finished as it is. It still has to end in time.
+    fn show_part(&mut self) {
+        if self.unseen {
+            self.event(VT, b"");
+        }
+    }
     fn event(&mut self, k: u8, p: &[u8]) {
+        // An end carries no screen, so it comes after the last one.
+        if std::mem::take(&mut self.unseen) && k == END {
+            self.event(VT, b"");
+        }
         self.seq += 1;
         let b = if k == END {
             Some(Arc::new(frame(k, self.seq, p)))
@@ -529,9 +569,17 @@ impl Owner {
     fn absorb(&mut self, e: E) -> Result<()> {
         match e {
             E::Bytes(v) => {
-                self.exec.feed(&v);
                 self.pty_bytes += v.len() as u64;
-                self.event(VT, &v)
+                // Before the last frame begins, the screen is as the program wants it
+                // seen until that one ends. One that draws without a rest begins the
+                // next frame at once, and would never be seen with a whole one.
+                let (seen, rest) = v.split_at(execution::last_frame(&v).unwrap_or(0));
+                if !seen.is_empty() {
+                    self.exec.feed(seen);
+                    self.show()?;
+                }
+                self.exec.feed(rest);
+                self.show()?
             }
             E::ReadFailure => return Err(bad("PTY read failure; outcome unknown")),
             E::Eof => {
@@ -662,6 +710,7 @@ impl Owner {
         {
             self.lease = None;
         }
+        let keys = io::line_keys(&self.exec.master);
         let receipt = if self.exec.eof {
             answer(Outcome::Refused, 0, "terminal stream ended")
         } else if !self.lease.as_ref().is_some_and(|x| io::same(&x.0, &r.key)) {
@@ -682,6 +731,8 @@ impl Owner {
             )
         } else if let Err(why) = self.exec.before_input() {
             answer(Outcome::Refused, 0, why)
+        } else if (keys.as_ref()).is_some_and(|keys| !self.exec.line.takes(text, keys)) {
+            answer(Outcome::Refused, 0, TOO_LONG)
         } else if !caller.load(Ordering::Acquire) || peer.is_some_and(io::peer_closed) {
             // The caller gave up waiting (a relay says "may have been sent" after its
             // patience) and may already be submitting the next one: never write this
@@ -695,6 +746,7 @@ impl Owner {
         } else {
             let (done, error) = io::write_counted(&self.exec.master, text, PTY_WRITE);
             self.submitted += done as u64;
+            self.exec.line.wrote(&text[..done], keys.as_ref());
             let why = match &error {
                 Some(e) => format!("{done} of {total} bytes reached the terminal, then: {e}"),
                 None if done < text.len() => {
@@ -870,6 +922,8 @@ impl Owner {
     }
 
     fn page(&mut self, r: &Req, tx: &Tx) -> Result<()> {
+        // A sequence stands for one state of the earlier output.
+        self.show_part();
         if r.data.len() == 22 {
             let q = HistoryRequest::decode(&r.data).ok_or_else(|| bad("history bounds"))?;
             try_send(
@@ -938,6 +992,8 @@ impl Owner {
         if self.views.len() >= 12 {
             return Err(bad("subscriber limit"));
         }
+        // The whole screen for one takes from what is new for the others.
+        self.show_part();
         let (k, data) = (ROWS, self.render(true)?);
         try_send(tx, frame(k, self.seq, &data));
         if frames > 1 && self.exec.eof {
@@ -1011,28 +1067,51 @@ fn serve(dir: &Path) -> Result<()> {
     listen(listener, calls.clone(), q.clone());
     let mut owner = new_owner(exec, inc, key);
     let failed = owner.reader_failed.clone();
-    thread::spawn(move || {
-        let mut b = [0; 8192];
-        loop {
-            match execution::read_pty(&read, &mut b, -1) {
-                Ok(Some(0)) => break,
-                Ok(Some(n)) => {
-                    if q.send(E::Bytes(b[..n].to_vec())).is_err() {
-                        return;
-                    }
-                }
-                Ok(None) => continue,
-                Err(_) => {
-                    let _ = q.send(reader_failure(&failed));
-                    return;
-                }
-            }
-        }
-        let _ = q.send(E::Eof);
-    });
+    thread::spawn(move || read_output(&read, &q, &failed));
     run_owner(&mut owner, &dir, calls, called, rx)?;
     fs::remove_file(dir.join("socket"))?;
     Ok(())
+}
+
+/// Hands the output of the terminal to its owner. While the owner writes input it takes
+/// none, and a program that answers every character stops reading once its answers have
+/// nowhere to go. So collect them meanwhile, as much again as the queue holds: more would
+/// only show a flood later.
+fn read_output(master: &fs::File, owner: &SyncSender<E>, failed: &AtomicBool) {
+    let mut b = [0; BLOCK];
+    let mut kept: VecDeque<Vec<u8>> = VecDeque::new();
+    let last = loop {
+        let wait = if kept.is_empty() { -1 } else { 2 };
+        match execution::read_pty(master, &mut b, wait) {
+            Ok(Some(0)) => break E::Eof,
+            Ok(Some(n)) => match kept.back_mut() {
+                Some(block) if block.len() + n <= BLOCK => block.extend_from_slice(&b[..n]),
+                _ => kept.push_back(b[..n].to_vec()),
+            },
+            Ok(None) => (),
+            Err(_) => break reader_failure(failed),
+        }
+        while let Some(block) = kept.pop_front() {
+            match owner.try_send(E::Bytes(block)) {
+                Ok(()) => (),
+                Err(mpsc::TrySendError::Full(E::Bytes(block))) if kept.len() < EVENTS => {
+                    kept.push_front(block);
+                    break;
+                }
+                Err(mpsc::TrySendError::Full(block)) => {
+                    if owner.send(block).is_err() {
+                        return;
+                    }
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => return,
+            }
+        }
+    };
+    for event in kept.into_iter().map(E::Bytes).chain([last]) {
+        if owner.send(event).is_err() {
+            return;
+        }
+    }
 }
 
 fn run_owner(
@@ -1126,6 +1205,9 @@ fn run_owner(
         } else {
             owner.exec.retry_delay
         };
+        let wait = owner.held.map_or(wait, |since| {
+            wait.min(execution::WHOLE.saturating_sub(since.elapsed()))
+        });
         match pending.take().map_or_else(|| rx.recv_timeout(wait), Ok) {
             Ok(E::Bytes(mut v)) => {
                 let deadline = Instant::now() + Duration::from_millis(2);
@@ -1147,6 +1229,9 @@ fn run_owner(
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 owner.exec.flush_replies();
                 owner.exec.reap()?;
+                if owner.held.is_some() {
+                    owner.show_whole()?;
+                }
             }
             Err(_) => break,
         }
@@ -1231,6 +1316,49 @@ const OLD_LEASE: &str = "lease duration";
 
 pub fn run_host() -> Result<()> {
     registry::entry()
+}
+#[test]
+fn output_is_collected_in_order_while_the_owner_is_busy_but_not_without_end() {
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    ours.set_nonblocking(true).unwrap();
+    theirs.set_nonblocking(true).unwrap();
+    let (tx, rx) = mpsc::sync_channel(EVENTS);
+    let reader = thread::spawn(move || {
+        let master = fs::File::from(std::os::fd::OwnedFd::from(ours));
+        read_output(&master, &tx, &AtomicBool::new(false));
+    });
+    // The owner takes nothing, and the program writes until nothing more goes,
+    // or far too much did.
+    let (mut sent, mut stuck) = (Vec::new(), 0);
+    while stuck < 50 && sent.len() < 4 * EVENTS * BLOCK {
+        let block: Vec<u8> = (sent.len()..sent.len() + 1000)
+            .map(|n| (n / 7) as u8)
+            .collect();
+        match (&theirs).write(&block) {
+            Ok(n) => {
+                sent.extend_from_slice(&block[..n]);
+                stuck = 0;
+            }
+            Err(_) => {
+                thread::sleep(Duration::from_millis(5));
+                stuck += 1;
+            }
+        }
+    }
+    assert!(sent.len() > EVENTS * BLOCK, "{}", sent.len());
+    assert!(sent.len() < 4 * EVENTS * BLOCK, "{}", sent.len());
+    drop(theirs);
+    let (mut got, mut ended) = (Vec::new(), false);
+    for event in rx {
+        match event {
+            E::Bytes(bytes) => got.extend(bytes),
+            E::Eof => ended = true,
+            _ => panic!("neither output nor its end"),
+        }
+    }
+    assert!(got == sent, "{} of {}", got.len(), sent.len());
+    assert!(ended);
+    reader.join().unwrap();
 }
 #[test]
 fn stop_does_not_follow_a_producer_that_keeps_refilling_the_queue() {
@@ -1751,6 +1879,23 @@ mod display_contract {
         assert_eq!(cells[0], (1, "界".into()));
         assert_eq!(cells[1].0, 2);
         assert_eq!(cells[2], (0, "e\u{301}".into()));
+    }
+    #[test]
+    fn a_joined_emoji_takes_the_two_cells_of_one_character() {
+        let column_after = |t: &mut Engine, text: &str| {
+            t.feed(format!("\r{text}").as_bytes());
+            t.screen().unwrap().x
+        };
+        let (family, thumb, flag) = ("👨\u{200d}👩\u{200d}👧", "👍🏽", "🇫🇮");
+        let mut t = terminal().unwrap();
+        for text in [family, thumb, flag, "😀", "界"] {
+            assert_eq!(column_after(&mut t, text), 2, "{text}");
+        }
+        // A program that counts each part itself can say so, until `reset`.
+        t.feed(b"\x1b[?2027l");
+        assert_eq!(column_after(&mut t, family), 6);
+        t.feed(b"\x1bc");
+        assert_eq!(column_after(&mut t, family), 2);
     }
     #[test]
     fn retained_text_has_no_phantom_space_after_a_wide_grapheme() {

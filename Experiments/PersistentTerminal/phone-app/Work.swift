@@ -260,12 +260,19 @@ struct Work {
         return (shared ? Listing.plain(machine.user, most: 260) + "@" : "") + Listing.machine(machine.address)
     }
 
-    /// The terminals of every machine that answered, in the order of the page.
+    /// The terminals of every machine that answered, in the order of the page. A machine
+    /// saved under two addresses has the place of the first, and one order for what either of
+    /// them listed: a late answer must not move a terminal, or it would come round again.
     var round: Round {
-        Round(hosts.filter(\.current).flatMap { host in
-            (host.seen?.rows ?? []).map {
-                (Stop(machine: host.machine, on: name(of: host.machine), handle: $0.handle, name: $0.name), $0.state)
-            }
+        var keys: [String] = []
+        for host in hosts where !keys.contains(host.machine.hostKey) { keys.append(host.machine.hostKey) }
+        let listed = keys.flatMap { key in
+            hosts.filter { $0.current && $0.machine.hostKey == key }
+                .flatMap { host in (host.seen?.rows ?? []).map { (machine: host.machine, row: $0) } }
+                .sorted { Listed.before($0.row, $1.row) }
+        }
+        return Round(listed.map { machine, row in
+            (Stop(machine: machine, on: name(of: machine), handle: row.handle, name: row.name), row.state)
         })
     }
 
