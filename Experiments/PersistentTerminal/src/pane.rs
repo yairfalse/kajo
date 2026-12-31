@@ -2155,6 +2155,7 @@ mod tests {
             generation,
             renew: Instant::now(),
             notice: None,
+            unsure: false,
             joined: false,
             taking: false,
             refusal: None,
