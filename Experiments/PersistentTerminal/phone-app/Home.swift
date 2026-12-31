@@ -137,10 +137,8 @@ final class HomeController: Page {
     }
 
     private func take(_ reply: [String: Any], to question: Int) {
-        if let answer = work.answer(reply, to: question, at: Date()) {
-            // Only a copy, to show when the machine is out of reach.
-            try? store.keepSeen(answer.seen, of: answer.machine)
-        }
+        // Only a copy, to show when the machine is out of reach.
+        for (machine, seen) in work.answer(reply, to: question, at: Date()) { try? store.keepSeen(seen, of: machine) }
         fillWhenFree()
         (navigationController?.topViewController as? WatchController)?.roundChanged()
         #if targetEnvironment(simulator)
@@ -323,6 +321,7 @@ final class HomeController: Page {
             return { [weak self] reply in self?.take(reply, to: question) }
         }
         page.lost = { [weak self] in self?.lose($0) }
+        page.gone = { [weak self] in self?.work.gone(on: machine) ?? [] }
         navigationController?.pushViewController(page, animated: true)
     }
 }

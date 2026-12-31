@@ -12,8 +12,8 @@ final class TerminalsController: Page {
     var asks: () -> ([String: Any]) -> Void = { { _ in } }
     /// Told when a terminal that was opened from here turns out to be gone.
     var lost: (Stop) -> Void = { _ in }
-    /// Those, for a list that was asked for before and comes after.
-    private var gone: Set<String> = []
+    /// All that are known to be gone. This page keeps no memory of its own.
+    var gone: () -> Set<String> = { [] }
     private var rows: [Listed] = []
     private let list = UIStackView()
     private let count = Line()
@@ -118,6 +118,7 @@ final class TerminalsController: Page {
     }
 
     private func mark() {
+        let gone = gone()
         for at in rows.indices where gone.contains(rows[at].handle) { rows[at].state = "gone" }
     }
 
@@ -177,12 +178,9 @@ final class TerminalsController: Page {
         guard rows.indices.contains(row.tag) else { return }
         let page = WatchController(stop(rows[row.tag]), store: store, route: route, round: { [weak self] in
             guard let self else { return Round() }
+            mark()
             return Round(rows.map { (self.stop($0), $0.state) })
-        }, lost: { [weak self, lost] stop in
-            self?.gone.insert(stop.handle)
-            self?.mark()
-            lost(stop)
-        })
+        }, lost: lost)
         navigationController?.pushViewController(page, animated: true)
     }
 
