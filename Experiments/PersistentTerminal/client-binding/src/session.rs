@@ -3,8 +3,9 @@
 //! file only carries frames between a relay and the core and turns the core's state
 //! into events.
 use kajo_client_core::{
-    protocol::{self, CAPS, ControlRefusal, FEATURES, INPUT, KEY, RENEW, SIZE},
-    session::{Event, Intent, Reason, Role, Session as Core},
+    earlier::{self, Earlier},
+    protocol::{self, CAPS, ControlRefusal, FEATURES, HistoryPage, INPUT, KEY, RENEW, SIZE},
+    session::{Event, Intent, Reason, Retry, Role, Session as Core},
     submit::Shown,
     view,
 };
@@ -23,6 +24,8 @@ use std::{
 /// Events the app has not read yet, beyond the screen, which is only ever the latest.
 /// An app that falls this far behind loses the session rather than events.
 const PENDING_MAX: usize = 256;
+/// Rows that one scroll can ask for: more than a screen moves nothing that is seen.
+const SCROLL_MAX: u64 = 60;
 /// The relay holds control for 5 s and renews it only when asked.
 const RENEW_EVERY: Duration = Duration::from_secs(2);
 /// How long a submission waits to learn whether the host confirms submissions.
@@ -55,7 +58,8 @@ struct State {
     core: Core,
     control_replies: ControlReplies,
     attachment: u64,
-    final_screen: bool,
+    /// Attaching again changes nothing until a person has.
+    stopped: bool,
     /// The screen changed since the app last read it.
     screen: bool,
     delivery: Delivery,
@@ -63,6 +67,10 @@ struct State {
     handle: String,
     search: Option<String>,
     history: Option<Value>,
+    /// The rows above the screen that were read for the app, and whether the page that is
+    /// on its way is one of them.
+    earlier: Earlier,
+    above: bool,
     last_was_history: bool,
     /// Nothing more will arrive, and why.
     gone: Option<String>,
@@ -135,8 +143,18 @@ impl Session {
     /// `writer` and writes frames to `reader`.
     pub fn open(
         handle: &str,
+        reader: impl Read + Send + 'static,
+        writer: impl Write + Send + 'static,
+    ) -> Result<Session, String> {
+        Self::open_over(handle, reader, writer, || None)
+    }
+
+    /// The same over a transport that may know why the relay ended.
+    pub(crate) fn open_over(
+        handle: &str,
         mut reader: impl Read + Send + 'static,
         writer: impl Write + Send + 'static,
+        ending: impl Fn() -> Option<(Reason, String)> + Send + 'static,
     ) -> Result<Session, String> {
         let mut state = State::default();
         state.handle = handle.to_owned();
@@ -151,11 +169,9 @@ impl Session {
             }),
         };
         session.send(CAPS, &attach)?;
-        session.send_frames(&protocol::frame(
-            FEATURES,
-            protocol::ASK_HISTORY,
-            protocol::REPEAT_TOTAL_V1,
-        ))?;
+        let mut asks = protocol::frame(FEATURES, protocol::ASK_HISTORY, protocol::REPEAT_TOTAL_V1);
+        asks.extend(protocol::frame(RENEW, protocol::ASK_SEEN, &[]));
+        session.send_frames(&asks)?;
         let shared = session.shared.clone();
         let writer = session.writer.clone();
         let spawned = |e: std::io::Error| format!("could not start a thread: {e}");
@@ -163,12 +179,16 @@ impl Session {
             .spawn(move || {
                 loop {
                     let frame = protocol::read(&mut reader);
+                    let ended = frame.is_err().then(&ending).flatten();
                     let (m, cv) = &*shared;
                     let mut st = lock(m);
                     if st.gone.is_some() {
                         break;
                     }
-                    st.take(frame);
+                    match ended {
+                        Some((reason, why)) => st.lost(reason, &why),
+                        None => st.take(frame),
+                    }
                     cv.notify_all();
                     if st.gone.is_some() {
                         // Fence requests (including renewals) already queued behind a
@@ -180,25 +200,46 @@ impl Session {
             })
             .map_err(spawned)?;
         let (shared, writer) = (session.shared.clone(), session.writer.clone());
-        let renewing = thread::Builder::new().spawn(move || {
+        // Never on the thread that reads: a write waits while a long text is on its way,
+        // and what has arrived is shown meanwhile.
+        let telling = thread::Builder::new().spawn(move || {
+            let (m, cv) = &*shared;
+            let mut renewed = Instant::now();
             loop {
-                thread::sleep(RENEW_EVERY);
-                let (controller, gone) = {
-                    let st = lock(&shared.0);
-                    (st.core.controls(), st.gone.is_some())
+                let mut st = lock(m);
+                let (seen, renew) = loop {
+                    if st.gone.is_some() {
+                        return;
+                    }
+                    let seen = st.core.seen();
+                    let left = RENEW_EVERY.saturating_sub(renewed.elapsed());
+                    if seen.is_some() || left.is_zero() {
+                        break (seen, left.is_zero());
+                    }
+                    st = (cv.wait_timeout(st, left))
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .0;
                 };
-                if gone {
-                    break;
+                let controller = st.core.controls();
+                drop(st);
+                if let Some(seq) = seen {
+                    // A relay that no longer hears this can have sent its last screen
+                    // and the end already: the reader goes on, and that tells.
+                    let _ = write_frames(&writer, &protocol::frame(protocol::SEEN, seq, &[]));
                 }
+                if !renew {
+                    continue;
+                }
+                renewed = Instant::now();
                 if controller && let Err(why) = write(&writer, RENEW, &[]) {
                     // Control cannot be kept: never let the app go on showing it.
-                    lock(&shared.0).broken(&why);
-                    shared.1.notify_all();
+                    lock(m).broken(&why);
+                    cv.notify_all();
                     break;
                 }
             }
         });
-        if let Err(e) = renewing {
+        if let Err(e) = telling {
             // The reader is running: end it too (the caller shuts the socket down).
             session.close();
             return Err(spawned(e));
@@ -249,9 +290,58 @@ impl Session {
             return Err("read the previous history page first".into());
         }
         let request = st.core.history.request(older, limit)?;
-        st.search = query;
+        (st.above, st.search) = (false, query);
         drop(st);
         self.send(protocol::PAGE, &request.encode())
+    }
+
+    /// The next page of what is above the screen, if the app does not have it all yet.
+    fn earlier(&self, intent: &Value) -> Result<(), String> {
+        let top = intent["from"].as_u64().and_then(|n| u32::try_from(n).ok());
+        let top = top.ok_or("the first row of interest is missing")?;
+        let mut st = lock(&self.shared.0);
+        let view::Status::Live { seq } = st.core.replica.status() else {
+            return Err("the screen is not live".into());
+        };
+        // The app asks again after each page and each screen, so one at a time is enough.
+        if st.history.is_some() || st.core.history.waiting() {
+            return Ok(());
+        }
+        let anew = intent["anew"].as_bool().unwrap_or(false);
+        let Some((before, limit)) = st.earlier.next(top, anew) else {
+            return Ok(());
+        };
+        let cut = (seq, earlier::above(&st.core.replica.grid().meta));
+        let request = st.core.history.above(cut, before, limit)?;
+        (st.above, st.search) = (true, None);
+        drop(st);
+        self.send(protocol::PAGE, &request.encode())
+    }
+
+    /// The wheel, for a program that scrolls by itself. All its rows go in one write.
+    fn scroll(&self, intent: &Value) -> Result<(), String> {
+        let rows = intent["rows"]
+            .as_i64()
+            .filter(|rows| *rows != 0 && rows.unsigned_abs() <= SCROLL_MAX)
+            .ok_or("a scroll needs a number of rows")?;
+        let meta = {
+            let st = lock(&self.shared.0);
+            if !matches!(st.core.replica.status(), view::Status::Live { .. }) {
+                return Err("the screen is not live".into());
+            }
+            st.core.replica.grid().meta
+        };
+        if !protocol::scrolls(&meta) {
+            return Err("this program does not scroll by itself: ask for history".into());
+        }
+        // In the middle, unless the finger says where: a program can have several parts.
+        let cell = |name: &str, most: u16| {
+            let cell = intent[name].as_u64().and_then(|n| u16::try_from(n).ok());
+            cell.unwrap_or(most / 2 + 1)
+        };
+        let at = [cell("column", meta[0]), cell("row", meta[1])];
+        let one = protocol::frame(protocol::MOUSE, 0, &protocol::wheel(&meta, rows < 0, at));
+        self.send_frames(&one.repeat(rows.unsigned_abs() as usize))
     }
 
     /// A command's outcome comes as an event.
@@ -322,8 +412,10 @@ impl Session {
                 };
                 self.send(SIZE, &[cols.to_le_bytes(), rows.to_le_bytes()].concat())
             }
+            Some("scroll") => self.scroll(intent),
+            Some("earlier") => self.earlier(intent),
             _ => Err(
-                "unknown act: use capabilities, history, search, control, release, submit, key or resize"
+                "unknown act: use capabilities, history, search, control, release, submit, key, resize, scroll or earlier"
                     .into(),
             ),
         }
@@ -400,7 +492,7 @@ impl Session {
                 }
             }
             if let Some(why) = &st.gone {
-                return json!({"event": "disconnected", "why": why, "retry": if st.final_screen { "stop" } else { "backoff" }});
+                return json!({"event": "disconnected", "why": why, "retry": if st.stopped { "stop" } else { "backoff" }});
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -463,6 +555,10 @@ impl State {
             Event::Page => {
                 // A browse can be followed by a search on the next page.
                 if let Some(page) = self.core.history.receive(&p, Some(&self.core.replica)) {
+                    if std::mem::take(&mut self.above) {
+                        self.history = Some(self.known(page));
+                        return;
+                    }
                     let result = page.and_then(|page| {
                         let hits = self
                             .search
@@ -507,7 +603,11 @@ impl State {
                 self.push(json!({"event": "role", "role": role}));
             }
             Event::Receipt => self.push(receipt(self.core.composer.shown(), Some(seq))),
-            Event::Screen | Event::End => self.screen = true,
+            Event::Screen => {
+                self.earlier.saw(seq, &self.core.replica.grid().meta);
+                self.screen = true;
+            }
+            Event::End => self.screen = true,
             Event::Refusal(code) => {
                 let mut event = json!({"event":"refused", "why":clean(&p)});
                 match code {
@@ -529,9 +629,29 @@ impl State {
         }
     }
 
+    fn known(&mut self, page: Result<HistoryPage, protocol::HistoryError>) -> Value {
+        let page = match page {
+            Err(protocol::HistoryError::Expired) => {
+                return json!({"event":"earlier", "status":"expired"});
+            }
+            Err(protocol::HistoryError::Unavailable) => {
+                return json!({"event":"earlier", "status":"unavailable"});
+            }
+            Ok(page) => page,
+        };
+        let known = self.earlier.take(&page);
+        let (lines, wraps): (Vec<_>, Vec<_>) = known.rows.into_iter().unzip();
+        json!({"event":"earlier", "status":"ready", "sequence":page.sequence, "fresh":known.fresh,
+            "newest":known.newest, "start":known.start, "lines":lines, "wraps":wraps})
+    }
+
     fn broken(&mut self, why: &str) {
+        self.lost(Reason::Transport, why);
+    }
+
+    fn lost(&mut self, reason: Reason, why: &str) {
         let sending = self.core.composer.shown() == &Shown::Sending;
-        if let Event::Lost(reason, _) = self.core.lost(self.attachment, Reason::Transport, why) {
+        if let Event::Lost(reason, _) = self.core.lost(self.attachment, reason, why) {
             self.finish(reason, why, sending);
         }
     }
@@ -541,9 +661,9 @@ impl State {
         if sending {
             self.push(receipt(self.core.composer.shown(), None));
         }
-        self.final_screen = reason == Reason::Final;
+        self.stopped = reason.retry() == Retry::Stop;
         self.gone = Some(
-            if self.final_screen {
+            if reason == Reason::Final {
                 "terminal stream ended"
             } else {
                 why
@@ -603,6 +723,8 @@ fn screen(
         "cursor": [meta[2], meta[3]],
         "alternate_screen": meta[4] == 1,
         "cursor_visible": meta[5] == 1,
+        "scrolls": protocol::scrolls(&meta),
+        "above": earlier::above(&meta),
     });
     if let Some((frame, changed)) = delivery {
         event["frame"] = frame.into();

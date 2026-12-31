@@ -1285,10 +1285,11 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
     loop {
         #[cfg(test)]
         TURNS.set(TURNS.get() + 1);
-        let mut dirty = direct.drain_desktop()? || initial || std::mem::take(&mut last);
+        let output = direct.drain_desktop()?;
+        let mut dirty = initial || std::mem::take(&mut last);
         let mut interactive = std::mem::take(&mut initial);
         let mut report = false;
-        if dirty {
+        if output || dirty {
             // Before the viewer can see anything of this output, its title included.
             rx.lock().unwrap().keyboard = direct.keyboard()?;
             let now = direct.title()?;
@@ -1426,6 +1427,7 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                 draining = true;
             }
         }
+        let dirty = direct.shows(output, dirty)?;
         if let Some(cut) = direct.present_if_due(dirty, interactive)? {
             #[cfg(test)]
             CUTS.set(CUTS.get() + 1);
@@ -1825,6 +1827,47 @@ fn continuous_output_paces_projections_and_shows_the_tail_before_exit() {
         cuts <= 4 + elapsed.as_millis() as usize / 8,
         "{cuts} frames in {elapsed:?}"
     );
+}
+
+#[test]
+fn a_pane_shows_only_whole_frames_and_rests_while_one_is_drawn() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        "sleep .1; for n in 1 2 3 4 5 6; do printf '\\033[?2026h\\033[HTOP%s\\n' $n; sleep .03; \
+         printf 'END%s\\033[?2026l' $n; done; sleep .03; \
+         printf '\\033[?2026h\\033[Hstuck'; sleep 1.5; printf DONE",
+    ]);
+    let latest = Latest::default();
+    let (viewer, socket) = Viewer::pair().unwrap();
+    let (rx, output) = (viewer.input.clone(), latest.clone());
+    let worker = std::thread::spawn(move || {
+        drive(cmd, rx, output, socket).unwrap();
+        TURNS.get()
+    });
+    let (mut whole, mut stuck) = (String::new(), false);
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while !shows(&latest, "DONE") {
+        assert!(std::time::Instant::now() < until, "no end");
+        let rows: Vec<String> = (latest.lock().unwrap().iter())
+            .flat_map(|frame| frame.rows.iter().take(2).map(|row| row.text.clone()))
+            .collect();
+        if let [top, end] = &rows[..] {
+            stuck |= top == "stuck";
+            if let Some(n) = top.strip_prefix("TOP") {
+                assert_eq!(end, &format!("END{n}"), "half of a frame");
+                if !whole.ends_with(n) {
+                    whole += n;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let turns = join(&viewer, worker);
+    // A busy machine can miss one, but never the last.
+    assert!(whole.len() >= 3 && whole.ends_with('6'), "{whole}");
+    assert!(stuck, "a frame that never ends was not shown");
+    assert!(turns < 150, "{turns} worker turns");
 }
 
 #[test]
