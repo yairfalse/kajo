@@ -31,6 +31,7 @@ pub struct Hosted {
     generation: u64,
     renew: Instant,
     notice: Option<String>,
+    unsure: bool,
     /// The relay said once whether this pane has control.
     joined: bool,
     /// Control was asked for although another device has it, and no answer has come.
@@ -99,6 +100,7 @@ impl Hosted {
             generation,
             renew: Instant::now(),
             notice: None,
+            unsure: false,
             joined: false,
             taking: false,
             refusal: None,
@@ -130,6 +132,7 @@ impl Hosted {
             drop(link.w.take());
             #[cfg(target_os = "linux")]
             {
+                self.unsure = true;
                 self.notice = Some("Relay write failed; input delivery unknown.".into());
                 let _ = self.core.intent(Intent::Release);
             }
@@ -201,7 +204,9 @@ impl Hosted {
                 }
                 // The role that came with it says enough.
                 Event::Refusal(ControlRefusal::Busy) if cfg!(target_os = "linux") => (),
-                Event::Refusal(_) => {
+                Event::Refusal(why) => {
+                    // These two say that nothing of it arrived.
+                    self.unsure |= why != ControlRefusal::Lost && p != UNSENT;
                     self.notice = Some(format!("Host input may be partial. {}", clean(&p)));
                 }
                 Event::Lost(_, why) => {
@@ -270,6 +275,8 @@ pub struct PaneFrame {
     pub ended: bool,
     pub read_only: bool,
     pub notice: Option<String>,
+    /// What was typed last may have arrived in part. That ended the control over it.
+    pub unsure: bool,
     /// Why control could not be taken from another device.
     pub refusal: Option<String>,
 }
@@ -382,6 +389,7 @@ impl Hosted {
             read_only: !self.controls(),
             hand: self.hands(),
             notice,
+            unsure: std::mem::take(&mut self.unsure),
             refusal: self.refusal.take(),
             ..PaneFrame::default()
         };
@@ -658,6 +666,16 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
             let _ = tx.send(if done { Msg::ViewEnded } else { Msg::Lost });
         });
     }
+    // Also of a shell that has ended: its last title belongs to its last screen.
+    if pane {
+        let (dir, out) = (dir.to_owned(), out.clone());
+        thread::spawn(move || {
+            let _ = relay_signs(&dir, inc, &out);
+            drop(hears);
+        });
+    } else {
+        drop(hears);
+    }
     // Once the owner has seen its PTY end, this view gets an end too (right behind the
     // first screen, or the one sent to every viewer) unless the owner dropped the view.
     // Wait for that outcome before acknowledging the attachment: a client then knows a
@@ -669,7 +687,6 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
         _ => Err(bad("host unavailable, terminal outcome unknown")),
     };
     if ended()? {
-        drop(hears);
         return final_view();
     }
     let mut refused = None;
@@ -683,10 +700,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
             }
             // EOF can win between INSPECT and ACQUIRE. Do not lose the
             // final rows or turn a live owner's refusal into an attachment.
-            Err(_) if ended()? => {
-                drop(hears);
-                return final_view();
-            }
+            Err(_) if ended()? => return final_view(),
             Err(e) => return Err(e),
         }
     } else {
@@ -719,15 +733,6 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
     let mut fenced = refused.is_some();
     let mut warned_unsent = false;
     let mut look = None;
-    if pane {
-        let (dir, out) = (dir.to_owned(), out.clone());
-        thread::spawn(move || {
-            let _ = relay_signs(&dir, inc, &out);
-            drop(hears);
-        });
-    } else {
-        drop(hears);
-    }
 
     let result = (|| {
         if token.is_some() {
@@ -3834,6 +3839,7 @@ mod final_frames {
             generation,
             renew: Instant::now(),
             notice: None,
+            unsure: false,
             joined: false,
             taking: false,
             refusal: None,
@@ -4051,6 +4057,7 @@ mod final_frames {
             generation,
             renew: Instant::now(),
             notice: None,
+            unsure: false,
             joined: false,
             taking: false,
             refusal: None,
@@ -4091,7 +4098,20 @@ mod final_frames {
             push(ERR, b"partly written");
             let frame = pane.read_frame().unwrap().unwrap();
             assert!(frame.read_only && frame.notice.is_some() && pane.watching());
+            assert!(
+                frame.unsure,
+                "it reads as if another device had taken control"
+            );
         }
+        // Refused whole, because another device did take it.
+        pane.take_over().unwrap();
+        push(ACK, b"controller");
+        assert!(!pane.read_frame().unwrap().unwrap().unsure);
+        push(ACK, b"observer");
+        push(ERR, lost.as_bytes());
+        push(ERR, UNSENT);
+        let frame = pane.read_frame().unwrap().unwrap();
+        assert!(frame.read_only && !frame.unsure && pane.watching());
         pane.take_over().unwrap();
         push(ERR, b"too old");
         let frame = pane.read_frame().unwrap().unwrap();
