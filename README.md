@@ -78,7 +78,7 @@ The rest is in the palette, and in [all shortcuts](docs/shortcuts.md).
 
 ## Salomoniko: one terminal, several screens
 
-![Salomoniko, in plain shapes: a black cap with a shiny peak, heavy eyebrows, sideburns and a huge drooping moustache. He carries a running terminal on his shoulder, from an empty desktop screen to an empty phone.](assets/branding/salomoniko/salomoniko.svg)
+![The face of Salomoniko between a terminal prompt and a red cursor: a black cap with a shiny peak, heavy eyebrows and a huge drooping moustache, in plain shapes before a yellow sun.](assets/branding/salomoniko/salomoniko.svg)
 
 *A tribute to* Salomonico *(1972), Alfred Steinhardt's film about a worker in the
 port of Tel Aviv, played by Reuven Bar-Yotam. The shapes are Bauhaus, like the city.*
