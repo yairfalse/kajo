@@ -12,8 +12,18 @@ explaining; the oddness has one place to land.
 [`kajo-master.png`](assets/branding/kajo-master.png) is the approved transparent
 raster original. Preserve its eye, circle, prompt, cursor, beam, paper, and
 transparent exterior. Do not trace it, redraw it, recolour it, crop it, or
-stretch it. The supplied square derivatives are the production icons. If a
-small icon needs optical work, propose a separate variant for review.
+stretch it. If a small icon needs optical work, propose a separate variant for
+review.
+
+## The app icon
+
+The icon is the same idea in plain shapes: the prompt on Sun, beside a Machine
+circle that rests a little on a Signal square. It has two drawings.
+[`kajo-icon.svg`](assets/branding/kajo-icon.svg) has the outline Apple uses.
+[`kajo-icon-small.svg`](assets/branding/kajo-icon-small.svg) is for 16 and 32 px on
+Linux: it fills the square and its edges lie on whole pixels. Change the drawings,
+not the PNG files made from them. The master above stays Kajo's picture, on the
+social card and wherever there is room for it.
 
 The identity should survive without the logo. Use asymmetrical composition
 on a strict left-aligned grid, solid planes, purposeful spacing, and one
@@ -113,19 +123,26 @@ window with them. **Neutral Dark** keeps the same roles without the warmth.
 
 ## Asset map and upkeep
 
-- `assets/branding/kajo-master.png`: immutable source artwork. The supplied
-  `kajo-{16,32,48,64,128,256,512,1024}.png` are approved raster sizes;
-  `kajo.icns` is the macOS bundle asset. Linux installs the supported
+- `assets/branding/kajo-master.png`: immutable source artwork, on the social card.
+- `assets/branding/kajo-icon.svg` and `kajo-icon-small.svg`: the app icon.
+  `kajo-{16,32}.png` are made from the small one and
+  `kajo-{48,64,128,256,512,1024}.png` from the other; `kajo.icns`, the macOS
+  bundle asset, holds the larger drawing in every size. Linux installs the supported
   hicolor sizes under the application ID. There is no Windows target.
+- `assets/branding/salomoniko/release-0.3.0.png`: the icon with a photograph in it, for
+  the announcement of 0.3.0 and not as an icon. The photograph is of the actor
+  Reuven Bar-Yotam, by Fritz Cohen, 1970, from the National Photo Collection of Israel;
+  [Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Reuven_Bar_Yotam,_1970.jpg)
+  lists it as public domain. Name the photographer where it is shown.
 - `assets/branding/github/`: the 2:1 card that opens the README and is
   the repository's social preview. It carries its own background and uses
-  a supplied derivative. Do not add a stock illustration or a second
+  the master. Do not add a stock illustration or a second
   master. The card follows the False Systems site's cards: paper `#f1ebdc`, ink
   `#171715`, oxide `#c75b36`, Geist and Geist Mono, the unchanged False
-  Systems logo, and the supplied 512 px icon on an ink panel. To
+  Systems logo, and the master on an ink panel. To
   regenerate `social-preview.png`, render `social-source.html` at
   1280 × 640 with headless Chrome; it loads the fonts from Google Fonts
-  and the icon by relative path: `"/Applications/Google
+  and the master by relative path: `"/Applications/Google
   Chrome.app/Contents/MacOS/Google Chrome" --headless --hide-scrollbars
   --window-size=1280,640 --force-device-scale-factor=1
   --virtual-time-budget=4000 --screenshot=social-preview.png
