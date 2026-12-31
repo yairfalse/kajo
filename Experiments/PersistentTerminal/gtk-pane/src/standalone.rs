@@ -68,7 +68,8 @@ fn run() -> Result<()> {
                 | Event::Shell(_)
                 | Event::Title(_)
                 | Event::Bell
-                | Event::Exited(_) => return,
+                | Event::Exited(_)
+                | Event::Open(_) => return,
                 Event::Finished => return done.quit(),
                 Event::Detach => {
                     if let Some(window) = view.upgrade() {

@@ -593,6 +593,11 @@ final class TerminalDeck: ObservableObject {
             guard let self, self.active === session, self.findVisible, !self.findQuery.isEmpty else { return }
             self.findStatus = status
         }
+        session.native?.onLink = { [weak self] target in
+            // The engine tells web addresses only. Nothing else may leave the app from here.
+            guard let url = URL(string: target), ["http", "https"].contains(url.scheme?.lowercased()),
+                  NSWorkspace.shared.open(url) else { self?.status = "Could not open the link."; return }
+        }
 #endif
         if let view = session.surface as? MountedTerminal {
             view.shouldFocusOnMount = shouldFocus
