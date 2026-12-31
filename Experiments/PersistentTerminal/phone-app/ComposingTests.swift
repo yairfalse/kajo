@@ -2857,6 +2857,18 @@ enum PhoneLogicTests {
             _ = work.answer(list([terminal("h:1:1", "a")], work: told), to: work.ask(home), at: noon)
             check(lines(work.hosts[0]) == ["Fix [h:1:1]", "Review (claude · ~/kajo · 2h) [h:1:1]"], "\(lines(work.hosts[0]))")
             check(work.round.stops.map(\.handle) == ["h:1:1"], "one terminal, one stop: \(work.round.stops)")
+            // Each says which terminal it is in, and opens it under that name.
+            let seen = work.hosts[0].seen!
+            let under = seen.items.map { seen.facts($0, for: "ada", now: noon) }
+            check(under == ["a · claude · ~/kajo · 1h", "a · claude · ~/kajo · 2h"], "\(under)")
+        }
+
+        test("the line under a terminal at its prompt, or under work in a window, is where it is") {
+            var work = working()
+            _ = work.answer(list([terminal("h:1:1", "a", at: "/home/ada/x")], work: [open("make", 1)]), to: work.ask(home), at: noon)
+            let seen = work.hosts[0].seen!
+            let under = seen.items.map { seen.facts($0, for: "ada", now: noon) }
+            check(under == ["~/x", "~/kajo · 1h"], "\(under)")
         }
 
         test("only a whole list says that a terminal is at its prompt") {

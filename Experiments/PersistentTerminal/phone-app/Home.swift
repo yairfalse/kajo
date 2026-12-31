@@ -62,7 +62,12 @@ final class HomeController: Page {
         scroll.refreshControl = pull
         NotificationCenter.default.addObserver(
             self, selector: #selector(cameBack), name: UIApplication.willEnterForegroundNotification, object: nil)
+        // With it the page stops asking by itself, and has a button for that instead.
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(voiceOverChanged), name: UIAccessibility.voiceOverStatusDidChangeNotification, object: nil)
     }
+
+    @objc private func voiceOverChanged() { fill() }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
@@ -242,13 +247,10 @@ final class HomeController: Page {
                 list.addArrangedSubview(line)
             }
             let line: Row
+            let under = host.seen?.facts(item, for: host.machine.user, now: now) ?? ""
             switch item {
             case .terminal(let terminal):
                 let title = terminal.doing?.title ?? terminal.name
-                // Under what runs in it stands its own name: two of one program are told apart.
-                let under = [terminal.doing == nil ? "" : terminal.name,
-                             terminal.doing?.facts(for: host.machine.user, now: now) ?? terminal.place(for: host.machine.user)]
-                    .filter { !$0.isEmpty }.joined(separator: " · ")
                 // Out of reach, a terminal has no state, only the time it was last seen. The
                 // lit cursor says that something runs; anything else is said in a word too.
                 let runs = host.seen?.runs(terminal) == true
@@ -261,14 +263,14 @@ final class HomeController: Page {
                     self?.open(Stop(machine: host.machine, on: name, handle: terminal.handle, name: terminal.name))
                 }, for: .touchUpInside)
             case .window(let doing):
-                let under = doing.facts(for: host.machine.user, now: now)
                 let (inWindow, there) = (doing.handle == nil, doing.handle == nil ? "in a window there" : "running")
                 line = Row(doing.title, under: under, state: inWindow || host.stale ? "" : "→",
                            mark: host.stale ? .faint : inWindow ? .quiet : .lit, lines: 3)
                 line.accessibilityLabel = [doing.title, under, host.stale ? host.age(Look.time) : there].joined(separator: ", ")
                 line.addAction(UIAction { [weak self] _ in
                     if let handle = doing.handle {
-                        self?.open(Stop(machine: host.machine, on: name, handle: handle, name: doing.title))
+                        self?.open(Stop(
+                            machine: host.machine, on: name, handle: handle, name: host.seen?.terminal(of: doing) ?? doing.title))
                         return
                     }
                     self?.bar.set("Work", firstOf: ["Only its own window on \(name) shows this", "Only its own window shows this"])
