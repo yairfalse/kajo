@@ -130,21 +130,25 @@ struct Seen: Codable, Equatable {
     /// How many are gone. They are no work, and the machine's own page names them.
     var gone: Int { rows.filter(\.isGone).count }
 
-    /// The name of the terminal that opens this work, which two pieces of work can share.
-    func terminal(of doing: Doing) -> String? {
-        doing.handle.flatMap { handle in rows.first { $0.handle == handle }?.name }
+    /// The terminal that a tap on this opens, which two pieces of work can share.
+    func opens(_ item: Item) -> Listed? {
+        switch item {
+        case .terminal(let row): return row
+        case .window(let doing): return doing.handle.flatMap { handle in rows.first { $0.handle == handle } }
+        }
     }
 
     /// The line under what is open. For work in a terminal it starts with that one's name: two
     /// of one program are told apart.
     func facts(_ item: Item, for user: String, now: Date) -> String {
-        let (name, facts): (String?, String)
+        let doing: Doing
         switch item {
         case .terminal(let row):
-            (name, facts) = row.doing.map { (row.name, $0.facts(for: user, now: now)) } ?? (nil, row.place(for: user))
-        case .window(let doing): (name, facts) = (terminal(of: doing), doing.facts(for: user, now: now))
+            guard let work = row.doing else { return row.place(for: user) }
+            doing = work
+        case .window(let work): doing = work
         }
-        return [name ?? "", facts].filter { !$0.isEmpty }.joined(separator: " · ")
+        return [opens(item)?.name ?? "", doing.facts(for: user, now: now)].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     /// Everything open there. What can be opened comes first: the work, the newest on top,

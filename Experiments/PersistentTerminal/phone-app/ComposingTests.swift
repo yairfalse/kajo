@@ -2861,6 +2861,8 @@ enum PhoneLogicTests {
             let seen = work.hosts[0].seen!
             let under = seen.items.map { seen.facts($0, for: "ada", now: noon) }
             check(under == ["a · claude · ~/kajo · 1h", "a · claude · ~/kajo · 2h"], "\(under)")
+            let opens = seen.items.map { seen.opens($0).map { "\($0.name) \($0.handle)" } }
+            check(opens == ["a h:1:1", "a h:1:1"], "\(opens)")
         }
 
         test("the line under a terminal at its prompt, or under work in a window, is where it is") {
@@ -2869,6 +2871,7 @@ enum PhoneLogicTests {
             let seen = work.hosts[0].seen!
             let under = seen.items.map { seen.facts($0, for: "ada", now: noon) }
             check(under == ["~/x", "~/kajo · 1h"], "\(under)")
+            check(seen.items.map { seen.opens($0)?.handle } == ["h:1:1", nil], "a window opens nothing here")
         }
 
         test("only a whole list says that a terminal is at its prompt") {

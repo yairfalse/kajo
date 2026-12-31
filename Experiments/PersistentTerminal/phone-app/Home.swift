@@ -259,23 +259,19 @@ final class HomeController: Page {
                     title, under: under, state: host.stale ? "" : runs ? "→" : word,
                     mark: host.stale ? .faint : runs ? .lit : .hollow, lines: terminal.doing == nil ? 0 : 3)
                 line.accessibilityLabel = [title, under, host.stale ? host.age(Look.time) : word].joined(separator: ", ")
-                line.addAction(UIAction { [weak self] _ in
-                    self?.open(Stop(machine: host.machine, on: name, handle: terminal.handle, name: terminal.name))
-                }, for: .touchUpInside)
             case .window(let doing):
                 let (inWindow, there) = (doing.handle == nil, doing.handle == nil ? "in a window there" : "running")
                 line = Row(doing.title, under: under, state: inWindow || host.stale ? "" : "→",
                            mark: host.stale ? .faint : inWindow ? .quiet : .lit, lines: 3)
                 line.accessibilityLabel = [doing.title, under, host.stale ? host.age(Look.time) : there].joined(separator: ", ")
-                line.addAction(UIAction { [weak self] _ in
-                    if let handle = doing.handle {
-                        self?.open(Stop(
-                            machine: host.machine, on: name, handle: handle, name: host.seen?.terminal(of: doing) ?? doing.title))
-                        return
-                    }
-                    self?.bar.set("Work", firstOf: ["Only its own window on \(name) shows this", "Only its own window shows this"])
-                }, for: .touchUpInside)
             }
+            line.addAction(UIAction { [weak self] _ in
+                if let terminal = host.seen?.opens(item) {
+                    self?.open(Stop(machine: host.machine, on: name, handle: terminal.handle, name: terminal.name))
+                } else {
+                    self?.bar.set("Work", firstOf: ["Only its own window on \(name) shows this", "Only its own window shows this"])
+                }
+            }, for: .touchUpInside)
             list.addArrangedSubview(line)
         }
         if windows.isEmpty { gone() }
