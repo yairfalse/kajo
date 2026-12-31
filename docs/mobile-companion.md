@@ -50,8 +50,9 @@ does not move the rows being read, and typing goes back to the screen. They are 
 without colours. Without a connection, what is
 being read stays.
 
-A host keeps 512 KiB of them, often fewer than a thousand rows, and drops hundreds of the
-oldest at once. When the app sees fewer rows, it goes back to the screen, as it cannot tell
+A host keeps 512 KiB of them, often fewer than a thousand rows, or as many lines as the
+shell was started with: a lasting tab takes the number from Kajo's settings, up to 60,000.
+It drops hundreds of the oldest at once. When the app sees fewer rows, it goes back to the screen, as it cannot tell
 where those being read are now. As many rows can still be others, so what was read is kept
 only while it is being read: back at the screen it is forgotten, and scrolling up reads
 again. Within one reading, each page after new output overlaps the known rows by half, and
