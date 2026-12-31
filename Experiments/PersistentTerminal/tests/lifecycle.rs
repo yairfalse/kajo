@@ -6502,7 +6502,8 @@ mod ssh_route {
                         let fits = |r: &&String| r.starts_with(&start) && r.ends_with(&state(end));
                         assert_eq!(rows.iter().filter(fits).count(), 1, "{start} … {end}: {v}");
                     };
-                    one(format!("sleep, {}/deep · ", folder(own)), "running");
+                    // What can be opened says which terminal it is in.
+                    one(format!("sleep, build · {}/deep · ", folder(own)), "running");
                     one(
                         format!("sleep, {}/deep · ", folder(other)),
                         "in a window there",

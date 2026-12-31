@@ -105,11 +105,11 @@ for how long. It asks all machines at the same time and shows each answer as it
 comes, so one that is out of reach does not hold up the others. There is no
 hub: the phone puts the lists together itself.
 
-- Work in one of Kajo's lasting terminals opens with a tap. Work in any other window
-  is marked **window**: the phone can say that it is there, but only that window shows
-  it. A lasting terminal in which nothing runs is marked **prompt** and is not counted
+- Work in one of Kajo's lasting terminals opens with a tap, and comes first; under it
+  stands the terminal's own name. Work in any other window comes after it, under **In
+  windows there**: the phone can say that it is there, but only that window shows it. A lasting terminal in which nothing runs is marked **prompt** and is not counted
   as running. Two pieces of work in one terminal have a line each, and both open it.
-- The newest work comes first, then the terminals at their prompt. What work opened
+- Of what can be opened, the newest work comes first, then the terminals at their prompt. What work opened
   for itself, such as an editor's shell, is named with it and has no line of its own.
 - A machine with an older Kajo lists its lasting terminals only, and the page says so.
   It is never shown as having nothing open.
@@ -118,6 +118,12 @@ hub: the phone puts the lists together itself.
 - Remarks of Toimija, such as two sessions in one folder, are not shown here. They are
   for whoever sits at that machine: `kajo work` there tells how many there are.
 
+- A machine is called what it calls itself. Where it does not say, or two are called the
+  same, it is named by its address, which its own page always shows.
+- In sight, the page asks again every 15 seconds and says nothing of it: what it shows
+  stays until the answer is there. Pulling it down asks at once. "Ask again" is there
+  while a machine is silent, and always with VoiceOver, for which the page does not ask by
+  itself: drawn anew, it would lose the reader's place.
 - A machine that does not answer keeps its last list, in grey, with the time it
   was last seen and the reason. Its terminals show no state, because nobody can
   say. Only its own machine says that a terminal is gone: by name, and then that stays, for

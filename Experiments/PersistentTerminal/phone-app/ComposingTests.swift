@@ -2750,7 +2750,50 @@ enum PhoneLogicTests {
             check(work.summary == (["1 running, not the whole list"], false), "\(work.summary)")
         }
 
-        test("all open work is on the page, what can be opened among what cannot, the newest first") {
+        test("a machine is called what it calls itself, unless that would name another") {
+            @MainActor func named(_ names: [(Machine, String?)]) -> [String] {
+                var work = Work()
+                work.know(names.map(\.0), remembered: { _ in nil })
+                for (machine, name) in names {
+                    var reply = list([])
+                    var said = reply["list"] as! [String: Any]
+                    said["machine"] = name
+                    reply["list"] = said
+                    _ = work.answer(reply, to: work.ask(machine), at: noon)
+                }
+                return names.map { work.name(of: $0.0) }
+            }
+            check(named([(home, "fedora"), (lab, nil)]) == ["fedora", "lab"], "\(named([(home, "fedora"), (lab, nil)]))")
+            check(named([(home, "fedora"), (lab, "Fedora")]) == ["home", "lab"], "two of one name")
+            check(named([(home, "lab"), (lab, nil)]) == ["home", "lab"], "one that takes another's address for a name")
+            check(named([(home, ""), (lab, "a\u{1b}[2J")]) == ["home", "a[2J"], "no name, and one with a control character")
+            var other = home
+            other.user = "bo"
+            check(named([(home, "fedora"), (other, "fedora")]) == ["ada@fedora", "bo@fedora"], "two logins")
+            // Out of reach, and after the app was closed, it keeps its name.
+            var work = working(remembered: { $0 == home ? Seen(rows: [], whole: true, at: noon, called: "fedora") : nil })
+            _ = work.answer(["error": "x"], to: work.ask(home), at: later)
+            check(work.name(of: home) == "fedora" && work.summary.words[0].hasPrefix("2 did not"), "\(work.summary)")
+        }
+
+        test("a page that asks by itself shows what it showed until the answer is there") {
+            var work = working()
+            _ = work.answer(list([]), to: work.ask(home), at: noon)
+            _ = work.answer(["error": "x"], to: work.ask(lab), at: noon)
+            let before = (work.hosts.map { $0.age(clock) }, work.hosts.map(\.silent), work.summary.words)
+            let questions = [home, lab].map { work.ask($0, quietly: true) }
+            let during = (work.hosts.map { $0.age(clock) }, work.hosts.map(\.silent), work.summary.words)
+            check(before == during && during.1 == [false, true], "\(before), \(during)")
+            _ = work.answer(list([], work: [open("make", 1)]), to: questions[0], at: later)
+            _ = work.answer(list([]), to: questions[1], at: later)
+            check(work.summary == (["1 running on 2 machines"], false), "\(work.summary)")
+            // A person who asks meanwhile sees that.
+            _ = work.ask(lab, quietly: true)
+            _ = work.ask(lab)
+            check(work.hosts[1].asking, "a person's question is not said")
+        }
+
+        test("all open work is on the page, what can be opened first, then the rest, each the newest first") {
             var work = working()
             let told = [
                 open("claude", 11, for: "Fix the redirect", session: 1), open("make", 1, session: 2, in: "h:1:1"),
@@ -2760,7 +2803,7 @@ enum PhoneLogicTests {
                 list([terminal("h:2:1", "idle"), terminal("h:1:1", "build"), terminal("h:3:1", "a")], work: told),
                 to: work.ask(home), at: noon)
             check(lines(work.hosts[0]) == [
-                "make [h:1:1]", "codex (~/kajo · 5h)", "Notes [h:3:1]", "Fix the redirect (claude · ~/kajo · 11h)", "idle [h:2:1]",
+                "make [h:1:1]", "Notes [h:3:1]", "idle [h:2:1]", "codex (~/kajo · 5h)", "Fix the redirect (claude · ~/kajo · 11h)",
             ], "\(lines(work.hosts[0]))")
             check(work.hosts[0].note.isEmpty && work.count.shown == 5, "\(work.hosts[0].note), \(work.count)")
             // Only what can be opened is swiped through, in the page's order.
@@ -2862,6 +2905,21 @@ enum PhoneLogicTests {
             _ = work.answer(list([terminal("h:1:1", "a")], work: told), to: work.ask(home), at: noon)
             check(lines(work.hosts[0]) == ["Fix [h:1:1]", "Review (claude · ~/kajo · 2h) [h:1:1]"], "\(lines(work.hosts[0]))")
             check(work.round.stops.map(\.handle) == ["h:1:1"], "one terminal, one stop: \(work.round.stops)")
+            // Each says which terminal it is in, and opens it under that name.
+            let seen = work.hosts[0].seen!
+            let under = seen.items.map { seen.facts($0, for: "ada", now: noon) }
+            check(under == ["a · claude · ~/kajo · 1h", "a · claude · ~/kajo · 2h"], "\(under)")
+            let opens = seen.items.map { seen.opens($0).map { "\($0.name) \($0.handle)" } }
+            check(opens == ["a h:1:1", "a h:1:1"], "\(opens)")
+        }
+
+        test("the line under a terminal at its prompt, or under work in a window, is where it is") {
+            var work = working()
+            _ = work.answer(list([terminal("h:1:1", "a", at: "/home/ada/x")], work: [open("make", 1)]), to: work.ask(home), at: noon)
+            let seen = work.hosts[0].seen!
+            let under = seen.items.map { seen.facts($0, for: "ada", now: noon) }
+            check(under == ["~/x", "~/kajo · 1h"], "\(under)")
+            check(seen.items.map { seen.opens($0)?.handle } == ["h:1:1", nil], "a window opens nothing here")
         }
 
         test("only a whole list says that a terminal is at its prompt") {

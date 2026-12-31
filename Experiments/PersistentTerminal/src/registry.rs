@@ -193,7 +193,8 @@ pub(super) fn secret(d: &Path) -> Result<[u8; 32]> {
             .map_err(|_| bad("owner key"))?,
     )
 }
-const LOST: &str = "the Kajo that held this terminal stopped, as when the machine starts again; it cannot be opened any more";
+const LOST: &str =
+    "the Kajo that held it stopped, as when the machine starts again; it cannot be opened any more";
 fn label(s: &str) -> bool {
     !s.is_empty() && s.len() <= 96 && !s.chars().any(char::is_control)
 }
@@ -306,6 +307,22 @@ fn listing(root: &Path, h: &str) -> Result<(Vec<serde_json::Value>, Vec<String>)
     }
     Ok((inspect_all(&found, h), warnings))
 }
+/// What this machine calls itself, without the network that it is in.
+fn machine() -> Option<String> {
+    let mut name = [0; 256];
+    // SAFETY: the buffer is longer than the length given, so its last byte stays zero.
+    if unsafe { libc::gethostname(name.as_mut_ptr(), name.len() - 1) } != 0 {
+        return None;
+    }
+    // SAFETY: as above, a zero ends it.
+    let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+    short(name.to_str().ok()?).map(str::to_owned)
+}
+/// The first part of a name; none where every machine could be called that.
+fn short(name: &str) -> Option<&str> {
+    let first = name.split('.').next()?;
+    (!first.is_empty() && first != "localhost").then_some(first)
+}
 /// What is open on this machine, in any terminal: the Kajo core beside this program finds
 /// it. Work in a terminal of this catalogue gets its handle, so that it can be opened.
 /// Where the core cannot say, `work` is null and the terminals are still there.
@@ -335,6 +352,7 @@ fn work(root: &Path, h: &str) -> Result<serde_json::Value> {
         work["terminal"] = row.map_or(serde_json::Value::Null, |row| row["handle"].clone());
     }
     open["host"] = h.into();
+    open["machine"] = machine().into();
     open["terminals"] = rows.into();
     if !warnings.is_empty() {
         open["partial"] = true.into();
@@ -757,6 +775,18 @@ pub(super) fn entry() -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::net::{UnixListener, UnixStream};
+
+    #[test]
+    fn a_machine_is_called_by_its_own_name_without_its_network() {
+        for (name, said) in [
+            ("fedora", Some("fedora")),
+            ("studio.fritz.box", Some("studio")),
+            ("localhost.localdomain", None),
+            ("", None),
+        ] {
+            assert_eq!(short(name), said, "{name}");
+        }
+    }
 
     /// A socket that refuses, by itself, proves nothing: only with the life lock free, and
     /// with the socket still there, is the owner gone.
