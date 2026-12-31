@@ -12,6 +12,8 @@ final class TerminalsController: Page {
     var asks: () -> ([String: Any]) -> Void = { { _ in } }
     /// Told when a terminal that was opened from here turns out to be gone.
     var lost: (Stop) -> Void = { _ in }
+    /// Those, for a list that was asked for before and comes after.
+    private var gone: Set<String> = []
     private var rows: [Listed] = []
     private let list = UIStackView()
     private let count = Line()
@@ -96,7 +98,9 @@ final class TerminalsController: Page {
         again.isEnabled = true
         asked = Date()
         let read = Listing.read(reply)
-        rows = read.rows.sorted(by: Listed.before)
+        rows = read.rows
+        mark()
+        rows.sort(by: Listed.before)
         list.arrangedSubviews.forEach { $0.removeFromSuperview() }
         for (at, row) in rows.enumerated() {
             let line = Row(
@@ -111,6 +115,10 @@ final class TerminalsController: Page {
         // An error, a partial list or a missing entry is said even when rows are shown.
         whole = read.whole
         say(read.note)
+    }
+
+    private func mark() {
+        for at in rows.indices where gone.contains(rows[at].handle) { rows[at].state = "gone" }
     }
 
     /// Two taps on two buttons: the first asks, and the answer is a button of its own
@@ -171,7 +179,8 @@ final class TerminalsController: Page {
             guard let self else { return Round() }
             return Round(rows.map { (self.stop($0), $0.state) })
         }, lost: { [weak self, lost] stop in
-            for at in self?.rows.indices ?? 0..<0 where self?.rows[at].handle == stop.handle { self?.rows[at].state = "gone" }
+            self?.gone.insert(stop.handle)
+            self?.mark()
             lost(stop)
         })
         navigationController?.pushViewController(page, animated: true)
@@ -184,6 +193,19 @@ final class TerminalsController: Page {
         first.sendActions(for: .touchUpInside)
         return true
     }
+#endif
+
+#if targetEnvironment(simulator)
+    func askForCheck() { load() }
+
+    /// Opens the first terminal that is not gone, also while the machine has a question.
+    func openOneLeft() -> Stop? {
+        guard let at = rows.firstIndex(where: { !$0.isGone }), let line = list.arrangedSubviews[at] as? Row else { return nil }
+        line.sendActions(for: .touchUpInside)
+        return stop(rows[at])
+    }
+
+    func offers(_ stop: Stop) -> Bool { rows.contains { $0.handle == stop.handle && !$0.isGone } }
 #endif
 
     private func stop(_ row: Listed) -> Stop {
