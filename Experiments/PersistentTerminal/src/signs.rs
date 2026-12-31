@@ -5,7 +5,7 @@ use crate::{
     Tx,
     engine::{Engine, Shape},
     io::bad,
-    protocol::{SIGNS, frame},
+    protocol::{END, SIGNS, frame},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -65,6 +65,13 @@ impl Teller {
             (self.heard_by).retain(|(tx, _)| tx.try_send(said.clone()).is_ok());
         }
         Ok(())
+    }
+
+    /// The program is gone, and has said all of it.
+    pub fn end(&mut self) {
+        for (tx, _) in self.heard_by.drain(..) {
+            crate::try_send(&tx, frame(END, 0, b""));
+        }
     }
 
     fn read(&self, term: &mut Engine) -> Result<Signs> {
@@ -235,6 +242,10 @@ mod tests {
         let more = more.collect::<Result<Vec<_>>>()?;
         assert!(Ear::new(&mut teller, &mut term, 8).is_err());
         drop(more);
+        // At the end each hears that this was all.
+        teller.end();
+        assert_eq!(quick.heard.try_iter().last().unwrap()[4], END);
+        assert!(teller.heard_by.is_empty());
         Ok(())
     }
 
