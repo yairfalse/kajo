@@ -247,7 +247,7 @@ fn a_lasting_shell_has_the_environment_of_whoever_asked_for_it() -> R<()> {
     assert_eq!(of("MINE"), Some("a b"));
     assert_eq!(of("TERM"), Some("xterm-256color"));
     assert_eq!(of("TERM_PROGRAM"), Some("Kajo"));
-    assert_ne!(of("PWD"), Some("/"));
+    assert_eq!(of("PWD"), fs::canonicalize(&l.d)?.to_str());
     for gone in [
         "KAJO_PANE_TOKEN",
         "KAJO_ATTENTION_TOKEN",
