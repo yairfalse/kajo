@@ -853,7 +853,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     @objc private func typeHere() {
         // As anywhere on the phone, a tap on what still runs on only stops it.
         if runway.stop() { return }
-        if !composing.ended { startWriting() }
+        if !over { startWriting() }
     }
 
     @objc private func takeItOver() {
@@ -922,6 +922,8 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         refresh()
     }
 
+    /// Nothing can be typed into it any more, whatever is still shown of it.
+    private var over: Bool { composing.ended || composing.gone }
     /// Seen once and not live now: what is shown is an old screen.
     private var isOld: Bool { !composing.connected && !composing.ended && grid != nil }
     private var oldness: String {
@@ -944,7 +946,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             announceControl(composing.connected || composing.ended ? composing.status : "Control lost. Read only.")
         }
         // Nothing is left to type into and no draft to keep: the keyboard goes as well.
-        if composing.ended, writing, (draft.text ?? "").isEmpty {
+        if over, writing, (draft.text ?? "").isEmpty {
             writing = false
             follows = true
             draft.resignFirstResponder()
@@ -954,13 +956,13 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         back(to: writing ? "Terminal" : backName)
         terminal.alpha = old ? 0.5 : 1
         // The bar has one line; what went wrong can take more, so it is said here whole.
-        let trouble = !live && !composing.ended && (composing.again != nil || composing.gaveUp)
+        let trouble = !live && !composing.ended && (composing.again != nil || composing.gaveUp || composing.gone)
         var said = [trouble || old ? "\(composing.status)." : ""]
         if old { said.append(oldness) }
         stale.text = said.joined(separator: " ")
         show(stale, trouble || old)
-        show(keyRow, writing && !composing.ended)
-        show(enter, writing && !composing.ended)
+        show(keyRow, writing && !over)
+        show(enter, writing && !over)
         roomAbove()
         let turns = (scrolls || total > 0) && live
         (turnKeys + turnBeside).forEach { $0.isHidden = !turns }
@@ -971,7 +973,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             UIAccessibilityCustomAction(name: name) { [weak self] _ in self?.turnPage(way) ?? false }
         }
         // A draft outlives its terminal, so that it can be copied.
-        show(typing, !composing.ended || !(draft.text ?? "").isEmpty)
+        show(typing, !over || !(draft.text ?? "").isEmpty)
         hint.isHidden = writing || !(draft.text ?? "").isEmpty
         show(retry, composing.again != nil)
         show(takeOver, composing.canTakeOver)
@@ -1003,22 +1005,23 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         // the text goes to. Its mode, which is never shortened, says who has control,
         // also after a send that may not have arrived.
         let uncertain = composing.needsDeliveryReview
-        let mode = composing.ended ? "Ended" : old ? "Not live" : composing.gaveUp ? "Failed" : !live ? "Wait"
+        let mode = composing.ended ? "Ended" : composing.gone ? "Gone" : old ? "Not live" : composing.gaveUp ? "Failed" : !live ? "Wait"
             : composing.controller ? "Write" : writing ? "Read only" : "Live"
         let round = self.round()
         bar.ways = [("Next terminal", 1), ("Previous terminal", -1)].filter { round.next($0.1, from: here) != nil }.map { name, step in
             UIAccessibilityCustomAction(name: name) { [weak self] _ in self?.turn(to: step) ?? false }
         }
         let words: [String]
-        if live || (writing && uncertain) {
+        // What went wrong is in the note, once. The bar keeps saying which terminal this is.
+        if live || trouble || old || (writing && uncertain) {
             words = Self.targets(called, on: on, place: round.place(of: here),
-                                 warning: uncertain ? "Uncertain · " : composing.ready ? "" : "Sending · ")
+                                 warning: uncertain ? "Uncertain · " : composing.ready || !live ? "" : "Sending · ")
         } else if uncertain {
             words = Self.uncertainWords
         } else {
             words = [composing.ended ? "Final screen · read only" : composing.status]
         }
-        bar.set(mode, firstOf: words, attention: uncertain || old || composing.gaveUp,
+        bar.set(mode, firstOf: words, attention: uncertain || old || composing.gaveUp || composing.gone,
                 strong: words.count > 1 ? Listing.plain(called, most: 24) : "", typing: composing.controller)
     }
 
@@ -1202,7 +1205,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             id: WatchController.freshID(), act: shared.act)
         if let left, left != draft.text { draft.text = left }
         // The keys go with the terminal, and the way to stop listening is one of them.
-        if composing.ended, dictation.isListening {
+        if over, dictation.isListening {
             dictation.stop()
             composing.say("Stopped listening: the terminal ended.")
         }
@@ -1809,6 +1812,21 @@ extension WatchController {
               view.bounds.contains(note), note.height > 0, bar.shown.mode == "FAILED", composing.again == .infinity,
               retry.superview?.isHidden == false, view.bounds.contains(retry.convert(retry.bounds, to: view))
         else { throw Failure(why: "Another key: \(bar.shown), the note at \(note) says “\(stale.text)”") }
+        guard bar.shown.text.contains(called) else { throw Failure(why: "The bar does not name the terminal: \(bar.shown)") }
+
+        // One that nobody can open again: why, once, and nothing to try or to type into.
+        func inSight(_ part: UIView) -> Bool { sequence(first: part, next: \.superview).allSatisfy { !$0.isHidden } }
+        guard inSight(retry), inSight(hint) else { throw Failure(why: "Nothing to try or to type into before it was gone") }
+        composing.trying()
+        take(SessionEvent(["event": "disconnected", "retry": "stop", "reason": "terminal-gone", "why": "its machine started again"]))
+        view.layoutIfNeeded()
+        guard bar.shown.mode == "GONE", bar.shown.text.contains(called), composing.again == nil,
+              stale.text == "This terminal is gone: its machine started again.", stale.superview?.isHidden == false,
+              !inSight(retry), !inSight(draft), !draft.isFirstResponder
+        else {
+            throw Failure(why: "A terminal that is gone: \(bar.shown), “\(stale.text)”, again \(String(describing: composing.again)), "
+                + "retry \(inSight(retry)), a line to type \(inSight(draft))")
+        }
     }
 
     /// Whether the terminal's columns and rows are the ones this screen has room for.
@@ -2025,7 +2043,7 @@ extension WatchController {
         try await wait("stale cursor to disappear") { pixels() == 0 }
         view.layoutIfNeeded()
         guard scroll.bounds.height >= 44, stale.text.hasPrefix("\(composing.status)."), stale.superview?.isHidden == false,
-              bar.accessibilityLabel == "Not live. \(composing.status)" else {
+              bar.shown.mode == "NOT LIVE", bar.shown.text.contains(called) else {
             throw Failure(why: "Offline draft: \(scroll.bounds.height) pt for the note, which says \(stale.text)")
         }
         guard !composing.free, !composing.controller else {

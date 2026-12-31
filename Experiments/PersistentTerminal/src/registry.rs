@@ -69,7 +69,10 @@ pub(super) fn lock(p: &Path) -> Result<File> {
 }
 /// The catalogue lock is held briefly; wait for it instead of failing a reader.
 fn catalogue(p: &Path) -> Result<File> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    lock_within(p, Duration::from_secs(5))
+}
+fn lock_within(p: &Path, patience: Duration) -> Result<File> {
+    let deadline = std::time::Instant::now() + patience;
     loop {
         match lock(p) {
             Ok(f) => return Ok(f),
@@ -190,6 +193,7 @@ pub(super) fn secret(d: &Path) -> Result<[u8; 32]> {
             .map_err(|_| bad("owner key"))?,
     )
 }
+const LOST: &str = "the Kajo that held this terminal stopped, as when the machine starts again; it cannot be opened any more";
 fn label(s: &str) -> bool {
     !s.is_empty() && s.len() <= 96 && !s.chars().any(char::is_control)
 }
@@ -221,25 +225,39 @@ fn inspect_all(found: &[(PathBuf, Record)], h: &str) -> Vec<serde_json::Value> {
     rows.sort_by_key(|(i, _)| *i);
     rows.into_iter().map(|(_, row)| row).collect()
 }
+/// Whether nobody can open the terminal in `d` again, after its owner gave `why`: the owner
+/// went without ending it, as when the machine starts again. Its socket is still there and
+/// refuses, and the lock that it holds for its whole life is free. A busy owner can refuse as
+/// well, one that starts has no socket yet, and one that ends takes its socket away before it
+/// lets go of the lock. What ran in the terminal is not known: a program can outlive it.
+fn lost(d: &Path, why: &std::io::Error) -> bool {
+    why.kind() == ErrorKind::ConnectionRefused
+        && OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(d.join("lock"))
+            .is_ok_and(|life| {
+                life.try_lock_shared().is_ok() && fs::symlink_metadata(d.join("socket")).is_ok()
+            })
+}
 fn inspect(d: &Path, r: &Record, h: &str, patience: Duration) -> serde_json::Value {
     let f = format!("{h}:{}:{}", r.id, r.inc.as_deref().unwrap_or("unconfirmed"));
     let ended = r
         .inc
         .as_ref()
         .is_some_and(|i| io::private_read(&d.join("ended"), 32).is_ok_and(|b| b == i.as_bytes()));
-    let data = r
-        .inc
-        .as_ref()
-        .and_then(|s| io::unhex(s).ok())
-        .and_then(|inc| {
-            let ask = Req {
-                inc,
-                op: INSPECT,
-                key: [0; 32],
-                data: vec![],
-            };
-            rpc_within(d, ask, patience).ok()
-        })
+    let answer = r.inc.as_ref().and_then(|s| io::unhex(s).ok()).map(|inc| {
+        let ask = Req {
+            inc,
+            op: INSPECT,
+            key: [0; 32],
+            data: vec![],
+        };
+        rpc_within(d, ask, patience)
+    });
+    let lost = !ended && matches!(&answer, Some(Err(why)) if lost(d, why));
+    let data = answer
+        .and_then(Result::ok)
         .and_then(|b| String::from_utf8(b).ok());
     let state = if ended {
         "stopped"
@@ -253,7 +271,12 @@ fn inspect(d: &Path, r: &Record, h: &str, patience: Duration) -> serde_json::Val
     } else {
         "unknown"
     };
-    serde_json::json!({"handle":f,"name":r.name,"cwd":r.cwd,"project":r.project,"kajo_context_at_creation":r.context,"state":state,"observed":data})
+    let mut row = serde_json::json!({"handle":f,"name":r.name,"cwd":r.cwd,"project":r.project,"kajo_context_at_creation":r.context,"state":state,"observed":data});
+    // Beside the state, which stays "unknown": what became of the program is.
+    if lost {
+        row["lost"] = true.into();
+    }
+    row
 }
 /// Every terminal in the catalogue, and what could not be read of it.
 fn listing(root: &Path, h: &str) -> Result<(Vec<serde_json::Value>, Vec<String>)> {
@@ -498,7 +521,9 @@ fn manage(a: &[String], root: &Path, h: &str) -> Result<Vec<u8>> {
                 }
                 ("remove", opt) if opt.is_empty() || opt == ["--lost"] => {
                     let _l = catalogue(root)?;
-                    let _life = lock(&d).map_err(|_| bad("execution owner is still active"))?;
+                    // A list that looks whether the owner is gone has it for a moment.
+                    let _life = lock_within(&d, Duration::from_millis(250))
+                        .map_err(|_| bad("execution owner is still active"))?;
                     if opt.is_empty()
                         && !io::private_read(&d.join("ended"), 32)
                             .is_ok_and(|b| b == hex(&i).as_bytes())
@@ -642,9 +667,11 @@ fn target(root: &Path, h: &str, handle: &str) -> Result<(PathBuf, [u8; 16], Reco
     let i = io::unhex(inc)?;
     let d = root.join(id);
     let r = rec(&d).map_err(|e| match e.kind() {
-        ErrorKind::NotFound => {
-            bad("this host has no terminal with this handle; it may have been removed")
-        }
+        // The kind stays: whoever attaches need not ask again.
+        kind @ ErrorKind::NotFound => std::io::Error::new(
+            kind,
+            "this host has no terminal with this handle; it may have been removed",
+        ),
         _ => e,
     })?;
     if r.inc.as_deref() != Some(*inc) {
@@ -656,35 +683,51 @@ pub(super) fn send(w: &mut impl Write, k: u8, n: u64, b: &[u8]) -> Result<()> {
     w.write_all(&frame(k, n, b))?;
     w.flush()
 }
-fn endpoint(pane: bool) -> Result<()> {
+/// Why a request failed, and the number that goes with the words: `GONE`, or nothing.
+struct Failure(u64, std::io::Error);
+impl From<std::io::Error> for Failure {
+    fn from(why: std::io::Error) -> Self {
+        Self(0, why)
+    }
+}
+impl From<serde_json::Error> for Failure {
+    fn from(why: serde_json::Error) -> Self {
+        Self(0, why.into())
+    }
+}
+fn endpoint(pane: bool) -> std::result::Result<(), Failure> {
     let (k, said, b) = crate::protocol::read_max(&mut std::io::stdin().lock(), 8192)?;
     if k != CAPS {
-        return Err(bad("expected v1 hello"));
+        return Err(bad("expected v1 hello").into());
     }
     let a: Vec<String> = serde_json::from_slice(&b)?;
     let root = store()?;
     let h = host_id(&root)?;
     if pane && !matches!(a.as_slice(), [verb, _, policy] if verb == "attach" && policy == "control")
     {
-        return Err(bad("expected pane attachment"));
+        return Err(bad("expected pane attachment").into());
     }
     if let [verb, handle, policy] = a.as_slice()
         && verb == "attach"
     {
-        let (d, i, _) = target(&root, &h, handle)?;
+        let (d, i, _) = target(&root, &h, handle).map_err(|why| {
+            let gone = why.kind() == ErrorKind::NotFound;
+            Failure(if gone { GONE } else { 0 }, why)
+        })?;
         if !matches!(policy.as_str(), "observe" | "control" | "interactive") {
-            return Err(bad("invalid attachment policy"));
+            return Err(bad("invalid attachment policy").into());
         }
-        return client::bridge(
-            &d,
-            i,
-            policy,
-            pane,
-            said & kajo_client_core::wire::LARGE != 0,
-        );
+        let large = said & kajo_client_core::wire::LARGE != 0;
+        return client::bridge(&d, i, policy, pane, large).map_err(|why| {
+            if lost(&d, &why) {
+                Failure(GONE, bad(LOST))
+            } else {
+                why.into()
+            }
+        });
     }
     let b = manage(&a, &root, &h)?;
-    send(&mut std::io::stdout().lock(), ACK, 0, &b)
+    Ok(send(&mut std::io::stdout().lock(), ACK, 0, &b)?)
 }
 pub(super) fn entry() -> Result<()> {
     let a: Vec<_> = env::args().skip(1).collect();
@@ -695,11 +738,11 @@ pub(super) fn entry() -> Result<()> {
             serve(Path::new(d), lines)
         }
         [v] if v == "rpc" || (cfg!(target_os = "linux") && v == "pane-rpc") => {
-            if let Err(e) = endpoint(v == "pane-rpc") {
+            if let Err(Failure(what, e)) = endpoint(v == "pane-rpc") {
                 send(
                     &mut std::io::stdout().lock(),
                     ERR,
-                    0,
+                    what,
                     e.to_string().as_bytes(),
                 )?;
                 return Err(e);
@@ -707,5 +750,43 @@ pub(super) fn entry() -> Result<()> {
             Ok(())
         }
         _ => client::front(a),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    /// A socket that refuses, by itself, proves nothing: only with the life lock free, and
+    /// with the socket still there, is the owner gone.
+    #[test]
+    fn a_terminal_is_lost_only_when_its_owner_is_gone_without_ending_it() -> Result<()> {
+        let d = env::temp_dir().join(format!("kjlost{}", std::process::id()));
+        mkdir(&d)?;
+        let socket = d.join("socket");
+        let check = || -> Result<()> {
+            let ask = || UnixStream::connect(&socket).map(drop);
+            let life = lock(&d)?;
+            let starting = ask().expect_err("nobody listens yet");
+            assert!(!lost(&d, &starting), "one that starts");
+            let owner = UnixListener::bind(&socket)?;
+            ask()?;
+            drop(owner);
+            let refused = ask().expect_err("nobody listens any more");
+            assert_eq!(refused.kind(), ErrorKind::ConnectionRefused);
+            assert!(!lost(&d, &refused), "an owner that lives and is busy");
+            drop(life);
+            assert!(!lost(&d, &starting), "no socket was reached");
+            assert!(lost(&d, &refused), "its owner is gone");
+            // Looking takes nothing: whoever wants to clear it away can.
+            drop(lock(&d)?);
+            fs::remove_file(&socket)?;
+            assert!(!lost(&d, &refused), "one that ended meanwhile");
+            Ok(())
+        };
+        let checked = check();
+        fs::remove_dir_all(&d)?;
+        checked
     }
 }

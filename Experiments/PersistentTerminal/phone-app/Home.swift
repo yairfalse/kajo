@@ -207,6 +207,11 @@ final class HomeController: Page {
             }
             list.addArrangedSubview(line)
         }
+        if let gone = host.seen?.gone, gone > 0 {
+            list.addArrangedSubview(Note(
+                "\(gone) terminal\(gone == 1 ? "" : "s") there can't be opened any more. "
+                    + "\(name) at the top of this list shows \(gone == 1 ? "it" : "them")."))
+        }
     }
 
     private func open(_ stop: Stop) {

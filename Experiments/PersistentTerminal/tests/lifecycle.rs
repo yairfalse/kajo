@@ -887,7 +887,31 @@ fn owner_crash_is_unknown_not_exit_and_stale_handle_cannot_remove_live_resource(
         }
         thread::sleep(Duration::from_millis(10))
     }
-    assert!(l.cli(&["inspect", &id])?.contains("\"state\":\"unknown\""));
+    use kajo_client_core::protocol::{ERR, GONE};
+    // The program's end is unknown, but nobody can open the terminal again, and both the
+    // list and whoever attaches are told that.
+    let row = |word: &str| -> R<serde_json::Value> {
+        let said: serde_json::Value = serde_json::from_str(&l.cli(&[word])?)?;
+        Ok(said["terminals"][0].clone())
+    };
+    for seen in [
+        row("list")?,
+        serde_json::from_str(&l.cli(&["inspect", &id])?)?,
+    ] {
+        assert_eq!(
+            (&seen["state"], &seen["lost"]),
+            (&"unknown".into(), &true.into()),
+            "{seen}"
+        );
+    }
+    let turned_away = |id: &str| -> R<(u64, String)> {
+        let mut p = l.open(id, "observe")?;
+        let why = String::from_utf8(p.until(ERR)?)?;
+        Ok((p.seq, why))
+    };
+    let (number, why) = turned_away(&id)?;
+    assert_eq!(number, GONE, "{why}");
+    assert!(why.contains("cannot be opened any more"), "{why}");
     assert!(l.cli(&["stop", &id]).is_err());
     let unconfirmed = l.cli(&["remove", &id]).unwrap_err().to_string();
     assert!(
@@ -912,7 +936,13 @@ fn owner_crash_is_unknown_not_exit_and_stale_handle_cannot_remove_live_resource(
         removed.contains("no terminal with this handle"),
         "{removed}"
     );
+    assert_eq!(turned_away(&id)?.0, GONE, "a removed terminal");
+    // Another catalogue may still have it: that is no answer about the terminal.
+    let elsewhere = format!("{}{}", "0".repeat(32), &id[32..]);
+    assert_eq!(turned_away(&elsewhere)?.0, 0, "another host's terminal");
+    assert_eq!(row("list")?.get("lost"), None, "one that runs");
     l.cli(&["stop", &new])?;
+    assert_eq!(row("list")?.get("lost"), None, "one that was stopped");
     l.cli(&["remove", &new])?;
     Ok(())
 }

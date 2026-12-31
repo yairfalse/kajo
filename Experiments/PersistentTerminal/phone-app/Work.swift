@@ -60,6 +60,9 @@ struct Listed: Codable, Equatable {
     /// When that started. Long ago where there is none or nobody knows.
     var began: Date { doing?.since ?? .distantPast }
 
+    /// Whether its machine said that nobody can open it again.
+    var isGone: Bool { state == "gone" }
+
     /// The state in a word for a person. A word this app does not know is shown as it is.
     var word: String {
         switch state {
@@ -82,7 +85,7 @@ struct Listed: Codable, Equatable {
     /// names stay apart and in one order.
     static func before(_ a: Listed, _ b: Listed) -> Bool {
         func rank(_ row: Listed) -> Int {
-            ["running": 0, "child-exited": 1, "unknown": 2, "stopped": 4][row.state] ?? 3
+            ["running": 0, "child-exited": 1, "unknown": 2, "stopped": 4, "gone": 5][row.state] ?? 3
         }
         if rank(a) != rank(b) { return rank(a) < rank(b) }
         if a.began != b.began { return a.began > b.began }
@@ -116,11 +119,14 @@ struct Seen: Codable, Equatable {
     /// One line of the page: a terminal, or work in a window.
     enum Item: Equatable { case terminal(Listed), window(Doing) }
 
+    /// How many are gone. They are no work, and the machine's own page names them.
+    var gone: Int { rows.filter(\.isGone).count }
+
     /// Everything open there: the work first, the newest on top, then the other terminals.
     /// The terminals among them keep the order of `rows`.
     var items: [Item] {
         var (items, windows) = ([Item](), windows ?? [])
-        for row in rows {
+        for row in rows where !row.isGone {
             // Asked with "<": ">=" of two dates brings in code that can load a library, which
             // this app may not have (docs/platform-boundary.md).
             while let next = windows.first, row.doing == nil || !((next.since ?? .distantPast) < row.began) {
@@ -152,9 +158,9 @@ struct Stop: Equatable {
 struct Round {
     private(set) var stops: [Stop] = []
 
-    /// Every terminal but the ones that were stopped, in the order given.
+    /// Every terminal but the ones that were stopped or are gone, in the order given.
     init(_ terminals: [(stop: Stop, state: String)] = []) {
-        for (stop, state) in terminals where state != "stopped" && !stops.contains(where: stop.isSame) {
+        for (stop, state) in terminals where !["stopped", "gone"].contains(state) && !stops.contains(where: stop.isSame) {
             stops.append(stop)
         }
     }
@@ -244,13 +250,13 @@ struct Work {
         return (hosts[at].machine, seen)
     }
 
-    /// Whether its own machine has just given all of its terminals, and this one is not
-    /// among them.
+    /// Whether its own machine has just said that this one is gone, or has given all of its
+    /// terminals, and this one is not among them.
     func isGone(_ handle: String, on machine: Machine) -> Bool {
         guard let host = hosts.first(where: { $0.machine == machine }), host.current, let seen = host.seen else {
             return false
         }
-        return seen.whole && !seen.rows.contains { $0.handle == handle }
+        return seen.rows.first { $0.handle == handle }?.isGone ?? seen.whole
     }
 
     /// What a machine is called: its address, and the login too where another one is saved

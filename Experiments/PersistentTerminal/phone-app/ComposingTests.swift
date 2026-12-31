@@ -1913,8 +1913,15 @@ enum PhoneLogicTests {
                 b.composing.trying()
                 check(!b.composing.gaveUp, "given up while it tries")
             }
+            // A terminal that is gone is not tried again at all, and none of this is a final screen.
+            for b in [Bench(), Bench.live()] {
+                b.take(["event": "disconnected", "retry": "stop", "reason": "terminal-gone", "why": "it stopped"])
+                check(b.composing.gone && b.composing.again == nil && !b.composing.gaveUp && !b.composing.ended, b.composing.status)
+                check(b.composing.status == "This terminal is gone: it stopped" && !b.composing.connected, b.composing.status)
+            }
             let b = Bench.live()
             b.take(["event": "disconnected", "retry": "stop", "why": "changed"])
+            check(!b.composing.gone, "any reason that stays is taken for a terminal that is gone")
             check(b.composing.gaveUp && b.composing.again == .infinity, "a lost connection that is final")
             for (event, retry) in [("disconnected", "backoff"), ("failed", "backoff"), ("failed", "foreground")] {
                 let b = Bench()
@@ -2758,6 +2765,27 @@ enum PhoneLogicTests {
             check(work.hosts[0].note.isEmpty && work.count.shown == 5, "\(work.hosts[0].note), \(work.count)")
             // Only what can be opened is swiped through, in the page's order.
             check(work.round.stops.map(\.handle) == ["h:1:1", "h:3:1", "h:2:1"], "\(work.round.stops)")
+        }
+
+        test("a terminal that is gone is counted, and neither offered nor swiped to") {
+            var work = working()
+            @MainActor func row(_ handle: String, _ state: String, lost: Any? = nil) -> [String: Any] {
+                var row = terminal(handle, "a", state)
+                row["lost"] = lost
+                return row
+            }
+            // Only its machine says so, and only of one whose state it does not know.
+            let rows = [row("h:1:1", "unknown", lost: true), row("h:2:2", "unknown"), row("h:3:3", "running", lost: true),
+                        row("h:4:4", "unknown", lost: "yes"), row("h:5:5", "child-exited")]
+            _ = work.answer(list(rows, partial: true), to: work.ask(home), at: noon)
+            let host = work.hosts[0]
+            check(host.seen?.gone == 1 && host.seen?.rows.last?.word == "gone", "\(host)")
+            check(lines(host) == ["a [h:3:3]", "a [h:5:5]", "a [h:2:2]", "a [h:4:4]"], "\(lines(host))")
+            check(work.round.stops.map(\.handle) == ["h:3:3", "h:5:5", "h:2:2", "h:4:4"], "\(work.round.stops)")
+            check(["h:1:1", "h:2:2", "h:9:9"].map { work.isGone($0, on: home) } == [true, false, false], "gone in a partial list")
+            // Out of reach, nothing new is known of it.
+            _ = work.answer(["error": "x"], to: work.ask(home), at: later)
+            check(!work.isGone("h:1:1", on: home), "an old list proved an end")
         }
 
         test("two pieces of work in one terminal are both shown, and both open it") {

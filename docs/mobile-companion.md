@@ -71,6 +71,13 @@ has ended, it refuses, since an arrow would bring back an old command. An older 
 refuses it for programs that do not follow the mouse, such as `less`, and the app says that
 the program did not take it.
 
+A terminal whose Kajo stopped without ending it, as when its machine starts again, cannot be
+opened any more. Its machine knows: the socket is there and refuses, and the lock that the
+owner holds for its whole life is free. It says so beside the state, which stays "unknown",
+since a program can outlive its terminal. The app then shows it as gone, says why once, and
+does not try again; the page of all work counts it and neither offers nor swipes to it. An
+older helper does not say this, and the app tries again as before.
+
 The reader checks ten-second waits for the initial live or ended screen,
 control, a write and a receipt. Unrelated output does not extend them.
 Before a grant, a draft is local. Once submitted, a missing outcome is

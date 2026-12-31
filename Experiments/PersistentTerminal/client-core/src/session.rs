@@ -14,6 +14,8 @@ pub enum Role {
 pub enum Reason {
     Transport,
     InvalidStream,
+    /// Its machine has no such terminal any more.
+    Gone,
     Background,
     Locked,
     Identity,
@@ -32,7 +34,11 @@ impl Reason {
         match self {
             Self::Transport | Self::InvalidStream => Retry::Backoff,
             Self::Background | Self::Locked => Retry::Foreground,
-            Self::Identity | Self::Configuration | Self::Authorization | Self::Final => Retry::Stop,
+            Self::Gone
+            | Self::Identity
+            | Self::Configuration
+            | Self::Authorization
+            | Self::Final => Retry::Stop,
         }
     }
 }
@@ -367,7 +373,12 @@ impl Session {
             } else {
                 "incompatible or missing attachment profile".into()
             };
-            return self.lost(generation, Reason::InvalidStream, &why);
+            let reason = if kind == ERR && seq == GONE {
+                Reason::Gone
+            } else {
+                Reason::InvalidStream
+            };
+            return self.lost(generation, reason, &why);
         }
         match kind {
             ACK => {
@@ -539,6 +550,31 @@ mod tests {
             );
             assert!(s.controls());
         }
+    }
+
+    #[test]
+    fn only_an_attachment_can_be_answered_with_a_terminal_that_is_gone() {
+        for (number, reason) in [
+            (0, Reason::InvalidStream),
+            (GONE, Reason::Gone),
+            (2, Reason::InvalidStream),
+        ] {
+            let mut s = Session::default();
+            let g = s.attach();
+            assert_eq!(
+                s.frame(g, ERR, number, b"why"),
+                Event::Lost(reason, "why".into())
+            );
+        }
+        assert_eq!(
+            (Reason::Gone.retry(), Reason::InvalidStream.retry()),
+            (Retry::Stop, Retry::Backoff)
+        );
+        // Once attached, the number says nothing.
+        let mut s = Session::default();
+        let g = attach(&mut s);
+        let later = s.frame(g, ERR, GONE, b"no wheel");
+        assert!(!matches!(later, Event::Lost(Reason::Gone, _)), "{later:?}");
     }
 
     #[test]

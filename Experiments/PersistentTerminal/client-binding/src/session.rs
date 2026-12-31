@@ -58,8 +58,8 @@ struct State {
     core: Core,
     control_replies: ControlReplies,
     attachment: u64,
-    /// Attaching again changes nothing until a person has.
-    stopped: bool,
+    /// Why it ended. Some reasons stay until a person has changed something.
+    because: Option<Reason>,
     /// The screen changed since the app last read it.
     screen: bool,
     delivery: Delivery,
@@ -496,7 +496,12 @@ impl Session {
                 }
             }
             if let Some(why) = &st.gone {
-                return json!({"event": "disconnected", "why": why, "retry": if st.stopped { "stop" } else { "backoff" }});
+                let stopped = st.because.is_some_and(|it| it.retry() == Retry::Stop);
+                let mut end = json!({"event": "disconnected", "why": why, "retry": if stopped { "stop" } else { "backoff" }});
+                if st.because == Some(Reason::Gone) {
+                    end["reason"] = "terminal-gone".into();
+                }
+                return end;
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -665,7 +670,7 @@ impl State {
         if sending {
             self.push(receipt(self.core.composer.shown(), None));
         }
-        self.stopped = reason.retry() == Retry::Stop;
+        self.because = Some(reason);
         self.gone = Some(
             if reason == Reason::Final {
                 "terminal stream ended"

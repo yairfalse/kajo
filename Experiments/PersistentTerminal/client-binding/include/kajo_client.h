@@ -128,7 +128,8 @@ char *kajo_client_act(uint64_t session, const char *intent);
 //    "duplicate" | "may-have-been-sent", "written", "of", "sequence", "repeat", "why"}
 //   {"event": "refused", "why", "reason"?: "control-busy" | "lease-lost" | "previous-control"}
 // A lease-lost or previous-control notice cannot answer a new request for control.
-//   {"event": "disconnected", "why", "retry": "backoff" | "stop"}: still call close
+//   {"event": "disconnected", "why", "retry": "backoff" | "stop", "reason"?}: still call
+//     close. "reason" is "terminal-gone" where the machine has no such terminal any more
 // A repeat is an earlier outcome, never a new write. Never parse "why" for policy.
 // "text" is each row as plain text, for checks and accessibility; "lines" is each row as
 // runs for painting: {"x", "text", "span"?, "flags"?, "fg"?, "bg"?}. Without "span", a
