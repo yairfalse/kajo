@@ -739,7 +739,8 @@ impl Pane {
                     false
                 }
                 Source::Remote(h) => {
-                    let result = match h.core.history.request(older, 32) {
+                    let page = kajo_client_core::earlier::page(h.core.replica.grid().meta[0]);
+                    let result = match h.core.history.request(older, page as u16) {
                         Ok(q) => {
                             // A read must not retire an otherwise healthy attachment if
                             // the non-blocking relay input pipe is full. One atomic write.
