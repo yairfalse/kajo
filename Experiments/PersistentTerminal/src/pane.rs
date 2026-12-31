@@ -2155,7 +2155,13 @@ mod tests {
             generation,
             renew: Instant::now(),
             notice: None,
+            joined: false,
+            taking: false,
+            refusal: None,
             page: None,
+            look: Default::default(),
+            signs: Default::default(),
+            room: (0, 0),
             previous: Vec::new(),
         };
         assert!(h.send(INPUT, &vec![b'x'; 1024 * 1024]).is_err());

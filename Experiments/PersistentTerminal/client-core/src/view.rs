@@ -92,6 +92,10 @@ impl Replica {
     pub fn first_sequence(&self) -> Option<u64> {
         (!self.grid.rows.is_empty()).then_some(self.bootstrap)
     }
+    /// The host sequence of the viewport as it is now.
+    pub fn sequence(&self) -> u64 {
+        self.seq
+    }
     /// Updates applied on top of that viewport.
     pub fn updates(&self) -> u64 {
         self.updates

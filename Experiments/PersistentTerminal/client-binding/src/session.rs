@@ -7,7 +7,7 @@ use kajo_client_core::{
     protocol::{self, CAPS, ControlRefusal, FEATURES, HistoryPage, INPUT, KEY, RENEW, SIZE},
     session::{Event, Intent, Reason, Retry, Role, Session as Core},
     submit::Shown,
-    view,
+    view, wire,
 };
 use serde_json::{Value, json};
 use std::{
@@ -168,7 +168,7 @@ impl Session {
                 closing: AtomicBool::new(false),
             }),
         };
-        session.send(CAPS, &attach)?;
+        session.send_frames(&protocol::frame(CAPS, wire::LARGE, &attach))?;
         let mut asks = protocol::frame(FEATURES, protocol::ASK_HISTORY, protocol::REPEAT_TOTAL_V1);
         asks.extend(protocol::frame(RENEW, protocol::ASK_SEEN, &[]));
         session.send_frames(&asks)?;

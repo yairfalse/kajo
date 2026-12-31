@@ -19,11 +19,11 @@ struct TypeSize: Equatable {
     }
 
     /// This one, or the largest that a screen of so many cells can have. All of it is painted,
-    /// also what is out of view, and a phone has no memory for a wall of large type.
-    func within(columns: Int, rows: Int, scale: CGFloat) -> TypeSize {
+    /// also what is out of view, and a phone has no memory for a wall of large type. A large
+    /// screen is painted more coarsely first, down to one pixel for each point.
+    func within(columns: Int, rows: Int) -> TypeSize {
         let fits = Self.steps.last { step in
-            let (wide, high) = (CGFloat(columns) * step * 0.62 * scale, CGFloat(rows) * step * 1.35 * scale)
-            return step <= points && max(wide, high) <= 16_000 && wide * high <= 32_000_000
+            step <= points && CGFloat(columns) * step * 0.62 * CGFloat(rows) * step * 1.35 <= 16_000_000
         }
         return TypeSize(fits ?? Self.steps[0])
     }

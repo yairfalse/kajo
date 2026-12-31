@@ -16,13 +16,14 @@ The handle is three 128-bit random identifiers in hexadecimal separated by colon
 
 | Operation | Semantics |
 |---|---|
-| create / new | Validate name, host-local directory, profile and limit; create a private record; launch a new owner and PTY. `new` additionally attaches. Shell runs on the host, not the originating device. |
+| create / new | Validate name, host-local directory, profile, limit and lines to keep; create a private record; launch a new owner and PTY. `new` additionally attaches. Shell runs on the host, not the originating device. It is the program that `SHELL` names, with the environment of the process that asked, less a pane's tokens and the variables by which SSH and the terminals and multiplexers known to Kajo name a connection or a pane (`ELSEWHERE` in `io.rs`). One that Kajo does not know stays. The environment is never written to the record. |
 | list / inspect | Enumerate that host only. Distinguish running, child-exited, stopped, unknown; live observations include PID, screen size, attachment/lease state and drop counters. A partial list carries warnings and CLI status 4. A list asks its owners side by side and waits 400 ms for each: one that does not answer is `unknown` and holds up no other terminal; `inspect` waits 3 s. An unreachable host is not an empty host: the CLI says in one line why it has no answer, from `ssh`'s own last words or because Kajo's helper cannot be started there, and gives up on a host that does not complete a connection within 10 s or an answer within 20 s. After the second, what was asked may still have been done. |
 | attach / detach | Check handle and capability profile, send a complete grid at one sequence, then deltas. Dropping the view only releases that connection, not execution. No automatic new incarnation. The relay sends its profile and the first grid, then asks the owner's state: if the PTY has ended, it passes on every frame up to the end before it acknowledges the attachment, and reports an error instead if the view is lost before that end; if the state cannot be read, it reports an error instead of acknowledging. For a live PTY it acknowledges at once, so a view the owner drops just then can still be acknowledged and then ends as lost. An `ERR` at sequence 0 is the relay's own (a refused or partly written command, or its failure) and does not end the view; the owner numbers view events from 1, and an `ERR` from it ends the view with its reason. |
 | seen / joined | For a viewer that can be far away. It sends `RENEW` with sequence 1, which an older relay takes for an ordinary renewal of control; one that knows it answers `SEEN`. From then on the viewer says `SEEN` with the sequence of the newest update it has, and the relay lets only so much be on the way beyond that: 16 KiB at least, up to 1 MiB while the answers come as fast as the fastest so far, less again once they take 60 ms longer. What does not fit is joined to one `JOINED` frame: the first sequence it covers (u64), then rows as in `ROWS`, the newest of each; the frame's own sequence is the last. A viewer refuses one that does not follow the update it has. One update can always go, and the last screen comes before the end whatever was seen. A viewer that does not ask gets every update at once, as before. |
 | submit | Text for the terminal (UTF-8; no control characters but newline, return and tab; typed, not pasted) with a client-chosen request id, after `FEATURES` reports `receipt-v1`. The current lease holder only. Every submission whose id the owner reads gets exactly one `RECEIPT`: refused, written, partly written (with the byte counts), or for a repeated id its original receipt or "duplicate"; it is never written twice. The relay answers "refused" for a read-only attachment or an unreachable owner, "busy" while one is outstanding (no queueing), and "unknown" when the answer was lost; it refuses typing until the receipt, so Enter cannot overtake the submission; and the owner refuses a submission whose caller has gone before it was handled, so a relay that gave up never has it written later; the client then says "may have been sent" and never resends. "Written" means the terminal driver took the bytes, not that a program read them. See [input receipts](../input-receipts.md). |
-| acquire / release / resize | Input+resize are one lease. Observer-only relays reject acquisition. Owner verifies lease on every mutation. Heartbeat originates in the front end, expiry at most five seconds. Acquisition is not a steal. Taking over is a request of its own (`ACQUIRE` with `take-over` to the relay, and one byte after the duration to the owner), for a person who asked for exactly that: the owner replaces the lease in one step, so the earlier holder's next mutation or heartbeat is refused as lost and nothing it still had on its way is written. A mutation the owner has begun is finished first. An owner from before this is asked in the ordinary way, and named as too old only while somebody else has control; a relay from before it answers busy. |
-| history / search | Host-local scrollback budget 512 KiB; page up to 64 rows at the cut, text only, excluding wide-character continuation cells. An exact sequence mismatch requires refresh. Limited search results explicitly say partial. No screen reader should interpret these rows as application commands. |
+| acquire / release / resize | Input+resize are one lease. Observer-only relays reject acquisition. Owner verifies lease on every mutation. Heartbeat originates in the front end, expiry at most five seconds. Acquisition is not a steal. Taking over is a request of its own (`ACQUIRE` with `take-over` to the relay, and one byte after the duration to the owner), for a person who asked for exactly that: the owner replaces the lease in one step, so the earlier holder's next mutation or heartbeat is refused as lost and nothing it still had on its way is written. A mutation the owner has begun is finished first. An owner from before this is asked in the ordinary way, and named as too old only while somebody else has control; a relay from before it answers busy. A desktop pane's relay executes nothing after a refusal, because a key can already be on its way; taking over stands behind such keys, so it also ends that. |
+| history / search | Host-local scrollback budget 512 KiB, or as many lines as `create --lines N` asked for: from 0, at most 60,000, and up to one engine page more; page up to 64 rows at the cut, text only, excluding wide-character continuation cells. An exact sequence mismatch requires refresh. Limited search results explicitly say partial. No screen reader should interpret these rows as application commands. |
+| read | One viewer's own place in the earlier output, with its selection and its search (`LOOK`, op and frame kind 26). Only between a pane, its relay and an owner of the same build, on one computer; it is not part of what a phone or another computer may rely on. It needs no lease, reaches no program and moves nobody else's screen. See below. |
 | result | Deliberately publish a selected file/line and human description to the existing host-side Kajo Return mechanism. Not a transcript or history subscription. |
 | stop | Pause the direct shell and await kernel confirmation so it cannot launch its next queued command. Force-stop the live PTY foreground group and every other process group found in the shell's session (background jobs included; the session is scanned until a pass finds nothing new, and a background job owned by another user is reported as not signalled rather than failing the stop, while such a job in the foreground still fails it; under Linux `hidepid=2` (not `hidepid=1`, which keeps process folders visible) another user's background job is not seen at all, so it is neither signalled nor reported; on macOS, a group refused because all its members have exited but are not yet reaped counts as ended), reap the direct child, send attached viewers an explicit end, and await the owner lifetime lock before reporting CLI success; for a graceful shutdown use the program’s own exit command; persist the stop fence. Cannot end a process that left the session (setsid, daemonised). Ends live memory/history. |
 | remove | Forget only confirmed stopped metadata; never stop implicitly. Explicit `remove HANDLE --lost` can forget an unconfirmed resource only if its owner lifetime lock is free. Does not signal a saved PID. |
@@ -80,6 +81,76 @@ This is typing, not a submission: partial delivery is possible and is
 never replayed. A host without this key refuses it; there is no fallback
 that sends the payload separately. An unbracketed shell can act on pasted
 newlines. The CLI's existing keys and the submission ledger do not change.
+
+### Reading away from the running screen
+
+A desktop pane asks through its relay; one request is on its way at a time. The request is a
+16-byte name that the relay chose, and what to do as JSON: scroll, go to a place, search,
+select, copy or leave. A press names the view it was made on, by the sequence of a live frame or
+by the number of an earlier answer, because output may have moved the text since. The owner
+remembers where the running screen stood in its last eight positions; a press on anything older,
+on another size or on the other screen selects nothing. It also brings the text that was shown
+there, and selects nothing if that changed. A text too long for one request goes ahead in parts.
+
+The answer is JSON with the place, the match, the selection and the text of a copy, and then the
+whole view in the cell codec, with one row more if the view stands between two rows. A viewer
+checks it as it checks live frames, and refuses cells outside the grid. An answer without rows
+means that the viewer is at the running screen, with nothing selected or searched; the owner has
+forgotten it then. Live frames go on as before, and a changed screen makes a reading pane ask
+again.
+
+One answer searches for 6 ms at most, so that a long search does not hold up the shell; the pane
+asks again until it ends. An owner keeps eight readers, and the one it heard of least recently
+gives way. An owner from before this refuses the operation. The relay then sends an empty answer,
+and the pane shows the running screen only, as before.
+
+### What a program tells its tab
+
+Titles, the bell and the cursor's shape are not on the screen. A desktop pane's relay asks the
+owner for them on a connection of their own (`SIGNS`, op and frame kind 27), and the owner
+answers with how they stand and then again whenever one changes: JSON with the title, a
+count that goes up when the bell rang, and the cursor's shape and whether it is steady. The
+count lets a pane that missed something see that the bell rang. These frames have sequence zero
+and are no part of the order of screens. As with `LOOK`, this is between parts of one build on
+one computer: the relay for other computers does not ask, and an owner from before this refuses.
+Then the tab keeps its folder's name, and no bell marks it.
+
+### Whole keys and the mouse
+
+What a key or a click sends depends on what the program asked for, and only the owner knows
+that at the moment it arrives. So a desktop pane that has control says what happened (`HAND`,
+op 28): JSON with a key and what it is to a program that does not ask for whole keys, a pointer
+event in xterm's button codes, or rows turned on the wheel. The owner makes the bytes, often
+none, and checks the lease as it does for `INPUT`. Movement and the wheel are dropped while the
+program does not read or the relay is behind: they never cost the control of a terminal. If a
+program took part of one, the owner sends the rest before anything else. A key or a click fails
+as typing does.
+
+The owner's signs say whether it takes these (`hand`). An owner that does not say so gets a
+key as `INPUT` or `KEY`, and nothing of the mouse. The relay for other computers refuses them; a phone has `KEY` and `MOUSE`.
+
+### Where the shell is
+
+The signs also have the process ID of the shell (`shell`) while it runs, for a pane on the same
+computer. The desktop reads the shell's directory from the system with it, as it does for its
+own shells: never from what a program prints. It is null once the shell has ended, also
+while something it left behind holds the terminal open: the owner says so within ten seconds. A pane
+that lost its owner forgets it, because the system may give the number to another program. It
+grants nothing: only the owner signals the shell. The relay for other computers never asks for the
+signs, so the number stays on this one.
+
+### Grids larger than 160 × 60
+
+Every viewer draws 160 columns and 60 rows. One that draws up to 512 × 256 says so with 1 in the
+sequence field of the `CAPS` frame with which it attaches, which older relays ignore. The relay
+then asks the owner for the view with five bytes: the frame count (u32) and 1. An owner from
+before this answers `invalid attach frame count`, and is asked again with the four bytes it
+knows; it takes no larger grid.
+
+An owner refuses an attachment that did not say it while the grid is larger, and ends such a
+view, with the reason, when the grid becomes larger. It never limits the size for a viewer.
+A desktop pane asks for more than 160 × 60 only once the owner's signs say that it takes that
+(`large`).
 
 ### Native history pages (#97)
 

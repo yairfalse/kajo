@@ -7,7 +7,7 @@ use std::{collections::VecDeque, io::Result};
 type Cell = (usize, usize);
 
 /// What a view shows of the selection.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Marked {
     /// The first and the last cell in view, if any is.
     pub at: Option<[Cell; 2]>,
@@ -100,7 +100,7 @@ impl On {
 }
 
 impl Marks {
-    const VIEWS: usize = 8;
+    pub const VIEWS: usize = 8;
 
     /// Cells of one screen mean nothing on the other. Output can switch between them long
     /// before the next view, so whatever uses a selection asks first.
@@ -110,6 +110,27 @@ impl Marks {
             self.alternate = alternate;
             self.on = None;
             self.views.clear();
+        }
+        Ok(())
+    }
+
+    /// Whether something is selected, or a selection has begun.
+    pub fn any(&self) -> bool {
+        self.on.is_some()
+    }
+
+    /// A view that somebody else showed, by its first row now. Its number here.
+    pub fn adopt(&mut self, term: &Engine, first: Cell) -> Result<u32> {
+        self.turn(term)?;
+        self.push(term, first)?;
+        Ok(self.number)
+    }
+
+    fn push(&mut self, term: &Engine, first: Cell) -> Result<()> {
+        self.number = self.number.wrapping_add(1);
+        self.views.push_back((self.number, term.track(first)?));
+        if self.views.len() > Self::VIEWS {
+            self.views.pop_front();
         }
         Ok(())
     }
@@ -224,11 +245,7 @@ impl Marks {
             None => false,
         };
         if !same {
-            self.number = self.number.wrapping_add(1);
-            self.views.push_back((self.number, term.track((top, 0))?));
-            if self.views.len() > Self::VIEWS {
-                self.views.pop_front();
-            }
+            self.push(term, (top, 0))?;
         }
         self.end_if_changed(term)?;
         let Some(on) = &mut self.on else {

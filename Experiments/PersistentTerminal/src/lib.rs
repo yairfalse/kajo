@@ -11,8 +11,14 @@ use execution::resize_requires_retirement;
 pub use execution::{Direct, Mark, Matches, Presentation};
 pub use execution::{Found, ROW};
 mod io;
+mod look;
 mod marks;
+pub use look::Heard;
+mod signs;
 pub use marks::Marked;
+mod hand;
+use hand::Hand;
+pub use hand::Plain;
 mod registry;
 use engine::Engine;
 use io::{bad, hex};
@@ -125,7 +131,16 @@ enum Action {
 }
 /// A view: its operation, where its frames go, how many it still takes, whether its
 /// connection lives and, once known, the signal that connection gives after each write.
-type View = (u8, Tx, u32, Arc<AtomicBool>, Option<Receiver<()>>);
+type View = (u8, Tx, u32, Arc<AtomicBool>, Option<Receiver<()>>, bool);
+const VIEWS: usize = 12;
+/// To a viewer that did not say it draws more than `wire::HOSTED_LIMIT`.
+const TOO_LARGE: &str =
+    "this terminal is larger than this Kajo can show; update Kajo on this device";
+/// What an owner answers, and always has, to an attachment that it does not understand.
+const BAD_ATTACH: &str = "invalid attach frame count";
+/// Each view of a desktop pane listens for signs too. The rest is for what they ask and type:
+/// panes that only watch may never keep the one in control from being heard.
+const CONNECTIONS: usize = VIEWS + signs::Teller::MOST + 4;
 const CALLS: usize = 64;
 const EVENTS: usize = 32;
 /// The most output one event carries.
@@ -133,6 +148,8 @@ const BLOCK: usize = 8192;
 const REAPED: &[u8] = b"stopped; direct child reaped";
 const UNAVAILABLE: &[u8] = b"host unavailable, terminal outcome unknown";
 const STOPPED: &[u8] = b"terminal stopped";
+/// An owner that an older Kajo started says this too.
+pub(crate) const UNSUPPORTED: &str = "unsupported operation";
 const BUSY: &[u8] = b"owner busy; nothing was done; retry";
 
 // Take at most the backlog that could have been present when Stop arrived.
@@ -165,7 +182,7 @@ fn listen(sock: UnixListener, calls: Calls, q: SyncSender<E>) {
                     continue;
                 }
             };
-            if live.fetch_add(1, Ordering::AcqRel) >= 16 {
+            if live.fetch_add(1, Ordering::AcqRel) >= CONNECTIONS {
                 live.fetch_sub(1, Ordering::AcqRel);
                 let _ = s.set_write_timeout(Some(Duration::from_millis(100)));
                 let _ = s.write_all(&frame(ERR, 0, at_capacity(&calls)));
@@ -441,6 +458,10 @@ struct Owner {
     overruns: u64,
     pty_bytes: u64,
     ledger: Ledger,
+    readers: look::Readers,
+    teller: signs::Teller,
+    /// What readers asked in the middle of a frame, and whom to answer when it is whole.
+    looks: Vec<(Vec<u8>, Tx)>,
     /// Bytes written to the terminal for submissions, for `inspect`.
     submitted: u64,
 }
@@ -462,6 +483,9 @@ fn new_owner(exec: Execution, inc: [u8; 16], key: [u8; 32]) -> Owner {
         overruns: 0,
         pty_bytes: 0,
         ledger: Ledger::new(Ledger::IDS),
+        readers: look::Readers::default(),
+        teller: signs::Teller::default(),
+        looks: vec![],
         submitted: 0,
     }
 }
@@ -478,7 +502,14 @@ impl Owner {
         if b.len() > MAX {
             return Err(bad("projection exceeds frame limit"));
         }
+        self.readers.shown(&self.exec.term, self.seq)?;
         Ok(b)
+    }
+    /// Whether the screen is larger than what a viewer draws that does not say it draws more.
+    fn large(&self) -> Result<bool> {
+        let screen = self.exec.term.screen()?;
+        let [cols, rows] = wire::HOSTED_LIMIT;
+        Ok(screen.cols > cols || screen.rows > rows)
     }
     /// Shows what arrived, unless it is a part of a frame. One that takes longer than
     /// `execution::WHOLE` is shown as it is, as a program can forget to end it.
@@ -496,7 +527,19 @@ impl Owner {
         }
         self.held = None;
         self.show_part();
+        self.answer_looks();
         Ok(())
+    }
+    /// Answers the readers with whole screens, as every viewer gets.
+    fn answer_looks(&mut self) {
+        for (ask, tx) in std::mem::take(&mut self.looks) {
+            let (kind, answer) = match self.readers.answer(&mut self.exec.term, &ask, look::SEARCH)
+            {
+                Ok(answer) => (ACK, answer),
+                Err(why) => (ERR, why.to_string().into_bytes()),
+            };
+            try_send(&tx, frame(kind, self.seq, &answer));
+        }
     }
     /// Shows a frame that is not finished as it is. It still has to end in time.
     fn show_part(&mut self) {
@@ -509,20 +552,35 @@ impl Owner {
         if std::mem::take(&mut self.unseen) && k == END {
             self.event(VT, b"");
         }
+        if k == END {
+            self.teller.end();
+        }
         self.seq += 1;
+        if k == RESIZE && !matches!(self.large(), Ok(false)) {
+            // Who only watches does not decide the size. It learns why its view ends.
+            let why = Arc::new(frame(ERR, self.seq, TOO_LARGE.as_bytes()));
+            let before = self.views.len();
+            self.views.retain(|(_, tx, _, _, _, large)| {
+                if !large {
+                    let _ = tx.try_send(why.clone());
+                }
+                *large
+            });
+            self.dropped += (before - self.views.len()) as u64;
+        }
         let b = if k == END {
             Some(Arc::new(frame(k, self.seq, p)))
         } else if self
             .views
             .iter()
-            .any(|(op, _, _, alive, _)| *op == B && alive.load(Ordering::Acquire))
+            .any(|(op, _, _, alive, ..)| *op == B && alive.load(Ordering::Acquire))
         {
             match self.render(k == RESIZE) {
                 Ok(v) => Some(Arc::new(frame(ROWS, self.seq, &v))),
                 // Tell viewers why their view ends; they may attach again later.
                 Err(e) => {
                     let why = Arc::new(frame(ERR, self.seq, e.to_string().as_bytes()));
-                    for (_, tx, _, _, _) in &self.views {
+                    for (_, tx, ..) in &self.views {
                         let _ = tx.try_send(why.clone());
                     }
                     None
@@ -531,34 +589,35 @@ impl Owner {
         } else {
             None
         };
-        self.views.retain_mut(|(_, tx, remaining, alive, written)| {
-            if !alive.load(Ordering::Acquire) {
-                return false;
-            }
-            let x = b.as_ref();
-            let keep = x.is_some_and(|p| match tx.try_send(p.clone()) {
-                Ok(()) => {
-                    if k == END
-                        && let Some(written) = written.take()
-                    {
-                        self.ending.push((written, tx.signal.clone()));
+        self.views
+            .retain_mut(|(_, tx, remaining, alive, written, _)| {
+                if !alive.load(Ordering::Acquire) {
+                    return false;
+                }
+                let x = b.as_ref();
+                let keep = x.is_some_and(|p| match tx.try_send(p.clone()) {
+                    Ok(()) => {
+                        if k == END
+                            && let Some(written) = written.take()
+                        {
+                            self.ending.push((written, tx.signal.clone()));
+                        }
+                        true
                     }
-                    true
+                    Err(mpsc::TrySendError::Full(_)) => {
+                        self.overruns += 1;
+                        false
+                    }
+                    Err(_) => false,
+                });
+                if !keep {
+                    self.dropped += 1
                 }
-                Err(mpsc::TrySendError::Full(_)) => {
-                    self.overruns += 1;
-                    false
+                if *remaining != u32::MAX {
+                    *remaining -= 1;
                 }
-                Err(_) => false,
+                keep && *remaining > 0 && k != END
             });
-            if !keep {
-                self.dropped += 1
-            }
-            if *remaining != u32::MAX {
-                *remaining -= 1;
-            }
-            keep && *remaining > 0 && k != END
-        });
     }
     // Apply a terminal event, including any output produced during Stop.
     fn absorb(&mut self, e: E) -> Result<()> {
@@ -574,7 +633,8 @@ impl Owner {
                     self.show()?;
                 }
                 self.exec.feed(rest);
-                self.show()?
+                self.show()?;
+                self.teller.tell(&mut self.exec.term)?
             }
             E::ReadFailure => return Err(bad("PTY read failure; outcome unknown")),
             E::Eof => {
@@ -583,11 +643,19 @@ impl Owner {
                 // Retire the lease before publishing END, not on child exit.
                 self.lease = None;
                 self.event(END, b"PTY stream ended, not an observed exit code");
+                self.held = None;
+                self.answer_looks();
                 self.exec.reap()?;
             }
             E::Wake => self.exec.flush_replies(),
         }
         Ok(())
+    }
+    /// Looks each time: nobody may ask for anything while a job that was left behind draws.
+    fn tell_shell(&mut self) -> Result<()> {
+        self.exec.reap()?;
+        let shell = self.exec.shell();
+        self.teller.shell(&mut self.exec.term, shell)
     }
     /// Keep the signalling outcome across retries. The reply is sent only
     /// after reaping and publishing the stop marker, never on a timeout.
@@ -804,7 +872,7 @@ impl Owner {
         }
         if matches!(
             r.op,
-            INPUT | SIZE | INTERRUPT | RELEASE | RENEW | KEY | MOUSE
+            INPUT | SIZE | INTERRUPT | RELEASE | RENEW | KEY | MOUSE | HAND
         ) && !self.lease.as_ref().is_some_and(|x| io::same(&x.0, &r.key))
         {
             return Err(bad(
@@ -833,6 +901,17 @@ impl Owner {
             }
             FEATURES => try_send(tx, frame(ACK, self.seq, RECEIPT_V1)),
             PAGE => self.page(&r, tx)?,
+            SIGNS => {
+                // The shell can have ended since the last look, just now for this call.
+                self.tell_shell()?;
+                self.teller.begin(&mut self.exec.term, tx, alive)?
+            }
+            LOOK => {
+                self.looks.push((r.data, tx.clone()));
+                if self.held.is_none() {
+                    self.answer_looks();
+                }
+            }
             MOUSE => {
                 if r.data.len() != 6 {
                     return Err(bad("invalid pointer"));
@@ -841,6 +920,17 @@ impl Owner {
                 let x = u16::from_le_bytes([x0, x1]);
                 let y = u16::from_le_bytes([y0, y1]);
                 self.exec.mouse(button, end, x, y)?;
+                try_send(tx, frame(ACK, self.seq, b"written"))
+            }
+            HAND => {
+                let hand: Hand = serde_json::from_slice(&r.data)?;
+                let ended = self.exec.status.is_some() || self.exec.eof;
+                if ended && !hand.passes() {
+                    return Err(bad("child ended"));
+                }
+                if !ended {
+                    self.exec.hand(&hand)?;
+                }
                 try_send(tx, frame(ACK, self.seq, b"written"))
             }
             KEY => {
@@ -876,7 +966,7 @@ impl Owner {
                     ),
                 )
             }
-            _ => return Err(bad("unsupported operation")),
+            _ => return Err(bad(UNSUPPORTED)),
         }
         Ok(Action::Continue)
     }
@@ -969,16 +1059,18 @@ impl Owner {
     }
 
     fn attach_view(&mut self, r: &Req, tx: &Tx, alive: Arc<AtomicBool>) -> Result<()> {
-        let frames = u32::from_le_bytes(
-            r.data
-                .as_slice()
-                .try_into()
-                .map_err(|_| bad("invalid attach frame count"))?,
-        );
+        let (frames, large) = match *r.data.as_slice() {
+            [a, b, c, d] => (u32::from_le_bytes([a, b, c, d]), false),
+            [a, b, c, d, 1] => (u32::from_le_bytes([a, b, c, d]), true),
+            _ => return Err(bad(BAD_ATTACH)),
+        };
         if frames != u32::MAX && !(1..=65536).contains(&frames) {
-            return Err(bad("invalid attach frame count"));
+            return Err(bad(BAD_ATTACH));
         }
-        if self.views.len() >= 12 {
+        if !large && self.large()? {
+            return Err(bad(TOO_LARGE));
+        }
+        if self.views.len() >= VIEWS {
             return Err(bad("subscriber limit"));
         }
         // The whole screen for one takes from what is new for the others.
@@ -989,7 +1081,8 @@ impl Owner {
             try_send(tx, frame(END, self.seq, b"PTY ended"));
             self.ended_at_attach = true;
         } else if frames > 1 {
-            self.views.push((r.op, tx.clone(), frames - 1, alive, None));
+            self.views
+                .push((r.op, tx.clone(), frames - 1, alive, None, large));
         }
         Ok(())
     }
@@ -1000,7 +1093,10 @@ impl Owner {
         }
         let c = u16::from_le_bytes(r.data[..2].try_into().unwrap());
         let rows = u16::from_le_bytes(r.data[2..].try_into().unwrap());
-        if let Err(e) = self.exec.resize(c, rows, wire::HOSTED_LIMIT) {
+        self.readers.before_resize(&self.exec.term);
+        let resized = self.exec.resize(c, rows, wire::LOCAL_LIMIT);
+        self.readers.resized(&self.exec.term);
+        if let Err(e) = resized {
             if !self.exec.retired {
                 return Err(e);
             }
@@ -1015,7 +1111,13 @@ impl Owner {
         Ok(Action::Continue)
     }
 }
-fn serve(dir: &Path) -> Result<()> {
+/// The most lines of earlier output that a terminal keeps, whatever was asked for. Viewers
+/// count them in 16 bits, and the engine keeps up to a page more: 4,800 lines of 10 columns.
+const MOST_LINES: u32 = 60_000;
+const _: () = assert!(MOST_LINES + 4800 <= u16::MAX as u32);
+
+/// Keeps 512 KiB of earlier output, unless it is told how many lines.
+fn serve(dir: &Path, lines: Option<u32>) -> Result<()> {
     io::validate_dir(dir)?;
     let dir = dir.canonicalize()?;
     if !dir
@@ -1039,6 +1141,9 @@ fn serve(dir: &Path) -> Result<()> {
     fs::set_permissions(dir.join("socket"), fs::Permissions::from_mode(0o600))?;
     io::create(&dir.join("writer"), hex(&key).as_bytes())?;
     let mut exec = Execution::spawn(io::shell(&dir)?)?;
+    if let Some(lines) = lines {
+        exec.term.keep_rows(lines.min(MOST_LINES) as usize)?;
+    }
     let read = match exec.master.try_clone() {
         Ok(p) => p,
         Err(e) => {
@@ -1184,6 +1289,7 @@ fn run_owner(
             );
             break 'serve;
         }
+        owner.tell_shell()?;
         // A program can silently start reading again. Retry only while
         // there is a suffix, still waking immediately for calls and output.
         let wait = if owner.exec.term.pending_replies().is_empty() {

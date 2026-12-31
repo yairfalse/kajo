@@ -519,6 +519,21 @@ enum PhoneLogicTests {
                 check(warned.composing.outcome.contains("The host refused: no.") == refused, warned.composing.outcome)
             }
 
+            // Why it was refused is not said any more once control came in the ordinary way.
+            let later = Bench.live()
+            later.ask(.text("ls"))
+            later.granted()
+            later.take(["event": "receipt", "state": "partly-written", "written": 1, "of": 2])
+            let kept = later.composing.outcome
+            later.take(["event": "role", "role": "observer"])
+            later.take(["event": "refused", "reason": "lease-lost", "why": "gone"])
+            later.composing.takeOver(act: later.act)
+            later.take(["event": "refused", "why": "no"])
+            check(later.composing.outcome != kept, "the refusal is not said")
+            later.composing.takeControl(act: later.act)
+            later.granted()
+            check(later.composing.outcome == kept, later.composing.outcome)
+
             // Nor on a connection that is gone.
             let cut = Bench.live()
             cut.composing.takeControl(act: cut.act)
@@ -1057,6 +1072,28 @@ enum PhoneLogicTests {
                 }
             }
             check(ink == [1], "only the middle cell has ink")
+        }
+        test("a desktop's screen takes no more memory on a phone than a usual one") {
+            let fine = Painter(font: CTFontCreateWithName("Menlo" as CFString, 14, nil), scale: 3)
+            func pixels(_ painter: Painter, _ screen: Screen) -> CGFloat {
+                let size = painter.size(of: screen)
+                return size.width * size.height * painter.scale * painter.scale
+            }
+            let most: CGFloat = 16_000_000
+            var last = fine
+            for (columns, rows, scale) in [(80, 24, 3), (160, 60, 3), (251, 58, 2.5), (380, 100, 1.5), (512, 256, 1)] {
+                var screen = Screen()
+                (screen.columns, screen.rows) = (columns, rows)
+                let painter = fine.within(most, for: screen, last: last)
+                check(painter.scale == scale, "\(columns) x \(rows) at \(painter.scale), not \(scale)")
+                // A letter's box is whole pixels, so it can take a little more than its share.
+                check(pixels(painter, screen) < most * 1.2, "\(pixels(painter, screen)) pixels")
+                check(fine.within(most, for: screen, last: painter) === painter, "the same one again")
+                check(abs(painter.cell.height - fine.cell.height) <= 1, "about as large on the screen")
+                last = painter
+            }
+            let small = Screen(event: ["columns": 2, "rows": 1, "runs": [[0, "A"]]])
+            check(fine.within(most, for: small, last: last) === fine, "fine again when it is small again")
         }
         test("compact rows preserve one-cell graphemes and distinguish black from default") {
             let accent = "e\u{301}"
@@ -2273,15 +2310,13 @@ enum PhoneLogicTests {
 
         test("only a screen of very many cells is painted smaller than was set") {
             let large = TypeSize(20)
-            check(large.within(columns: 160, rows: 60, scale: 3) == large, "a large window")
-            check(TypeSize(12).within(columns: 250, rows: 80, scale: 3) == TypeSize(12), "a very large one")
-            check(TypeSize(9).within(columns: 40, rows: 20, scale: 3) == TypeSize(9), "larger than was set")
-            for (columns, rows) in [(250, 80), (512, 20), (20, 256), (300, 100)] {
-                let size = large.within(columns: columns, rows: rows, scale: 3)
-                let (wide, high) = (CGFloat(columns) * size.points * 1.86, CGFloat(rows) * size.points * 4.05)
-                check(size != large && wide * high <= 32e6 && max(wide, high) <= 16e3, "\(columns)x\(rows): \(size)")
+            for (columns, rows) in [(160, 60), (251, 80), (512, 60), (20, 256)] {
+                check(large.within(columns: columns, rows: rows) == large, "\(columns) x \(rows)")
             }
-            check(large.within(columns: 512, rows: 256, scale: 3) == TypeSize(8), "the largest there is")
+            check(TypeSize(9).within(columns: 40, rows: 20) == TypeSize(9), "larger than was set")
+            let largest = large.within(columns: 512, rows: 256)
+            check(largest == TypeSize(12), "the largest screen there is: \(largest)")
+            check(TypeSize(10).within(columns: 512, rows: 256) == TypeSize(10), "smaller than was set")
         }
 
         test("unexpected defaults types are not missing records") {
