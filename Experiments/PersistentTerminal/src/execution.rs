@@ -668,6 +668,11 @@ impl Reading {
         Ok(!marks && self.sought.0.is_empty() && term.scrolled()?.0 == 0)
     }
 
+    /// See [`Marks::number`].
+    pub(crate) fn number(&mut self) -> &mut u32 {
+        self.surface.marks.number()
+    }
+
     /// The number here of a view that was shown elsewhere, by its first row now.
     pub(crate) fn adopt(&mut self, term: &Engine, first: (usize, usize)) -> Result<u32> {
         self.surface.marks.adopt(term, first)
