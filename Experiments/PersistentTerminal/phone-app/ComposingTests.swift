@@ -2783,9 +2783,13 @@ enum PhoneLogicTests {
             check(lines(host) == ["a [h:3:3]", "a [h:5:5]", "a [h:2:2]", "a [h:4:4]"], "\(lines(host))")
             check(work.round.stops.map(\.handle) == ["h:3:3", "h:5:5", "h:2:2", "h:4:4"], "\(work.round.stops)")
             check(["h:1:1", "h:2:2", "h:9:9"].map { work.isGone($0, on: home) } == [true, false, false], "gone in a partial list")
-            // Out of reach, nothing new is known of it.
+            // Gone stays gone, out of reach and after the app was closed. Of the others an
+            // old list proves nothing.
             _ = work.answer(["error": "x"], to: work.ask(home), at: later)
-            check(!work.isGone("h:1:1", on: home), "an old list proved an end")
+            let again = working(remembered: { $0 == home ? host.seen : nil })
+            for old in [work, again] {
+                check(["h:1:1", "h:2:2", "h:9:9"].map { old.isGone($0, on: home) } == [true, false, false], "in an old list")
+            }
         }
 
         test("two pieces of work in one terminal are both shown, and both open it") {

@@ -250,13 +250,11 @@ struct Work {
         return (hosts[at].machine, seen)
     }
 
-    /// Whether its own machine has just said that this one is gone, or has given all of its
-    /// terminals, and this one is not among them.
+    /// Whether its own machine has said that this one is gone, which stays so, or has just
+    /// given all of its terminals, and this one is not among them.
     func isGone(_ handle: String, on machine: Machine) -> Bool {
-        guard let host = hosts.first(where: { $0.machine == machine }), host.current, let seen = host.seen else {
-            return false
-        }
-        return seen.rows.first { $0.handle == handle }?.isGone ?? seen.whole
+        guard let host = hosts.first(where: { $0.machine == machine }), let seen = host.seen else { return false }
+        return seen.rows.first { $0.handle == handle }?.isGone ?? (host.current && seen.whole)
     }
 
     /// What a machine is called: its address, and the login too where another one is saved
