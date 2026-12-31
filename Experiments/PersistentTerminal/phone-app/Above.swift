@@ -8,10 +8,12 @@ struct Above {
     private(set) var start = 0
     private(set) var rows: [[Run]] = []
     var end: Int { start + rows.count }
-    /// The last screen, the last one before the person began to read, and the one to which
-    /// the rows were last found to fit.
-    private var seen = 0, before = 0, fits = -1
-    var sure: Bool { fits >= seen }
+    /// The last screen, the one to which the rows were last found to fit, and the one that was
+    /// there when the person last went on: they have to fit to that.
+    private(set) var seen = 0
+    private var fits = -1, wanted = -1
+    /// The last screen before the person began to read. Without it nobody reads.
+    private var before: Int?
 
     func row(_ number: Int) -> [Run]? {
         (start..<end).contains(number) ? rows[number - start] : nil
@@ -19,30 +21,34 @@ struct Above {
 
     /// The person begins to read, or goes back to the screen. Nothing is kept from one time
     /// to the next: the host may have other rows by then, even if as many.
-    mutating func begin() {
+    mutating func reads(_ on: Bool) {
         let last = seen
         self = Above()
-        (seen, before) = (last, last)
+        (seen, before) = (last, on ? last : nil)
     }
 
+    /// The person goes on reading: from here on the rows may be others.
+    mutating func moved() { wanted = seen }
+
     /// Whether to ask the host, with this row the first in view: also a little ahead of it.
-    /// Rows that are all there are looked at again when the person goes on (`moving`), not at
-    /// each new screen: a program that only draws a spinner costs nothing.
-    func asks(from first: Int, of total: Int, moving: Bool) -> Bool {
-        total > 0 && (rows.isEmpty || moving && !sure || end != total || start > max(0, first - 16))
+    /// Rows that are all there are looked at again when the person goes on, until they are
+    /// known to fit, and not at each new screen: a program that only draws a spinner costs
+    /// nothing.
+    func asks(from first: Int, of total: Int) -> Bool {
+        total > 0 && (fits < wanted || end != total || start > max(0, first - 16))
     }
 
     mutating func saw(sequence: Int) { seen = sequence }
 
     /// The rows an event brings. It can come after a screen that is newer than its rows, but
-    /// one from before the reading is of no use, nor one that goes on with rows that are not
-    /// here.
+    /// one from before the reading or after it is of no use, nor one that goes on with rows
+    /// that are not here.
     mutating func take(_ event: [String: Any], columns: Int) {
         guard let sequence = event["sequence"] as? Int, let at = event["start"] as? Int,
             let lines = event["lines"] as? [String], let wraps = event["wraps"] as? [Bool], lines.count == wraps.count
         else { return }
         let fresh = event["fresh"] as? Bool == true
-        guard sequence >= before, fresh || !rows.isEmpty else { return }
+        guard let before, sequence >= before, fresh || !rows.isEmpty else { return }
         let new = zip(lines, wraps).map { Self.runs($0, wraps: $1, columns: columns) }
         if fresh {
             (start, rows) = (at, new)
