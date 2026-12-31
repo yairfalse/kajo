@@ -274,6 +274,14 @@ impl Marks {
         Ok((self.number, marked))
     }
 
+    /// A cell of a view that was shown a moment ago, and that view's first row, both as rows
+    /// from the oldest one kept.
+    pub fn cell(&mut self, term: &Engine, view: u32, at: Cell) -> Result<Option<(Cell, usize)>> {
+        self.turn(term)?;
+        let found = self.find(term, view, [at, (0, 0)])?;
+        Ok(found.map(|[at, first]| (at, first.0)))
+    }
+
     /// Cells of a view that was shown a moment ago, as rows from the oldest one kept.
     fn find(&self, term: &Engine, view: u32, at: [Cell; 2]) -> Result<Option<[Cell; 2]>> {
         let Some((_, first)) = self.views.iter().find(|(number, _)| *number == view) else {

@@ -1392,6 +1392,7 @@ extension KajoApp {
         try await wait("paste echo") { pane.content.contains(draft) }
         try await checkLongPaste(pane, board)
         try await checkColorAnswers(pane)
+        try await checkLinks(pane)
         pane.text("\u{15}printf '\\033]22;pointer\\007'\r")
         try await wait("OSC 22") { pane.shape == 3 }
         pane.text("printf '\\033]22;text\\007'\r")
@@ -1812,6 +1813,113 @@ extension KajoApp {
         pane.configure(light, themes[1])
         try await wait("news of the light theme") { pane.content.contains(first + "?997;2n,\(ground(themes[1])),") }
         print("PASS a program that asks gets the theme's colours and the name Kajo, and hears when a light theme comes")
+    }
+
+    /// With Command held, an address is underlined and told, and a click opens that one.
+    private func checkLinks(_ pane: GhostPane) async throws {
+        let prior = pane.onLink
+        var opened: [String] = []
+        pane.onLink = { opened.append($0) }
+        defer { pane.onLink = prior }
+        pane.text("\u{15}clear; printf 'see https://a.example/1. \\033]8;;https://b.example/2\\033\\\\https://a.example\\033]8;;\\033\\\\\\nready%d\\n' 42\r")
+        try await wait("links") { pane.content.contains("ready42") }
+        guard let row = pane.cut?.screen.lines.firstIndex(where: { $0.map(\.text).joined().hasPrefix("see https") }) else {
+            throw KajoError("No row with links")
+        }
+        func at(_ column: Int) -> NSPoint {
+            NSPoint(x: (CGFloat(column) + 0.5) * pane.painter.cell.width, y: (CGFloat(row) + 0.5) * pane.painter.cell.height)
+        }
+        func mouse(_ type: NSEvent.EventType, _ column: Int, _ flags: NSEvent.ModifierFlags) throws -> NSEvent {
+            guard let event = NSEvent.mouseEvent(with: type, location: pane.convert(at(column), to: nil), modifierFlags: flags,
+                timestamp: 0, windowNumber: pane.window?.windowNumber ?? 0, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)
+            else { throw KajoError("No mouse event") }
+            return event
+        }
+        func click(_ column: Int, _ flags: NSEvent.ModifierFlags) throws {
+            pane.mouseDown(with: try mouse(.leftMouseDown, column, flags))
+            pane.mouseUp(with: try mouse(.leftMouseUp, column, flags))
+        }
+        /// The row as it is drawn, without the hint.
+        func picture() throws -> Data? {
+            let height = pane.painter.cell.height
+            let rect = NSRect(x: 0, y: CGFloat(row) * height, width: pane.bounds.width, height: height)
+            guard let image = pane.bitmapImageRepForCachingDisplay(in: rect) else { throw KajoError("No picture") }
+            pane.cacheDisplay(in: rect, to: image)
+            return image.tiffRepresentation
+        }
+        pane.mouseMoved(with: try mouse(.mouseMoved, 6, []))
+        try click(6, [])
+        guard pane.link == nil, opened.isEmpty else { throw KajoError("A link without Command") }
+        for (column, target, cells) in [(6, "https://a.example/1", 4...22), (30, "https://b.example/2", 25...41)] {
+            pane.mouseMoved(with: try mouse(.mouseMoved, column, .command))
+            try await wait("the link at \(column)") { pane.link?.target == target }
+            guard let link = pane.link, link.from.column == cells.lowerBound, link.to.column == cells.upperBound,
+                  !pane.hint.isHidden, pane.hint.told == " \(target) " else {
+                throw KajoError("Wrong link: \(String(describing: pane.link)) \(pane.hint.told)")
+            }
+            let image = try picture()
+            pane.mouseMoved(with: try mouse(.mouseMoved, column, []))
+            guard pane.link == nil, pane.hint.isHidden, try picture() != image else {
+                throw KajoError("The link stays without Command")
+            }
+            pane.mouseMoved(with: try mouse(.mouseMoved, column, .command))
+            try await wait("the link again") { pane.link?.target == target }
+            try click(column, .command)
+        }
+        guard opened == ["https://a.example/1", "https://b.example/2"] else { throw KajoError("Opened \(opened)") }
+        // Of a site too long for the pane, the end is seen: that is whose it is.
+        func hint(_ target: String, _ site: Int) throws -> Data? {
+            guard let link = PaneLink([0, target, site, 0, 0, 0, 0]) else { throw KajoError("No link") }
+            let hint = LinkHint()
+            hint.show(link, pane.palette, in: NSRect(x: 0, y: 0, width: 300, height: 200), awayFrom: .zero)
+            guard hint.frame.width <= 300, let image = hint.bitmapImageRepForCachingDisplay(in: hint.bounds) else { throw KajoError("No hint") }
+            hint.cacheDisplay(in: hint.bounds, to: image)
+            return image.tiffRepresentation
+        }
+        let long = "https://bank.example." + String(repeating: "a", count: 200)
+        for path in ["", "/", "/" + String(repeating: "p", count: 200)] {
+            guard try hint(long + ".b.example" + path, long.count + 10) != hint(long + ".c.example" + path, long.count + 10) else {
+                throw KajoError("The hint does not show whose site it is")
+            }
+        }
+        // Let go elsewhere, or after the text changed, and nothing opens.
+        pane.mouseDown(with: try mouse(.leftMouseDown, 30, .command))
+        pane.mouseUp(with: try mouse(.leftMouseUp, 1, .command))
+        pane.mouseDown(with: try mouse(.leftMouseDown, 30, .command))
+        pane.text("clear\r")
+        try await wait("the link to go") { pane.link == nil }
+        pane.mouseUp(with: try mouse(.leftMouseUp, 30, .command))
+        guard opened.count == 2 else { throw KajoError("Opened \(opened)") }
+        // The view moves under a pointer that is held still, also by less than a row.
+        pane.text("clear; for i in $(seq 1101 1260); do echo https://a.example/$i; done; printf 'listed%d\\n' 42\r")
+        try await wait("a list of links") { pane.content.contains("listed42") }
+        pane.mouseMoved(with: try mouse(.mouseMoved, 6, .command))
+        var seen: [String] = []
+        /// Each begins anew, without what is left of a turn before it.
+        func wheel(_ rows: CGFloat) throws {
+            let points = Int32((rows * pane.painter.cell.height).rounded())
+            guard let made = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: points, wheel2: 0, wheel3: 0)
+            else { throw KajoError("No wheel event") }
+            made.setIntegerValueField(.scrollWheelEventScrollPhase, value: 1)
+            guard let event = NSEvent(cgEvent: made), event.phase == .began else { throw KajoError("No wheel event that begins") }
+            pane.scrollWheel(with: event)
+        }
+        for rows in [20.2, 0.5] {
+            let before = pane.shift, prior = pane.view
+            try wheel(rows)
+            try await wait("the link of another row") {
+                let lines = pane.cut?.screen.lines ?? [], under = Int((at(6).y + pane.shift) / pane.painter.cell.height)
+                guard pane.shift != before, lines.indices.contains(under), let target = pane.link?.target else { return false }
+                return lines[under].map(\.text).joined().trimmingCharacters(in: .whitespaces) == target && pane.hint.told == " \(target) "
+            }
+            if !seen.isEmpty, pane.view != prior { throw KajoError("This was more than a part of a row") }
+            seen.append(pane.link?.target ?? "")
+        }
+        try wheel(0)
+        guard seen[0] != seen[1] else { throw KajoError("Half a row further there is still \(seen)") }
+        pane.mouseMoved(with: try mouse(.mouseMoved, 1, []))
+        pane.text("clear\r")
+        print("PASS with Command an address is underlined and told, and a click opens what was told")
     }
 
     /// More than fits in one request to a host, with an escape sequence in it.

@@ -1051,6 +1051,11 @@ impl Deck {
                         }
                     }
                 }
+                Event::Open(target) => {
+                    if let (Err(error), Some(status)) = (open_web(&target), run.status.upgrade()) {
+                        status.set_text(&error);
+                    }
+                }
                 // Only `lasting_pane` gets these.
                 Event::Shell(_)
                 | Event::Hosted
@@ -1144,7 +1149,7 @@ impl Deck {
                 Event::Shell(pid) => {
                     run.child_pid.set(pid.and_then(|pid| i32::try_from(pid).ok()));
                 }
-                Event::Started(_) | Event::Exited(_) => (),
+                Event::Started(_) | Event::Exited(_) | Event::Open(_) => (),
             }
         })
         .map_err(|error| Error::new(format!("Could not open a lasting shell: {error}")))?;
@@ -1898,6 +1903,18 @@ fn login_shell() -> Result<String> {
         "/bin/sh"
     }
     .into())
+}
+
+/// Open an address from the output in the browser. The engine tells web addresses only, and
+/// nothing else may leave from here either.
+#[cfg(feature = "ghostty-pane")]
+fn open_web(target: &str) -> std::result::Result<(), String> {
+    let scheme = glib::Uri::parse_scheme(target);
+    if !matches!(scheme.as_deref(), Some("http" | "https")) {
+        return Err("Could not open the link: it is not a web address.".into());
+    }
+    gio::AppInfo::launch_default_for_uri(target, gio::AppLaunchContext::NONE)
+        .map_err(|error| format!("Could not open the link: {error}"))
 }
 
 #[cfg(test)]
