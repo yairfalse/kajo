@@ -841,12 +841,12 @@ impl Owner {
             try_send(tx, frame(RECEIPT, self.seq, &receipt.encode()));
             return Ok(Action::Continue);
         }
-        // The end takes control from everybody, also while a pointer moves. That typed nothing,
-        // so there is nothing to refuse.
+        // The end takes control from everybody, also while a pointer moves or before Return goes
+        // up. That typed nothing, so there is nothing to refuse.
         if r.op == HAND
             && r.inc == self.inc
             && (self.exec.eof || self.stop_outcome.is_some())
-            && serde_json::from_slice(&r.data).is_ok_and(|hand: Hand| hand.passes())
+            && serde_json::from_slice(&r.data).is_ok_and(|hand: Hand| !hand.typed())
         {
             try_send(tx, frame(ACK, self.seq, b"ended"));
             return Ok(Action::Continue);
@@ -930,7 +930,7 @@ impl Owner {
             HAND => {
                 let hand: Hand = serde_json::from_slice(&r.data)?;
                 let ended = self.exec.status.is_some() || self.exec.eof;
-                if ended && !hand.passes() {
+                if ended && hand.typed() {
                     return Err(bad("child ended"));
                 }
                 if !ended {
