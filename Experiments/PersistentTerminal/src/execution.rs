@@ -318,7 +318,7 @@ pub enum Mark {
 }
 
 /// Where a search stands. Zeros if it found nothing.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Matches {
     /// Which match is selected, counted from the newest.
     pub at: usize,
@@ -568,14 +568,11 @@ fn found(term: &mut Engine) -> Result<Option<Found>> {
     Ok(Some([start, (end, to.1)]))
 }
 
-/// A local terminal owned by one desktop worker. Construct, pump, write and
-/// drop it on that worker, never on a UI thread. There is no detached owner.
-/// Give this worker sole responsibility for waiting on its child.
-pub struct Direct {
+/// How one viewer reads a terminal: where its view is, what it selected and what it looks
+/// for. None of it reaches the program.
+#[derive(Default)]
+pub(crate) struct Reading {
     surface: Surface,
-    clock: FrameClock,
-    deferred: bool,
-    held: Held,
     /// Which ways to go, up or down, once the running search has seen enough.
     finding: Vec<bool>,
     /// What the search is for, and whether it has seen everything.
@@ -584,6 +581,191 @@ pub struct Direct {
     /// above the running screen, of how many, and the part of one.
     #[cfg(target_os = "macos")]
     unseen: Option<((usize, usize), u16)>,
+}
+
+impl Reading {
+    pub(crate) fn before_resize(&mut self, term: &Engine) -> Result<()> {
+        // The engine begins its search again.
+        self.sought.1 = false;
+        self.surface.marks.end_if_changed(term)
+    }
+
+    pub(crate) fn resized(&mut self, term: &Engine) -> Result<()> {
+        self.surface.marks.resized(term)
+    }
+
+    /// Forget the searches without an answer, so that none moves the view later.
+    pub(crate) fn stop_finding(&mut self) {
+        self.finding.clear();
+    }
+
+    /// It sees the running screen as everybody does: it stands there, and has selected
+    /// nothing and looks for nothing.
+    pub(crate) fn rests(&self, term: &Engine) -> Result<bool> {
+        let marks = self.surface.marks.any();
+        Ok(!marks && self.sought.0.is_empty() && term.scrolled()?.0 == 0)
+    }
+
+    /// See [`Marks::number`].
+    pub(crate) fn number(&mut self) -> &mut u32 {
+        self.surface.marks.number()
+    }
+
+    /// The number here of a view that was shown elsewhere, by its first row now.
+    pub(crate) fn adopt(&mut self, term: &Engine, first: (usize, usize)) -> Result<u32> {
+        self.surface.marks.adopt(term, first)
+    }
+
+    /// The whole view, for a viewer that cannot be told of changes alone.
+    pub(crate) fn show(&mut self, term: &mut Engine) -> Result<Presentation<'_>> {
+        self.surface.valid = false;
+        self.surface.refresh(term)?;
+        Ok(self.surface.present())
+    }
+
+    /// Scroll the view by parts of a [`ROW`], up when negative. True if it
+    /// moved. Works after the shell has ended, because it sends nothing.
+    pub(crate) fn scroll(&mut self, term: &mut Engine, by: i32) -> Result<bool> {
+        self.move_view(term, |from| from - i64::from(by))
+    }
+
+    /// Move the view to a place above the running screen, in parts of a [`ROW`].
+    pub(crate) fn scroll_to(&mut self, term: &mut Engine, up: i64) -> Result<bool> {
+        self.move_view(term, |_| up)
+    }
+
+    fn move_view(&mut self, term: &mut Engine, to: impl FnOnce(i64) -> i64) -> Result<bool> {
+        let row = i64::from(ROW);
+        let (up, most) = term.scrolled()?;
+        // The engine stands on the row at the top edge, or the one just above
+        // it. So even a view less than a row up is held still.
+        let part = if up == 0 { 0 } else { self.surface.part };
+        let from = up as i64 * row - i64::from(part);
+        let to = to(from).clamp(0, most as i64 * row);
+        let rows = (to + row - 1) / row;
+        term.scroll((up as i64 - rows) as i32)?;
+        self.surface.part = (rows * row - to) as u16;
+        // Every row may show another line now.
+        self.surface.valid &= to == from;
+        Ok(to != from)
+    }
+
+    /// Change what is selected. The next view shows it.
+    pub(crate) fn mark(&mut self, term: &Engine, mark: Mark) -> Result<()> {
+        let marks = &mut self.surface.marks;
+        match mark {
+            Mark::From { view, at, text } => marks.begin(term, view, at, text.as_deref()),
+            Mark::To { view, at } => marks.extend(term, view, at),
+            Mark::All => marks.all(term),
+            Mark::Clear => {
+                marks.clear();
+                Ok(())
+            }
+        }
+    }
+
+    /// The selected text, with what is not in view.
+    pub(crate) fn marked_text(&mut self, term: &Engine) -> Result<Option<String>> {
+        self.surface.marks.text(term)
+    }
+
+    /// Go to the next match of `text`, up or down, once `find_step` has looked
+    /// far enough. Asking again before that goes further. An empty text ends
+    /// the search.
+    pub(crate) fn find(&mut self, term: &mut Engine, text: &str, up: bool) -> Result<()> {
+        term.search(text)?;
+        if self.sought.0 != text {
+            term.search_anew();
+            self.sought = (text.to_owned(), false);
+            self.finding.clear();
+        }
+        if !text.is_empty() {
+            self.finding.push(up);
+        }
+        Ok(())
+    }
+
+    /// A search has no answer yet: `find_step` is due.
+    pub(crate) fn searching(&self) -> bool {
+        !self.finding.is_empty()
+    }
+
+    /// Go back to where the view was before the answers that the viewer never showed.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn go_back(&mut self, term: &mut Engine) -> Result<()> {
+        if let Some(((up, most), part)) = self.unseen.take() {
+            let (now, all) = term.scrolled()?;
+            // Output since then is below a view that was scrolled up.
+            let to = if up == 0 {
+                0
+            } else {
+                (up + all).saturating_sub(most)
+            };
+            term.scroll((now as i64 - to as i64) as i32)?;
+            self.surface.part = part;
+            self.surface.valid = false;
+        }
+        Ok(())
+    }
+
+    /// Search for a moment. When that ends the search, the answer is where
+    /// it stands now.
+    pub(crate) fn find_step(&mut self, term: &mut Engine) -> Result<Option<Matches>> {
+        if self.finding.is_empty() {
+            return Ok(None);
+        }
+        let start = Instant::now();
+        // It learns only here that there is more output, or a new width. After that this can
+        // be None until the search has come that far.
+        term.search_feed()?;
+        let at = term.search_at()?;
+        loop {
+            // The total can be less than before.
+            let ahead = at.map(|at| term.search_total().map(|total| total.saturating_sub(at)));
+            if ahead
+                .transpose()?
+                .is_some_and(|ahead| ahead > AHEAD.max(self.finding.len()))
+            {
+                break;
+            }
+            if term.search_step()? {
+                self.sought.1 = true;
+                break;
+            }
+            if start.elapsed() > Duration::from_millis(2) {
+                return Ok(None);
+            }
+        }
+        let before = term.scrolled()?;
+        #[cfg(target_os = "macos")]
+        self.unseen.get_or_insert((before, self.surface.part));
+        // This also looks at what arrived since.
+        let ways = std::mem::take(&mut self.finding);
+        let (at, total, moved) = term.search_go(&ways, self.sought.1)?;
+        if moved {
+            // Rows line up with the top edge, so none of the match is cut off.
+            self.surface.part = 0;
+            self.surface.valid = false;
+            // With its surroundings, rather than at the edge.
+            if term.scrolled()? != before
+                && let Some([(y, _), _]) = found(term)?
+            {
+                term.scroll(y as i32 - i32::from(term.screen()?.rows / 2))?;
+            }
+        }
+        let more = !self.sought.1;
+        Ok(Some(Matches { at, total, more }))
+    }
+}
+
+/// A local terminal owned by one desktop worker. Construct, pump, write and
+/// drop it on that worker, never on a UI thread. There is no detached owner.
+/// Give this worker sole responsibility for waiting on its child.
+pub struct Direct {
+    reading: Reading,
+    clock: FrameClock,
+    deferred: bool,
+    held: Held,
     // Taken only on drop, to close the master before waiting for the child.
     inner: Option<Execution>,
     // Keep reports behind a partial input, without owning a second copy.
@@ -631,14 +813,10 @@ impl Direct {
     pub fn spawn(cmd: Command) -> Result<Self> {
         Ok(Self {
             inner: Some(Execution::spawn(cmd)?),
-            surface: Surface::default(),
+            reading: Reading::default(),
             clock: FrameClock::default(),
             deferred: false,
             held: Held::default(),
-            finding: Vec::new(),
-            sought: Default::default(),
-            #[cfg(target_os = "macos")]
-            unseen: None,
             remaining: 0,
             long: None,
         })
@@ -729,7 +907,7 @@ impl Direct {
             timeout
         };
         // A search goes on between two looks at the terminal and the viewer.
-        let timeout = match self.finding.is_empty() {
+        let timeout = match self.reading.finding.is_empty() {
             // Only the viewer can want something now.
             true if ended => -1,
             true => timeout,
@@ -848,7 +1026,7 @@ impl Direct {
                 e.term.feed(seen);
                 if begins.is_some() && !e.term.held()? {
                     // One that draws without a rest is never seen between two frames.
-                    self.surface.look(&mut e.term)?;
+                    self.reading.surface.look(&mut e.term)?;
                     self.held.since = None;
                     (self.held.whole, self.held.fresh) = (true, true);
                 }
@@ -881,10 +1059,8 @@ impl Direct {
         self.live()
     }
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
-        // The engine begins its search again.
-        self.sought.1 = false;
-        let (marks, e) = (&mut self.surface.marks, self.inner.as_mut().unwrap());
-        marks.end_if_changed(&e.term)?;
+        let (reading, e) = (&mut self.reading, self.inner.as_mut().unwrap());
+        reading.before_resize(&e.term)?;
         let gone = |e: &Execution| e.eof || e.status.is_some() && !e.retired;
         if !gone(e) {
             let told = if self.remaining != 0 {
@@ -895,7 +1071,7 @@ impl Direct {
                 e.resize(cols, rows, LOCAL_LIMIT)
             };
             if told.is_ok() {
-                return marks.resized(&e.term);
+                return reading.resized(&e.term);
             }
             // The shell can end at any moment, also just now.
             e.reap()?;
@@ -913,7 +1089,7 @@ impl Direct {
             let _ = io::size(&e.master, cols, rows);
         }
         e.term.resize(cols, rows)?;
-        marks.resized(&e.term)
+        reading.resized(&e.term)
     }
 
     /// After the end: let go of the terminal and of its program, and keep what it left to
@@ -1039,158 +1215,76 @@ impl Direct {
     /// drops the oldest at once.
     pub fn keep_rows(&mut self, rows: usize) -> Result<()> {
         // A view of dropped rows now shows others.
-        self.surface.valid = false;
+        self.reading.surface.valid = false;
         self.inner.as_mut().unwrap().term.keep_rows(rows)
+    }
+
+    fn read(&mut self) -> (&mut Reading, &mut Engine) {
+        (&mut self.reading, &mut self.inner.as_mut().unwrap().term)
     }
 
     /// Scroll the view by parts of a [`ROW`], up when negative. True if it
     /// moved. Works after the shell has ended, because it sends nothing.
     pub fn scroll(&mut self, by: i32) -> Result<bool> {
-        self.move_view(|from| from - i64::from(by))
+        let (reading, term) = self.read();
+        reading.scroll(term, by)
     }
 
     /// Move the view to a place above the running screen, in parts of a [`ROW`].
     pub fn scroll_to(&mut self, up: i64) -> Result<bool> {
-        self.move_view(|_| up)
-    }
-
-    fn move_view(&mut self, to: impl FnOnce(i64) -> i64) -> Result<bool> {
-        let term = &mut self.inner.as_mut().unwrap().term;
-        let row = i64::from(ROW);
-        let (up, most) = term.scrolled()?;
-        // The engine stands on the row at the top edge, or the one just above
-        // it. So even a view less than a row up is held still.
-        let part = if up == 0 { 0 } else { self.surface.part };
-        let from = up as i64 * row - i64::from(part);
-        let to = to(from).clamp(0, most as i64 * row);
-        let rows = (to + row - 1) / row;
-        term.scroll((up as i64 - rows) as i32)?;
-        self.surface.part = (rows * row - to) as u16;
-        // Every row may show another line now.
-        self.surface.valid &= to == from;
-        Ok(to != from)
+        let (reading, term) = self.read();
+        reading.scroll_to(term, up)
     }
 
     /// Change what is selected. The next view shows it.
     pub fn mark(&mut self, mark: Mark) -> Result<()> {
-        let (marks, term) = (&mut self.surface.marks, &self.inner.as_ref().unwrap().term);
-        match mark {
-            Mark::From { view, at, text } => marks.begin(term, view, at, text.as_deref()),
-            Mark::To { view, at } => marks.extend(term, view, at),
-            Mark::All => marks.all(term),
-            Mark::Clear => {
-                marks.clear();
-                Ok(())
-            }
-        }
+        let (reading, term) = self.read();
+        reading.mark(term, mark)
     }
 
     /// The selected text, with what is not in view.
     pub fn marked_text(&mut self) -> Result<Option<String>> {
-        let term = &self.inner.as_ref().unwrap().term;
-        self.surface.marks.text(term)
+        let (reading, term) = self.read();
+        reading.marked_text(term)
     }
 
     /// Go to the next match of `text`, up or down, once `find_step` has looked
     /// far enough. Asking again before that goes further. An empty text ends
     /// the search.
     pub fn find(&mut self, text: &str, up: bool) -> Result<()> {
-        self.inner.as_mut().unwrap().term.search(text)?;
-        if self.sought.0 != text {
-            self.inner.as_mut().unwrap().term.search_anew();
-            self.sought = (text.to_owned(), false);
-            self.finding.clear();
-        }
-        if !text.is_empty() {
-            self.finding.push(up);
-        }
-        Ok(())
+        let (reading, term) = self.read();
+        reading.find(term, text, up)
     }
 
     /// A search has no answer yet: `find_step` is due.
     #[cfg(target_os = "macos")]
     pub(crate) fn searching(&self) -> bool {
-        !self.finding.is_empty()
+        self.reading.searching()
     }
 
     /// The viewer has shown every answer up to now.
     #[cfg(target_os = "macos")]
     pub(crate) fn seen(&mut self) {
-        self.unseen = None;
+        self.reading.unseen = None;
     }
 
     /// Go back to where the view was before the answers that the viewer never showed.
     #[cfg(target_os = "macos")]
     pub(crate) fn go_back(&mut self) -> Result<()> {
-        if let Some(((up, most), part)) = self.unseen.take() {
-            let term = &mut self.inner.as_mut().unwrap().term;
-            let (now, all) = term.scrolled()?;
-            // Output since then is below a view that was scrolled up.
-            let to = if up == 0 {
-                0
-            } else {
-                (up + all).saturating_sub(most)
-            };
-            term.scroll((now as i64 - to as i64) as i32)?;
-            self.surface.part = part;
-            self.surface.valid = false;
-        }
-        Ok(())
+        let (reading, term) = self.read();
+        reading.go_back(term)
     }
 
     /// Forget the searches without an answer, so that none moves the view later.
     pub fn stop_finding(&mut self) {
-        self.finding.clear();
+        self.reading.stop_finding();
     }
 
     /// Search for a moment. When that ends the search, the answer is where
     /// it stands now.
     pub fn find_step(&mut self) -> Result<Option<Matches>> {
-        if self.finding.is_empty() {
-            return Ok(None);
-        }
-        let term = &mut self.inner.as_mut().unwrap().term;
-        let start = Instant::now();
-        // It learns only here that there is more output, or a new width. After that this can
-        // be None until the search has come that far.
-        term.search_feed()?;
-        let at = term.search_at()?;
-        loop {
-            // The total can be less than before.
-            let ahead = at.map(|at| term.search_total().map(|total| total.saturating_sub(at)));
-            if ahead
-                .transpose()?
-                .is_some_and(|ahead| ahead > AHEAD.max(self.finding.len()))
-            {
-                break;
-            }
-            if term.search_step()? {
-                self.sought.1 = true;
-                break;
-            }
-            if start.elapsed() > Duration::from_millis(2) {
-                return Ok(None);
-            }
-        }
-        let before = term.scrolled()?;
-        #[cfg(target_os = "macos")]
-        self.unseen.get_or_insert((before, self.surface.part));
-        // This also looks at what arrived since.
-        let ways = std::mem::take(&mut self.finding);
-        let (at, total, moved) = term.search_go(&ways, self.sought.1)?;
-        if moved {
-            // Rows line up with the top edge, so none of the match is cut off.
-            self.surface.part = 0;
-            self.surface.valid = false;
-            // With its surroundings, rather than at the edge.
-            if term.scrolled()? != before
-                && let Some([(y, _), _]) = found(term)?
-            {
-                term.scroll(y as i32 - i32::from(term.screen()?.rows / 2))?;
-            }
-        }
-        let more = !self.sought.1;
-        Ok(Some(Matches { at, total, more }))
+        let (reading, term) = self.read();
+        reading.find_step(term)
     }
 
     fn refresh(&mut self) -> Result<()> {
@@ -1198,7 +1292,7 @@ impl Direct {
         if e.retired {
             return Err(bad("terminal unavailable"));
         }
-        self.surface.refresh(&mut e.term)
+        self.reading.surface.refresh(&mut e.term)
     }
 
     /// Whether there is something to present, after a read that brought `output` and with
@@ -1252,24 +1346,24 @@ impl Direct {
 
     /// One local painter consumes accumulated damage; no packet or grid copy.
     pub fn present(&mut self) -> Result<Presentation<'_>> {
-        self.read()?;
+        self.read_view()?;
         self.held.whole = false;
-        Ok(self.surface.present())
+        Ok(self.reading.surface.present())
     }
 
     /// The whole screen from before an unfinished frame, if that was not presented yet.
-    fn read(&mut self) -> Result<()> {
+    fn read_view(&mut self) -> Result<()> {
         if self.held.whole {
-            let e = self.inner.as_mut().unwrap();
-            return self.surface.take(&mut e.term);
+            let (reading, term) = self.read();
+            return reading.surface.take(term);
         }
         self.refresh()
     }
 
     /// Independent owned snapshot. Reading it never consumes paint damage.
     pub fn snapshot(&mut self) -> Result<super::wire::View> {
-        self.read()?;
-        Ok(self.surface.grid.clone())
+        self.read_view()?;
+        Ok(self.reading.surface.grid.clone())
     }
 }
 
@@ -2423,7 +2517,7 @@ fn a_program_chooses_its_cursor_and_gives_the_choice_back() -> Result<()> {
         ("\x1b[0 q", None, true),
     ] {
         d.inner.as_mut().unwrap().term.feed(sent.as_bytes());
-        let before = d.surface.shape;
+        let before = d.reading.surface.shape;
         let cut = d.present()?;
         assert_eq!((cut.shape, cut.blinks), (shape, blinks), "{sent:?}");
         // A viewer that repaints only what changed must draw it anew.

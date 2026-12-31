@@ -526,6 +526,7 @@
         "Experiments/PersistentTerminal/src/engine.rs",
         "Experiments/PersistentTerminal/src/execution.rs",
         "Experiments/PersistentTerminal/src/flow.rs",
+        "Experiments/PersistentTerminal/src/look.rs",
         "Experiments/PersistentTerminal/src/marks.rs",
         "Experiments/PersistentTerminal/src/io.rs",
         "Experiments/PersistentTerminal/src/lib.rs",

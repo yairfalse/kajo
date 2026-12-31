@@ -2160,6 +2160,7 @@ mod tests {
             taking: false,
             refusal: None,
             page: None,
+            look: Default::default(),
             previous: Vec::new(),
         };
         assert!(h.send(INPUT, &vec![b'x'; 1024 * 1024]).is_err());

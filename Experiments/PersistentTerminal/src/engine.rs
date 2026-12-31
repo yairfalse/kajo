@@ -19,7 +19,7 @@ pub struct Config {
 }
 
 /// The shape of a cursor.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Shape {
     #[default]
     Block,
@@ -101,6 +101,39 @@ impl Drop for Tracked {
     fn drop(&mut self) {
         // This is fine after the terminal is gone too.
         unsafe { ghostty_tracked_grid_ref_free(self.0) }
+    }
+}
+
+/// One more view of a terminal, beside the live one that everybody shares. It has its own
+/// place and search.
+pub struct Aside {
+    search: H,
+    chosen: Option<Chosen>,
+    needle: String,
+    /// The first row in view, or None at the running screen.
+    top: Option<Tracked>,
+}
+impl Aside {
+    /// It was above the running screen when last read, or is again once a full-screen program
+    /// is gone.
+    pub fn away(&self) -> bool {
+        self.top.is_some()
+    }
+}
+impl Default for Aside {
+    fn default() -> Self {
+        Self {
+            search: null_mut(),
+            chosen: None,
+            needle: String::new(),
+            top: None,
+        }
+    }
+}
+impl Drop for Aside {
+    fn drop(&mut self) {
+        // This is fine after the terminal is gone too.
+        unsafe { ghostty_search_free(self.search) }
     }
 }
 
@@ -667,6 +700,50 @@ impl Engine {
             value: [rows as isize, 0],
         };
         unsafe { check(ghostty_terminal_scroll_viewport(self.term, to)) }
+    }
+
+    /// Read the terminal through another view. The live one stays at the running screen, and
+    /// still knows which of its rows changed.
+    pub fn aside<T>(
+        &mut self,
+        view: &mut Aside,
+        read: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        // The engine marks a changed row once, for whoever reads first. The live view takes its
+        // marks now, and its state keeps them until it is drawn. This view cannot know what
+        // others took, so it starts from an empty state every time.
+        unsafe { check(ghostty_render_state_update(self.state, self.term))? };
+        let state = allocate(|out| unsafe { ghostty_render_state_new(null(), out) })?;
+        // A full-screen program has nothing above it. The place is for when it is gone.
+        let alternate = self.screen()?.alternate;
+        let live = std::mem::replace(&mut self.state, state);
+        self.trade(view);
+        let result = (|| {
+            if !alternate && let Some(top) = &view.top {
+                // The oldest row there is, if its own is no longer kept.
+                let row = self.tracked(top)?.map_or(0, |(row, _)| row);
+                self.scroll(-(self.scrolled()?.1.saturating_sub(row) as i32))?;
+            }
+            let result = read(self)?;
+            if !alternate {
+                let (up, most) = self.scrolled()?;
+                view.top = match up {
+                    0 => None,
+                    up => Some(self.track((most - up, 0))?),
+                };
+            }
+            Ok(result)
+        })();
+        let back = (self.scrolled()).and_then(|(up, _)| self.scroll(up as i32));
+        self.trade(view);
+        unsafe { ghostty_render_state_free(std::mem::replace(&mut self.state, live)) };
+        back.and(result)
+    }
+
+    fn trade(&mut self, view: &mut Aside) {
+        std::mem::swap(&mut self.search, &mut view.search);
+        std::mem::swap(&mut self.chosen, &mut view.chosen);
+        std::mem::swap(&mut self.needle, &mut view.needle);
     }
 
     /// How many rows the view is above the running screen, and how many it

@@ -116,6 +116,9 @@ pub const PROFILE: &[u8] =
 pub const FEATURES: u8 = 23;
 /// Submits drafted text under a request id; answered by exactly one `RECEIPT`.
 pub const SUBMIT: u8 = 24;
+/// Reads a terminal away from its running screen, with a selection and a search (op, and the
+/// frame kind of each answer). Only between parts of Kajo on the same computer.
+pub const LOOK: u8 = 26;
 /// From a viewer: it has every update up to this sequence. From the relay: it listens to
 /// that, and lets only so much be on the way unseen.
 pub const SEEN: u8 = 29;

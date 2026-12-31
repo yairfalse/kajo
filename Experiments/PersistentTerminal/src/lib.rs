@@ -11,7 +11,9 @@ use execution::resize_requires_retirement;
 pub use execution::{Direct, Mark, Matches, Presentation};
 pub use execution::{Found, ROW};
 mod io;
+mod look;
 mod marks;
+pub use look::Heard;
 pub use marks::Marked;
 mod registry;
 use engine::Engine;
@@ -441,6 +443,9 @@ struct Owner {
     overruns: u64,
     pty_bytes: u64,
     ledger: Ledger,
+    readers: look::Readers,
+    /// What readers asked in the middle of a frame, and whom to answer when it is whole.
+    looks: Vec<(Vec<u8>, Tx)>,
     /// Bytes written to the terminal for submissions, for `inspect`.
     submitted: u64,
 }
@@ -462,6 +467,8 @@ fn new_owner(exec: Execution, inc: [u8; 16], key: [u8; 32]) -> Owner {
         overruns: 0,
         pty_bytes: 0,
         ledger: Ledger::new(Ledger::IDS),
+        readers: look::Readers::default(),
+        looks: vec![],
         submitted: 0,
     }
 }
@@ -478,6 +485,7 @@ impl Owner {
         if b.len() > MAX {
             return Err(bad("projection exceeds frame limit"));
         }
+        self.readers.shown(&self.exec.term, self.seq)?;
         Ok(b)
     }
     /// Shows what arrived, unless it is a part of a frame. One that takes longer than
@@ -496,7 +504,19 @@ impl Owner {
         }
         self.held = None;
         self.show_part();
+        self.answer_looks();
         Ok(())
+    }
+    /// Answers the readers with whole screens, as every viewer gets.
+    fn answer_looks(&mut self) {
+        for (ask, tx) in std::mem::take(&mut self.looks) {
+            let (kind, answer) = match self.readers.answer(&mut self.exec.term, &ask, look::SEARCH)
+            {
+                Ok(answer) => (ACK, answer),
+                Err(why) => (ERR, why.to_string().into_bytes()),
+            };
+            try_send(&tx, frame(kind, self.seq, &answer));
+        }
     }
     /// Shows a frame that is not finished as it is. It still has to end in time.
     fn show_part(&mut self) {
@@ -583,6 +603,8 @@ impl Owner {
                 // Retire the lease before publishing END, not on child exit.
                 self.lease = None;
                 self.event(END, b"PTY stream ended, not an observed exit code");
+                self.held = None;
+                self.answer_looks();
                 self.exec.reap()?;
             }
             E::Wake => self.exec.flush_replies(),
@@ -833,6 +855,12 @@ impl Owner {
             }
             FEATURES => try_send(tx, frame(ACK, self.seq, RECEIPT_V1)),
             PAGE => self.page(&r, tx)?,
+            LOOK => {
+                self.looks.push((r.data, tx.clone()));
+                if self.held.is_none() {
+                    self.answer_looks();
+                }
+            }
             MOUSE => {
                 if r.data.len() != 6 {
                     return Err(bad("invalid pointer"));
@@ -1000,7 +1028,13 @@ impl Owner {
         }
         let c = u16::from_le_bytes(r.data[..2].try_into().unwrap());
         let rows = u16::from_le_bytes(r.data[2..].try_into().unwrap());
-        if let Err(e) = self.exec.resize(c, rows, wire::HOSTED_LIMIT) {
+        self.readers.before_resize(&self.exec.term);
+        let resized = self.exec.resize(c, rows, wire::HOSTED_LIMIT);
+        // One that is refused leaves everything where it was.
+        if resized.is_ok() {
+            self.readers.resized(&self.exec.term);
+        }
+        if let Err(e) = resized {
             if !self.exec.retired {
                 return Err(e);
             }

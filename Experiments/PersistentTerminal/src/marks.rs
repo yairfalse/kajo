@@ -7,7 +7,7 @@ use std::{collections::VecDeque, io::Result};
 type Cell = (usize, usize);
 
 /// What a view shows of the selection.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Marked {
     /// The first and the last cell in view, if any is.
     pub at: Option<[Cell; 2]>,
@@ -100,7 +100,7 @@ impl On {
 }
 
 impl Marks {
-    const VIEWS: usize = 8;
+    pub const VIEWS: usize = 8;
 
     /// Cells of one screen mean nothing on the other. Output can switch between them long
     /// before the next view, so whatever uses a selection asks first.
@@ -110,6 +110,33 @@ impl Marks {
             self.alternate = alternate;
             self.on = None;
             self.views.clear();
+        }
+        Ok(())
+    }
+
+    /// Whether something is selected, or a selection has begun.
+    pub fn any(&self) -> bool {
+        self.on.is_some()
+    }
+
+    /// The last number of a view. Another reader goes on from there, so that none stands for
+    /// two views.
+    pub fn number(&mut self) -> &mut u32 {
+        &mut self.number
+    }
+
+    /// A view that somebody else showed, by its first row now. Its number here.
+    pub fn adopt(&mut self, term: &Engine, first: Cell) -> Result<u32> {
+        self.turn(term)?;
+        self.push(term, first)?;
+        Ok(self.number)
+    }
+
+    fn push(&mut self, term: &Engine, first: Cell) -> Result<()> {
+        self.number = self.number.wrapping_add(1);
+        self.views.push_back((self.number, term.track(first)?));
+        if self.views.len() > Self::VIEWS {
+            self.views.pop_front();
         }
         Ok(())
     }
@@ -224,11 +251,7 @@ impl Marks {
             None => false,
         };
         if !same {
-            self.number = self.number.wrapping_add(1);
-            self.views.push_back((self.number, term.track((top, 0))?));
-            if self.views.len() > Self::VIEWS {
-                self.views.pop_front();
-            }
+            self.push(term, (top, 0))?;
         }
         self.end_if_changed(term)?;
         let Some(on) = &mut self.on else {
@@ -299,6 +322,24 @@ mod tests {
     fn list(lines: impl Iterator<Item = usize>) -> Option<String> {
         let lines: Vec<_> = lines.map(|i| format!("line {i}")).collect();
         Some(lines.join("\n"))
+    }
+
+    #[test]
+    fn a_drag_selects_what_stands_in_its_cells_by_then_but_a_word_only_what_was_shown() -> Result<()>
+    {
+        for (word, selected) in [(None, Some("LINE 89")), (Some("line 89"), None)] {
+            let mut d = lines(0..90)?;
+            let (view, _) = see(&mut d)?;
+            // The program writes over the row before the press arrives.
+            write(&mut d, "\rLINE");
+            let at = [(4, 0), if word.is_some() { (4, 6) } else { (4, 0) }];
+            let text = word.map(str::to_owned);
+            d.mark(Mark::From { view, at, text })?;
+            let at = [(4, 6); 2];
+            d.mark(Mark::To { view, at })?;
+            assert_eq!(d.marked_text()?.as_deref(), selected);
+        }
+        Ok(())
     }
 
     #[test]

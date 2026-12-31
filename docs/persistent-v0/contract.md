@@ -23,6 +23,7 @@ The handle is three 128-bit random identifiers in hexadecimal separated by colon
 | submit | Text for the terminal (UTF-8; no control characters but newline, return and tab; typed, not pasted) with a client-chosen request id, after `FEATURES` reports `receipt-v1`. The current lease holder only. Every submission whose id the owner reads gets exactly one `RECEIPT`: refused, written, partly written (with the byte counts), or for a repeated id its original receipt or "duplicate"; it is never written twice. The relay answers "refused" for a read-only attachment or an unreachable owner, "busy" while one is outstanding (no queueing), and "unknown" when the answer was lost; it refuses typing until the receipt, so Enter cannot overtake the submission; and the owner refuses a submission whose caller has gone before it was handled, so a relay that gave up never has it written later; the client then says "may have been sent" and never resends. "Written" means the terminal driver took the bytes, not that a program read them. See [input receipts](../input-receipts.md). |
 | acquire / release / resize | Input+resize are one lease. Observer-only relays reject acquisition. Owner verifies lease on every mutation. Heartbeat originates in the front end, expiry at most five seconds. Acquisition is not a steal. Taking over is a request of its own (`ACQUIRE` with `take-over` to the relay, and one byte after the duration to the owner), for a person who asked for exactly that: the owner replaces the lease in one step, so the earlier holder's next mutation or heartbeat is refused as lost and nothing it still had on its way is written. A mutation the owner has begun is finished first. An owner from before this is asked in the ordinary way, and named as too old only while somebody else has control; a relay from before it answers busy. A desktop pane's relay executes nothing after a refusal, because a key can already be on its way; taking over stands behind such keys, so it also ends that. |
 | history / search | Host-local scrollback budget 512 KiB; page up to 64 rows at the cut, text only, excluding wide-character continuation cells. An exact sequence mismatch requires refresh. Limited search results explicitly say partial. No screen reader should interpret these rows as application commands. |
+| read | One viewer's own place in the earlier output, with its selection and its search (`LOOK`, op and frame kind 26). Only between a pane, its relay and an owner of the same build, on one computer; it is not part of what a phone or another computer may rely on. It needs no lease, reaches no program and moves nobody else's screen. See below. |
 | result | Deliberately publish a selected file/line and human description to the existing host-side Kajo Return mechanism. Not a transcript or history subscription. |
 | stop | Pause the direct shell and await kernel confirmation so it cannot launch its next queued command. Force-stop the live PTY foreground group and every other process group found in the shell's session (background jobs included; the session is scanned until a pass finds nothing new, and a background job owned by another user is reported as not signalled rather than failing the stop, while such a job in the foreground still fails it; under Linux `hidepid=2` (not `hidepid=1`, which keeps process folders visible) another user's background job is not seen at all, so it is neither signalled nor reported; on macOS, a group refused because all its members have exited but are not yet reaped counts as ended), reap the direct child, send attached viewers an explicit end, and await the owner lifetime lock before reporting CLI success; for a graceful shutdown use the program’s own exit command; persist the stop fence. Cannot end a process that left the session (setsid, daemonised). Ends live memory/history. |
 | remove | Forget only confirmed stopped metadata; never stop implicitly. Explicit `remove HANDLE --lost` can forget an unconfirmed resource only if its owner lifetime lock is free. Does not signal a saved PID. |
@@ -80,6 +81,30 @@ This is typing, not a submission: partial delivery is possible and is
 never replayed. A host without this key refuses it; there is no fallback
 that sends the payload separately. An unbracketed shell can act on pasted
 newlines. The CLI's existing keys and the submission ledger do not change.
+
+### Reading away from the running screen
+
+A desktop pane asks through its relay; one request is on its way at a time. The request is a
+16-byte name that the relay chose, and what to do as JSON: scroll, go to a place, search,
+select, copy or leave. A press names the view it was made on, by the sequence of a live frame or
+by the number of an earlier answer, because output may have moved the text since. The owner
+remembers where the running screen stood in its last eight positions; a press on anything older,
+on another size or on the other screen selects nothing. A press that selects a word or a line
+also brings the text that was shown there, and selects nothing if that changed. A text too long
+for one request goes ahead in parts. A press that a drag may follow brings none: as in an
+ordinary tab, the drag selects what stands in its cells by then, and the view shows which.
+
+The answer is JSON with the place, the match, the selection and the text of a copy, and then the
+whole view in the cell codec, with one row more if the view stands between two rows. A viewer
+checks it as it checks live frames, and refuses cells outside the grid. An answer without rows
+means that the viewer is at the running screen, with nothing selected or searched; the owner has
+forgotten it then. Live frames go on as before, and a changed screen makes a reading pane ask
+again.
+
+One answer searches for 6 ms at most, so that a long search does not hold up the shell; the pane
+asks again until it ends. An owner keeps eight readers, and the one it heard of least recently
+gives way. An owner from before this refuses the operation. The relay then sends an empty answer,
+and the pane shows the running screen only, as before.
 
 ### Native history pages (#97)
 

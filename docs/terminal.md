@@ -30,12 +30,12 @@ A dash means it is missing.
 |---|---|---|---|---|---|
 | Works offline, needs no service | Yes | Yes | Yes | Yes | Its own host process, on this computer |
 | Keeps running when Kajo closes | — | Only a hosted shell opened with `--attach` | — | — | Yes, until a restart; logging out may end it |
-| Earlier output | Yes | Yes, in place; for a hosted shell in a sheet | Yes | Yes | — |
+| Earlier output | Yes | Yes, in place; for a hosted shell in a sheet | Yes | Yes | Yes, 512 KiB of it |
 | Select words and lines, and through output elsewhere | Yes | Yes | Yes | Yes | Yes |
-| Select more than one screen | Yes | Yes, but not in a hosted shell | Yes | Yes | — |
-| Find | Yes | Yes | Yes | Yes | — |
-| Scroll bar | Yes | Yes, but not in a hosted shell | — | Yes | — |
-| After the shell ends: scroll, search, select, copy | Yes | Yes, but a hosted shell keeps only its last screen | Yes | Yes | — |
+| Select more than one screen | Yes | Yes, but not in a hosted shell | Yes | Yes | Yes |
+| Find | Yes | Yes | Yes | Yes | Yes |
+| Scroll bar | Yes | Yes, but not in a hosted shell | — | Yes | Yes |
+| After the shell ends: scroll, search, select, copy | Yes | Yes, but a hosted shell keeps only its last screen | Yes | Yes | Only its last screen |
 | Mouse in programs | Yes | Yes | Yes | Yes | — |
 | Option or Alt as Meta | Yes | Yes, except where Option types an ASCII character | Yes | Yes | Yes |
 | Font, theme, text zoom | Yes | Yes | Yes | Yes | Yes |
@@ -351,7 +351,7 @@ pane keeps 512 KiB.
 In a program that follows the mouse, such as `vim` with `mouse=a`, clicks,
 drags and the wheel go to the program. Hold Shift to select text or scroll
 instead. In a full-screen program that does not, such as `less`, the wheel
-sends arrow keys. A lasting tab does not do either yet.
+sends arrow keys. A lasting tab does not do either yet: there the wheel only scrolls.
 
 A scroll bar comes up over the right edge when the view moves or the pointer goes
 there, and leaves a second later. Without overlay scrolling in the desktop's settings
@@ -365,15 +365,14 @@ and copied, until it closes.
 match, and says which one shows and how many it found. It takes the text as it
 is; only ASCII letters match in either case. A match can cross a soft wrap. The
 highlight stays on its words while you scroll. A plus after the number means
-there may be older matches that it has not looked for yet. Lasting tabs cannot
-be searched yet.
+there may be older matches that it has not looked for yet.
 
 The view glides: it follows fingers on a touchpad and rolls on after a flick,
 and the wheel and the page keys end on a whole row. With animations turned off
 in the desktop settings, it moves at once. New output leaves the view where it
 is, and typing returns to the running screen. Once the limit is reached, new
 output drops the oldest rows, also under a view that shows them.
-Full-screen programs keep no earlier output. A hosted pane does not scroll.
+Full-screen programs keep no earlier output.
 
 ### Lasting shells in the Linux app
 
@@ -396,9 +395,13 @@ long it is held, and neither does a line typed by mistake. The phone app has a
 button for the same. A shell that an older Kajo started can only be taken over once
 the other device has let go of it.
 
+A lasting tab scrolls, searches, selects and copies like any other, also while
+another window or device has control. Its place in the output is its own: nobody else's
+screen moves. That place waits behind a full-screen program, as in any tab. It keeps 512 KiB, whatever the settings say, and after its shell ends only
+the last screen. A shell that an older Kajo started shows its running screen only.
+
 A lasting tab keeps the name of the folder it started in. It does not follow
-the shell's directory or title, does not report a bell, and cannot scroll back
-yet. Its shell starts with a clean environment, so `kajo attention` and
+the shell's directory or title and does not report a bell yet. Its shell starts with a clean environment, so `kajo attention` and
 `kajo review` do not work in it. A saved workspace reopens it as a shell of the usual kind.
 
 `rust/lasting.rs` starts, lists and forgets lasting shells for either desktop.
@@ -560,15 +563,14 @@ copies the highlight to the regular clipboard; **Ctrl+Shift+V** pastes
 from it. Plain Ctrl+C still goes to the terminal. Copy works on a
 read-only or ended hosted pane, but paste requires a writable shell.
 
-In a local shell, hold the button above or below the pane to scroll and
-select more than one screen. The selection stays with its text when the view
+Hold the button above or below the pane to scroll and select more than one screen. The selection stays with its text when the view
 scrolls, output pushes it up or the window gets another width, and both
 clipboards get all of it.
 
 Copy keeps wide and combined characters together, joins soft wraps,
 keeps explicit line breaks and omits concealed text. Changing the selected
-rows or the active screen clears the highlight. In a hosted pane, so does
-another grid size or history depth.
+rows or the active screen clears the highlight. In a shell that an older Kajo hosts, so
+does another grid size or history depth.
 The primary selection keeps the text from the last completed selection.
 
 Paste accepts up to 16 MiB of UTF-8 text in a local shell, and 8,186 bytes in

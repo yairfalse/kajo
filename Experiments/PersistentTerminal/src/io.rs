@@ -612,18 +612,19 @@ pub fn peer_closed(s: &UnixStream) -> bool {
 }
 /// How many times its patience a write takes at most.
 const SLOWEST: u32 = 8;
-/// Writes as much of `b` as the terminal accepts, and says how much that was. It waits
+/// Writes as much of `b` as a terminal or a pipe accepts, and says how much that was. It waits
 /// `patience` for the program to read more, and `SLOWEST` times that in all: a shell can
 /// need a while for a long line, but the caller waits too. The count is exact: these bytes
-/// entered the terminal driver. Any error comes with the count before it.
+/// entered the driver. Any error comes with the count before it.
 pub fn write_counted(
-    mut f: &File,
+    mut f: impl Write + std::os::fd::AsFd,
     b: &[u8],
     patience: std::time::Duration,
 ) -> (usize, Option<io::Error>) {
+    let fd = f.as_fd().as_raw_fd();
     let room = |left: std::time::Duration| {
         let mut p = libc::pollfd {
-            fd: f.as_raw_fd(),
+            fd,
             events: libc::POLLOUT,
             revents: 0,
         };
