@@ -3854,11 +3854,10 @@ mod final_frames {
             .unwrap();
         let w = relay.stdin.take();
         let fd = w.as_ref().unwrap().as_raw_fd();
-        // As large as they usually are, also for somebody who has very many.
-        unsafe {
+        let size = unsafe {
             assert_ne!(libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK), -1);
-            assert!(libc::fcntl(fd, libc::F_SETPIPE_SZ, 65536) >= 65536);
-        }
+            libc::fcntl(fd, libc::F_GETPIPE_SZ)
+        };
         let (mut pane, mut push) = hosted(Some(Link { child: relay, w }));
         push(ACK, 0, b"controller".to_vec());
         let frame = pane.read_frame().unwrap().unwrap();
@@ -3885,8 +3884,11 @@ mod final_frames {
             pane.pointer(35, false, 1 + n % 80, 1).unwrap();
             pane.wheel(1).unwrap();
         }
-        // The longest paste, and what is typed after it.
-        pane.paste(&[b'a'; 8192 - b"paste:".len()]).unwrap();
+        // The longest paste, and what is typed after it. Somebody who has very many pipes
+        // gets small ones, which hold half of that.
+        let longest = 8192 - b"paste:".len();
+        pane.paste(&vec![b'a'; longest.min(size as usize - 4096)])
+            .unwrap();
         for _ in 0..8 {
             pane.press(&key, None).unwrap();
         }

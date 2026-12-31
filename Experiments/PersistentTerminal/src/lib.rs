@@ -817,6 +817,16 @@ impl Owner {
             try_send(tx, frame(RECEIPT, self.seq, &receipt.encode()));
             return Ok(Action::Continue);
         }
+        // The end takes control from everybody, also while a pointer moves. That typed nothing,
+        // so there is nothing to refuse.
+        if r.op == HAND
+            && r.inc == self.inc
+            && (self.exec.eof || self.stop_outcome.is_some())
+            && serde_json::from_slice(&r.data).is_ok_and(|hand: Hand| hand.passes())
+        {
+            try_send(tx, frame(ACK, self.seq, b"ended"));
+            return Ok(Action::Continue);
+        }
         let now = self.authorize(&r)?;
         self.exec.reap()?;
         if (self.exec.status.is_some() || self.exec.eof)
