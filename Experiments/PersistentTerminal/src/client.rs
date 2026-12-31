@@ -304,8 +304,13 @@ impl Hosted {
         self.controls() && self.signs.hand()
     }
 
-    /// The parts of the Kitty keyboard protocol that the program asked for. 0 if its host
-    /// takes no whole keys.
+    /// Whether the host takes whole keys, and makes of each what the program wants by then.
+    pub fn whole_keys(&self) -> bool {
+        self.hands()
+    }
+
+    /// The parts of the Kitty keyboard protocol that the program asked for, as of the screen
+    /// here. 0 if its host takes no whole keys.
     pub fn keyboard(&self) -> u8 {
         if self.hands() {
             self.core.replica.grid().meta[7] as u8

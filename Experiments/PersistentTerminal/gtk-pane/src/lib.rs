@@ -457,6 +457,9 @@ struct Inbox {
     home: bool,
     /// The parts of the Kitty keyboard protocol that the program asked for.
     keyboard: u8,
+    /// A host has the shell, and takes whole keys. What the program asked for can be newer than
+    /// the screen here, so the host finds out for each key that is not just text.
+    whole_keys: bool,
     /// The keys and buttons that are down as far as the program knows.
     down: HashSet<(bool, u16)>,
     report: Report,
@@ -1014,8 +1017,11 @@ impl Viewer {
         }
     }
 
-    fn keyboard(&self) -> u8 {
-        self.input.lock().unwrap().keyboard
+    /// Whether a key goes to the program whole. One that types `text` goes along with the rest
+    /// of it, unless the program is known to ask for more.
+    fn goes_whole(&self, text: bool) -> bool {
+        let inbox = self.input.lock().unwrap();
+        inbox.keyboard != 0 || inbox.whole_keys && !text
     }
 
     /// The key of `event` for a program that wants whole keys: the `text` it types, or
@@ -1240,7 +1246,7 @@ fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStrea
         }
         let (home, next) = {
             let mut inbox = rx.lock().unwrap();
-            inbox.keyboard = host.keyboard();
+            (inbox.keyboard, inbox.whole_keys) = (host.keyboard(), host.whole_keys());
             inbox.take(&mut socket, !controls)?
         };
         if home {
@@ -6613,6 +6619,23 @@ fn a_key_is_held_from_an_accepted_press_until_it_goes_up_or_the_keyboard_leaves(
 }
 
 #[test]
+fn a_host_finds_out_for_each_key_that_is_not_text_how_the_program_wants_it() {
+    let (viewer, _socket) = Viewer::pair().unwrap();
+    for (keyboard, whole_keys, goes) in [
+        (0, false, [false, false]),
+        // The screen can be older than what the program asked for.
+        (0, true, [false, true]),
+        (1, true, [true, true]),
+        (1, false, [true, true]),
+    ] {
+        let mut inbox = viewer.input.lock().unwrap();
+        (inbox.keyboard, inbox.whole_keys) = (keyboard, whole_keys);
+        drop(inbox);
+        assert_eq!([true, false].map(|text| viewer.goes_whole(text)), goes);
+    }
+}
+
+#[test]
 fn a_program_that_stopped_asking_for_whole_keys_gets_the_usual_bytes() {
     let mut cmd = Command::new("/bin/sh");
     cmd.args([
@@ -6835,7 +6858,7 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
                 .and_then(|e| e.downcast_ref::<gdk::KeyEvent>())
                 && event.event_type() == gdk::EventType::KeyPress
                 && types(event.keyval(), s)
-                && sender.keyboard() != 0
+                && sender.goes_whole(true)
             {
                 input = sender.whole(event, gdk::Key::VoidSymbol, s, input);
             }
@@ -6946,7 +6969,7 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
         if let Some(event) = event
             .as_ref()
             .and_then(|e| e.downcast_ref::<gdk::KeyEvent>())
-            && sender.keyboard() != 0
+            && sender.goes_whole(false)
         {
             input = sender.whole(event, key, "", input);
         }
