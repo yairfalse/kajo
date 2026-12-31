@@ -579,6 +579,17 @@ enum PhoneLogicTests {
             check(above.start == 0 && above.end == 1, "\(above)")
         }
 
+        test("rows above a wide and low screen do not take all the memory") {
+            func pixels(_ size: CGSize) -> CGFloat { size.width * size.height * pow(Above.scale(3, for: size), 2) }
+            check(Above.scale(3, for: CGSize(width: 1344, height: 800)) == 3, "a usual one is painted as finely as its screen")
+            // 512 columns and as many rows as fit on a phone when all of them are in view.
+            for rows in [400, 1000] {
+                let size = CGSize(width: 512 * 8.4, height: CGFloat(rows) * 18)
+                check(pixels(size) <= 16_000_000 && pixels(size) > 4_000_000, "\(rows) rows: \(pixels(size))")
+            }
+            check(Above.scale(3, for: .zero) == 3, "no rows")
+        }
+
         test("rows above the screen are kept only while they are read") {
             var above = Above()
             above.saw(sequence: 5)

@@ -24,7 +24,9 @@ pub(crate) const NAME: usize = 16;
 /// most, and quoting can make two bytes of one.
 const TEXT: usize = 3500;
 
-/// How long one answer may search. The owner reads and writes nothing meanwhile.
+/// How long one answer goes on searching. The owner reads and writes nothing meanwhile. No
+/// step begins after that, and one step is as short as in an ordinary tab, which pays for it
+/// in the same way.
 pub(crate) const SEARCH: Duration = Duration::from_millis(6);
 
 /// The view that a cell is in, as its viewer knows it.
@@ -44,8 +46,9 @@ pub(crate) enum Act {
     Scroll(i32),
     /// Parts of a `ROW` above the running screen.
     Place(i64),
-    /// To the running screen, whatever was looked for.
-    Home,
+    /// To the running screen, whatever was looked for, because something was typed. True if
+    /// that was in a program that fills the screen: it may have ended by now.
+    Home(bool),
     /// The text of the next request begins with this.
     Begin(String),
     Find(String, bool),
@@ -126,6 +129,9 @@ pub(crate) struct Readers {
     /// From which frame on, on which screen, and its first row. A viewer points at what it
     /// saw, and output may have moved that since.
     tops: VecDeque<(u64, bool, Tracked)>,
+    /// The highest number of a view so far. A reader that comes back to the running screen is
+    /// forgotten, but what its viewer sent before can still be on its way.
+    number: u32,
 }
 
 impl Readers {
@@ -171,15 +177,20 @@ impl Readers {
         if act == Act::Leave {
             return Ok(Vec::new());
         }
-        let mut reader = known.unwrap_or_else(|| Reader {
-            name: *name,
-            ..Reader::default()
+        let mut reader = known.unwrap_or_else(|| {
+            let mut reader = Reader {
+                name: *name,
+                ..Reader::default()
+            };
+            *reader.reading.number() = self.number;
+            reader
         });
         let act = act.with(&mut reader.begun)?;
         let (away, tops) = (reader.aside.away(), &self.tops);
         let (rests, answer) = term.aside(&mut reader.aside, |term| {
             act.perform(term, &mut reader.reading, tops, away, patience)
         })?;
+        self.number = self.number.max(*reader.reading.number());
         if !rests || !reader.begun.is_empty() {
             if self.list.len() == Self::MOST {
                 self.list.remove(0);
@@ -241,9 +252,13 @@ impl Act {
             Self::Stay | Self::Begin(_) | Self::Leave => (),
             Self::Scroll(by) => drop(reading.scroll(term, by)?),
             Self::Place(up) => drop(reading.scroll_to(term, up)?),
-            Self::Home => {
+            // To the screen of the program that runs. If that fills it, the shell's place waits
+            // behind it, as it does in an ordinary tab: it is not where the person types.
+            Self::Home(full) => {
                 reading.stop_finding();
-                reading.scroll(term, i32::MAX)?;
+                if term.screen()?.alternate == full {
+                    reading.scroll(term, i32::MAX)?;
+                }
             }
             Self::Find(text, up) => reading.find(term, &text, up)?,
             Self::From { seen, at, text } => {
@@ -773,7 +788,7 @@ mod tests {
                             desk.reading.scroll(own, at * 90).unwrap();
                         }
                         7 => {
-                            desk.look.ask(Act::Home);
+                            desk.look.ask(Act::Home(own.screen().unwrap().alternate));
                             desk.reading.stop_finding();
                             desk.reading.scroll(own, i32::MAX).unwrap();
                         }
@@ -1211,6 +1226,113 @@ mod tests {
     }
 
     #[test]
+    fn a_press_on_a_view_from_before_the_way_back_means_no_later_one() {
+        let mut host = Host::new();
+        let lines = |n| format!("line {n:03}\r\n");
+        (host.term).feed((0..200).map(lines).collect::<String>().as_bytes());
+        host.draw(false);
+        let mut desk = Desk::new(1, &mut host);
+        let up = |desk: &mut Desk, host: &mut Host, by| {
+            desk.look.ask(Act::Scroll(by * crate::execution::ROW));
+            desk.settle(host);
+            desk.look.view(host.frame)
+        };
+        let before = up(&mut desk, &mut host, -20);
+        desk.look.ask(Act::Home(false));
+        desk.settle(&mut host);
+        let now = up(&mut desk, &mut host, -90);
+        assert_eq!(pressed(&mut host, &mut desk, before), None);
+        // The fourth of 24 rows, 90 above the one with the cursor.
+        assert_eq!(
+            pressed(&mut host, &mut desk, now).as_deref(),
+            Some("line 090")
+        );
+    }
+
+    #[test]
+    fn typing_in_a_full_screen_program_leaves_the_place_in_the_shell_as_in_an_ordinary_tab() {
+        let mut host = Host::new();
+        let mut desk = Desk::new(1, &mut host);
+        let both = |host: &mut Host, desk: &mut Desk, bytes: &str| {
+            host.term.feed(bytes.as_bytes());
+            desk.own.feed(bytes.as_bytes());
+            host.draw(false);
+            desk.compare(host, bytes);
+        };
+        let lines = (0..200).map(|n| format!("line {n:03}\r\n"));
+        both(&mut host, &mut desk, &lines.collect::<String>());
+        let up = -20 * crate::execution::ROW;
+        desk.look.ask(Act::Scroll(up));
+        desk.reading.scroll(&mut desk.own, up).unwrap();
+        desk.compare(&mut host, "above the shell");
+        both(&mut host, &mut desk, "\x1b[?1049h");
+        desk.look.ask(Act::Home(true));
+        desk.reading.scroll(&mut desk.own, i32::MAX).unwrap();
+        desk.compare(&mut host, "typed in the program");
+        both(&mut host, &mut desk, "\x1b[?1049l");
+        assert_eq!(desk.look.sight.as_ref().unwrap().place.0, 20);
+        // The key that ended the program can get there first.
+        desk.look.ask(Act::Home(true));
+        desk.compare(&mut host, "typed in a program that has ended");
+        assert_eq!(desk.look.sight.as_ref().unwrap().place.0, 20);
+        // Typing in the shell itself goes back.
+        desk.look.ask(Act::Home(false));
+        desk.reading.scroll(&mut desk.own, i32::MAX).unwrap();
+        desk.compare(&mut host, "typed in the shell");
+        assert!(desk.look.sight.is_none());
+    }
+
+    #[test]
+    fn a_refused_size_leaves_every_view_where_it_was() -> Result<()> {
+        use crate::{B, Req, Tx, mpsc, protocol::LOOK};
+        use std::{os::unix::net::UnixStream, sync::atomic::AtomicBool};
+        let exec = crate::Execution::spawn(std::process::Command::new("/bin/cat"))?;
+        let mut owner = crate::new_owner(exec, [1; 16], [2; 32]);
+        let (queue, answers) = mpsc::sync_channel(8);
+        let (signal, _peer) = UnixStream::pair()?;
+        let signal = Arc::new(signal);
+        let tx = Tx { queue, signal };
+        let request = |op, data: Vec<u8>| Req {
+            op,
+            inc: [1; 16],
+            key: [0; 32],
+            data,
+        };
+        let alive = || Arc::new(AtomicBool::new(true));
+        owner.call(
+            request(B, u32::MAX.to_le_bytes().to_vec()),
+            &tx,
+            alive(),
+            None,
+        )?;
+        owner.absorb(crate::E::Bytes(b"some words".to_vec()))?;
+        let frame = owner.seq;
+        // It has too few columns.
+        let few = [[5u16, 24].map(u16::to_le_bytes).concat(), vec![]].concat();
+        assert!(owner.resize_terminal(&request(0, few), &tx).is_err());
+        let seen = Seen::Live(frame);
+        for act in [
+            Act::From {
+                seen,
+                at: [(0, 0); 2],
+                text: None,
+            },
+            Act::To {
+                seen,
+                at: [(0, 3); 2],
+            },
+            Act::Copy,
+        ] {
+            let ask = [&[7; NAME][..], &serde_json::to_vec(&act)?].concat();
+            owner.call(request(LOOK, ask), &tx, alive(), None)?;
+        }
+        let last = answers.try_iter().last().unwrap();
+        let (_, _, answer) = crate::protocol::read(&mut &last[..])?;
+        assert_eq!(decode(&answer)?.0.copied.as_deref(), Some("some"));
+        Ok(())
+    }
+
+    #[test]
     fn a_selection_whose_text_changed_just_before_a_new_size_is_gone() {
         for (output, stays) in [("", true), ("\x1b[4;1HX", false)] {
             let mut host = Host::new();
@@ -1245,7 +1367,7 @@ mod tests {
             answer(&mut look, Duration::ZERO);
             answer(&mut look, Duration::ZERO);
             if typed {
-                look.ask(Act::Home);
+                look.ask(Act::Home(false));
                 answer(&mut look, Duration::ZERO);
                 assert_eq!(asked(&mut look), None);
                 look.ask(Act::Stay);

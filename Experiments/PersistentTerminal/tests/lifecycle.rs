@@ -247,7 +247,7 @@ fn a_lasting_shell_has_the_environment_of_whoever_asked_for_it() -> R<()> {
     assert_eq!(of("MINE"), Some("a b"));
     assert_eq!(of("TERM"), Some("xterm-256color"));
     assert_eq!(of("TERM_PROGRAM"), Some("Kajo"));
-    assert_ne!(of("PWD"), Some("/"));
+    assert_eq!(of("PWD"), fs::canonicalize(&l.d)?.to_str());
     for gone in [
         "KAJO_PANE_TOKEN",
         "KAJO_ATTENTION_TOKEN",
@@ -276,7 +276,7 @@ fn look(pane: &mut Peer, act: serde_json::Value) -> R<serde_json::Value> {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_desk_pane_hears_the_title_the_bell_and_the_cursor() -> R<()> {
-    use kajo_client_core::protocol::{END, ERR, INPUT, SIGNS};
+    use kajo_client_core::protocol::{ACK, END, ERR, INPUT, SIGNS};
     let l = lab("pfh")?;
     let id = l.cli(&["create", "signs", l.d.to_str().unwrap()])?;
     let _cleanup = Cleanup(&l, &id);
@@ -289,7 +289,15 @@ fn a_desk_pane_hears_the_title_the_bell_and_the_cursor() -> R<()> {
             }
         }
     };
-    let first = hear(&mut desk)?;
+    // A bell counts from when the tab is open. So by then it knows what rang before.
+    let mut first = serde_json::Value::Null;
+    loop {
+        match desk.get()? {
+            (SIGNS, said) => first = serde_json::from_slice(&said)?,
+            (ACK, _) => break,
+            _ => (),
+        }
+    }
     assert_eq!((&first["title"], &first["bells"]), (&"".into(), &0.into()));
     desk.send(INPUT, b"printf '\\033]2;building\\007\\007\\033[5 q'\r")?;
     let mut said = hear(&mut desk)?;
@@ -333,6 +341,11 @@ fn a_desk_pane_hears_the_title_the_bell_and_the_cursor() -> R<()> {
         drop(pane.w.take());
         assert!(pane.c.wait()?.success());
     }
+    // Whoever opens it after that sees the last screen, and the title that belongs to it.
+    let mut after = l.relay(&id, "control", "pane-rpc")?;
+    assert_eq!(hear(&mut after)?["title"], "done");
+    while after.get()?.0 != END {}
+    assert!(after.c.wait()?.success());
     // The number may be another program's by now.
     let inc = id.split(':').nth(2).unwrap();
     let until = Instant::now() + Duration::from_secs(5);
@@ -401,7 +414,7 @@ fn as_many_desk_panes_as_there_can_be_leave_room_for_the_one_that_types() -> R<(
 #[cfg(target_os = "linux")]
 #[test]
 fn a_desk_pane_gives_a_program_whole_keys_and_the_mouse_as_it_asks() -> R<()> {
-    use kajo_client_core::protocol::{END, ERR, HAND, INPUT, SIGNS};
+    use kajo_client_core::protocol::{END, HAND, INPUT, SIGNS};
     use serde_json::json;
     let l = lab("pfw")?;
     let id = l.cli(&["create", "hand", l.d.to_str().unwrap()])?;
@@ -448,14 +461,8 @@ fn a_desk_pane_gives_a_program_whole_keys_and_the_mouse_as_it_asks() -> R<()> {
             break;
         }
     }
-    // Control ends with the output, so what comes after that is refused. A pane reads on.
-    loop {
-        match desk.get()? {
-            (END, _) => return Ok(()),
-            (ERR, why) => assert!(String::from_utf8(why)?.contains("controller lease required")),
-            _ => (),
-        }
-    }
+    desk.until(END)?;
+    Ok(())
 }
 
 /// Reading apart and whole keys are between a pane and its owner. A phone may not rely on them.
@@ -511,7 +518,7 @@ fn a_desk_pane_reads_back_while_another_device_types() -> R<()> {
     settles_to(&l, "typed", "onetwo")?;
     let after = look(&mut desk, json!("Stay"))?;
     assert!(after["place"][0].as_u64() >= before["place"][0].as_u64().map(|up| up + 20));
-    assert_eq!(look(&mut desk, json!("Home"))?["place"][0], 0);
+    assert_eq!(look(&mut desk, json!({ "Home": false }))?["place"][0], 0);
     // Nothing selected and the search closed: the running screen again, as everybody has it.
     look(&mut desk, json!("Clear"))?;
     let rest = look(&mut desk, json!({"Find": ["", true]}))?;
@@ -802,7 +809,7 @@ fn a_terminal_keeps_as_many_lines_as_it_was_told_when_it_began() -> R<()> {
     assert_eq!(kept("none", &["--lines", "0"], 9000)?.0, 0);
     // Viewers count lines in 16 bits, so there is an end to it, before that count is full.
     let (most, _) = kept("most", &["--lines", "4000000000"], 70_000)?;
-    assert!((60_000..65_535).contains(&most), "{most}");
+    assert!((60_000..61_000).contains(&most), "{most}");
     let here = l.d.to_str().unwrap();
     for wrong in [
         &["wrong", here, "--lines", ""][..],

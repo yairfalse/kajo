@@ -847,6 +847,16 @@ impl Owner {
             try_send(tx, frame(RECEIPT, self.seq, &receipt.encode()));
             return Ok(Action::Continue);
         }
+        // The end takes control from everybody, also while a pointer moves. That typed nothing,
+        // so there is nothing to refuse.
+        if r.op == HAND
+            && r.inc == self.inc
+            && (self.exec.eof || self.stop_outcome.is_some())
+            && serde_json::from_slice(&r.data).is_ok_and(|hand: Hand| hand.passes())
+        {
+            try_send(tx, frame(ACK, self.seq, b"ended"));
+            return Ok(Action::Continue);
+        }
         let now = self.authorize(&r)?;
         self.exec.reap()?;
         if (self.exec.status.is_some() || self.exec.eof)
@@ -904,7 +914,10 @@ impl Owner {
             SIGNS => {
                 // The shell can have ended since the last look, just now for this call.
                 self.tell_shell()?;
-                self.teller.begin(&mut self.exec.term, tx, alive)?
+                self.teller.begin(&mut self.exec.term, tx, alive)?;
+                if self.exec.eof {
+                    self.teller.end();
+                }
             }
             LOOK => {
                 self.looks.push((r.data, tx.clone()));
@@ -1095,7 +1108,10 @@ impl Owner {
         let rows = u16::from_le_bytes(r.data[2..].try_into().unwrap());
         self.readers.before_resize(&self.exec.term);
         let resized = self.exec.resize(c, rows, wire::LOCAL_LIMIT);
-        self.readers.resized(&self.exec.term);
+        // One that is refused leaves everything where it was.
+        if resized.is_ok() {
+            self.readers.resized(&self.exec.term);
+        }
         if let Err(e) = resized {
             if !self.exec.retired {
                 return Err(e);
@@ -1141,10 +1157,10 @@ fn serve(dir: &Path, lines: Option<u32>) -> Result<()> {
     fs::set_permissions(dir.join("socket"), fs::Permissions::from_mode(0o600))?;
     io::create(&dir.join("writer"), hex(&key).as_bytes())?;
     let mut exec = Execution::spawn(io::shell(&dir)?)?;
-    if let Some(lines) = lines {
-        exec.term.keep_rows(lines.min(MOST_LINES) as usize)?;
-    }
-    let read = match exec.master.try_clone() {
+    let kept = lines.map_or(Ok(()), |lines| {
+        exec.term.keep_rows(lines.min(MOST_LINES) as usize)
+    });
+    let read = match kept.and_then(|()| exec.master.try_clone()) {
         Ok(p) => p,
         Err(e) => {
             let _ = exec.child.kill();

@@ -42,7 +42,7 @@ A dash means it is missing.
 | Tells programs that ask the theme's text, ground and cursor | Not tested | Yes, but not in a hosted shell | Not tested | Yes | — |
 | Cursor shape, from the settings and from programs | Yes | Yes; a hosted shell from the settings only | Yes | Yes | Yes |
 | Cursor blinks, unless a program wants it steady | Only with the System cursor (#157) | Yes; a hosted shell always blinks | Yes | Yes | Yes |
-| Line spacing and history size from the settings | Yes | Yes, but a host decides how much history it keeps | Yes | Yes | Line spacing |
+| Line spacing and history size from the settings | Yes | Yes, but a host decides how much history it keeps | Yes | Yes | Yes, but at most 60,000 lines, and as they were when the shell started |
 | Commands on selected text | Yes | Yes, but not in a hosted shell | Yes | Yes | Not tested |
 | Splits of the same kind | Yes | Yes | Yes | Yes | —, adds a shell of the usual kind |
 | Reopened with a saved workspace | Yes | Yes | Yes | Yes | As a shell of the usual kind |
@@ -399,8 +399,9 @@ the other device has let go of it.
 
 A lasting tab scrolls, searches, selects and copies like any other, also while
 another window or device has control. Its place in the output is its own: nobody else's
-screen moves. It keeps the number of lines that Terminal Settings had when it started, at
-most 60,000, and after its shell ends only the last screen. A shell that an older Kajo started shows its running screen only.
+screen moves. That place waits behind a full-screen program, as in any tab. It keeps the number
+of lines that Terminal Settings had when it started, at most 60,000, and after its shell ends
+only the last screen. A shell that an older Kajo started shows its running screen only.
 
 A lasting tab is as large as its window, up to 512 × 256 like any other. In a shell that an
 older Kajo started it stays at 160 × 60. An older Kajo, on a phone or a computer, cannot show
@@ -411,7 +412,8 @@ A lasting tab has the name of the folder it started in until a program sets a ti
 bell marks it, like any other tab. Its cursor looks as the program asks. All three also while
 another window or device has control. A bell from before the tab was opened does not count.
 On Linux a new tab starts in the
-folder where its shell is then, and Return, Git Graph and saved workspaces find it there.
+folder where its shell is then, and Git Graph and saved workspaces find it there. Return keeps
+it under the workspace it started in, as it does with any tab.
 
 Its shell is the one from Terminal Settings, with the environment that Kajo has when the tab
 is made, so the SSH agent, the display and the session bus work in it as in any other tab. It

@@ -78,6 +78,7 @@ fn run() -> Result<()> {
                 }
                 Event::Hosted => "Kajo · Hosted",
                 Event::ReadOnly | Event::Again | Event::Refused(_) => "Kajo · Hosted — Read-only",
+                Event::Unsure => "Kajo · Hosted — Read-only, last input may be partial",
                 Event::Ended => "Kajo · Hosted — Ended",
             };
             if let Some(window) = view.upgrade() {

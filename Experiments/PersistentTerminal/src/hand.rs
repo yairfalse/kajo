@@ -132,6 +132,9 @@ mod tests {
         // As Claude Code asks, and as it leaves.
         assert_eq!(sent("\x1b[>5u", enter()), "\x1b[13;2u");
         assert_eq!(sent("\x1b[<u", enter()), "\r");
+        // Not shown yet, because the program is still drawing.
+        assert_eq!(sent("\x1b[?2026h\x1b[>5u", enter()), "\x1b[13;2u");
+        assert_eq!(sent("\x1b[<u\x1b[?2026l", enter()), "\r");
         assert_eq!(sent("", shift_return(0, None)), "");
         let up = || shift_return(1, Some(Plain::Key(b'A')));
         assert_eq!(sent("", up()), "\x1b[A");
@@ -166,8 +169,10 @@ mod tests {
     #[test]
     fn moving_the_mouse_over_a_program_that_does_not_read_costs_nothing() -> Result<()> {
         let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", "stty raw -echo; echo ready; sleep 2; exec cat"]);
+        cmd.args(["-c", "stty raw -echo; echo ready; exec cat"]);
         let mut exec = Execution::spawn(cmd)?;
+        let program = exec.child.id() as libc::pid_t;
+        let signal = |signal| assert_eq!(unsafe { libc::kill(program, signal) }, 0);
         let mut said = Vec::new();
         let mut listen = |exec: &mut Execution, done: &dyn Fn(&[u8]) -> bool| {
             let until = Instant::now() + Duration::from_secs(10);
@@ -181,6 +186,7 @@ mod tests {
             }
         };
         listen(&mut exec, &|said| said.ends_with(b"ready\n"));
+        signal(libc::SIGSTOP);
         exec.term.feed(b"\x1b[?1003h\x1b[?1006h\x1b[>5u");
         // More than any terminal keeps, in pieces of different lengths.
         let mut longest = Duration::ZERO;
@@ -193,6 +199,7 @@ mod tests {
         // A key may not get lost like that.
         assert!(exec.hand(&shift_return(1, None)).is_err());
         // It reads again, and may hear nothing before what is left of the last movement.
+        signal(libc::SIGCONT);
         listen(&mut exec, &|said| said.len() > "ready\n".len());
         exec.hand(&mouse(35, 7))?;
         let until = Instant::now() + Duration::from_secs(5);
@@ -247,6 +254,44 @@ mod tests {
             assert!(!events.is_empty());
             assert_eq!(events.replace("\x1b[<35;7;2M", ""), "", "one was cut");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn moving_the_mouse_as_the_shell_ends_is_no_failed_key() -> Result<()> {
+        use crate::{ACK, E, HAND, Req, Tx, mpsc};
+        use std::{
+            os::unix::net::UnixStream,
+            sync::{Arc, atomic::AtomicBool},
+        };
+        let mut owner = crate::new_owner(
+            Execution::spawn(Command::new("/bin/cat"))?,
+            [1; 16],
+            [2; 32],
+        );
+        owner.lease = Some(([3; 32], Instant::now() + Duration::from_secs(9)));
+        let (queue, answers) = mpsc::sync_channel(4);
+        let (signal, _wake) = UnixStream::pair()?;
+        let signal = Arc::new(signal);
+        let tx = Tx { queue, signal };
+        let ask = |owner: &mut crate::Owner, hand: &Hand, inc| {
+            let ask = Req {
+                op: HAND,
+                inc,
+                key: [3; 32],
+                data: serde_json::to_vec(hand).unwrap(),
+            };
+            owner.call(ask, &tx, Arc::new(AtomicBool::new(true)), None)
+        };
+        owner.absorb(E::Eof)?;
+        // It was under way with the permit that the end took back.
+        for hand in [mouse(35, 7), Hand::Wheel(1)] {
+            ask(&mut owner, &hand, [1; 16])?;
+            assert_eq!(answers.try_recv().unwrap()[4], ACK);
+        }
+        // A click means something, and so does another terminal.
+        assert!(ask(&mut owner, &mouse(0, 7), [1; 16]).is_err());
+        assert!(ask(&mut owner, &mouse(35, 7), [9; 16]).is_err());
         Ok(())
     }
 

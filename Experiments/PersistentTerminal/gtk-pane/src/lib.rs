@@ -75,6 +75,8 @@ pub enum Event {
     Again,
     /// Control could not be taken from another device, and why.
     Refused(String),
+    /// What was typed last may have arrived in part, and since then the pane can only watch.
+    Unsure,
     /// An attached shell ended. The pane keeps its last screen and never finishes.
     Ended,
     /// The user asked to leave an attached shell.
@@ -438,6 +440,8 @@ struct Inbox {
     /// The clipboard is still being read for a paste that was dropped with it.
     reading: bool,
     take_over: bool,
+    /// What was typed last may have arrived in part, and nobody asked for control since.
+    unsure: bool,
     paused: bool,
     resize: Option<(u16, u16)>,
     /// Sends nothing to the program, so it need not wait behind keys.
@@ -458,6 +462,9 @@ struct Inbox {
     home: bool,
     /// The parts of the Kitty keyboard protocol that the program asked for.
     keyboard: u8,
+    /// A host has the shell, and takes whole keys. What the program asked for can be newer than
+    /// the screen here, so the host finds out for each key that is not just text.
+    whole_keys: bool,
     /// The keys and buttons that are down as far as the program knows.
     down: HashSet<(bool, u16)>,
     report: Report,
@@ -677,7 +684,7 @@ impl Inbox {
             }
             // Whoever asks looks at the line first. The size goes along, as at the start.
             (self.access, self.unsent) = (Access::Connecting, false);
-            self.take_over = true;
+            (self.take_over, self.unsure) = (true, false);
             return true;
         }
         let wraps = self.over && matches!(input, Input::Resize(..));
@@ -793,13 +800,19 @@ enum Tapped {
     /// The first of two.
     Once,
     Takes,
+    /// An input method used it.
+    Kept,
 }
 
 /// Enter has to go up twice, with no other key between, before control moves. The first time
 /// can be the end of an Enter that was held for something else, or of a line typed by
 /// mistake. The second time it was pressed for this: a key that is held goes up only once.
 #[derive(Default)]
-struct Tap(Cell<Option<(u32, Step)>>);
+struct Tap {
+    taking: Cell<Option<(u32, Step)>>,
+    /// The input method did not keep the last press to itself.
+    passed: Cell<bool>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
@@ -809,24 +822,44 @@ enum Step {
 }
 
 impl Tap {
-    fn press(&self, code: u32, takes: bool) {
-        let step = match self.0.get().filter(|(taking, _)| *taking == code) {
+    /// A key goes down, before the input method has seen it. True if that ends what had begun.
+    fn press(&self, code: u32, takes: bool) -> bool {
+        let was = self.taking.get();
+        let same = was.filter(|(taking, _)| *taking == code);
+        let step = match same {
             // It repeats.
             Some((_, step @ (Step::Down | Step::DownAgain))) => step,
             Some((_, Step::Up)) => Step::DownAgain,
             None => Step::Down,
         };
-        self.0.set(takes.then_some((code, step)));
+        if !matches!(same, Some((_, Step::Down | Step::DownAgain))) {
+            self.passed.set(false);
+        }
+        self.taking.set(takes.then_some((code, step)));
+        was.is_some() && !(takes && same.is_some())
+    }
+
+    /// The input method let this key through.
+    fn pass(&self, code: u32) {
+        if self.taking.get().is_some_and(|(taking, _)| taking == code) {
+            self.passed.set(true);
+        }
     }
 
     fn release(&self, code: u32) -> Tapped {
-        match self.0.get() {
+        match self.taking.get() {
+            Some((taking, Step::Down | Step::DownAgain))
+                if taking == code && !self.passed.get() =>
+            {
+                self.taking.set(None);
+                Tapped::Kept
+            }
             Some((taking, Step::Down)) if taking == code => {
-                self.0.set(Some((code, Step::Up)));
+                self.taking.set(Some((code, Step::Up)));
                 Tapped::Once
             }
             Some((taking, Step::DownAgain)) if taking == code => {
-                self.0.set(None);
+                self.taking.set(None);
                 Tapped::Takes
             }
             _ => Tapped::Nothing,
@@ -835,8 +868,22 @@ impl Tap {
 
     /// Start over. True if it had begun.
     fn forget(&self) -> bool {
-        self.0.take().is_some()
+        self.taking.take().is_some()
     }
+}
+
+/// An input method uses Enter too, for what it offers. That one was not pressed for control.
+fn forget_composed(im: &gtk::IMMulticontext, forget: &Rc<dyn Fn()>) {
+    let composed = forget.clone();
+    im.connect_commit(move |_, _| composed());
+    let (composed, composing) = (forget.clone(), Cell::new(false));
+    im.connect_preedit_changed(move |im| {
+        // Some say it for every key, also when there is nothing.
+        let now = !im.preedit_string().0.is_empty();
+        if composing.replace(now) || now {
+            composed();
+        }
+    });
 }
 
 /// Enter by itself. With a modifier it is a program's own key.
@@ -908,6 +955,12 @@ impl Viewer {
         }
     }
 
+    /// The clipboard answered a paste. True if input has to stop for that. A paste from before
+    /// control was lost is over, and stops nothing that was typed since.
+    fn pasted(&self, text: Option<Vec<u8>>) -> bool {
+        !self.update(|queue| queue.finish_paste(text)) && self.input.lock().unwrap().paused
+    }
+
     /// Take control from another device, with the size of this pane.
     fn take_over(&self) -> bool {
         let (w, h) = self.grid.get();
@@ -960,8 +1013,20 @@ impl Viewer {
         self.input.lock().unwrap().access == Access::ReadOnly
     }
 
-    fn keyboard(&self) -> u8 {
-        self.input.lock().unwrap().keyboard
+    /// Why keys do nothing in a pane that only watches.
+    fn only_watches(&self) -> Event {
+        if self.input.lock().unwrap().unsure {
+            Event::Unsure
+        } else {
+            Event::ReadOnly
+        }
+    }
+
+    /// Whether a key goes to the program whole. One that types `text` goes along with the rest
+    /// of it, unless the program is known to ask for more.
+    fn goes_whole(&self, text: bool) -> bool {
+        let inbox = self.input.lock().unwrap();
+        inbox.keyboard != 0 || inbox.whole_keys && !text
     }
 
     /// The key of `event` for a program that wants whole keys: the `text` it types, or
@@ -1098,6 +1163,27 @@ thread_local!(static TURNS: Cell<usize> = const { Cell::new(0) });
 #[cfg(test)]
 thread_local!(static CUTS: Cell<usize> = const { Cell::new(0) });
 
+/// How an attached pane stands with its host, as far as that is known.
+fn standing(
+    frame: &mut Frame,
+    told: Option<&Event>,
+    watches: bool,
+    controls: bool,
+) -> Option<Event> {
+    if frame.ended {
+        Some(Event::Ended)
+    } else if let Some(why) = frame.refusal.take() {
+        Some(Event::Refused(why))
+    } else if frame.unsure {
+        Some(Event::Unsure)
+    } else if watches {
+        // Until control is asked for again, what it was refused or lost for stays said.
+        (!matches!(told, Some(Event::Refused(_) | Event::Unsure))).then_some(Event::ReadOnly)
+    } else {
+        controls.then_some(Event::Hosted)
+    }
+}
+
 fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStream) -> Result<()> {
     let mut told = None;
     // The copies that were asked for, and the last change to the selection.
@@ -1142,6 +1228,7 @@ fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStrea
             let ended = frame.ended;
             {
                 let mut inbox = rx.lock().unwrap();
+                inbox.unsure |= frame.unsure;
                 if ended {
                     inbox.access = Access::Ended;
                 } else if host.watching() {
@@ -1152,16 +1239,7 @@ fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStrea
                 }
             }
             // Not from the draw function: a background tab is never drawn.
-            let state = if ended {
-                Some(Event::Ended)
-            } else if let Some(why) = frame.refusal.take() {
-                Some(Event::Refused(why))
-            } else if host.watching() {
-                // Until control is asked for again, what it was refused for stays said.
-                (!matches!(told, Some(Event::Refused(_)))).then_some(Event::ReadOnly)
-            } else {
-                host.controls().then_some(Event::Hosted)
-            };
+            let state = standing(&mut frame, told.as_ref(), host.watching(), host.controls());
             if let Some(state) = state.filter(|state| told.as_ref() != Some(state)) {
                 told = Some(state.clone());
                 report |= rx.lock().unwrap().tell(|r| r.attached = Some(state));
@@ -1176,7 +1254,7 @@ fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStrea
         }
         let (home, next) = {
             let mut inbox = rx.lock().unwrap();
-            inbox.keyboard = host.keyboard();
+            (inbox.keyboard, inbox.whole_keys) = (host.keyboard(), host.whole_keys());
             inbox.take(&mut socket, !controls)?
         };
         if home {
@@ -4709,9 +4787,9 @@ fn what_was_typed_before_control_was_lost_is_never_sent_after_it_comes_back() {
     // The clipboard answers for the paste that is gone: not into a newer one.
     assert!(!viewer.offer(Input::Paste(Vec::new())));
     viewer.input.lock().unwrap().paused = false;
-    assert!(!viewer.update(|q| q.finish_paste(Some(b"old".to_vec()))));
+    assert!(!viewer.pasted(Some(b"old".to_vec())));
     assert!(viewer.offer(Input::Paste(Vec::new())));
-    assert!(viewer.update(|q| q.finish_paste(Some(b"new".to_vec()))));
+    assert!(!viewer.pasted(Some(b"new".to_vec())));
     let mut inbox = viewer.input.lock().unwrap();
     let first = inbox.pop(&mut worker).unwrap();
     assert!(matches!(first, Some(Input::Resize(90, 30))));
@@ -4724,8 +4802,30 @@ fn what_was_typed_before_control_was_lost_is_never_sent_after_it_comes_back() {
 }
 
 #[test]
+fn an_enter_that_an_input_method_used_does_not_count_for_control() {
+    gtk::test_synced(|| {
+        const ENTER: u32 = 36;
+        let (tap, im) = (Rc::new(Tap::default()), gtk::IMMulticontext::new());
+        let begun = tap.clone();
+        forget_composed(&im, &(Rc::new(move || _ = begun.forget()) as Rc<dyn Fn()>));
+        // One that goes on after it, as some do.
+        tap.press(ENTER, true);
+        im.emit_by_name::<()>("commit", &[&"界"]);
+        tap.pass(ENTER);
+        assert_eq!(tap.release(ENTER), Tapped::Nothing);
+        // It has nothing to do with these two.
+        for tapped in [Tapped::Once, Tapped::Takes] {
+            tap.press(ENTER, true);
+            im.emit_by_name::<()>("preedit-changed", &[]);
+            tap.pass(ENTER);
+            assert_eq!(tap.release(ENTER), tapped);
+        }
+    });
+}
+
+#[test]
 fn control_moves_only_when_enter_goes_up_twice_with_no_other_key_between() {
-    use Tapped::{Nothing, Once, Takes};
+    use Tapped::{Kept, Nothing, Once, Takes};
     const ENTER: u32 = 36;
     const KEYPAD: u32 = 104;
     const LETTER: u32 = 38;
@@ -4733,6 +4833,7 @@ fn control_moves_only_when_enter_goes_up_twice_with_no_other_key_between() {
     let enter = |repeats: usize| {
         for _ in 0..=repeats {
             tap.press(ENTER, true);
+            tap.pass(ENTER);
         }
         tap.release(ENTER)
     };
@@ -4748,20 +4849,54 @@ fn control_moves_only_when_enter_goes_up_twice_with_no_other_key_between() {
     assert_eq!(tap.release(ENTER), Nothing);
     assert!(tap.forget());
     // Held for the program while another device takes control.
-    tap.press(ENTER, false);
+    assert!(!tap.press(ENTER, false));
     assert_eq!(enter(3), Once);
-    // Two lines typed by mistake.
-    tap.press(LETTER, false);
+    // An input method keeps one to itself, without a word: that was not for control.
+    assert!(!tap.press(ENTER, true));
+    assert_eq!(tap.release(ENTER), Kept);
+    assert_eq!([enter(0), enter(0)], [Once, Takes]);
+    assert_eq!(enter(0), Once);
+    // Two lines typed by mistake. The first key says that it has to start over.
+    assert!(tap.press(LETTER, false) && !tap.press(LETTER, false));
     assert_eq!(tap.release(LETTER), Nothing);
     assert_eq!(enter(0), Once);
     // A key that was down already goes up between.
     assert_eq!(tap.release(LETTER), Nothing);
-    tap.press(KEYPAD, true);
+    assert!(tap.press(KEYPAD, true));
+    tap.pass(KEYPAD);
     assert_eq!(tap.release(ENTER), Nothing);
     assert_eq!(tap.release(KEYPAD), Once);
     // The focus went elsewhere.
     assert!(tap.forget() && !tap.forget());
     assert_eq!(enter(0), Once);
+}
+
+#[test]
+fn who_typed_when_the_way_to_the_host_broke_hears_that_and_not_of_another_device() {
+    let state = |unsure, refusal: Option<&str>, told: Option<&Event>| {
+        let mut frame = Frame {
+            unsure,
+            refusal: refusal.map(Into::into),
+            ..Frame::default()
+        };
+        standing(&mut frame, told, true, false)
+    };
+    assert_eq!(state(false, None, None), Some(Event::ReadOnly));
+    assert_eq!(state(true, None, None), Some(Event::Unsure));
+    // It stays said when the next screen comes.
+    assert_eq!(state(false, None, Some(&Event::Unsure)), None);
+    assert_eq!(
+        state(false, Some("too old"), Some(&Event::Unsure)),
+        Some(Event::Refused("too old".into()))
+    );
+    // Also after a first Enter that led to nothing, until somebody asks for control.
+    let (viewer, _worker) = Viewer::pair().unwrap();
+    viewer.input.lock().unwrap().access = Access::ReadOnly;
+    assert_eq!(viewer.only_watches(), Event::ReadOnly);
+    viewer.input.lock().unwrap().unsure = true;
+    assert_eq!(viewer.only_watches(), Event::Unsure);
+    assert!(viewer.offer(Input::TakeOver));
+    assert_eq!(viewer.only_watches(), Event::ReadOnly);
 }
 
 #[test]
@@ -4864,9 +4999,7 @@ fn paste(clipboard: gdk::Clipboard, sender: &Rc<Viewer>, banner: &gtk::Button) {
     glib::spawn_future_local(async move {
         let text = glib::future_with_timeout(Duration::from_secs(3), read).await;
         let text = text.ok().flatten();
-        if !sender.update(|queue| queue.finish_paste(text))
-            && sender.input.lock().unwrap().access == Access::Writable
-        {
+        if sender.pasted(text) {
             banner.set_visible(true);
             gdk::Display::default().unwrap().beep();
         }
@@ -6494,6 +6627,23 @@ fn a_key_is_held_from_an_accepted_press_until_it_goes_up_or_the_keyboard_leaves(
 }
 
 #[test]
+fn a_host_finds_out_for_each_key_that_is_not_text_how_the_program_wants_it() {
+    let (viewer, _socket) = Viewer::pair().unwrap();
+    for (keyboard, whole_keys, goes) in [
+        (0, false, [false, false]),
+        // The screen can be older than what the program asked for.
+        (0, true, [false, true]),
+        (1, true, [true, true]),
+        (1, false, [true, true]),
+    ] {
+        let mut inbox = viewer.input.lock().unwrap();
+        (inbox.keyboard, inbox.whole_keys) = (keyboard, whole_keys);
+        drop(inbox);
+        assert_eq!([true, false].map(|text| viewer.goes_whole(text)), goes);
+    }
+}
+
+#[test]
 fn a_program_that_stopped_asking_for_whole_keys_gets_the_usual_bytes() {
     let mut cmd = Command::new("/bin/sh");
     cmd.args([
@@ -6696,7 +6846,7 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
     let tell = notify.clone();
     im.connect_commit(move |_, s| {
         if sender.watches() {
-            return tell(Event::ReadOnly);
+            return tell(sender.only_watches());
         }
         if sender.input.lock().unwrap().access != Access::Writable {
             gdk::Display::default().unwrap().beep();
@@ -6715,7 +6865,7 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
                 .and_then(|e| e.downcast_ref::<gdk::KeyEvent>())
                 && event.event_type() == gdk::EventType::KeyPress
                 && types(event.keyval(), s)
-                && sender.keyboard() != 0
+                && sender.goes_whole(true)
             {
                 input = sender.whole(event, gdk::Key::VoidSymbol, s, input);
             }
@@ -6727,6 +6877,13 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
         }
     });
     let tap = Rc::new(Tap::default());
+    let (begun, viewer, tell) = (tap.clone(), tx.clone(), notify.clone());
+    let forget: Rc<dyn Fn()> = Rc::new(move || {
+        if begun.forget() && viewer.watches() {
+            tell(viewer.only_watches());
+        }
+    });
+    forget_composed(&im, &forget);
     let sender = tx.clone();
     let tell = notify.clone();
     let screen = visible.clone();
@@ -6734,12 +6891,16 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
         // Before the input method, which keeps some keys to itself.
         let all = gtk::EventControllerKey::new();
         all.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let (pressed, viewer) = (tap.clone(), tx.clone());
+        let (pressed, viewer, tell) = (tap.clone(), tx.clone(), notify.clone());
         all.connect_key_pressed(move |all, key, code, state| {
             let event = all.current_event();
             let event = event.and_then(|e| e.downcast::<gdk::KeyEvent>().ok());
-            if !event.is_some_and(|key| key.is_modifier()) {
-                pressed.press(code, viewer.watches() && takes_over(key, state));
+            // Also a shortcut that no other handler tells of.
+            if !event.is_some_and(|key| key.is_modifier())
+                && pressed.press(code, viewer.watches() && takes_over(key, state))
+                && viewer.watches()
+            {
+                tell(viewer.only_watches());
             }
             glib::Propagation::Proceed
         });
@@ -6747,7 +6908,8 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
         all.connect_key_released(move |_, _, code, _| match released.release(code) {
             Tapped::Nothing => (),
             Tapped::Once if viewer.watches() => tell(Event::Again),
-            Tapped::Once => (),
+            Tapped::Kept if viewer.watches() => tell(viewer.only_watches()),
+            Tapped::Once | Tapped::Kept => (),
             Tapped::Takes => {
                 viewer.take_over();
             }
@@ -6787,8 +6949,9 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
         if sender.watches() {
             let event = controller.current_event();
             let event = event.and_then(|e| e.downcast::<gdk::KeyEvent>().ok());
-            if pressed.0.get().is_none() && !event.is_some_and(|key| key.is_modifier()) {
-                tell(Event::ReadOnly);
+            pressed.pass(code);
+            if pressed.taking.get().is_none() && !event.is_some_and(|key| key.is_modifier()) {
+                tell(sender.only_watches());
             }
             return glib::Propagation::Stop;
         }
@@ -6813,7 +6976,7 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
         if let Some(event) = event
             .as_ref()
             .and_then(|e| e.downcast_ref::<gdk::KeyEvent>())
-            && sender.keyboard() != 0
+            && sender.goes_whole(false)
         {
             input = sender.whole(event, key, "", input);
         }
@@ -6829,12 +6992,9 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
     });
     let sender = tx.clone();
     let focus = gtk::EventControllerFocus::new();
-    let tell = notify.clone();
     focus.connect_leave(move |_| {
         sender.let_go();
-        if tap.forget() && sender.watches() {
-            tell(Event::ReadOnly);
-        }
+        forget();
     });
     area.add_controller(focus);
     let finished = Cell::new(false);
