@@ -251,6 +251,44 @@ mod tests {
     }
 
     #[test]
+    fn moving_the_mouse_as_the_shell_ends_is_no_failed_key() -> Result<()> {
+        use crate::{ACK, E, HAND, Req, Tx, mpsc};
+        use std::{
+            os::unix::net::UnixStream,
+            sync::{Arc, atomic::AtomicBool},
+        };
+        let mut owner = crate::new_owner(
+            Execution::spawn(Command::new("/bin/cat"))?,
+            [1; 16],
+            [2; 32],
+        );
+        owner.lease = Some(([3; 32], Instant::now() + Duration::from_secs(9)));
+        let (queue, answers) = mpsc::sync_channel(4);
+        let (signal, _wake) = UnixStream::pair()?;
+        let signal = Arc::new(signal);
+        let tx = Tx { queue, signal };
+        let ask = |owner: &mut crate::Owner, hand: &Hand, inc| {
+            let ask = Req {
+                op: HAND,
+                inc,
+                key: [3; 32],
+                data: serde_json::to_vec(hand).unwrap(),
+            };
+            owner.call(ask, &tx, Arc::new(AtomicBool::new(true)), None)
+        };
+        owner.absorb(E::Eof)?;
+        // It was under way with the permit that the end took back.
+        for hand in [mouse(35, 7), Hand::Wheel(1)] {
+            ask(&mut owner, &hand, [1; 16])?;
+            assert_eq!(answers.try_recv().unwrap()[4], ACK);
+        }
+        // A click means something, and so does another terminal.
+        assert!(ask(&mut owner, &mouse(0, 7), [1; 16]).is_err());
+        assert!(ask(&mut owner, &mouse(35, 7), [9; 16]).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn only_movement_and_the_wheel_may_get_lost() {
         for (hand, passes) in [
             (mouse(0, 1), false),

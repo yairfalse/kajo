@@ -1008,19 +1008,22 @@ pub(super) fn bridge(
     }
     result
 }
+/// How soon an owner is asked again for what the program tells its tab.
+const ASK_AGAIN: Duration = Duration::from_millis(100);
 /// Passes on what the program tells its tab, for as long as both ends are there. An owner that
 /// an older Kajo started refuses to say, and then the tab shows what it did before.
 fn relay_signs(dir: &Path, inc: [u8; 16], out: &Mutex<RelayOutput<impl Write>>) -> Result<()> {
     loop {
         let mut owner = UnixStream::connect(dir.join("socket"))?;
         io::peer(&owner)?;
-        Req {
+        let ask = Req {
             op: SIGNS,
             key: [0; 32],
             inc,
             data: vec![],
-        }
-        .write(&mut owner)?;
+        };
+        // One with too many calls says so and hangs up, perhaps before it was asked.
+        let _ = ask.write(&mut owner);
         while let Ok((kind, _, b)) = super::protocol::read(&mut owner) {
             match kind {
                 SIGNS => emit(out, SIGNS, 0, &b)?,
@@ -1029,7 +1032,7 @@ fn relay_signs(dir: &Path, inc: [u8; 16], out: &Mutex<RelayOutput<impl Write>>) 
             }
         }
         // It could not keep up, or is busy. If it is gone, there is no socket soon.
-        thread::sleep(Duration::from_millis(500));
+        thread::sleep(ASK_AGAIN);
     }
 }
 /// Reads for this viewer, apart from the commands, so that neither waits for the other.
@@ -1193,9 +1196,10 @@ fn relay_view(
                 return false;
             }
             Ok((k, n, p)) if k == ROWS || k == END => {
-                // A pane stops reading at the end. What the program told its tab comes first.
+                // A pane stops reading at the end. What the program told its tab comes first,
+                // also if the owner has to be asked for it again.
                 if k == END {
-                    let _ = unheard.recv_timeout(Duration::from_millis(300));
+                    let _ = unheard.recv_timeout(ASK_AGAIN * 10);
                 }
                 if emit(out, k, n, &p).is_err() {
                     return false;
@@ -3886,11 +3890,10 @@ mod final_frames {
             .unwrap();
         let w = relay.stdin.take();
         let fd = w.as_ref().unwrap().as_raw_fd();
-        // As large as they usually are, also for somebody who has very many.
-        unsafe {
+        let size = unsafe {
             assert_ne!(libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK), -1);
-            assert!(libc::fcntl(fd, libc::F_SETPIPE_SZ, 65536) >= 65536);
-        }
+            libc::fcntl(fd, libc::F_GETPIPE_SZ)
+        };
         let (mut pane, mut push) = hosted(Some(Link { child: relay, w }));
         push(ACK, 0, b"controller".to_vec());
         let frame = pane.read_frame().unwrap().unwrap();
@@ -3917,8 +3920,11 @@ mod final_frames {
             pane.pointer(35, false, 1 + n % 80, 1).unwrap();
             pane.wheel(1).unwrap();
         }
-        // The longest paste, and what is typed after it.
-        pane.paste(&[b'a'; 8192 - b"paste:".len()]).unwrap();
+        // The longest paste, and what is typed after it. Somebody who has very many pipes
+        // gets small ones, which hold half of that.
+        let longest = 8192 - b"paste:".len();
+        pane.paste(&vec![b'a'; longest.min(size as usize - 4096)])
+            .unwrap();
         for _ in 0..8 {
             pane.press(&key, None).unwrap();
         }
@@ -4780,6 +4786,8 @@ mod relay_status {
             let relay = scope.spawn(|| relay_signs(&dir, [1; 16], &out));
             for answers in [
                 vec![(ERR, crate::BUSY)],
+                // It hangs up without a word.
+                vec![],
                 vec![(SIGNS, b"{}".as_slice()), (END, b"")],
                 // One that an older Kajo started.
                 vec![(ERR, crate::UNSUPPORTED.as_bytes())],
@@ -4796,7 +4804,7 @@ mod relay_status {
                 for (kind, said) in &answers {
                     owner.write_all(&crate::frame(*kind, 0, said))?;
                 }
-                if answers[0].0 != ERR {
+                if answers.len() == 2 {
                     break;
                 }
             }
