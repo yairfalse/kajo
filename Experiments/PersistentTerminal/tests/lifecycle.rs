@@ -696,7 +696,7 @@ fn a_terminal_keeps_as_many_lines_as_it_was_told_when_it_began() -> R<()> {
     assert_eq!(kept("none", &["--lines", "0"], 9000)?.0, 0);
     // Viewers count lines in 16 bits, so there is an end to it, before that count is full.
     let (most, _) = kept("most", &["--lines", "4000000000"], 70_000)?;
-    assert!((60_000..65_535).contains(&most), "{most}");
+    assert!((60_000..61_000).contains(&most), "{most}");
     let here = l.d.to_str().unwrap();
     for wrong in [
         &["wrong", here, "--lines", ""][..],
