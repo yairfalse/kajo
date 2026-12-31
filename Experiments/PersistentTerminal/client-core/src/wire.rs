@@ -53,27 +53,7 @@ impl View {
     }
 
     pub(crate) fn apply_tracked(&mut self, p: &[u8]) -> Result<RowSet, &'static str> {
-        if p.len() < 20 {
-            return Err("metadata");
-        }
-        let mut m = [0; 10];
-        for (i, c) in p[..20].chunks_exact(2).enumerate() {
-            m[i] = u16::from_le_bytes(c.try_into().unwrap())
-        }
-        let mut data = &p[20..];
-        let mut updates = Vec::new();
-        while !data.is_empty() {
-            if data.len() < 6 {
-                return Err("row header");
-            }
-            let y = u16::from_le_bytes(data[..2].try_into().unwrap());
-            let n = u32::from_le_bytes(data[2..6].try_into().unwrap()) as usize;
-            if updates.len() >= usize::from(LOCAL_LIMIT[1]) || n > data.len() - 6 {
-                return Err("row bounds or duplicate");
-            }
-            updates.push((y, &data[6..6 + n]));
-            data = &data[6 + n..];
-        }
+        let (m, updates) = parts(p)?;
         self.commit(m, updates)
     }
 
@@ -123,6 +103,32 @@ impl View {
         }
         Ok(changed)
     }
+}
+/// The metadata and the rows of an update, as `delta` joins them.
+#[allow(clippy::type_complexity)]
+pub fn parts(p: &[u8]) -> Result<([u16; 10], Vec<(u16, &[u8])>), &'static str> {
+    if p.len() < 20 {
+        return Err("metadata");
+    }
+    let mut m = [0; 10];
+    for (i, c) in p[..20].chunks_exact(2).enumerate() {
+        m[i] = u16::from_le_bytes(c.try_into().unwrap())
+    }
+    let mut data = &p[20..];
+    let mut rows = Vec::new();
+    while !data.is_empty() {
+        if data.len() < 6 {
+            return Err("row header");
+        }
+        let y = u16::from_le_bytes(data[..2].try_into().unwrap());
+        let n = u32::from_le_bytes(data[2..6].try_into().unwrap()) as usize;
+        if rows.len() >= usize::from(LOCAL_LIMIT[1]) || n > data.len() - 6 {
+            return Err("row bounds or duplicate");
+        }
+        rows.push((y, &data[6..6 + n]));
+        data = &data[6 + n..];
+    }
+    Ok((m, rows))
 }
 pub fn delta(m: [u16; 10], rows: &[(u16, Vec<u8>)]) -> Vec<u8> {
     let mut p = Vec::with_capacity(20 + rows.iter().map(|(_, r)| 6 + r.len()).sum::<usize>());

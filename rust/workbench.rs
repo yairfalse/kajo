@@ -396,6 +396,10 @@ pub struct WorkSession {
     pub intent: Option<String>,
     pub scope: Vec<String>,
     pub started_at: u64,
+    /// The system's record of when `pid` started. Toimija leaves out a session whose `pid`
+    /// started at another time; one without this record it cannot tell from its successor.
+    #[serde(default, skip_serializing)]
+    pub pid_start: Option<u64>,
     pub liveness: String,
     pub pid_check: String,
 }
