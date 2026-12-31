@@ -773,7 +773,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
                     {
                         let typed = match op {
                             INPUT | KEY | MOUSE => true,
-                            HAND => !serde_json::from_slice(&b).is_ok_and(|h: Hand| h.passes()),
+                            HAND => !serde_json::from_slice(&b).is_ok_and(|h: Hand| !h.typed()),
                             _ => false,
                         };
                         if pane && !warned_unsent && typed {
