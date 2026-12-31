@@ -318,6 +318,9 @@ final class Painter {
         strike = CTFontGetXHeight(font) / 2
     }
 
+    /// The one it was made with.
+    var font: CTFont { fonts[0] }
+
     /// The size of a screen, in points.
     func size(of screen: Screen) -> CGSize {
         CGSize(width: CGFloat(screen.columns) * cell.width, height: CGFloat(screen.rows) * cell.height)

@@ -139,6 +139,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             frame: CGRect(x: 0, y: 0, width: 10, height: 10), font: Look.terminal(typeSize) as CTFont,
             scale: UIScreen.main.scale)
         super.init(nibName: nil, bundle: nil)
+        paint(in: typeSize)
     }
 
     required init?(coder: NSCoder) { nil }
@@ -354,10 +355,12 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         (wellWidth, wellRoom) = (well.bounds.width, room)
         whole = min(1, wellWidth / painted.width)
         // Two fingers reach every size, and the whole screen where it is wider than the phone.
-        well.minimumZoomScale = whole < 1 ? whole : TypeSize.steps.first! / typeUsed.points
+        well.minimumZoomScale = min(whole, TypeSize.steps.first! / typeUsed.points)
         well.maximumZoomScale = TypeSize.steps.last! / typeUsed.points
         well.zoomScale = zoom == .whole ? whole : 1
         settle()
+        // As many of the rows above as this room shows.
+        placeAbove()
     }
 
     /// A change of what the screen holds moves into place instead of jumping.
@@ -386,17 +389,23 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             x: (at.x / well.zoomScale - margin) / cell.width, y: (at.y / well.zoomScale - margin) / cell.height)
     }
 
-    /// Paints in the size that was set, as far as this screen can have it.
+    /// Every screen that comes is painted in this size, or in the largest it can have.
+    private func paint(in size: TypeSize) {
+        drawing.withLock {
+            terminal.model.use { Look.terminal(size.within(columns: $0, rows: $1)) as CTFont }
+        }
+    }
+
+    /// Shows in the size that was set, as far as this screen can have it.
     private func retype() {
         let used = grid.map { typeSize.within(columns: $0.columns, rows: $0.rows) } ?? typeSize
         let corner = self.corner, stays = !follows
+        paint(in: typeSize)
         if used != typeUsed {
             typeUsed = used
-            let font = Look.terminal(used) as CTFont
-            drawing.withLock { terminal.model.use(font) }
-            aboveView.use(font)
-            terminal.fit()
+            aboveView.use(Look.terminal(used) as CTFont)
         }
+        terminal.fit()
         (wellWidth, zoom, follows) = (0, .typed, !stays)
         view.setNeedsLayout()
         view.layoutIfNeeded()
@@ -531,15 +540,21 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
 
     func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
         guard scrollView === well else { return }
-        // A wide screen has no step between the smallest and the whole of it.
-        let points = scale * typeUsed.points, least = TypeSize.steps[0]
-        if whole < 1, scale <= whole || points - whole * typeUsed.points < least - points {
-            zoom = .whole
-            well.zoomScale = whole
-            settle()
-        } else {
-            setType(TypeSize(points))
-        }
+        let all = whole < 1 && scale <= whole
+        guard let size = TypeSize.left(
+            at: scale * typeUsed.points, whole: whole < 1 ? whole * typeUsed.points : nil)
+        else { return showWhole() }
+        // The size in use can be smaller than the one that was set: that stays set.
+        if size == typeUsed { retype() } else { setType(size) }
+        // A cell has whole pixels, so its columns can be a little wider than its points say.
+        guard all, whole < 1 else { return }
+        if let next = typeSize.stepped(-1) { setType(next) } else { showWhole() }
+    }
+
+    private func showWhole() {
+        zoom = .whole
+        well.zoomScale = whole
+        settle()
     }
 
     /// A double tap: the whole screen, or reading size again where it was tapped.
@@ -755,7 +770,11 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         grid = (columns, rows)
         above.saw(sequence: sequence)
         sawAbove(count, sameWidth: sameWidth)
-        if typeSize.within(columns: columns, rows: rows) != typeUsed { retype() }
+        if typeSize.within(columns: columns, rows: rows) != typeUsed {
+            // It was painted in that already.
+            terminal.fit()
+            retype()
+        }
         if scrolls != self.scrolls {
             self.scrolls = scrolls
             runway.on = scrolls
@@ -1220,6 +1239,14 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     }
 }
 
+/// The most pixels that were painted at once, seen on the painting thread.
+private final class Most: @unchecked Sendable {
+    private let lock = NSLock()
+    private var most: CGFloat = 0
+    var pixels: CGFloat { lock.withLock { most } }
+    func saw(_ pixels: CGFloat) { lock.withLock { most = max(most, pixels) } }
+}
+
 /// The draft's editor. The keyboard's Return runs the line, and on an empty draft Backspace
 /// is for the line in the terminal.
 private final class CommandLineView: UITextView {
@@ -1454,13 +1481,27 @@ extension WatchController {
         row = corner.y
         scrollViewDidEndZooming(well, with: terminal, atScale: well.zoomScale)
         try expect(TypeSize(18), "Two fingers")
-        // As far as they go: the whole width, and that is not remembered.
-        well.zoomScale = 0.01
-        scrollViewDidEndZooming(well, with: terminal, atScale: well.zoomScale)
-        guard whole < 1, abs(painted.width * well.zoomScale - well.bounds.width) < 1, typeSize == TypeSize(18) else {
-            throw Failure(why: "Not the whole width: \(painted.width) at \(well.zoomScale) in \(well.bounds.width)")
+        // As far as all columns are in view, and as far as they go. Where a step makes them fit,
+        // it is that one, and remembered. Else it is the whole width, and that is not.
+        let fits = whole * typeUsed.points >= TypeSize.steps[0]
+        for far in [false, true] {
+            setType(TypeSize(18))
+            view.layoutIfNeeded()
+            guard whole < 1 else { throw Failure(why: "Not wider than the phone: \(painted.width)") }
+            well.zoomScale = far ? 0.01 : whole
+            // The fingers hold the first row, so that no row comes into view that is not here yet.
+            well.contentOffset.y = (row * terminal.model.cell.height + TerminalView.margin) * well.zoomScale
+            scrollViewDidEndZooming(well, with: terminal, atScale: well.zoomScale)
+            view.layoutIfNeeded()
+            guard painted.width * well.zoomScale < well.bounds.width + 1,
+                  fits ? well.zoomScale == 1 && typeSize.points < 18 && (!far || typeSize == TypeSize(8))
+                    : typeSize == TypeSize(18) && painted.width * well.zoomScale > well.bounds.width - 1,
+                  typeUsed == typeSize, store.typeSize(usual: 1) == typeSize
+            else {
+                throw Failure(why: "Not all columns: \(painted.width) at \(well.zoomScale) in \(well.bounds.width), "
+                    + "\(typeSize), a step fits: \(fits)")
+            }
         }
-        row = corner.y
         setType(usual)
         try expect(usual, "The size from before")
     }
@@ -1919,8 +1960,28 @@ extension WatchController {
         else {
             throw Failure(why: "A wide screen: \(terminal.bounds) at \(terminal.contentScaleFactor), painted at \(coarse)")
         }
+        // The largest screen there is, with the largest type: it never is painted in that, not
+        // even once, and what was set is kept.
+        let (set, model) = (typeSize, terminal.model)
+        setType(TypeSize(20))
+        let most = Most()
+        let told = model.changed
+        drawing.withLock {
+            model.changed = {
+                if let (size, scale) = model.painted { most.saw(size.width * scale * size.height * scale) }
+                told()
+            }
+        }
         fputs("watch: wide\n", stderr)
-        try await wait("a usual screen") { self.grid ?? (0, 0) != (251, 58) && terminal.contentScaleFactor == fine }
+        try await wait("the largest screen") { self.grid ?? (0, 0) == (512, 256) && self.typeUsed == TypeSize(12) }
+        view.layoutIfNeeded()
+        drawing.withLock { model.changed = told }
+        guard typeSize == TypeSize(20), most.pixels > 10_000_000, most.pixels <= 16_000_000,
+              abs(terminal.bounds.width - 2 * TerminalView.margin - 512 * model.cell.width) < 0.5
+        else { throw Failure(why: "The largest screen: \(most.pixels) pixels at once, \(terminal.bounds), \(typeSize)") }
+        setType(set)
+        fputs("watch: largest\n", stderr)
+        try await wait("a usual screen") { self.grid ?? (0, 0) != (512, 256) && terminal.contentScaleFactor == fine }
         try await wait("what happened, and a way to go on") {
             composing.outcome.contains("Another device may have taken it") && offered()
         }

@@ -68,7 +68,16 @@ final class Session {
 /// between screens; a view takes an image of it when it draws, on its own thread.
 final class ScreenModel {
     /// Paints at the scale of the display. A larger screen has cells of another size: see `cell`.
-    private(set) var painter: Painter
+    var painter: Painter {
+        lock.lock()
+        defer { lock.unlock() }
+        return sharp
+    }
+    private var sharp: Painter
+    /// The font for a screen of so many columns and rows, asked before one of another size is
+    /// painted, on that thread: the largest screens may have to have smaller type.
+    private var font: (Int, Int) -> CTFont
+    private var sized = (columns: -1, rows: -1)
     /// The most pixels of one screen. A larger one is painted more coarsely, so that a
     /// desktop's window does not take all the memory of a phone, which holds every screen
     /// three times: here, as the painter's rows and in the view.
@@ -109,19 +118,31 @@ final class ScreenModel {
     }
 
     init(font: CTFont, scale: CGFloat, theme: Theme = Theme(), most: CGFloat = .infinity) {
-        painter = Painter(font: font, scale: scale, theme: theme)
-        (brush, self.most) = (painter, most)
+        sharp = Painter(font: font, scale: scale, theme: theme)
+        (brush, self.most, self.font) = (sharp, most, { _, _ in font })
     }
 
     /// Paints with this font from now on, also the screen there is.
-    func use(_ font: CTFont) {
+    func use(_ font: @escaping (_ columns: Int, _ rows: Int) -> CTFont) {
         lock.lock()
-        painter = Painter(font: font, scale: painter.scale, theme: painter.theme)
-        // A coarse one from before would have the old font.
-        let was = canvas
-        (brush, canvas, paintedScreen) = (painter, nil, nil)
+        (self.font, sized) = (font, (-1, -1))
+        let was = canvas != nil
+        choose(for: screen)
+        let gone = was && canvas == nil
         lock.unlock()
-        if was != nil, !paintFailed { paintFailed = !paint(screen) }
+        if gone, !paintFailed { paintFailed = !paint(screen) }
+    }
+
+    /// The font for this screen. With another one than before nothing painted is left. The
+    /// caller has the lock.
+    private func choose(for screen: Screen) {
+        guard sized != (screen.columns, screen.rows) else { return }
+        sized = (screen.columns, screen.rows)
+        let font = self.font(screen.columns, screen.rows)
+        guard !CFEqual(font, sharp.font) else { return }
+        sharp = Painter(font: font, scale: sharp.scale, theme: sharp.theme)
+        // A coarse one from before would have the old font.
+        (brush, canvas, paintedScreen) = (sharp, nil, nil)
     }
 
     /// Pixels per point of the last painted screen.
@@ -175,7 +196,8 @@ final class ScreenModel {
 
     private func paint(_ screen: Screen) -> Bool {
         lock.lock()
-        let next = painter.within(most, for: screen, last: brush)
+        choose(for: screen)
+        let next = sharp.within(most, for: screen, last: brush)
         let size = next.size(of: screen)
         let (w, h) = (Int(size.width * next.scale), Int(size.height * next.scale))
         guard w > 0, h > 0 else {
