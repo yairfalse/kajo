@@ -1226,8 +1226,7 @@ mod tests {
         host.draw(false);
         let mut desk = Desk::new(1, &mut host);
         let up = |desk: &mut Desk, host: &mut Host, by| {
-            desk.look
-                .ask(Act::Scroll(by * i32::from(crate::execution::ROW)));
+            desk.look.ask(Act::Scroll(by * crate::execution::ROW));
             desk.settle(host);
             desk.look.view(host.frame)
         };
