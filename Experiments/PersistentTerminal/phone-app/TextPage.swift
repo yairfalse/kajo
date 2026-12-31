@@ -14,11 +14,13 @@ final class TextController: Page, UITextViewDelegate {
 
     override var name: String { "Text" }
 
+    private let size: TypeSize
+
     /// It is the terminal's, so it is on Ink as well.
     override var onPaper: Bool { false }
 
-    init(_ reading: Reading, of called: String, when: String, old: String?) {
-        (self.reading, self.called, self.when, self.old) = (reading, called, when, old)
+    init(_ reading: Reading, of called: String, when: String, old: String?, in size: TypeSize) {
+        (self.reading, self.called, self.when, self.old, self.size) = (reading, called, when, old, size)
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -28,7 +30,7 @@ final class TextController: Page, UITextViewDelegate {
         super.viewDidLoad()
         index.set("Kajo / Text", right: when)
         let shown = NSMutableAttributedString(
-            string: reading.text, attributes: [.font: Look.mono(14), .foregroundColor: Look.text])
+            string: reading.text, attributes: [.font: Look.mono(max(14, size.points)), .foregroundColor: Look.text])
         // Only what is written out as a web address; a tap opens it in the browser.
         for link in reading.links { shown.addAttribute(.link, value: link.address, range: link.range) }
         words.attributedText = shown
