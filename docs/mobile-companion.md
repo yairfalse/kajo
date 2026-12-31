@@ -38,7 +38,25 @@ the text of the screen as it is at that moment: rows that run on are one line, t
 was pressed is selected, and one tap copies it, or all of it. Opening it lets go of control
 and of what waits for it, as leaving the terminal does; the draft stays. The text of a
 screen that is not live says so. Only a web address that is written out can be tapped, and
-it opens in the browser. What has scrolled away is not there yet.
+it opens in the browser. The rows above the screen that were read are in it too.
+
+Above a shell's screen are the rows its host keeps, and the same finger, keys and VoiceOver
+actions go there. That is reading: it needs no control and changes nothing for others. The
+host tells their number with each screen, and the app reads those in view in pages, each
+overlapping what it has, since an answer is valid for one state of the terminal only: where
+the overlap differs, what was read is forgotten, never joined. A row still on its way is a
+dot, never an empty line; while a program prints without a pause, dots can stay. Output
+does not move the rows being read, and typing goes back to the screen. They are text
+without colours. Without a connection, what is
+being read stays.
+
+A host keeps 512 KiB of them, often fewer than a thousand rows, and drops hundreds of the
+oldest at once. When the app sees fewer rows, it goes back to the screen, as it cannot tell
+where those being read are now. As many rows can still be others, so what was read is kept
+only while it is being read: back at the screen it is forgotten, and scrolling up reads
+again. Within one reading, each page after new output overlaps the known rows by half, and
+rows that are all alike prove nothing (`client-core/src/earlier.rs`). The text page puts
+them before the screen only where they were found to fit to it.
 
 A program that fills the screen or follows the mouse, as Claude Code and `less` do, scrolls
 by itself, and the host keeps no rows of it. Over one, a finger that goes up or down turns

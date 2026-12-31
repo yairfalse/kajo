@@ -34,6 +34,7 @@
         "Experiments/PersistentTerminal/client-binding/src/session.rs",
         "Experiments/PersistentTerminal/client-binding/src/tests.rs",
         "Experiments/PersistentTerminal/client-core/Cargo.toml",
+        "Experiments/PersistentTerminal/client-core/src/earlier.rs",
         "Experiments/PersistentTerminal/client-core/src/lib.rs",
         "Experiments/PersistentTerminal/client-core/src/protocol.rs",
         "Experiments/PersistentTerminal/client-core/src/reader.rs",

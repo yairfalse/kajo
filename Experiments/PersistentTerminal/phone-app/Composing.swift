@@ -638,7 +638,7 @@ struct Composing {
             case .foreground, .stop: again = .infinity
             }
             gaveUp = event.retry == .stop
-        case .none:
+        case .earlier, .none:
             break
         }
         return left

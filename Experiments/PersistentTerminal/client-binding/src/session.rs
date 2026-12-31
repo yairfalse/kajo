@@ -3,7 +3,8 @@
 //! file only carries frames between a relay and the core and turns the core's state
 //! into events.
 use kajo_client_core::{
-    protocol::{self, CAPS, ControlRefusal, FEATURES, INPUT, KEY, RENEW, SIZE},
+    earlier::{self, Earlier},
+    protocol::{self, CAPS, ControlRefusal, FEATURES, HistoryPage, INPUT, KEY, RENEW, SIZE},
     session::{Event, Intent, Reason, Retry, Role, Session as Core},
     submit::Shown,
     view,
@@ -66,6 +67,10 @@ struct State {
     handle: String,
     search: Option<String>,
     history: Option<Value>,
+    /// The rows above the screen that were read for the app, and whether the page that is
+    /// on its way is one of them.
+    earlier: Earlier,
+    above: bool,
     last_was_history: bool,
     /// Nothing more will arrive, and why.
     gone: Option<String>,
@@ -285,7 +290,30 @@ impl Session {
             return Err("read the previous history page first".into());
         }
         let request = st.core.history.request(older, limit)?;
-        st.search = query;
+        (st.above, st.search) = (false, query);
+        drop(st);
+        self.send(protocol::PAGE, &request.encode())
+    }
+
+    /// The next page of what is above the screen, if the app does not have it all yet.
+    fn earlier(&self, intent: &Value) -> Result<(), String> {
+        let top = intent["from"].as_u64().and_then(|n| u32::try_from(n).ok());
+        let top = top.ok_or("the first row of interest is missing")?;
+        let mut st = lock(&self.shared.0);
+        let view::Status::Live { seq } = st.core.replica.status() else {
+            return Err("the screen is not live".into());
+        };
+        // The app asks again after each page and each screen, so one at a time is enough.
+        if st.history.is_some() || st.core.history.waiting() {
+            return Ok(());
+        }
+        let anew = intent["anew"].as_bool().unwrap_or(false);
+        let Some((before, limit)) = st.earlier.next(top, anew) else {
+            return Ok(());
+        };
+        let cut = (seq, earlier::above(&st.core.replica.grid().meta));
+        let request = st.core.history.above(cut, before, limit)?;
+        (st.above, st.search) = (true, None);
         drop(st);
         self.send(protocol::PAGE, &request.encode())
     }
@@ -385,8 +413,9 @@ impl Session {
                 self.send(SIZE, &[cols.to_le_bytes(), rows.to_le_bytes()].concat())
             }
             Some("scroll") => self.scroll(intent),
+            Some("earlier") => self.earlier(intent),
             _ => Err(
-                "unknown act: use capabilities, history, search, control, release, submit, key, resize or scroll"
+                "unknown act: use capabilities, history, search, control, release, submit, key, resize, scroll or earlier"
                     .into(),
             ),
         }
@@ -526,6 +555,10 @@ impl State {
             Event::Page => {
                 // A browse can be followed by a search on the next page.
                 if let Some(page) = self.core.history.receive(&p, Some(&self.core.replica)) {
+                    if std::mem::take(&mut self.above) {
+                        self.history = Some(self.known(page));
+                        return;
+                    }
                     let result = page.and_then(|page| {
                         let hits = self
                             .search
@@ -570,7 +603,11 @@ impl State {
                 self.push(json!({"event": "role", "role": role}));
             }
             Event::Receipt => self.push(receipt(self.core.composer.shown(), Some(seq))),
-            Event::Screen | Event::End => self.screen = true,
+            Event::Screen => {
+                self.earlier.saw(seq, &self.core.replica.grid().meta);
+                self.screen = true;
+            }
+            Event::End => self.screen = true,
             Event::Refusal(code) => {
                 let mut event = json!({"event":"refused", "why":clean(&p)});
                 match code {
@@ -590,6 +627,22 @@ impl State {
             }
             Event::Lost(reason, why) => self.finish(reason, &clean(why.as_bytes()), sending),
         }
+    }
+
+    fn known(&mut self, page: Result<HistoryPage, protocol::HistoryError>) -> Value {
+        let page = match page {
+            Err(protocol::HistoryError::Expired) => {
+                return json!({"event":"earlier", "status":"expired"});
+            }
+            Err(protocol::HistoryError::Unavailable) => {
+                return json!({"event":"earlier", "status":"unavailable"});
+            }
+            Ok(page) => page,
+        };
+        let known = self.earlier.take(&page);
+        let (lines, wraps): (Vec<_>, Vec<_>) = known.rows.into_iter().unzip();
+        json!({"event":"earlier", "status":"ready", "sequence":page.sequence, "fresh":known.fresh,
+            "newest":known.newest, "start":known.start, "lines":lines, "wraps":wraps})
     }
 
     fn broken(&mut self, why: &str) {
@@ -671,6 +724,7 @@ fn screen(
         "alternate_screen": meta[4] == 1,
         "cursor_visible": meta[5] == 1,
         "scrolls": protocol::scrolls(&meta),
+        "above": earlier::above(&meta),
     });
     if let Some((frame, changed)) = delivery {
         event["frame"] = frame.into();
