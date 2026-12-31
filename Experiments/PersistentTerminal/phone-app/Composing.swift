@@ -283,6 +283,9 @@ struct Composing {
     /// screen has come, when the status line still says it is connecting.
     private var shown: SessionEvent.ScreenState?
     var ended: Bool { shown == .ended }
+    /// Its machine said that nobody can open this terminal again. How its program ended is
+    /// not known, and what is shown is the last that was seen, not a final screen.
+    private(set) var gone = false
 
     private mutating func sayRole() {
         guard let shown else { return }
@@ -663,6 +666,10 @@ struct Composing {
             if ended {
                 sayRole()
                 again = nil
+            } else if event.reason == .gone {
+                gone = true
+                again = nil
+                status = "This terminal is gone: \(Listing.said(event.why, or: "its machine does not have it any more"))"
             } else {
                 status = "Disconnected: \(Listing.said(event.why, or: "the connection ended"))"
                 if event.retry == .backoff { tryAgain() } else { again = .infinity }
@@ -878,6 +885,11 @@ enum Listing {
         return (windows, within)
     }
 
+    /// A JSON Boolean. JSONSerialization also bridges the numbers 0 and 1 to `Bool`.
+    private static func flag(_ value: Any?) -> Bool? {
+        (value as? NSNumber).flatMap { CFGetTypeID($0) == CFBooleanGetTypeID() ? $0.boolValue : nil }
+    }
+
     /// `whole` only where the machine read all of its terminals, warned of nothing and
     /// every entry is among the rows: only then is the number of rows a count. `listed`
     /// where it gave a list at all.
@@ -898,9 +910,11 @@ enum Listing {
         let rows: [Listed] = listed.compactMap { entry in
             guard let entry = entry as? [String: Any], let handle = entry["handle"] as? String else { return nil }
             func text(_ key: String, most: Int) -> String { plain(entry[key] as? String ?? "", most: most) }
+            // Of one whose state is unknown, its machine may know that nobody can open it again.
+            let state = entry["state"] is String ? text("state", most: 80) : "unknown"
             return Listed(
                 handle: handle, name: entry["name"] is String ? text("name", most: 80) : "(no name)",
-                state: entry["state"] is String ? text("state", most: 80) : "unknown",
+                state: state == "unknown" && flag(entry["lost"]) == true ? "gone" : state,
                 folder: text("cwd", most: 300), project: text("project", most: 80),
                 doing: within.removeValue(forKey: handle))
         }
@@ -920,11 +934,8 @@ enum Listing {
                 "\(missing) terminal\(missing == 1 ? " is" : "s are") not shown: the machine gave "
                     + "\(missing == 1 ? "it" : "them") no handle.")
         }
-        // JSONSerialization also bridges numeric zero to Bool(false).
         // Only the JSON Boolean false confirms a complete list.
-        let partial = (list["partial"] as? NSNumber).flatMap {
-            CFGetTypeID($0) == CFBooleanGetTypeID() ? $0.boolValue : nil
-        }
+        let partial = flag(list["partial"])
         if partial == true {
             notes.append(told ? "The machine could not read everything that is open." : "The machine could not read all of its terminals.")
         }

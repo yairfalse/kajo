@@ -71,6 +71,13 @@ has ended, it refuses, since an arrow would bring back an old command. An older 
 refuses it for programs that do not follow the mouse, such as `less`, and the app says that
 the program did not take it.
 
+A terminal whose Kajo stopped without ending it, as when its machine starts again, cannot be
+opened any more. Its machine knows: the socket is there and refuses, and the lock that the
+owner holds for its whole life is free. It says so beside the state, which stays "unknown",
+since a program can outlive its terminal. The app then shows it as gone, says why once, and
+does not try again; the page of all work counts it and neither offers nor swipes to it. An
+older helper does not say this, and the app tries again as before.
+
 The reader checks ten-second waits for the initial live or ended screen,
 control, a write and a receipt. Unrelated output does not extend them.
 Before a grant, a draft is local. Once submitted, a missing outcome is
@@ -113,7 +120,9 @@ hub: the phone puts the lists together itself.
 
 - A machine that does not answer keeps its last list, in grey, with the time it
   was last seen and the reason. Its terminals show no state, because nobody can
-  say. Only the whole list of its own machine says that a terminal is gone.
+  say. Only its own machine says that a terminal is gone: by name, and then that stays, for
+  every address of that machine and whatever list comes later, or by a new and whole list
+  without it.
 - The last lists (names, folders and projects of terminals, and of work its
   purpose, program, folder and start; never contents or a program's arguments) stay in the app's settings beside the list of machines, not in the
   Keychain. Forgetting a machine removes its list, and a machine that comes back

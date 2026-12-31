@@ -39,6 +39,8 @@ struct SessionEvent {
     }
     enum Refusal: String {
         case busy = "control-busy", lost = "lease-lost", previous = "previous-control"
+        /// Not a refusal of control: its machine has no such terminal any more.
+        case gone = "terminal-gone"
     }
     let raw: [String: Any]
     private(set) var frame: ScreenFrame?

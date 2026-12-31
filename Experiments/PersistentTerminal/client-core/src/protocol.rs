@@ -86,6 +86,9 @@ pub fn read_max(r: &mut impl Read, max: usize) -> io::Result<(u8, u64, Vec<u8>)>
     r.read_exact(&mut p)?;
     Ok((h[4], u64::from_le_bytes(h[5..13].try_into().unwrap()), p))
 }
+/// Beside an `ERR` that answers an attachment: the terminal is gone, so asking again does not
+/// help. An old client does not look at this and asks again.
+pub const GONE: u64 = 1;
 /// With ACQUIRE: also from a device that has control now. Only for a person who asked for
 /// exactly that. A relay that does not know it answers as if it were not there.
 pub const TAKE_OVER: &[u8] = b"take-over";

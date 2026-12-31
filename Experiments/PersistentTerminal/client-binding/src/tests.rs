@@ -875,6 +875,30 @@ fn control_its_refusal_and_its_release_are_events() {
 }
 
 #[test]
+fn a_terminal_that_is_gone_says_so_and_is_not_asked_for_again() {
+    for (number, retry, reason) in [
+        (1, "stop", json!("terminal-gone")),
+        (0, "backoff", json!(null)),
+    ] {
+        let (s, mut relay) = session();
+        expect(&mut relay, CAPS);
+        say(&mut relay, ERR, number, b"it cannot be opened any more");
+        let end = next(s);
+        assert_eq!(
+            (&end["event"], &end["retry"], &end["reason"], &end["why"]),
+            (
+                &json!("disconnected"),
+                &json!(retry),
+                &reason,
+                &json!("it cannot be opened any more")
+            ),
+            "{end}"
+        );
+        kajo_client_close(s);
+    }
+}
+
+#[test]
 fn a_gap_on_an_open_relay_disconnects_once_and_a_fresh_view_observes_without_replay() {
     let (s, mut relay) = session();
     attached(s, &mut relay, b"controller", Some(b"receipt-v1"));
@@ -1027,6 +1051,11 @@ fn a_command_refusal_keeps_the_view_live_and_a_valid_end_stays_final() {
     assert_eq!(closed["event"], "disconnected");
     assert_eq!(closed["retry"], "stop");
     assert_eq!(closed["why"], "terminal stream ended");
+    assert_eq!(
+        closed.get("reason"),
+        None,
+        "its final screen can be opened again"
+    );
     kajo_client_close(s);
 }
 

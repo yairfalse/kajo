@@ -100,10 +100,8 @@ final class HomeController: Page {
     }
 
     private func take(_ reply: [String: Any], to question: Int) {
-        if let answer = work.answer(reply, to: question, at: Date()) {
-            // Only a copy, to show when the machine is out of reach.
-            try? store.keepSeen(answer.seen, of: answer.machine)
-        }
+        // Only a copy, to show when the machine is out of reach.
+        for (machine, seen) in work.answer(reply, to: question, at: Date()) { try? store.keepSeen(seen, of: machine) }
         fill()
         (navigationController?.topViewController as? WatchController)?.roundChanged()
         #if targetEnvironment(simulator)
@@ -207,11 +205,28 @@ final class HomeController: Page {
             }
             list.addArrangedSubview(line)
         }
+        if let gone = host.seen?.gone, gone > 0 {
+            list.addArrangedSubview(Note(
+                "\(gone) terminal\(gone == 1 ? "" : "s") there can't be opened any more. "
+                    + "\(name) at the top of this list shows \(gone == 1 ? "it" : "them")."))
+        }
     }
 
     private func open(_ stop: Stop) {
-        let page = WatchController(stop, store: store, route: route, round: { [weak self] in self?.work.round ?? Round() })
+        let page = WatchController(
+            stop, store: store, route: route, round: { [weak self] in self?.work.round ?? Round() },
+            lost: { [weak self] in self?.lose($0) })
         navigationController?.pushViewController(page, animated: true)
+    }
+
+    /// The machine said it when the terminal was opened. No list and no shortcut leads there
+    /// again, also not while the machine is out of reach or after the app was closed.
+    private func lose(_ stop: Stop) {
+        for (machine, seen) in work.lose(stop) { try? store.keepSeen(seen, of: machine) }
+        if let (last, machine) = try? store.last(), last.handle == stop.handle, machine.hostKey == stop.machine.hostKey {
+            try? store.clearLast()
+        }
+        fill()
     }
 
     @objc private func clearShortcut() {
@@ -242,6 +257,8 @@ final class HomeController: Page {
             guard let question = self?.work.ask(machine) else { return { _ in } }
             return { [weak self] reply in self?.take(reply, to: question) }
         }
+        page.lost = { [weak self] in self?.lose($0) }
+        page.gone = { [weak self] in self?.work.gone(on: machine) ?? [] }
         navigationController?.pushViewController(page, animated: true)
     }
 }
@@ -291,7 +308,7 @@ extension HomeController {
         private let (lock, gate) = (NSLock(), DispatchSemaphore(value: 0))
         private var (next, held) = (false, false)
         var holding: Bool { lock.withLock { held } }
-        func theNext() { lock.withLock { next = true } }
+        func theNext() { lock.withLock { (next, held) = (true, false) } }
         func letGo() { gate.signal() }
         func pass() {
             let mine = lock.withLock {
@@ -391,6 +408,42 @@ extension HomeController {
         try await wait("the late answer") { taken > already }
         guard store.seen(machine) == newest, work.hosts[last.tag].seen == newest else {
             throw Failure(why: "an older answer took the place of a newer one")
+        }
+
+        // What a terminal's own page learned reaches this one, the lists that are kept and the
+        // shortcut to it.
+        guard let (last, on) = try store.last(), let stop = work.round.stops.first(where: { $0.handle == last.handle }) else {
+            throw Failure(why: "no last terminal")
+        }
+        open(stop)
+        guard let opened = navigation.viewControllers.last as? WatchController else { throw Failure(why: "not opened") }
+        opened.goneForCheck()
+        guard !work.round.stops.contains(where: stop.isSame), try store.last() == nil,
+              store.seen(on)?.rows.first(where: { $0.handle == stop.handle })?.isGone == true
+        else { throw Failure(why: "a terminal that is gone is still offered: \(work.round.stops)") }
+
+        // The same from a machine's own page, with a list that was asked for before.
+        navigation.popViewController(animated: false)
+        let home = Date()
+        try await wait("this page's answers once more") { answered(after: home) }
+        guard let once = list.arrangedSubviews.compactMap({ $0 as? Head }).last else { throw Failure(why: "no machine") }
+        once.sendActions(for: .touchUpInside)
+        guard let page = navigation.viewControllers.last as? TerminalsController else { throw Failure(why: "not the machine") }
+        let shown = taken
+        try await wait("the machine's own list") { taken > shown && navigation.transitionCoordinator == nil }
+        hold.theNext()
+        page.askForCheck()
+        // Before one is opened, which asks for the way there as well.
+        try await wait("its question to wait") { hold.holding }
+        guard let left = page.openOneLeft(), let watched = navigation.viewControllers.last as? WatchController else {
+            throw Failure(why: "nothing to open there")
+        }
+        watched.goneForCheck()
+        let heard = taken
+        hold.letGo()
+        try await wait("its late answer") { taken > heard }
+        guard !page.offers(left), !work.round.stops.contains(where: left.isSame) else {
+            throw Failure(why: "a late list brought \(left.name) back")
         }
     }
 
