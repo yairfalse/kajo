@@ -68,7 +68,13 @@ pub fn name_for(directory: &str) -> String {
         .file_name()
         .and_then(|name| name.to_str())
         .and_then(crate::deck::clean_title)
-        .unwrap_or_else(|| "shell".into());
+        .unwrap_or_default();
+    let name = match name.as_str() {
+        "" => "shell",
+        // The helper would take it for its option.
+        name if name == "--lines" || name.starts_with("--lines=") => &name[2..],
+        name => name,
+    };
     let end = (0..=name.len().min(NAME_LIMIT))
         .rev()
         .find(|end| name.is_char_boundary(*end))
@@ -76,10 +82,11 @@ pub fn name_for(directory: &str) -> String {
     name[..end].into()
 }
 
-/// Start a shell and return its handle. A failure can leave one running, so
-/// never retry; `list` shows what is there.
-pub fn create(host: &Path, name: &str, directory: &str) -> Result<String> {
-    let output = ask(host, &["create", name, directory])?;
+/// Start a shell that keeps this many lines of earlier output, and return its handle. A
+/// failure can leave one running, so never retry; `list` shows what is there.
+pub fn create(host: &Path, name: &str, directory: &str, lines: u32) -> Result<String> {
+    let lines = lines.to_string();
+    let output = ask(host, &["create", name, directory, "--lines", &lines])?;
     let handle = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if !is_handle(&handle) {
         return Err(Error::new("kajo-host did not name the shell it started."));
@@ -258,14 +265,14 @@ mod tests {
     #[test]
     fn a_new_shell_needs_a_real_handle_and_is_started_once() {
         let fake = Fake::new("lasting-new", &format!("echo '{}'", handle('1')));
-        assert_eq!(create(&fake.host(), "a b", "/").unwrap(), handle('1'));
-        assert_eq!(fake.log(), "create a b /\n");
+        assert_eq!(create(&fake.host(), "a b", "/", 500).unwrap(), handle('1'));
+        assert_eq!(fake.log(), "create a b / --lines 500\n");
         let odd = Fake::new("lasting-odd", "echo started");
-        assert!(create(&odd.host(), "a", "/").is_err());
+        assert!(create(&odd.host(), "a", "/", 500).is_err());
         let busy = Fake::new("lasting-busy", "echo 'catalogue full' >&2; exit 1");
-        let error = create(&busy.host(), "a", "/").unwrap_err().to_string();
+        let error = create(&busy.host(), "a", "/", 500).unwrap_err().to_string();
         assert!(error.contains("catalogue full"), "{error}");
-        assert_eq!(busy.log(), "create a /\n");
+        assert_eq!(busy.log(), "create a / --lines 500\n");
     }
 
     #[test]
@@ -289,6 +296,10 @@ mod tests {
     fn names_come_from_the_folder_and_fit_the_host() {
         assert_eq!(name_for("/work/kajo"), "kajo");
         assert_eq!(name_for("/"), "shell");
+        assert_eq!(name_for("/work/--lines"), "lines");
+        assert_eq!(name_for("/work/--lines=5"), "lines=5");
+        assert_eq!(name_for("/work/--lines-demo"), "--lines-demo");
+        assert_eq!(name_for("/work/-work"), "-work");
         let long = name_for(&format!("/{}", "é".repeat(80)));
         assert!(long.len() <= NAME_LIMIT && long.starts_with('é'));
     }

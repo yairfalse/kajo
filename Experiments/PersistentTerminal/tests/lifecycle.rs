@@ -690,6 +690,68 @@ fn real_owner_reattaches_to_state_rejects_observer_and_stale_control() -> R<()> 
     Ok(())
 }
 #[test]
+fn a_terminal_keeps_as_many_lines_as_it_was_told_when_it_began() -> R<()> {
+    let l = lab("phl")?;
+    let kept = |name: &str, lines: &[&str], printed: u32| -> R<(u64, String)> {
+        let mut args = vec!["create", name, l.d.to_str().unwrap()];
+        args.extend(lines);
+        let id = l.cli(&args)?;
+        let _cleanup = Cleanup(&l, &id);
+        let mut pane = l.attach(&id, "control")?;
+        // The count does not depend on how long a prompt is, or on what the shell says first.
+        let print = format!("clear; seq -f 'line-%.0f-' {printed}; echo yes > {name}\r");
+        pane.send(5, print.as_bytes())?;
+        l.file(name)?;
+        let page = || -> R<serde_json::Value> {
+            Ok(serde_json::from_str(&l.cli(&["history", &id, "0", "4"])?)?)
+        };
+        // The marker can be on disk before the owner has read the last lines.
+        let mut total = page()?["total"].as_u64().unwrap();
+        loop {
+            thread::sleep(Duration::from_millis(100));
+            let again = page()?["total"].as_u64().unwrap();
+            if std::mem::replace(&mut total, again) == again {
+                break;
+            }
+        }
+        Ok((total, page()?["lines"].to_string()))
+    };
+    // 80 columns: 512 KiB hold far less than this.
+    let (usual, _) = kept("usual", &[], 9000)?;
+    assert!((100..5000).contains(&usual), "{usual}");
+    let (told, oldest) = kept("told", &["--lines", "9500"], 9000)?;
+    assert!(told >= 8900, "{told}");
+    assert!(oldest.contains("line-1-"), "{oldest}");
+    assert_eq!(kept("none", &["--lines", "0"], 9000)?.0, 0);
+    // Viewers count lines in 16 bits, so there is an end to it, before that count is full.
+    let (most, _) = kept("most", &["--lines", "4000000000"], 70_000)?;
+    assert!((60_000..61_000).contains(&most), "{most}");
+    let here = l.d.to_str().unwrap();
+    for wrong in [
+        &["wrong", here, "--lines", ""][..],
+        &["wrong", here, "--lines", "-1"],
+        &["wrong", here, "--lines", "many"],
+        &["wrong", here, "--lines", "4294967296"],
+        // Without a number it is not the name of a project.
+        &["wrong", here, "--lines"],
+        &["wrong", here, "--lines=5"],
+        &["wrong", "--lines", "5", here],
+        &["wrong", "--lines"],
+    ] {
+        let error = l.cli(&[&["create"], wrong].concat()).unwrap_err();
+        assert!(
+            error.to_string().contains("--lines needs a number"),
+            "{wrong:?}: {error}"
+        );
+    }
+    assert!(!l.cli(&["list"])?.contains("wrong"));
+    // A name can begin alike, as that of a folder.
+    let id = l.cli(&["create", "--lines-demo", here, "--lines-too"])?;
+    let _cleanup = Cleanup(&l, &id);
+    assert!(l.cli(&["list"])?.contains("--lines-demo"));
+    Ok(())
+}
+#[test]
 fn owner_crash_is_unknown_not_exit_and_stale_handle_cannot_remove_live_resource() -> R<()> {
     let d = PathBuf::from("/tmp").join(format!("kf{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&d)?;

@@ -30,7 +30,7 @@ A dash means it is missing.
 |---|---|---|---|---|---|
 | Works offline, needs no service | Yes | Yes | Yes | Yes | Its own host process, on this computer |
 | Keeps running when Kajo closes | — | Only a hosted shell opened with `--attach` | — | — | Yes, until a restart; logging out may end it |
-| Earlier output | Yes | Yes, in place; for a hosted shell in a sheet | Yes | Yes | Yes, 512 KiB of it |
+| Earlier output | Yes | Yes, in place; for a hosted shell in a sheet | Yes | Yes | Yes |
 | Select words and lines, and through output elsewhere | Yes | Yes | Yes | Yes | Yes |
 | Select more than one screen | Yes | Yes, but not in a hosted shell | Yes | Yes | Yes |
 | Find | Yes | Yes | Yes | Yes | Yes |
@@ -42,7 +42,7 @@ A dash means it is missing.
 | Tells programs that ask the theme's text, ground and cursor | Not tested | Yes, but not in a hosted shell | Not tested | Yes | — |
 | Cursor shape, from the settings and from programs | Yes | Yes; a hosted shell from the settings only | Yes | Yes | Yes |
 | Cursor blinks, unless a program wants it steady | Only with the System cursor (#157) | Yes; a hosted shell always blinks | Yes | Yes | Yes |
-| Line spacing and history size from the settings | Yes | Yes, but a host decides how much history it keeps | Yes | Yes | Line spacing |
+| Line spacing and history size from the settings | Yes | Yes, but a host decides how much history it keeps | Yes | Yes | Yes, but at most 60,000 lines, and as they were when the shell started |
 | Commands on selected text | Yes | Yes, but not in a hosted shell | Yes | Yes | Not tested |
 | Splits of the same kind | Yes | Yes | Yes | Yes | —, adds a shell of the usual kind |
 | Reopened with a saved workspace | Yes | Yes | Yes | Yes | As a shell of the usual kind |
@@ -245,7 +245,8 @@ capability keep live Find and pass Shift–Page Up to the program.
 
 History is text, not a second terminal or a recording. The owner retains
 at least the number of lines in Terminal Settings, and at most one engine page more
-(48,000 cells: 600 rows of 80 columns). A host keeps up to 512 KiB for its shells.
+(48,000 cells: 600 rows of 80 columns). A host does the same for a
+lasting tab, and keeps up to 512 KiB for other shells unless `--lines` says how many.
 The current screen and evicted rows are not part of it.
 Reading keeps the displayed page and selection still as output arrives.
 If the next page would come from a different sequence, use Refresh to
@@ -345,7 +346,8 @@ Lasting tabs do not wait.
 
 The wheel, a touchpad and Shift with Page Up, Page Down, Home or End move
 through earlier output, in its colors. **Terminal Settings** sets how many
-lines to keep, as for VTE shells, and a change reaches open tabs at once.
+lines to keep, as for VTE shells, and a change reaches open tabs at once, but not a
+lasting tab: that keeps the number it started with.
 Ghostty drops old lines in blocks, so the number is not exact. The standalone
 pane keeps 512 KiB.
 
@@ -398,8 +400,9 @@ the other device has let go of it.
 
 A lasting tab scrolls, searches, selects and copies like any other, also while
 another window or device has control. Its place in the output is its own: nobody else's
-screen moves. That place waits behind a full-screen program, as in any tab. It keeps 512 KiB, whatever the settings say, and after its shell ends only
-the last screen. A shell that an older Kajo started shows its running screen only.
+screen moves. That place waits behind a full-screen program, as in any tab. It keeps the number
+of lines that Terminal Settings had when it started, at most 60,000, and after its shell ends
+only the last screen. A shell that an older Kajo started shows its running screen only.
 
 A lasting tab has the name of the folder it started in until a program sets a title, and a
 bell marks it, like any other tab. Its cursor looks as the program asks. All three also while
