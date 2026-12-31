@@ -246,7 +246,8 @@ capability keep live Find and pass Shift–Page Up to the program.
 History is text, not a second terminal or a recording. The owner retains
 at least the number of lines in Terminal Settings, and at most one engine page more
 (48,000 cells: 600 rows of 80 columns). A host does the same for a
-lasting tab, and keeps up to 512 KiB for other shells unless `--lines` says how many.
+lasting tab, for at most 60,000 lines, and keeps up to 512 KiB for other shells unless
+`--lines` says how many.
 The current screen and evicted rows are not part of it.
 Reading keeps the displayed page and selection still as output arrives.
 If the next page would come from a different sequence, use Refresh to
@@ -425,7 +426,8 @@ A program in it gets the mouse, the wheel and whole keys such as Shift+Return as
 them, from whoever has control. In a tab that only watches, the mouse selects and scrolls and
 the program hears nothing. A program that does not read for a while misses how the mouse moved
 and the wheel turned, and nothing else. In a shell that an older Kajo started the mouse stays
-with the tab, and Shift+Return is Return.
+with the tab, Shift+Return is Return, and a new tab from it starts in the folder that shell
+started in.
 
 `rust/lasting.rs` starts, lists and forgets lasting shells for either desktop.
 The macOS app does not use it yet.
