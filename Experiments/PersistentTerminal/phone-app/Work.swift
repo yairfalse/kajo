@@ -226,8 +226,9 @@ struct Work {
     private(set) var unsettled: [String] = []
     private var questions = 0
     /// The terminals that a machine, known by its key, ever said are gone: in a list, or when
-    /// one was opened. Gone is final, so this only grows. Nothing else knows it: every list is
-    /// read with this, whichever address it came from and whenever it was asked for.
+    /// one was opened. Gone is final, so this only grows while the machine is saved. Nothing
+    /// else knows it: every list is read with this, whichever address it came from and
+    /// whenever it was asked for.
     private var lost: [String: Set<String>] = [:]
 
     /// The saved machines, with what is remembered of each. A machine that was already
@@ -237,6 +238,8 @@ struct Work {
         hosts = machines.map { machine in
             hosts.first { $0.machine == machine } ?? Host(machine: machine, seen: remembered(machine))
         }
+        // What was known of a machine goes with it.
+        lost = lost.filter { key, _ in machines.contains { $0.hostKey == key } }
         for host in hosts { if let seen = host.seen { learn(from: seen, of: host.machine.hostKey) } }
     }
 
