@@ -30,11 +30,15 @@ pub(crate) struct Signs {
     /// It takes grids up to `LOCAL_LIMIT`.
     #[serde(default)]
     pub large: bool,
+    /// The process ID of the shell while it runs, on this same computer.
+    #[serde(default)]
+    pub shell: Option<u32>,
 }
 
 /// The owner's side.
 #[derive(Default)]
 pub(crate) struct Teller {
+    shell: Option<u32>,
     now: Signs,
     heard_by: Vec<(Tx, Arc<AtomicBool>)>,
 }
@@ -53,6 +57,16 @@ impl Teller {
         crate::try_send(tx, frame(SIGNS, 0, &serde_json::to_vec(&self.now)?));
         self.heard_by.push((tx.clone(), alive));
         Ok(())
+    }
+
+    /// The process ID of the shell, or that it ended. Something that it left behind can hold
+    /// the terminal open for long after that.
+    pub fn shell(&mut self, term: &mut Engine, shell: Option<u32>) -> Result<()> {
+        if self.shell == shell {
+            return Ok(());
+        }
+        self.shell = shell;
+        self.tell(term)
     }
 
     /// The program wrote. Say what is different now.
@@ -87,6 +101,7 @@ impl Teller {
             steady: !blinks,
             hand: true,
             large: true,
+            shell: self.shell,
         })
     }
 }
@@ -97,6 +112,7 @@ pub(crate) struct Heeded {
     /// None until the owner said something. One that an older Kajo started never does.
     now: Option<Signs>,
     title: Option<String>,
+    shell: Option<Option<u32>>,
     rang: bool,
 }
 
@@ -111,6 +127,9 @@ impl Heeded {
         self.rang |= was.as_ref().is_some_and(|was| was.bells != said.bells);
         if was.as_ref().map_or("", |was| &was.title) != said.title {
             self.title = Some(said.title.clone());
+        }
+        if was.as_ref().and_then(|was| was.shell) != said.shell {
+            self.shell = Some(said.shell);
         }
         let seen = |signs: &Signs| (signs.shape, signs.steady, signs.hand);
         let changed = seen(&was.unwrap_or_default()) != seen(&said);
@@ -139,6 +158,11 @@ impl Heeded {
     /// The title, if it changed since the last call.
     pub fn take_title(&mut self) -> Option<String> {
         self.title.take()
+    }
+
+    /// The process ID of the shell, or none once it ended, if that changed since the last call.
+    pub fn take_shell(&mut self) -> Option<Option<u32>> {
+        self.shell.take()
     }
 
     /// Whether the bell rang since the last call.
@@ -228,6 +252,32 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_that_opens_as_the_shell_ends_does_not_get_its_number() -> Result<()> {
+        let exec = crate::Execution::spawn(std::process::Command::new("/bin/cat"))?;
+        let mut owner = crate::new_owner(exec, [1; 16], [2; 32]);
+        owner.tell_shell()?;
+        let shell = owner.exec.child.id();
+        let (queue, heard) = mpsc::sync_channel(4);
+        let (signal, _wake) = UnixStream::pair()?;
+        let signal = Arc::new(signal);
+        let tx = Tx { queue, signal };
+        for wanted in [Some(shell), None] {
+            let ask = crate::Req {
+                op: SIGNS,
+                inc: [1; 16],
+                key: [0; 32],
+                data: vec![],
+            };
+            owner.call(ask, &tx, Arc::new(AtomicBool::new(true)), None)?;
+            let said = heard.try_iter().last().unwrap();
+            assert_eq!(serde_json::from_slice::<Signs>(&said[17..])?.shell, wanted);
+            owner.exec.child.kill()?;
+            owner.exec.child.wait()?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_tab_that_asks_after_the_end_hears_how_it_ended_and_that_this_is_all() -> Result<()> {
         let exec = crate::Execution::spawn(std::process::Command::new("/bin/cat"))?;
         let mut owner = crate::new_owner(exec, [1; 16], [2; 32]);
@@ -312,9 +362,18 @@ mod tests {
         // It says nothing of keys and the mouse, so it gets none.
         let older = br#"{"title":"","bells":0,"shape":null,"steady":true}"#;
         assert!(heeded.hear(older));
-        assert!(!heeded.hand());
-        let newer = br#"{"title":"","bells":0,"shape":null,"steady":true,"hand":true}"#;
+        assert!(!heeded.hand() && heeded.take_shell().is_none());
+        let newer = br#"{"title":"","bells":0,"shape":null,"steady":true,"hand":true,"shell":7}"#;
         assert!(heeded.hear(newer) && heeded.hand());
         assert!(!heeded.hear(newer));
+        assert_eq!(
+            (heeded.take_shell(), heeded.take_shell()),
+            (Some(Some(7)), None)
+        );
+        assert!(!heeded.hear(br#"{"title":"","bells":0,"shape":null,"steady":true,"hand":true}"#));
+        assert_eq!(
+            (heeded.take_shell(), heeded.take_shell()),
+            (Some(None), None)
+        );
     }
 }

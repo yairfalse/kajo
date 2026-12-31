@@ -134,6 +134,16 @@ as typing does.
 The owner's signs say whether it takes these (`hand`). An owner that does not say so gets a
 key as `INPUT` or `KEY`, and nothing of the mouse. The relay for other computers refuses them; a phone has `KEY` and `MOUSE`.
 
+### Where the shell is
+
+The signs also have the process ID of the shell (`shell`) while it runs, for a pane on the same
+computer. The desktop reads the shell's directory from the system with it, as it does for its
+own shells: never from what a program prints. It is null once the shell has ended, also
+while something it left behind holds the terminal open: the owner says so within ten seconds. A pane
+that lost its owner forgets it, because the system may give the number to another program. It
+grants nothing: only the owner signals the shell. The relay for other computers never asks for the
+signs, so the number stays on this one.
+
 ### Grids larger than 160 × 60
 
 Every viewer draws 160 columns and 60 rows. One that draws up to 512 × 256 says so with 1 in the

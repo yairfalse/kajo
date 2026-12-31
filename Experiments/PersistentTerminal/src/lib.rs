@@ -651,6 +651,12 @@ impl Owner {
         }
         Ok(())
     }
+    /// Looks each time: nobody may ask for anything while a job that was left behind draws.
+    fn tell_shell(&mut self) -> Result<()> {
+        self.exec.reap()?;
+        let shell = self.exec.shell();
+        self.teller.shell(&mut self.exec.term, shell)
+    }
     /// Keep the signalling outcome across retries. The reply is sent only
     /// after reaping and publishing the stop marker, never on a timeout.
     fn begin_stop(&mut self) -> Result<&'static [u8]> {
@@ -906,6 +912,8 @@ impl Owner {
             FEATURES => try_send(tx, frame(ACK, self.seq, RECEIPT_V1)),
             PAGE => self.page(&r, tx)?,
             SIGNS => {
+                // The shell can have ended since the last look, just now for this call.
+                self.tell_shell()?;
                 self.teller.begin(&mut self.exec.term, tx, alive)?;
                 if self.exec.eof {
                     self.teller.end();
@@ -1297,6 +1305,7 @@ fn run_owner(
             );
             break 'serve;
         }
+        owner.tell_shell()?;
         // A program can silently start reading again. Retry only while
         // there is a suffix, still waking immediately for calls and output.
         let wait = if owner.exec.term.pending_replies().is_empty() {

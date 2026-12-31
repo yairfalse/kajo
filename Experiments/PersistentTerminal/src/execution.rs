@@ -274,6 +274,10 @@ impl Execution {
         Ok(bytes)
     }
 
+    /// The process ID of the shell, until it is known to have ended.
+    pub(super) fn shell(&self) -> Option<u32> {
+        self.status.is_none().then(|| self.child.id())
+    }
     pub fn resize(&mut self, c: u16, rows: u16, limit: [u16; 2]) -> Result<()> {
         if !(10..=limit[0]).contains(&c) || !(2..=limit[1]).contains(&rows) {
             return Err(bad("size outside limits"));

@@ -176,6 +176,8 @@ final class ScreenModel {
             changed()
         }
         if canvas?.width != w || canvas?.height != h || next !== brush {
+            // Its rows are for another size, and are as large as a screen.
+            if next !== brush { brush.forget() }
             brush = next
             paintedScreen = nil
             canvas = CGContext(

@@ -492,6 +492,11 @@ impl Hosted {
         self.signs.take_title()
     }
 
+    /// The process ID of the shell, or none once it ended, if that changed since the last call.
+    pub fn take_shell(&mut self) -> Option<Option<u32>> {
+        self.signs.take_shell()
+    }
+
     /// Whether the terminal bell rang since the last call.
     pub fn take_bell(&mut self) -> bool {
         self.signs.take_bell()

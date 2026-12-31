@@ -266,6 +266,16 @@ fn a_desk_pane_hears_the_title_the_bell_and_the_cursor() -> R<()> {
         (&said["bells"], &said["steady"]),
         (&1.into(), &false.into())
     );
+    // The shell's own number, so that a tab beside this one can start where it is.
+    let shell = said["shell"].as_u64().ok_or("no shell")?;
+    desk.send(
+        INPUT,
+        b"mkdir -p sub/way; cd sub/way; echo $$ > ../../number; pwd > ../../moved\r",
+    )?;
+    l.file("moved")?;
+    assert_eq!(l.file("number")?.trim(), shell.to_string());
+    let there = fs::read_link(format!("/proc/{shell}/cwd"))?;
+    assert_eq!(there, l.d.canonicalize()?.join("sub/way"));
     // One that comes later learns how it stands, though it has no control.
     let mut late = l.relay(&id, "control", "pane-rpc")?;
     assert_eq!(hear(&mut late)?, said);
@@ -294,6 +304,48 @@ fn a_desk_pane_hears_the_title_the_bell_and_the_cursor() -> R<()> {
     assert_eq!(hear(&mut after)?["title"], "done");
     while after.get()?.0 != END {}
     assert!(after.c.wait()?.success());
+    // The number may be another program's by now.
+    let inc = id.split(':').nth(2).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (kind, said) = raw(&l, &id, SIGNS, inc, &[0; 32], &[])?;
+        assert_eq!(kind, SIGNS, "{said}");
+        let said: serde_json::Value = serde_json::from_str(&said)?;
+        if said["shell"].is_null() {
+            break;
+        }
+        // The system can report that a program ended just after its terminal closed.
+        assert!(Instant::now() < until, "{said}");
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_desk_pane_hears_that_the_shell_ended_while_something_holds_its_terminal() -> R<()> {
+    use kajo_client_core::protocol::{END, INPUT, SIGNS};
+    let l = lab("pfq")?;
+    let id = l.cli(&["create", "held", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut desk = l.relay(&id, "control", "pane-rpc")?;
+    let said: serde_json::Value = serde_json::from_slice(&desk.until(SIGNS)?)?;
+    assert!(said["shell"].is_u64(), "{said}");
+    // From here on this side is silent, as one that only watches. The job never is.
+    let job =
+        "(trap '' HUP; for n in 1 2 3 4 5 6 7 8 9 10; do echo $n; sleep .2; done; echo x > left)";
+    desk.send(INPUT, format!("{job} & exit\r").as_bytes())?;
+    loop {
+        if let (SIGNS, said) = desk.get()? {
+            let said: serde_json::Value = serde_json::from_slice(&said)?;
+            if said["shell"].is_null() {
+                break;
+            }
+        }
+    }
+    // Before the terminal itself ended.
+    assert!(!l.d.join("left").exists());
+    desk.until(END)?;
     Ok(())
 }
 

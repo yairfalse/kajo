@@ -56,6 +56,9 @@ impl Source {
 pub enum Event {
     /// A local shell started, with its process ID.
     Started(u32),
+    /// The process ID of an attached shell on this computer, or none once it ended. Programs it
+    /// left behind can still draw.
+    Shell(Option<u32>),
     /// The program set this title, or cleared it.
     Title(String),
     /// The terminal bell rang, once or more.
@@ -388,6 +391,7 @@ impl Copies {
 #[derive(Default)]
 struct Report {
     started: Option<u32>,
+    shell: Option<Option<u32>>,
     title: Option<String>,
     bell: bool,
     exited: Option<Option<u8>>,
@@ -402,6 +406,7 @@ struct Report {
 impl Report {
     fn is_empty(&self) -> bool {
         self.started.is_none()
+            && self.shell.is_none()
             && self.title.is_none()
             && !self.bell
             && self.exited.is_none()
@@ -413,6 +418,7 @@ impl Report {
     fn events(self) -> impl Iterator<Item = Event> {
         [
             self.started.map(Event::Started),
+            self.shell.map(Event::Shell),
             self.title.map(Event::Title),
             self.bell.then_some(Event::Bell),
             self.exited.map(Event::Exited),
@@ -1189,6 +1195,9 @@ fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStrea
         let mut report = false;
         if let Some(title) = host.take_title() {
             report |= rx.lock().unwrap().tell(|r| r.title = Some(title));
+        }
+        if let Some(shell) = host.take_shell() {
+            report |= rx.lock().unwrap().tell(|r| r.shell = Some(shell));
         }
         if host.take_bell() {
             report |= rx.lock().unwrap().tell(|r| r.bell = true);
