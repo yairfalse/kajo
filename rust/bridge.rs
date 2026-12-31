@@ -919,8 +919,11 @@ pub(crate) fn dispatch(call: Call) -> Result<Value> {
         Call::LoadPreferences {} => serde_json::to_value(preferences::Preferences::load(
             &crate::Locations::resolve()?.data,
         )?)?,
-        Call::SavePreferences { preferences } => {
-            preferences.save(&crate::Locations::resolve()?.data)?;
+        Call::SavePreferences { mut preferences } => {
+            let data = crate::Locations::resolve()?.data;
+            // The macOS settings have no field for it, and must not clear it.
+            preferences.lasting_unset = preferences::Preferences::load(&data)?.lasting_unset;
+            preferences.save(&data)?;
             json!(true)
         }
         Call::ResolvePalette { preferences } => {

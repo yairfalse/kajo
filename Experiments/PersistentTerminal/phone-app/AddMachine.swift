@@ -6,8 +6,8 @@ import UIKit
 final class AddMachineController: Page, UITextFieldDelegate {
     private let address = AddMachineController.field("[2001:db8::7]:22", .URL)
     private let user = AddMachineController.field("", .asciiCapable)
-    private let line = Note("", font: Look.mono(12), color: Look.text, anywhere: true)
-    private let fingerprint = Note("", font: Look.mono(15), color: Look.text, anywhere: true)
+    private let line = Note("", font: Look.mono(14), color: Look.text, anywhere: true)
+    private let fingerprint = Note("", font: Look.mono(17), color: Look.text, anywhere: true)
     private let compare = Note("", edge: Look.quiet)
     private let changed = Note("", edge: Look.signal, color: Look.text)
     private let status = Note("")
@@ -31,7 +31,7 @@ final class AddMachineController: Page, UITextFieldDelegate {
         field.autocapitalizationType = .none
         field.autocorrectionType = .no
         field.spellCheckingType = .no
-        field.font = Look.mono(16)
+        field.font = Look.mono(18)
         field.textColor = Look.text
         field.tintColor = Look.signal
         field.borderStyle = .none
@@ -167,7 +167,11 @@ final class AddMachineController: Page, UITextFieldDelegate {
     }
 
     @objc private func copyLine() {
-        guard !authorized.isEmpty else { return }
+        guard !authorized.isEmpty else {
+            let why = line.text
+            status.text = "Nothing to copy: \(why.isEmpty ? "this phone's key is not ready yet." : why)"
+            return refresh()
+        }
         UIPasteboard.general.string = authorized
         status.text = "Copied. It lets this phone reach Kajo on the machine and nothing else."
         refresh()

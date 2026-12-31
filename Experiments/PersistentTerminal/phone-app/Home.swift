@@ -1,143 +1,222 @@
-// Kajo's phone app starts here: the machines this phone knows (docs/remote-access.md,
-// slice 1).
+// Kajo's phone app starts here: the work on every machine this phone knows, on one page
+// (research/distributed-workbench).
 //
 // A machine is added by its address (AddMachine.swift). Before it is saved, the app asks
 // it for its key and the person confirms the fingerprint; from then on only that key is
-// accepted. A saved machine lists its terminals (Terminals.swift); one of them is
-// watched, and written to from a draft (Watch.swift). The screens are made of the parts
-// in Look.swift. They draw and ask; what they reach a machine with is in SSH.swift. Text
-// from a host is shown as text and nothing else.
+// accepted. Every saved machine is asked for its terminals at the same time, each by
+// itself. What the page may say about them is decided in Work.swift; this draws it. One
+// of them is watched, and written to from a draft (Watch.swift). The screens are made of
+// the parts in Look.swift; what they reach a machine with is in SSH.swift. Text from a
+// host is shown as text and nothing else.
 import UIKit
 
-/// The first screen: where you were, and the machines this phone knows.
+/// The first screen: where you were, and the terminals on every machine.
 final class HomeController: Page {
+    private let store: MachineStore
+    /// The way to a machine. A check gives its own.
+    private let route: @Sendable (Machine) throws -> [String: Any]
+    private var work = Work()
+    #if targetEnvironment(simulator)
+    /// How many answers came, also late ones.
+    private var taken = 0
+    #endif
+    private let art = Plate()
     private let list = UIStackView()
-    private let add = Press("Add a machine", .outline)
-    private var machines: [Machine] = []
     private var storageError: String?
+
+    override var name: String { "Work" }
+
+    /// The work is on Ink, as a terminal is.
+    override var onPaper: Bool { false }
+
+    init(store: MachineStore = machineStore(), route: @escaping @Sendable (Machine) throws -> [String: Any] = { try $0.route() }) {
+        (self.store, self.route) = (store, route)
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { nil }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        // "Pick up / the thread.", the second line set in, as the site sets its opening.
-        let (first, second) = (Look.heading("Pick up", size: 50), Look.heading("the thread.", size: 50))
-        let opening = UIView()
-        opening.isAccessibilityElement = true
-        opening.accessibilityLabel = "Pick up the thread."
-        opening.accessibilityTraits = .header
-        for line in [first, second] {
-            line.isAccessibilityElement = false
-            line.adjustsFontSizeToFitWidth = true
-            line.minimumScaleFactor = 0.6
-            line.numberOfLines = 1
-            line.translatesAutoresizingMaskIntoConstraints = false
-            opening.addSubview(line)
-        }
-        let setIn = UILayoutGuide()
-        opening.addLayoutGuide(setIn)
-        NSLayoutConstraint.activate([
-            setIn.leadingAnchor.constraint(equalTo: opening.leadingAnchor),
-            setIn.widthAnchor.constraint(equalTo: opening.widthAnchor, multiplier: 0.165),
-            first.topAnchor.constraint(equalTo: opening.topAnchor, constant: 6),
-            first.leadingAnchor.constraint(equalTo: opening.leadingAnchor),
-            first.trailingAnchor.constraint(lessThanOrEqualTo: opening.trailingAnchor),
-            second.topAnchor.constraint(equalTo: first.bottomAnchor, constant: -8),
-            second.leadingAnchor.constraint(equalTo: setIn.trailingAnchor),
-            second.trailingAnchor.constraint(lessThanOrEqualTo: opening.trailingAnchor),
-            second.bottomAnchor.constraint(equalTo: opening.bottomAnchor, constant: -2),
-        ])
-        // The second line in Signal, as Kajo's card sets its second line apart.
-        second.attributedText = NSAttributedString(
-            string: "the thread.",
-            attributes: [.font: Look.sans(50, .semibold), .kern: -0.05 * 50, .foregroundColor: Look.signal])
-        add(opening)
-        add(Plate())
-        add(Look.rule(Look.text))
+        let title = Look.heading("", size: 32)
+        let words = NSMutableAttributedString(string: "Pick up ", attributes: [.foregroundColor: Look.text])
+        words.append(NSAttributedString(string: "the thread.", attributes: [.foregroundColor: Look.signal]))
+        words.addAttributes([.font: Look.sans(32, .semibold), .kern: -0.05 * 32], range: NSRange(location: 0, length: words.length))
+        title.attributedText = words
+        title.numberOfLines = 1
+        title.adjustsFontSizeToFitWidth = true
+        title.minimumScaleFactor = 0.6
+        add(title)
+        add(art)
         list.axis = .vertical
         list.spacing = 11
         add(list)
-        add.addTarget(self, action: #selector(addMachine), for: .touchUpInside)
-        addAction(add)
+        let pull = UIRefreshControl()
+        pull.tintColor = Look.quiet
+        pull.addTarget(self, action: #selector(askAll), for: .valueChanged)
+        scroll.refreshControl = pull
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(cameBack), name: UIApplication.willEnterForegroundNotification, object: nil)
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        askAll()
+    }
+
+    /// Back in front, the page asks again; under another screen it waits to be seen.
+    @objc private func cameBack() {
+        if navigationController?.topViewController ?? self === self { askAll() }
+    }
+
+    /// Asks every machine at the same time. What is known stays on the page meanwhile.
+    @objc private func askAll() {
+        scroll.refreshControl?.endRefreshing()
+        do {
+            let saved = try store.catalog()
+            work.know(saved.machines, unsettled: saved.conflicts, remembered: store.seen)
+            storageError = nil
+        } catch {
+            // An unreadable store is an error, not an empty list, and no stale row stays. The
+            // questions keep their numbers: one that is still out must not answer a new one.
+            work.know([], remembered: { _ in nil })
+            storageError = machineStoreMessage(error)
+        }
+        for host in work.hosts {
+            let (machine, route, question) = (host.machine, self.route, work.ask(host.machine))
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let reply: [String: Any]
+                do {
+                    reply = askSSH(["ask": "terminals", "ssh": try route(machine)])
+                } catch {
+                    reply = ["error": (error as? Failure)?.why ?? "\(error)"]
+                }
+                DispatchQueue.main.async { [weak self] in
+                    self?.take(reply, to: question)
+                }
+            }
+        }
         fill()
     }
 
-    /// Draws the sections again from what is stored. An unreadable store is an error,
-    /// not an empty machine list, and no stale row remains actionable.
+    private func take(_ reply: [String: Any], to question: Int) {
+        if let answer = work.answer(reply, to: question, at: Date()) {
+            // Only a copy, to show when the machine is out of reach.
+            try? store.keepSeen(answer.seen, of: answer.machine)
+        }
+        fill()
+        (navigationController?.topViewController as? WatchController)?.roundChanged()
+        #if targetEnvironment(simulator)
+        taken += 1
+        #endif
+    }
+
+    /// Draws the page again from what is known.
     private func fill() {
-        var lastTerminal: (last: LastTerminal, machine: Machine)?
-        var shortcutFailed = false
-        var conflicts: [String] = []
-        do {
-            let store = machineStore()
-            let catalog = try store.catalog()
-            machines = catalog.machines
-            conflicts = catalog.conflicts
-            do {
-                lastTerminal = try store.last(in: catalog)
-            } catch {
-                shortcutFailed = true
-            }
-            storageError = nil
-        } catch {
-            machines = []
-            lastTerminal = nil
-            storageError = machineStoreMessage(error)
-        }
-        add.isEnabled = storageError == nil
         list.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        var number = 0
-        func section(_ name: String, right: String) {
-            number += 1
-            if number > 1 { list.addArrangedSubview(Look.rule()) }
-            let line = Line()
-            line.set(name, number: String(format: "%02d", number), right: right)
-            list.addArrangedSubview(line)
+        if storageError == nil { whereYouWere() }
+        let none = work.machines == 0 && storageError == nil
+        show(art, none)
+        for address in work.unsettled {
+            list.addArrangedSubview(Note(
+                "Saved keys disagree for \(Listing.plain(address, most: 260)). Add this machine again and compare its key before opening it.",
+                edge: Look.signal))
         }
-        if let (last, _) = lastTerminal {
-            section("Where you were", right: Look.time(last.at))
-            let row = Row(last.name, under: last.address, state: "")
-            row.addTarget(self, action: #selector(openLast), for: .touchUpInside)
-            list.addArrangedSubview(row)
-            let open = Press("Open terminal", .sun)
+        for (at, host) in work.hosts.enumerated() { section(host, at) }
+        if let storageError {
+            list.addArrangedSubview(Note(storageError, edge: Look.signal))
+        } else {
+            if none {
+                list.addArrangedSubview(Note("No machines yet. Add one by its address to see the work on it."))
+            }
+            list.addArrangedSubview(Look.rule())
+            let new = Press("Add a machine", none ? .sun : .outline)
+            new.addTarget(self, action: #selector(addMachine), for: .touchUpInside)
+            let again = Press("Ask again", .outline)
+            again.addTarget(self, action: #selector(askAll), for: .touchUpInside)
+            list.addArrangedSubview(none ? new : Page.pair([new, again]))
+        }
+        index.set("Kajo / Work", right: storageError != nil ? "storage unavailable"
+            : "\(work.machines) machine\(work.machines == 1 ? "" : "s")")
+        let (words, attention) = storageError != nil ? (["Storage unavailable"], true) : work.summary
+        bar.set("Work", firstOf: words, attention: attention)
+    }
+
+    /// The last terminal, to open again in one tap, unless its machine says it is gone.
+    private func whereYouWere() {
+        do {
+            guard let (last, machine) = try store.last(), !work.isGone(last.handle, on: machine) else { return }
+            let line = Line()
+            line.set("Where you were", right: Look.time(last.at))
+            list.addArrangedSubview(line)
+            let open = Press("\(last.name) on \(work.name(of: machine))", .sun)
+            open.said = "Open \(last.name) on \(work.name(of: machine)), where you were"
             open.addTarget(self, action: #selector(openLast), for: .touchUpInside)
             list.addArrangedSubview(open)
-        }
-        if shortcutFailed {
+        } catch {
             list.addArrangedSubview(Note("The last terminal shortcut is unreadable. Your machines are still available."))
             let clear = Press("Clear broken shortcut", .outline)
             clear.addTarget(self, action: #selector(clearShortcut), for: .touchUpInside)
             list.addArrangedSubview(clear)
         }
-        let count = storageError != nil ? "unavailable" : conflicts.isEmpty ? "\(machines.count)" : "\(machines.count) shown"
-        section("Machines", right: count)
-        for address in conflicts {
-            list.addArrangedSubview(Note("Saved keys disagree for \(Listing.plain(address, most: 260)). Add this machine again and compare its key before opening it."))
+    }
+
+    /// One machine: its name, how old its list is, what it said, and its terminals.
+    private func section(_ host: Work.Host, _ at: Int) {
+        list.addArrangedSubview(Look.rule())
+        let silent = host.stale && host.asked == nil
+        let name = work.name(of: host.machine)
+        let head = Head(name, right: host.age(Look.time), attention: silent)
+        head.tag = at
+        head.addTarget(self, action: #selector(openMachine(_:)), for: .touchUpInside)
+        list.addArrangedSubview(head)
+        if !host.note.isEmpty {
+            list.addArrangedSubview(Note(host.note, edge: silent ? Look.signal : Look.quiet))
         }
-        for (at, machine) in machines.enumerated() {
-            let row = Row(machine.address, under: machine.user, machine: true)
-            row.tag = at
-            row.addTarget(self, action: #selector(openMachine(_:)), for: .touchUpInside)
-            list.addArrangedSubview(row)
+        // An age is from when the machine said it: out of reach, nobody knows it to be longer.
+        let now = host.seen?.at ?? Date()
+        for item in host.seen?.items ?? [] {
+            let line: Row
+            switch item {
+            case .terminal(let terminal):
+                let title = terminal.doing?.title ?? terminal.name
+                let under = terminal.doing?.facts(for: host.machine.user, now: now) ?? terminal.place(for: host.machine.user)
+                // Out of reach, a terminal has no state, only the time it was last seen. The
+                // lit cursor says that something runs; anything else is said in a word too.
+                let runs = host.seen?.runs(terminal) == true
+                let word = host.seen?.word(terminal) ?? terminal.word
+                line = Row(
+                    title, under: under, state: host.stale || runs ? "" : word,
+                    mark: host.stale ? .faint : runs ? .lit : .hollow, lines: terminal.doing == nil ? 0 : 3)
+                line.accessibilityLabel = [title, under, host.stale ? host.age(Look.time) : word].joined(separator: ", ")
+                line.addAction(UIAction { [weak self] _ in
+                    self?.open(Stop(machine: host.machine, on: name, handle: terminal.handle, name: terminal.name))
+                }, for: .touchUpInside)
+            case .window(let doing):
+                let under = doing.facts(for: host.machine.user, now: now)
+                let (inWindow, there) = (doing.handle == nil, doing.handle == nil ? "in a window there" : "running")
+                line = Row(doing.title, under: under, state: inWindow ? "window" : "", mark: host.stale ? .faint : .lit, lines: 3)
+                line.accessibilityLabel = [doing.title, under, host.stale ? host.age(Look.time) : there].joined(separator: ", ")
+                line.addAction(UIAction { [weak self] _ in
+                    if let handle = doing.handle {
+                        self?.open(Stop(machine: host.machine, on: name, handle: handle, name: doing.title))
+                        return
+                    }
+                    self?.bar.set("Work", firstOf: ["Only its own window on \(name) shows this", "Only its own window shows this"])
+                }, for: .touchUpInside)
+            }
+            list.addArrangedSubview(line)
         }
-        if let storageError {
-            list.addArrangedSubview(Note(storageError))
-        } else if machines.isEmpty && conflicts.isEmpty {
-            list.addArrangedSubview(Note("No machines yet. Add one by its address to watch its terminals."))
-        }
-        let summary = conflicts.isEmpty ? "\(machines.count) machine\(machines.count == 1 ? "" : "s")" : count
-        index.set("Kajo / Phone", right: storageError == nil ? "\(summary) / 00" : "storage unavailable")
-        bar.set(
-            "Kajo",
-            storageError ?? (machines.isEmpty && conflicts.isEmpty ? "no machines yet" : summary),
-            attention: storageError != nil || shortcutFailed || !conflicts.isEmpty)
+    }
+
+    private func open(_ stop: Stop) {
+        let page = WatchController(stop, store: store, route: route, round: { [weak self] in self?.work.round ?? Round() })
+        navigationController?.pushViewController(page, animated: true)
     }
 
     @objc private func clearShortcut() {
         do {
-            try machineStore().clearLast()
+            try store.clearLast()
             fill()
         } catch {
             bar.set("Kajo", "Could not clear the shortcut.", attention: true)
@@ -145,24 +224,217 @@ final class HomeController: Page {
     }
 
     @objc private func addMachine() {
-        guard storageError == nil else { return fill() }
         navigationController?.pushViewController(AddMachineController(), animated: true)
     }
 
     @objc private func openLast() {
-        guard storageError == nil else { return fill() }
-        do {
-            guard let (last, machine) = try machineStore().last() else { return fill() }
-            navigationController?.pushViewController(
-                WatchController(machine: machine, handle: last.handle, name: last.name), animated: true)
-        } catch {
-            storageError = machineStoreMessage(error)
-            fill()
+        guard let (last, machine) = try? store.last() else { return fill() }
+        open(Stop(machine: machine, on: work.name(of: machine), handle: last.handle, name: last.name))
+    }
+
+    @objc private func openMachine(_ head: UIControl) {
+        guard work.hosts.indices.contains(head.tag) else { return }
+        let machine = work.hosts[head.tag].machine
+        let page = TerminalsController(machine: machine, called: work.name(of: machine), store: store, route: route)
+        // What the machine says on its own page is the newest there is, here too. Its place
+        // among the questions is from when it was asked, not from when the answer came.
+        page.asks = { [weak self] in
+            guard let question = self?.work.ask(machine) else { return { _ in } }
+            return { [weak self] reply in self?.take(reply, to: question) }
+        }
+        navigationController?.pushViewController(page, animated: true)
+    }
+}
+
+#if targetEnvironment(simulator)
+// The live check of this page: two real hosts, one of which goes out of reach and comes
+// back. The test reads what is said here and answers with a file (tests/lifecycle.rs).
+extension HomeController {
+    /// `--work-probe MACHINES FOLDER`: a file with the route to each machine, and where the
+    /// test's answers appear.
+    static func probe(in window: UIWindow, arguments a: [String]) {
+        guard a.count == 4, let data = FileManager.default.contents(atPath: a[2]),
+              let routes = try? JSONDecoder().decode([[String: String]].self, from: data)
+        else { exit(2) }
+        let suite = "kajo.work.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else { exit(2) }
+        let store = machineStore(defaults: defaults)
+        let hold = Hold()
+        let page = HomeController(store: store) { machine in
+            hold.pass()
+            guard let route = routes.first(where: { $0["address"] == machine.address }) else {
+                throw Failure(why: "no route to \(machine.address)")
+            }
+            return route
+        }
+        let navigation = Stack(rootViewController: page)
+        navigation.setNavigationBarHidden(true, animated: false)
+        Task { @MainActor in
+            defer { defaults.removePersistentDomain(forName: suite) }
+            do {
+                for route in routes {
+                    try store.pin(Machine(address: route["address"]!, user: route["user"]!, hostKey: route["host_key"]!))
+                }
+                window.rootViewController = navigation
+                try await page.check(navigation, answers: a[3], hold)
+                fputs("work: passed\n", stderr)
+                exit(0)
+            } catch {
+                fputs("work: failed \(error)\n", stderr)
+                exit(1)
+            }
         }
     }
 
-    @objc private func openMachine(_ row: UIControl) {
-        guard storageError == nil, machines.indices.contains(row.tag) else { return }
-        navigationController?.pushViewController(TerminalsController(machine: machines[row.tag]), animated: true)
+    /// Keeps the next question from leaving until it is let go.
+    private final class Hold: @unchecked Sendable {
+        private let (lock, gate) = (NSLock(), DispatchSemaphore(value: 0))
+        private var (next, held) = (false, false)
+        var holding: Bool { lock.withLock { held } }
+        func theNext() { lock.withLock { next = true } }
+        func letGo() { gate.signal() }
+        func pass() {
+            let mine = lock.withLock {
+                defer { next = false }
+                held = held || next
+                return next
+            }
+            if mine { gate.wait() }
+        }
+    }
+
+    private func check(_ navigation: UINavigationController, answers: String, _ hold: Hold) async throws {
+        func wait(_ what: String, _ ready: () -> Bool) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(25))
+            while !ready() {
+                guard ContinuousClock.now < deadline else { throw Failure(why: "Waiting for \(what): \(work.hosts)") }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        func answer(_ word: String) async throws {
+            try await wait("the test's \(word)") { FileManager.default.fileExists(atPath: "\(answers)/\(word)") }
+        }
+        /// What the page draws of each terminal, and what is known of its machine.
+        func tell(_ word: String) {
+            let drawn = list.arrangedSubviews.compactMap { ($0 as? Row)?.accessibilityLabel }
+            let hosts = work.hosts.map { host in
+                ["stale": host.stale, "note": host.note, "handles": (host.seen?.rows ?? []).map(\.handle),
+                 "seen": host.seen.map { Look.time($0.at) } ?? ""] as [String: Any]
+            }
+            fputs("work: \(word) \(json(["hosts": hosts, "drawn": drawn]))\n", stderr)
+        }
+        try await wait("the machines") { !work.hosts.isEmpty && work.hosts.allSatisfy { !$0.stale } }
+        tell("both")
+        try await answer("cut")
+        askAll()
+        try await wait("the one that is out of reach") { work.hosts.allSatisfy { $0.asked == nil } }
+        tell("cut")
+        try await answer("back")
+        askAll()
+        try await wait("both again") { work.hosts.allSatisfy { !$0.stale && $0.asked == nil } }
+        tell("back")
+
+        // From the first to the last, on both machines, and no further.
+        let rows = list.arrangedSubviews.compactMap { $0 as? Row }
+        let inWindow = { (row: Row) in row.accessibilityLabel?.hasSuffix("in a window there") == true }
+        // Work in a window opens nothing, and the page says why.
+        guard let window = rows.first(where: inWindow), let first = rows.first(where: { !inWindow($0) }) else {
+            throw Failure(why: "no work in a window, or no terminal")
+        }
+        window.sendActions(for: .touchUpInside)
+        guard navigation.topViewController === self, bar.accessibilityLabel?.contains("own window") == true else {
+            throw Failure(why: "work in a window: \(bar.accessibilityLabel ?? "")")
+        }
+        first.sendActions(for: .touchUpInside)
+        try await goThrough(navigation, "visited", depth: 2, wait)
+        let left = Date()
+        navigation.popViewController(animated: false)
+        guard navigation.topViewController === self else { throw Failure(why: "the way back is not the page") }
+        // Coming back asks every machine again. Only when those answers are in can a newer
+        // one be from a machine's own page.
+        try await wait("this page's own answers") {
+            work.hosts.allSatisfy { !$0.stale && $0.asked == nil && ($0.seen?.at ?? .distantPast) > left }
+        }
+
+        // On a machine's own page, through that machine's.
+        guard let head = list.arrangedSubviews.compactMap({ $0 as? Head }).first else { throw Failure(why: "no machine") }
+        let machine = work.hosts[head.tag].machine
+        let before = store.seen(machine)
+        head.sendActions(for: .touchUpInside)
+        try await wait("the machine's list") {
+            navigation.transitionCoordinator == nil && (navigation.topViewController as? TerminalsController)?.openFirst() == true
+        }
+        guard let before, let after = store.seen(machine), after.at > before.at, work.hosts[head.tag].seen == after else {
+            throw Failure(why: "what the machine said on its own page is not remembered")
+        }
+        try await goThrough(navigation, "alone", depth: 3, wait)
+        navigation.popViewController(animated: false)
+        guard navigation.topViewController is TerminalsController else { throw Failure(why: "the way back is not the machine") }
+
+        // An answer that was asked for on a machine's page, and comes after a newer one here.
+        navigation.popViewController(animated: false)
+        let back = Date()
+        func answered(after time: Date) -> Bool {
+            work.hosts.allSatisfy { !$0.stale && $0.asked == nil && ($0.seen?.at ?? .distantPast) > time }
+        }
+        try await wait("this page's answers again") { answered(after: back) }
+        guard let last = list.arrangedSubviews.compactMap({ $0 as? Head }).first else { throw Failure(why: "no machine") }
+        hold.theNext()
+        last.sendActions(for: .touchUpInside)
+        try await wait("a question to wait") { hold.holding }
+        let gone = Date()
+        navigation.popViewController(animated: false)
+        try await wait("the newer answers") { answered(after: gone) }
+        let newest = store.seen(machine)
+        let already = taken
+        hold.letGo()
+        try await wait("the late answer") { taken > already }
+        guard store.seen(machine) == newest, work.hosts[last.tag].seen == newest else {
+            throw Failure(why: "an older answer took the place of a newer one")
+        }
+    }
+
+    /// From the terminal that opens to the last one, by the same step a swipe takes.
+    private func goThrough(
+        _ navigation: UINavigationController, _ word: String, depth: Int, _ wait: (String, () -> Bool) async throws -> Void
+    ) async throws {
+        var visited: [String] = []
+        while true {
+            try await wait("a terminal's screen") {
+                (navigation.topViewController as? WatchController)?.isLive == true && navigation.transitionCoordinator == nil
+            }
+            guard let page = navigation.topViewController as? WatchController else { throw Failure(why: "left the terminals") }
+            visited.append(page.opened)
+            guard navigation.viewControllers.count == depth else { throw Failure(why: "\(navigation.viewControllers.count) screens deep") }
+            if visited.count == 1, depth == 2 {
+                // As if the machines answered only now, with this terminal already open.
+                work = Work()
+                page.roundChanged()
+                guard page.waysOffered == [] else { throw Failure(why: "a way to nowhere: \(page.waysOffered)") }
+                askAll()
+                try await wait("the way to machines that answered later") { page.waysOffered == ["Next terminal"] }
+                try await wait("all of them") { work.hosts.allSatisfy { !$0.stale } }
+            }
+            if visited.count == 1 {
+                if depth == 2 { try await page.checkText(wait) }
+                page.draftForCheck = "not sent"
+                guard !page.turn(to: 1), navigation.topViewController === page else {
+                    throw Failure(why: "a swipe left a draft behind")
+                }
+                page.draftForCheck = ""
+                guard !page.turn(to: -1) else { throw Failure(why: "went before the first") }
+            }
+            // The first one is left while this phone types in it, the others while it looks.
+            if visited.count == 1, depth == 2 {
+                page.writeForCheck()
+                try await wait("control") { page.hasControl }
+            }
+            guard page.turn(to: 1) else { break }
+            guard let next = navigation.topViewController as? WatchController, !next.hasControl else {
+                throw Failure(why: "control went along with a swipe")
+            }
+        }
+        fputs("work: \(word) \(json(["handles": visited]))\n", stderr)
     }
 }
+#endif

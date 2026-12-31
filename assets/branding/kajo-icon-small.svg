@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" role="img" aria-labelledby="title">
+  <title id="title">Kajo</title>
+  <!-- For 16 and 32 px: it fills the square, and its edges lie on whole pixels. -->
+  <clipPath id="tile"><rect width="16" height="16" rx="3.5"/></clipPath>
+  <g clip-path="url(#tile)">
+    <path fill="#F4C300" d="M0 0h8v16H0z"/>
+    <path fill="#171717" d="M8 0h8v8H8z"/>
+    <path fill="#E83B18" d="M8 8h8v8H8z"/>
+    <circle cx="12" cy="5.5" r="4" fill="#17469E"/>
+    <path fill="#171717" d="M1 3h2.5L7.5 8l-4 5H1l4-5z"/>
+  </g>
+</svg>

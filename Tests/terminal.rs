@@ -6,13 +6,33 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    sync::Mutex,
+    sync::{Mutex, MutexGuard},
     thread,
     time::{Duration, Instant},
 };
 
 // These probes interact with the same X11 display and must not race for focus.
 static DISPLAY: Mutex<()> = Mutex::new(());
+
+/// The display, for one probe at a time. Kajo's window must fit on it: a click beside it is
+/// lost, and the probe then fails far from the reason. Under Wayland the window would open on
+/// the desktop instead. `make test-terminal` sets both.
+fn display() -> MutexGuard<'static, ()> {
+    let display = DISPLAY.lock().unwrap_or_else(|error| error.into_inner());
+    assert!(
+        std::env::var("GDK_BACKEND").as_deref() == Ok("x11"),
+        "Kajo's window has to open on the X11 display: use make test-terminal"
+    );
+    let size = xdo(&["getdisplaygeometry"]);
+    let size = String::from_utf8_lossy(&size.stdout).trim().to_owned();
+    let mut sides = size.split(' ').map(|side| side.parse::<u32>().unwrap_or(0));
+    let (width, height) = (sides.next().unwrap_or(0), sides.next().unwrap_or(0));
+    assert!(
+        width >= 1024 && height >= 768,
+        "The display is {size:?}, too small for Kajo's window: use make test-terminal"
+    );
+    display
+}
 
 /// Report each new shell once its line editor is reading input. Keys typed
 /// while zsh still runs its startup files can be lost: a probe that typed
@@ -298,7 +318,7 @@ fn main() {
 
 #[test]
 fn git_graph_follows_cd_and_projects_opens_a_review_without_moving_the_shell() {
-    let _display = DISPLAY.lock().unwrap_or_else(|error| error.into_inner());
+    let _display = display();
     let root = PathBuf::from("/tmp").join(format!("kajo-projects-test-{}", std::process::id()));
     DirBuilder::new().mode(0o700).create(&root).unwrap();
     let fixture = Fixture(root);
@@ -489,7 +509,7 @@ preexec() {{ print -r -- "$1" > "$KAJO_TERMINAL_TEST_STATE/command"; }}
 
 #[test]
 fn real_keyboard_pty_vim_resize_and_worktree_switch() {
-    let _display = DISPLAY.lock().unwrap_or_else(|error| error.into_inner());
+    let _display = display();
     let root = PathBuf::from("/tmp").join(format!("kajo-terminal-test-{}", std::process::id()));
     DirBuilder::new().mode(0o700).create(&root).unwrap();
     let fixture = Fixture(root);
@@ -1123,7 +1143,7 @@ fn real_keyboard_pty_vim_resize_and_worktree_switch() {
 
 #[test]
 fn a_corrupt_shortcuts_file_keeps_every_default_key_and_is_never_overwritten() {
-    let _display = DISPLAY.lock().unwrap_or_else(|error| error.into_inner());
+    let _display = display();
     let root =
         PathBuf::from("/tmp").join(format!("kajo-gtk-corrupt-shortcuts-{}", std::process::id()));
     DirBuilder::new().mode(0o700).create(&root).unwrap();
@@ -1185,7 +1205,7 @@ fn a_corrupt_shortcuts_file_keeps_every_default_key_and_is_never_overwritten() {
 #[test]
 fn native_return_preserves_the_starting_workspace_after_cd_and_split() {
     use kajo::context::{snapshot, RecordKind};
-    let _display = DISPLAY.lock().unwrap_or_else(|error| error.into_inner());
+    let _display = display();
 
     let root = PathBuf::from("/tmp").join(format!("kajo-gtk-return-{}", std::process::id()));
     DirBuilder::new().mode(0o700).create(&root).unwrap();
@@ -1326,7 +1346,7 @@ fn native_return_preserves_the_starting_workspace_after_cd_and_split() {
 
 #[test]
 fn native_workspaces_reuse_live_shells_restore_layout_and_forget_without_closing() {
-    let _display = DISPLAY.lock().unwrap_or_else(|error| error.into_inner());
+    let _display = display();
     let root = PathBuf::from("/tmp").join(format!("kajo-gtk-layout-{}", std::process::id()));
     DirBuilder::new().mode(0o700).create(&root).unwrap();
     let fixture = Fixture(root);
@@ -1665,7 +1685,7 @@ fn browser(home: &Path, visited: &Path) {
 #[cfg(feature = "ghostty-pane")]
 #[test]
 fn a_ghostty_shell_takes_keys_beside_a_vte_tab_and_reports_its_directory_title_and_exit() {
-    let _display = DISPLAY.lock().unwrap_or_else(|error| error.into_inner());
+    let _display = display();
     // The Ghostty pane sends no function keys yet, so ask with Ctrl+G.
     let root = PathBuf::from("/tmp").join(format!("kajo-ghostty-test-{}", std::process::id()));
     DirBuilder::new().mode(0o700).create(&root).unwrap();
@@ -1919,7 +1939,7 @@ fn dialog(app: &App, window: &str) -> Option<String> {
 
 #[test]
 fn commands_are_described_rebound_and_reset_by_keyboard_and_other_ctrl_keys_reach_a_program() {
-    let _display = DISPLAY.lock().unwrap_or_else(|error| error.into_inner());
+    let _display = display();
     let root = PathBuf::from("/tmp").join(format!("kajo-command-test-{}", std::process::id()));
     DirBuilder::new().mode(0o700).create(&root).unwrap();
     let fixture = Fixture(root);
@@ -2056,7 +2076,7 @@ fn commands_are_described_rebound_and_reset_by_keyboard_and_other_ctrl_keys_reac
 
 #[test]
 fn a_commit_is_inspected_in_its_own_worktree_and_slow_or_failing_plugins_leave_a_draft_alone() {
-    let _display = DISPLAY.lock().unwrap_or_else(|error| error.into_inner());
+    let _display = display();
     let root = PathBuf::from("/tmp").join(format!("kajo-inspect-test-{}", std::process::id()));
     DirBuilder::new().mode(0o700).create(&root).unwrap();
     let fixture = Fixture(root);

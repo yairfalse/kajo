@@ -87,6 +87,8 @@ struct ShortcutVisit {
 struct MachineStore {
     static let machinesKey = "machines"
     static let lastTerminalKey = "last-terminal"
+    static let seenKey = "seen-terminals"
+    static let typeKey = "terminal-type"
 
     private let read: (String) throws -> Data?
     private let store: (String, Data?) throws -> Void
@@ -127,6 +129,14 @@ struct MachineStore {
             canonicalize: canonicalize
         )
     }
+
+    /// The size of a terminal's type, or `usual` until the person set one. One that cannot be
+    /// read is nothing to stop for: it is set again with two fingers.
+    func typeSize(usual: CGFloat) -> TypeSize {
+        TypeSize((try? decode(CGFloat.self, key: Self.typeKey)) ?? usual)
+    }
+
+    func keep(_ size: TypeSize) throws { try write(size.points, key: Self.typeKey) }
 
     private func decode<T: Decodable>(_ type: T.Type, key: String) throws -> T? {
         guard let data = try read(key) else { return nil }
@@ -244,9 +254,38 @@ struct MachineStore {
         try save(machines)
     }
 
+    /// The last list a machine gave, to show while it is out of reach.
+    private struct Remembered: Codable {
+        var machine: Machine
+        var seen: Seen
+    }
+
+    /// What is remembered. It is only a copy of what machines said, so one that cannot be
+    /// read is no error: the machines are asked again.
+    private func remembered() -> [Remembered] {
+        ((try? decode([Remembered].self, key: Self.seenKey)) ?? nil) ?? []
+    }
+
+    func seen(_ machine: Machine) -> Seen? {
+        remembered().first { $0.machine == machine }?.seen
+    }
+
+    /// Remembers the machine's list, and drops those of machines no longer saved.
+    func keepSeen(_ seen: Seen, of machine: Machine) throws {
+        let saved = try catalog().machines
+        guard saved.contains(machine) else { return }
+        let others = remembered().filter { $0.machine != machine && saved.contains($0.machine) }
+        try write(others + [Remembered(machine: machine, seen: seen)], key: Self.seenKey)
+    }
+
     /// Forget the machine, not just one login: no other user may retain its old key.
     func forget(_ machine: Machine) throws {
         let machine = try canonicalMachine(machine)
+        // Names and folders from the machine go before the machine does.
+        if try read(Self.seenKey) != nil {
+            let others = remembered().filter { $0.machine.address != machine.address }
+            others.isEmpty ? try remove(key: Self.seenKey) : try write(others, key: Self.seenKey)
+        }
         let remaining = try all().filter { $0.address != machine.address }
         let last: LastTerminal?
         do {

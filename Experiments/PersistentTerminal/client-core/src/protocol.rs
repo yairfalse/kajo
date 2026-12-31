@@ -86,17 +86,54 @@ pub fn read_max(r: &mut impl Read, max: usize) -> io::Result<(u8, u64, Vec<u8>)>
     r.read_exact(&mut p)?;
     Ok((h[4], u64::from_le_bytes(h[5..13].try_into().unwrap()), p))
 }
+/// With ACQUIRE: also from a device that has control now. Only for a person who asked for
+/// exactly that. A relay that does not know it answers as if it were not there.
+pub const TAKE_OVER: &[u8] = b"take-over";
 pub const RENEW: u8 = 18;
 pub const CAPS: u8 = 19;
 pub const PAGE: u8 = 20;
 pub const KEY: u8 = 21;
 pub const MOUSE: u8 = 22;
+
+/// Whether the program scrolls by itself: it follows the mouse, or it fills the screen.
+/// The host keeps no rows of such a program that could be asked for instead.
+pub fn scrolls(meta: &[u16; 10]) -> bool {
+    meta[9] != 0 || meta[4] == 1
+}
+
+/// `MOUSE` for one row turned on the wheel, at a cell counted from one. The owner makes it
+/// what the program wants by then, or refuses it.
+pub fn wheel(meta: &[u16; 10], earlier: bool, at: [u16; 2]) -> Vec<u8> {
+    let mut event = vec![if earlier { 64 } else { 65 }, 0];
+    for (cell, most) in at.into_iter().zip([meta[0], meta[1]]) {
+        event.extend(cell.clamp(1, most.max(1)).to_le_bytes());
+    }
+    event
+}
 pub const PROFILE: &[u8] =
     b"kajo.cells/1:rows,rgb,style,width,grapheme,history,key-v1,mouse-v1,wrap-v1";
 /// Asks which capabilities the peer carries (op), and answers with them (frame kind).
 pub const FEATURES: u8 = 23;
 /// Submits drafted text under a request id; answered by exactly one `RECEIPT`.
 pub const SUBMIT: u8 = 24;
+/// Reads a terminal away from its running screen, with a selection and a search (op, and the
+/// frame kind of each answer). Only between parts of Kajo on the same computer.
+pub const LOOK: u8 = 26;
+/// Tells what a program says to its tab apart from the screen, now and whenever it changes (op,
+/// and the kind of each frame). As local as `LOOK`.
+pub const SIGNS: u8 = 27;
+/// A whole key, the mouse or the wheel, for the owner to say to the program as that asked. As
+/// local as `LOOK`, and only to an owner whose signs say that it takes them.
+pub const HAND: u8 = 28;
+/// From a viewer: it has every update up to this sequence. From the relay: it listens to
+/// that, and lets only so much be on the way unseen.
+pub const SEEN: u8 = 29;
+/// Several updates in one (frame kind): the first of their sequences, then as `ROWS`. The
+/// frame itself has the last.
+pub const JOINED: u8 = 30;
+/// As the sequence of a `RENEW`: this viewer can say what it has seen. Older relays ignore
+/// it there; one that knows it answers `SEEN`.
+pub const ASK_SEEN: u64 = 1;
 /// What happened to one submission (frame kind).
 pub const RECEIPT: u8 = 25;
 /// The capability that `SUBMIT` and `RECEIPT` are carried end to end.
@@ -235,6 +272,22 @@ impl HistoryRequest {
 }
 
 impl HistoryPage {
+    /// A page as a host would send it.
+    #[cfg(test)]
+    pub(crate) fn plain(sequence: u64, total: u32, start: u32, lines: Vec<String>) -> Self {
+        let wraps = vec![false; lines.len()];
+        let (continuation, missing_live) = (String::new(), false);
+        Self {
+            sequence,
+            total,
+            start,
+            lines,
+            wraps,
+            continuation,
+            missing_live,
+        }
+    }
+
     pub fn partial(&self) -> bool {
         self.lines.len() != self.total as usize
     }

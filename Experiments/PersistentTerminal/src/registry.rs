@@ -1,15 +1,16 @@
-use crate::{bad, client, hex, io, protocol::*, rpc, serve};
+use crate::{PATIENCE, Req, bad, client, hex, io, protocol::*, rpc, rpc_within, serve};
 use serde::{Deserialize, Serialize};
 use std::{
     env,
     fs::{self, File, OpenOptions},
-    io::{Result, Write},
+    io::{ErrorKind, Result, Write},
     os::unix::{
         fs::{DirBuilderExt, OpenOptionsExt},
         process::CommandExt,
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Mutex,
     thread,
     time::Duration,
 };
@@ -192,7 +193,35 @@ pub(super) fn secret(d: &Path) -> Result<[u8; 32]> {
 fn label(s: &str) -> bool {
     !s.is_empty() && s.len() <= 96 && !s.chars().any(char::is_control)
 }
-fn inspect(d: &Path, r: &Record, h: &str) -> serde_json::Value {
+/// How long a list waits for one owner. An owner answers in a few milliseconds, also
+/// under a flood of output; `inspect` waits longer for a single terminal.
+const LIST_PATIENCE: Duration = Duration::from_millis(400);
+/// Owners a list asks at the same time.
+const ASKED_AT_ONCE: usize = 16;
+/// Every terminal in `found`, in that order. Owners are asked side by side, so one
+/// that does not answer costs the list its patience and no other terminal its state.
+fn inspect_all(found: &[(PathBuf, Record)], h: &str) -> Vec<serde_json::Value> {
+    let next = Mutex::new(found.iter().enumerate());
+    let ask = || {
+        let mut rows = vec![];
+        loop {
+            let taken = next.lock().unwrap().next();
+            let Some((i, (d, r))) = taken else {
+                return rows;
+            };
+            rows.push((i, inspect(d, r, h, LIST_PATIENCE)));
+        }
+    };
+    let mut rows: Vec<_> = thread::scope(|s| {
+        let asking: Vec<_> = (0..found.len().min(ASKED_AT_ONCE))
+            .map(|_| s.spawn(ask))
+            .collect();
+        asking.into_iter().flat_map(|a| a.join().unwrap()).collect()
+    });
+    rows.sort_by_key(|(i, _)| *i);
+    rows.into_iter().map(|(_, row)| row).collect()
+}
+fn inspect(d: &Path, r: &Record, h: &str, patience: Duration) -> serde_json::Value {
     let f = format!("{h}:{}:{}", r.id, r.inc.as_deref().unwrap_or("unconfirmed"));
     let ended = r
         .inc
@@ -202,7 +231,15 @@ fn inspect(d: &Path, r: &Record, h: &str) -> serde_json::Value {
         .inc
         .as_ref()
         .and_then(|s| io::unhex(s).ok())
-        .and_then(|i| owner(d, i, INSPECT, [0; 32], vec![]).ok())
+        .and_then(|inc| {
+            let ask = Req {
+                inc,
+                op: INSPECT,
+                key: [0; 32],
+                data: vec![],
+            };
+            rpc_within(d, ask, patience).ok()
+        })
         .and_then(|b| String::from_utf8(b).ok());
     let state = if ended {
         "stopped"
@@ -218,9 +255,94 @@ fn inspect(d: &Path, r: &Record, h: &str) -> serde_json::Value {
     };
     serde_json::json!({"handle":f,"name":r.name,"cwd":r.cwd,"project":r.project,"kajo_context_at_creation":r.context,"state":state,"observed":data})
 }
+/// Every terminal in the catalogue, and what could not be read of it.
+fn listing(root: &Path, h: &str) -> Result<(Vec<serde_json::Value>, Vec<String>)> {
+    let mut found = vec![];
+    let mut warnings = vec![];
+    for e in fs::read_dir(root)? {
+        let d = e?.path();
+        if let Some(name) = d
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| staging(s))
+        {
+            warnings.push(format!("{name}: incomplete creation"));
+            continue;
+        }
+        if d.file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| io::unhex::<16>(s).is_ok())
+        {
+            match rec(&d) {
+                Ok(r) => found.push((d, r)),
+                Err(e) => {
+                    warnings.push(format!("{}: {e}", d.file_name().unwrap().to_string_lossy()))
+                }
+            }
+        }
+    }
+    Ok((inspect_all(&found, h), warnings))
+}
+/// What is open on this machine, in any terminal: the Kajo core beside this program finds
+/// it. Work in a terminal of this catalogue gets its handle, so that it can be opened.
+/// Where the core cannot say, `work` is null and the terminals are still there.
+fn work(root: &Path, h: &str) -> Result<serde_json::Value> {
+    let core = Command::new(cli_path(&env::current_exe()?))
+        .args(["work", "--json"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    let mut open = core
+        .ok()
+        .and_then(|out| serde_json::from_slice::<serde_json::Value>(&out.stdout).ok())
+        .map(|mut answer| answer["machines"][0]["open"].take())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| {
+            let why =
+                "the Kajo beside this machine's helper does not say what is open; update both";
+            serde_json::json!({"work": null, "partial": true, "warnings": [why]})
+        });
+    let (rows, warnings) = listing(root, h)?;
+    for work in open["work"].as_array_mut().into_iter().flatten() {
+        let shell = work["session"].as_i64().map(|pid| format!("pid={pid}"));
+        let row = rows.iter().find(|row| {
+            let seen = row["observed"].as_str().unwrap_or_default();
+            row["state"] == "running" && seen.split(' ').any(|word| shell.as_deref() == Some(word))
+        });
+        work["terminal"] = row.map_or(serde_json::Value::Null, |row| row["handle"].clone());
+    }
+    open["host"] = h.into();
+    open["terminals"] = rows.into();
+    if !warnings.is_empty() {
+        open["partial"] = true.into();
+        if let Some(said) = open["warnings"].as_array_mut() {
+            said.extend(warnings.into_iter().map(Into::into));
+        }
+    }
+    Ok(open)
+}
+/// `create … --lines N`: how many lines of earlier output to keep, from 0.
+fn lines(rest: &[String]) -> Result<(&[String], Option<u32>)> {
+    let (names, lines) = match rest {
+        [names @ .., flag, lines] if flag == "--lines" => match lines.parse() {
+            Ok(lines) => (names, Some(lines)),
+            Err(_) => (rest, None),
+        },
+        _ => (rest, None),
+    };
+    // One that is left has no number, or is not at the end. It is no name of anything.
+    if (names.iter()).any(|word| word == "--lines" || word.starts_with("--lines=")) {
+        return Err(bad("--lines needs a number of lines, from 0, at the end"));
+    }
+    Ok((names, lines))
+}
 fn manage(a: &[String], root: &Path, h: &str) -> Result<Vec<u8>> {
     match a {
-        [cmd, rest @ ..] if cmd == "create" && (1..=3).contains(&rest.len()) => {
+        [cmd, rest @ ..] if cmd == "create" && (1..=5).contains(&rest.len()) => {
+            let (rest, lines) = lines(rest)?;
+            if !(1..=3).contains(&rest.len()) {
+                return Err(bad(client::HELP));
+            }
             if !label(&rest[0]) || rest.get(2).is_some_and(|x| !label(x)) {
                 return Err(bad("invalid name or project"));
             }
@@ -303,8 +425,10 @@ fn manage(a: &[String], root: &Path, h: &str) -> Result<Vec<u8>> {
             // attach never take this lock.
             let _catalogue_lock = catalogue_lock;
             let mut c = Command::new(env::current_exe()?);
+            // Not in the record: an older Kajo refuses one with a field that it does not know.
             c.arg("serve")
                 .arg(&d)
+                .args(lines.map(|lines| lines.to_string()))
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::from(log));
@@ -337,37 +461,16 @@ fn manage(a: &[String], root: &Path, h: &str) -> Result<Vec<u8>> {
             ))
         }
         [cmd] if cmd == "list" => {
-            let mut rows = vec![];
-            let mut warnings = vec![];
-            for e in fs::read_dir(root)? {
-                let d = e?.path();
-                if let Some(name) = d
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .filter(|s| staging(s))
-                {
-                    warnings.push(format!("{name}: incomplete creation"));
-                    continue;
-                }
-                if d.file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|s| io::unhex::<16>(s).is_ok())
-                {
-                    match rec(&d) {
-                        Ok(r) => rows.push(inspect(&d, &r, h)),
-                        Err(e) => warnings
-                            .push(format!("{}: {e}", d.file_name().unwrap().to_string_lossy())),
-                    }
-                }
-            }
+            let (rows, warnings) = listing(root, h)?;
             Ok(serde_json::to_vec(
                 &serde_json::json!({"host":h,"terminals":rows,"partial":!warnings.is_empty(),"warnings":warnings}),
             )?)
         }
+        [cmd] if cmd == "work" => Ok(serde_json::to_vec(&work(root, h)?)?),
         [cmd, handle, rest @ ..] => {
             let (d, i, r) = target(root, h, handle)?;
             match (cmd.as_str(), rest) {
-                ("inspect", []) => Ok(serde_json::to_vec(&inspect(&d, &r, h))?),
+                ("inspect", []) => Ok(serde_json::to_vec(&inspect(&d, &r, h, PATIENCE))?),
                 ("stop", []) => {
                     let life = OpenOptions::new()
                         .read(true)
@@ -538,7 +641,12 @@ fn target(root: &Path, h: &str, handle: &str) -> Result<(PathBuf, [u8; 16], Reco
     io::unhex::<16>(id)?;
     let i = io::unhex(inc)?;
     let d = root.join(id);
-    let r = rec(&d)?;
+    let r = rec(&d).map_err(|e| match e.kind() {
+        ErrorKind::NotFound => {
+            bad("this host has no terminal with this handle; it may have been removed")
+        }
+        _ => e,
+    })?;
     if r.inc.as_deref() != Some(*inc) {
         return Err(bad("stale execution incarnation"));
     }
@@ -549,7 +657,7 @@ pub(super) fn send(w: &mut impl Write, k: u8, n: u64, b: &[u8]) -> Result<()> {
     w.flush()
 }
 fn endpoint(pane: bool) -> Result<()> {
-    let (k, _, b) = crate::protocol::read_max(&mut std::io::stdin().lock(), 8192)?;
+    let (k, said, b) = crate::protocol::read_max(&mut std::io::stdin().lock(), 8192)?;
     if k != CAPS {
         return Err(bad("expected v1 hello"));
     }
@@ -567,7 +675,13 @@ fn endpoint(pane: bool) -> Result<()> {
         if !matches!(policy.as_str(), "observe" | "control" | "interactive") {
             return Err(bad("invalid attachment policy"));
         }
-        return client::bridge(&d, i, policy, pane);
+        return client::bridge(
+            &d,
+            i,
+            policy,
+            pane,
+            said & kajo_client_core::wire::LARGE != 0,
+        );
     }
     let b = manage(&a, &root, &h)?;
     send(&mut std::io::stdout().lock(), ACK, 0, &b)
@@ -575,7 +689,11 @@ fn endpoint(pane: bool) -> Result<()> {
 pub(super) fn entry() -> Result<()> {
     let a: Vec<_> = env::args().skip(1).collect();
     match a.as_slice() {
-        [v, d] if v == "serve" => serve(Path::new(d)),
+        [v, d, rest @ ..] if v == "serve" && rest.len() <= 1 => {
+            let lines = rest.first().map(|lines| lines.parse());
+            let lines = lines.transpose().map_err(|_| bad("invalid lines"))?;
+            serve(Path::new(d), lines)
+        }
         [v] if v == "rpc" || (cfg!(target_os = "linux") && v == "pane-rpc") => {
             if let Err(e) = endpoint(v == "pane-rpc") {
                 send(

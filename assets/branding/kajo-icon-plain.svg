@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title">
+  <title id="title">Kajo</title>
+  <!-- An 824 px tile with 185.4 px corners in 1024 px: the outline Apple uses. -->
+  <clipPath id="tile"><rect x="100" y="100" width="824" height="824" rx="185.4"/></clipPath>
+  <g clip-path="url(#tile)">
+    <path fill="#F4C300" d="M100 100h412v824H100z"/>
+    <path fill="#171717" d="M512 100h412v412H512z"/>
+    <path fill="#E83B18" d="M512 512h412v412H512z"/>
+    <circle cx="718" cy="378" r="206" fill="#17469E"/>
+    <path fill="#171717" d="M128 254h142l217 258-217 258H128l217-258z"/>
+  </g>
+</svg>

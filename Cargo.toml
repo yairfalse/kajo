@@ -45,6 +45,10 @@ name = "plugin_host"
 path = "Tests/plugin_host.rs"
 
 [[test]]
+name = "machines"
+path = "Tests/machines.rs"
+
+[[test]]
 name = "desktop"
 path = "Tests/desktop.rs"
 required-features = ["linux-desktop"]

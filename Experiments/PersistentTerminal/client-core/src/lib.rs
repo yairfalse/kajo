@@ -5,6 +5,7 @@
 //! (docs/platform-boundary.md).
 #![forbid(unsafe_code)]
 
+pub mod earlier;
 pub mod protocol;
 pub mod reader;
 pub mod session;
