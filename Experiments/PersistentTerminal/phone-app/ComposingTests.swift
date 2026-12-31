@@ -2250,6 +2250,35 @@ enum PhoneLogicTests {
             check(storage.values[MachineStore.machinesKey] == nil, "failed write published data")
         }
 
+        test("the type of a terminal has steps, and is remembered") {
+            check(TypeSize(12).points == 12 && TypeSize(12.6).points == 13 && TypeSize(15.4).points == 16, "nearest")
+            check(TypeSize(0).points == 8 && TypeSize(400).points == 20, "within the steps")
+            check(TypeSize(.nan).points == 12 && TypeSize(-.infinity).points == 12, "not a number")
+            check(TypeSize(14).stepped(1) == TypeSize(16) && TypeSize(9).stepped(-1) == TypeSize(8), "stepped")
+            check(TypeSize(20).stepped(1) == nil && TypeSize(8).stepped(-1) == nil, "past the last step")
+
+            let storage = MemoryMachineStorage()
+            let store = memoryMachineStore(storage, canonicalize: canonicalTestAddress)
+            check(store.typeSize(usual: 13) == TypeSize(13), "nothing was set")
+            try! store.keep(TypeSize(18))
+            check(store.typeSize(usual: 13) == TypeSize(18), "forgotten")
+            storage.values[MachineStore.typeKey] = Data("large".utf8)
+            check(store.typeSize(usual: 13) == TypeSize(13), "one that cannot be read")
+        }
+
+        test("only a screen of very many cells is painted smaller than was set") {
+            let large = TypeSize(20)
+            check(large.within(columns: 160, rows: 60, scale: 3) == large, "a large window")
+            check(TypeSize(12).within(columns: 250, rows: 80, scale: 3) == TypeSize(12), "a very large one")
+            check(TypeSize(9).within(columns: 40, rows: 20, scale: 3) == TypeSize(9), "larger than was set")
+            for (columns, rows) in [(250, 80), (512, 20), (20, 256), (300, 100)] {
+                let size = large.within(columns: columns, rows: rows, scale: 3)
+                let (wide, high) = (CGFloat(columns) * size.points * 1.86, CGFloat(rows) * size.points * 4.05)
+                check(size != large && wide * high <= 32e6 && max(wide, high) <= 16e3, "\(columns)x\(rows): \(size)")
+            }
+            check(large.within(columns: 512, rows: 256, scale: 3) == TypeSize(8), "the largest there is")
+        }
+
         test("unexpected defaults types are not missing records") {
             let suite = "kajo.tests.\(UUID().uuidString)"
             let defaults = UserDefaults(suiteName: suite)!

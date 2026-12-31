@@ -67,7 +67,7 @@ final class Session {
 /// (Screen.swift) paints each screen when it arrives, as an app would, into a canvas kept
 /// between screens; a view takes an image of it when it draws, on its own thread.
 final class ScreenModel {
-    let painter: Painter
+    private(set) var painter: Painter
     private(set) var screen = Screen()
     private(set) var rows: [String] = []
     private(set) var sequence: Int = -1
@@ -103,6 +103,14 @@ final class ScreenModel {
 
     init(font: CTFont, scale: CGFloat, theme: Theme = Theme()) {
         painter = Painter(font: font, scale: scale, theme: theme)
+    }
+
+    /// Paints with this font from now on, also the screen there is.
+    func use(_ font: CTFont) {
+        painter = Painter(font: font, scale: painter.scale, theme: painter.theme)
+        guard paintedScreen != nil, !paintFailed else { return }
+        paintedScreen = nil
+        paintFailed = !paint(screen)
     }
 
     /// The size of the last painted screen, in points; nil before the first.
