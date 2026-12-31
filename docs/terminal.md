@@ -246,8 +246,8 @@ capability keep live Find and pass Shift–Page Up to the program.
 History is text, not a second terminal or a recording. The owner retains
 at least the number of lines in Terminal Settings, and at most one engine page more
 (48,000 cells: 600 rows of 80 columns). A host does the same for a
-lasting tab, for at most 60,000 lines, and keeps up to 512 KiB for other shells unless
-`--lines` says how many.
+lasting tab, where a larger number than 60,000 counts as 60,000, and keeps up to 512 KiB for
+other shells unless `--lines` says how many.
 The current screen and evicted rows are not part of it.
 Reading keeps the displayed page and selection still as output arrives.
 If the next page would come from a different sequence, use Refresh to
