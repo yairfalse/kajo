@@ -885,6 +885,11 @@ enum Listing {
         return (windows, within)
     }
 
+    /// A JSON Boolean. JSONSerialization also bridges the numbers 0 and 1 to `Bool`.
+    private static func flag(_ value: Any?) -> Bool? {
+        (value as? NSNumber).flatMap { CFGetTypeID($0) == CFBooleanGetTypeID() ? $0.boolValue : nil }
+    }
+
     /// `whole` only where the machine read all of its terminals, warned of nothing and
     /// every entry is among the rows: only then is the number of rows a count. `listed`
     /// where it gave a list at all.
@@ -910,7 +915,7 @@ enum Listing {
             let state = entry["state"] is String ? text("state", most: 80) : "unknown"
             return Listed(
                 handle: handle, name: entry["name"] is String ? text("name", most: 80) : "(no name)",
-                state: state == "unknown" && entry["lost"] as? Bool == true ? "gone" : state,
+                state: state == "unknown" && flag(entry["lost"]) == true ? "gone" : state,
                 folder: text("cwd", most: 300), project: text("project", most: 80),
                 doing: within.removeValue(forKey: handle))
         }
@@ -930,11 +935,8 @@ enum Listing {
                 "\(missing) terminal\(missing == 1 ? " is" : "s are") not shown: the machine gave "
                     + "\(missing == 1 ? "it" : "them") no handle.")
         }
-        // JSONSerialization also bridges numeric zero to Bool(false).
         // Only the JSON Boolean false confirms a complete list.
-        let partial = (list["partial"] as? NSNumber).flatMap {
-            CFGetTypeID($0) == CFBooleanGetTypeID() ? $0.boolValue : nil
-        }
+        let partial = flag(list["partial"])
         if partial == true {
             notes.append(told ? "The machine could not read everything that is open." : "The machine could not read all of its terminals.")
         }

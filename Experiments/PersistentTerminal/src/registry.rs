@@ -193,7 +193,7 @@ pub(super) fn secret(d: &Path) -> Result<[u8; 32]> {
             .map_err(|_| bad("owner key"))?,
     )
 }
-const LOST: &str = "the Kajo that held this terminal stopped, as when the machine starts again; it cannot be opened any more";
+const LOST: &str = "the Kajo that held it stopped, as when the machine starts again; it cannot be opened any more";
 fn label(s: &str) -> bool {
     !s.is_empty() && s.len() <= 96 && !s.chars().any(char::is_control)
 }

@@ -280,8 +280,20 @@ final class HomeController: Page {
     }
 
     private func open(_ stop: Stop) {
-        let page = WatchController(stop, store: store, route: route, round: { [weak self] in self?.work.round ?? Round() })
+        let page = WatchController(
+            stop, store: store, route: route, round: { [weak self] in self?.work.round ?? Round() },
+            lost: { [weak self] in self?.lose($0) })
         navigationController?.pushViewController(page, animated: true)
+    }
+
+    /// The machine said it when the terminal was opened. No list and no shortcut leads there
+    /// again, also not while the machine is out of reach or after the app was closed.
+    private func lose(_ stop: Stop) {
+        for (machine, seen) in work.lose(stop) { try? store.keepSeen(seen, of: machine) }
+        if let (last, machine) = try? store.last(), last.handle == stop.handle, machine.hostKey == stop.machine.hostKey {
+            try? store.clearLast()
+        }
+        fill()
     }
 
     @objc private func clearShortcut() {
@@ -312,6 +324,7 @@ final class HomeController: Page {
             guard let question = self?.work.ask(machine) else { return { _ in } }
             return { [weak self] reply in self?.take(reply, to: question) }
         }
+        page.lost = { [weak self] in self?.lose($0) }
         navigationController?.pushViewController(page, animated: true)
     }
 }
@@ -465,6 +478,18 @@ extension HomeController {
         guard store.seen(machine) == newest, work.hosts[last.tag].seen == newest else {
             throw Failure(why: "an older answer took the place of a newer one")
         }
+
+        // What a terminal's own page learned reaches this one, the lists that are kept and the
+        // shortcut to it.
+        guard let (last, on) = try store.last(), let stop = work.round.stops.first(where: { $0.handle == last.handle }) else {
+            throw Failure(why: "no last terminal")
+        }
+        open(stop)
+        guard let opened = navigation.viewControllers.last as? WatchController else { throw Failure(why: "not opened") }
+        opened.goneForCheck()
+        guard !work.round.stops.contains(where: stop.isSame), try store.last() == nil,
+              store.seen(on)?.rows.first(where: { $0.handle == stop.handle })?.isGone == true
+        else { throw Failure(why: "a terminal that is gone is still offered: \(work.round.stops)") }
     }
 
     /// In sight, the page asks by itself and says nothing of it, also of a machine that is out

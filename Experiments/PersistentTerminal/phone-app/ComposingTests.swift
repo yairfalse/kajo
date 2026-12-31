@@ -2819,7 +2819,7 @@ enum PhoneLogicTests {
             }
             // Only its machine says so, and only of one whose state it does not know.
             let rows = [row("h:1:1", "unknown", lost: true), row("h:2:2", "unknown"), row("h:3:3", "running", lost: true),
-                        row("h:4:4", "unknown", lost: "yes"), row("h:5:5", "child-exited")]
+                        row("h:4:4", "unknown", lost: 1), row("h:5:5", "child-exited")]
             _ = work.answer(list(rows, partial: true), to: work.ask(home), at: noon)
             let host = work.hosts[0]
             check(host.seen?.gone == 1 && host.seen?.rows.last?.word == "gone", "\(host)")
@@ -2833,6 +2833,22 @@ enum PhoneLogicTests {
             for old in [work, again] {
                 check(["h:1:1", "h:2:2", "h:9:9"].map { old.isGone($0, on: home) } == [true, false, false], "in an old list")
             }
+        }
+
+        test("a terminal that turned out to be gone when it was opened stays gone, whatever list comes") {
+            var work = working()
+            let told = [open("claude", 1, for: "Fix", in: "h:1:1"), open("claude", 2, for: "Review", in: "h:1:1")]
+            let reply = list([terminal("h:1:1", "a"), terminal("h:2:2", "b")], work: told)
+            _ = work.answer(reply, to: work.ask(home), at: noon)
+            _ = work.answer(reply, to: work.ask(lab), at: noon)
+            // Asked for before it was opened, and answered after.
+            let late = work.ask(home)
+            let kept = work.lose(Stop(machine: home, on: "home", handle: "h:1:1", name: "a"))
+            check(kept.map(\.machine) == [home] && kept[0].seen.gone == 1, "\(kept)")
+            check(lines(work.hosts[0]) == ["b [h:2:2]"], "\(lines(work.hosts[0]))")
+            let answer = work.answer(reply, to: late, at: later)
+            check(answer?.seen.gone == 1 && work.isGone("h:1:1", on: home), "a late list brought it back")
+            check(work.round.stops.map { "\($0.on) \($0.handle)" } == ["home h:2:2", "lab h:1:1", "lab h:2:2"], "\(work.round.stops)")
         }
 
         test("two pieces of work in one terminal are both shown, and both open it") {
