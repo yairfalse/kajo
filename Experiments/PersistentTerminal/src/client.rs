@@ -291,7 +291,7 @@ impl Hosted {
             return Ok(None);
         }
         let live = self.core.replica.grid().meta;
-        let view = self.look.view(self.core.replica.sequence(), &live);
+        let view = self.look.view(self.core.replica.sequence());
         let mut frame = PaneFrame {
             meta: live,
             ended: matches!(self.core.replica.status(), view::Status::Ended { .. }),
