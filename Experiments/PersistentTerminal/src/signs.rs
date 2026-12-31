@@ -5,7 +5,7 @@ use crate::{
     Tx,
     engine::{Engine, Shape},
     io::bad,
-    protocol::{SIGNS, frame},
+    protocol::{END, SIGNS, frame},
     wire::{HOSTED_LIMIT, LOCAL_LIMIT},
 };
 use serde::{Deserialize, Serialize};
@@ -83,6 +83,13 @@ impl Teller {
             (self.heard_by).retain(|(tx, _)| tx.try_send(said.clone()).is_ok());
         }
         Ok(())
+    }
+
+    /// The program is gone, and has said all of it.
+    pub fn end(&mut self) {
+        for (tx, _) in self.heard_by.drain(..) {
+            crate::try_send(&tx, frame(END, 0, b""));
+        }
     }
 
     fn read(&self, term: &mut Engine) -> Result<Signs> {
@@ -245,6 +252,32 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_that_opens_as_the_shell_ends_does_not_get_its_number() -> Result<()> {
+        let exec = crate::Execution::spawn(std::process::Command::new("/bin/cat"))?;
+        let mut owner = crate::new_owner(exec, [1; 16], [2; 32]);
+        owner.tell_shell()?;
+        let shell = owner.exec.child.id();
+        let (queue, heard) = mpsc::sync_channel(4);
+        let (signal, _wake) = UnixStream::pair()?;
+        let signal = Arc::new(signal);
+        let tx = Tx { queue, signal };
+        for wanted in [Some(shell), None] {
+            let ask = crate::Req {
+                op: SIGNS,
+                inc: [1; 16],
+                key: [0; 32],
+                data: vec![],
+            };
+            owner.call(ask, &tx, Arc::new(AtomicBool::new(true)), None)?;
+            let said = heard.try_iter().last().unwrap();
+            assert_eq!(serde_json::from_slice::<Signs>(&said[17..])?.shell, wanted);
+            owner.exec.child.kill()?;
+            owner.exec.child.wait()?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_tab_that_does_not_read_is_let_go_and_misses_no_bell() -> Result<()> {
         let (mut term, mut teller) = (terminal()?, Teller::default());
         let mut slow = Ear::new(&mut teller, &mut term, 1)?;
@@ -272,6 +305,10 @@ mod tests {
         let more = more.collect::<Result<Vec<_>>>()?;
         assert!(Ear::new(&mut teller, &mut term, 8).is_err());
         drop(more);
+        // At the end each hears that this was all.
+        teller.end();
+        assert_eq!(quick.heard.try_iter().last().unwrap()[4], END);
+        assert!(teller.heard_by.is_empty());
         Ok(())
     }
 
