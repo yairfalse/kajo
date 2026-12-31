@@ -228,7 +228,7 @@ fn look(pane: &mut Peer, act: serde_json::Value) -> R<serde_json::Value> {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_desk_pane_hears_the_title_the_bell_and_the_cursor() -> R<()> {
-    use kajo_client_core::protocol::{ACK, END, INPUT, SIGNS};
+    use kajo_client_core::protocol::{ACK, END, ERR, INPUT, SIGNS};
     let l = lab("pfh")?;
     let id = l.cli(&["create", "signs", l.d.to_str().unwrap()])?;
     let _cleanup = Cleanup(&l, &id);
