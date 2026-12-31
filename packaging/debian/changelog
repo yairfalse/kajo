@@ -1,5 +1,6 @@
 kajo (0.3.0-1~noble1) noble; urgency=medium
 
+  * Terminals use Ghostty's engine, libghostty-vt, which the package contains.
   * Shortcuts and Ctrl keys work on keyboard layouts without Latin letters.
   * Mark a tab when its terminal bell rings while another is showing.
   * Open the command palette with far fewer questions to the X server.

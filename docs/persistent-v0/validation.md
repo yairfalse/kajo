@@ -252,6 +252,18 @@ A receipt's "written" means the terminal driver took the bytes. In line mode (a 
 
 Not tested: paging history while a submission is outstanding; an old relay or owner against a real host; the relay's own handling of a refused `FEATURES` (only the client's is unit-tested). Limits by design: a busy owner at `FEATURES` turns Send off for that attachment until it reattaches; an observer is told `receipt-v1` although it cannot submit until it takes control; a repeated id with different text gets the original submission's receipt when the lengths match, and "unknown" from the relay when they do not; nothing is written either way.
 
+## Lists
+
+| Result | Evidence | Does not show |
+|---|---|---|
+| Measured, macOS and Linux: with 5 of 6 terminals frozen, a list took 0.41 s, named those five `unknown`, kept its order and the state of the sixth, and named all six running once they were let go on. Before, two frozen ones took 6.0 s | `frozen_terminals_do_not_hold_up_the_list_…` | More than 16 frozen terminals; each further 16 add another 400 ms. |
+| Measured, Linux: connecting to a stopped process whose queue is full ends in time. Without the bound it hung until the run was ended after 15 s. macOS refuses such a connection by itself | `connecting_to_a_stopped_process_…` | A view attaching to such a terminal still connects without a bound. |
+| Measured: over SSH, a closed port, a host that takes the connection and stays silent, an unknown host key, a changed host key, a refused key and a missing helper each get one line that names the cause. The silent one got no answer in ten minutes before, and now ends after 10 s | `a_list_over_ssh_says_why_the_host_gave_none` | A real network that goes silent; the server is on the same machine. |
+| Measured, macOS and Linux: an answer is printed although the connection then ends badly or stays open, such as the handle of a terminal that was made; a host that answers with something else is let go within 5 s | `what_a_host_answers_is_kept_or_refused_…` | |
+| Measured: a helper that stalls in the middle of its answer is given up on after 20 s; it hung before | `a_helper_that_stalls_in_its_answer_is_given_up_on` | The same for `send`, `watch` and an attached view, which have limits of their own or none. |
+
+Times are from single runs, debug builds, on a busy Mac and a virtual machine on it, 29 December 2026.
+
 ## Client core
 
 Step 3 of [Salomoniko](../salomoniko.md), as decided in [the platform boundary](../platform-boundary.md). The replica, the composer, the frame codec and the cell codec are a crate of their own, [`client-core`](../../Experiments/PersistentTerminal/client-core), which `kajo-host` uses by path; their 23 unit tests moved with them, and the host's 29 unit and 29 lifecycle tests pass unchanged on top of it.
@@ -693,7 +705,9 @@ bytes. Kajo owns the child, policy limits, palette, PTY writes, row encoding
 and native drawing. No viewer needs the library or a second VT parser.
 The [upstream license at the pin](https://github.com/ghostty-org/ghostty/blob/2f1c682bc2443198540ddf5eca5e863b65489fb5/LICENSE)
 is MIT; preserve its copyright and permission notice in any redistribution
-and check bundled third-party notices separately. This does not ship an engine.
+and those of the projects compiled into the library, which its source lists in
+`deps/libghostty-vt-third-party.json`. `packaging/Ghostty-LICENSE` has them all, and
+Kajo's packages install it. A new pin needs that list read again.
 
 #### Qualification and rollback
 

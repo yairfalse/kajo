@@ -131,6 +131,12 @@ impl Bar {
         self.held.get()
     }
 
+    /// Whether it could have gone by itself by now.
+    #[cfg(test)]
+    pub(crate) fn rested(&self) -> bool {
+        self.needed.get().elapsed() >= REST
+    }
+
     /// Where a program has the mouse, the edge of its screen is the program's too.
     fn theirs(&self) -> bool {
         let frame = &self.view.borrow().frame;
@@ -191,7 +197,7 @@ impl Bar {
     }
 
     /// Hide it a second after the last call.
-    fn rest(self: &Rc<Self>) {
+    pub(crate) fn rest(self: &Rc<Self>) {
         self.needed.set(Instant::now());
         if !self.waiting.replace(true) {
             self.wait(REST);

@@ -1,10 +1,13 @@
 //! Linux terminal pane drawn from Kajo screen state. No VTE parser or generated VT stream.
 //! A pane is one widget. Its caller owns the window, the main loop and what a finish means.
 use gtk::{gdk, glib, pango, prelude::*};
+use kajo_client_core::protocol::LOCAL_PASTE;
 use kajo_client_core::reader::in_word;
 use kajo_client_core::view::PaintedRow;
-use kajo_client_core::wire::{HOSTED_LIMIT, LOCAL_LIMIT};
-use kajo_host::{Direct, Hosted, KAJO_ANSI, Key as Pressed, Mark, PaneFrame as Frame, ROW};
+use kajo_client_core::wire::LOCAL_LIMIT;
+use kajo_host::{
+    Direct, Heard, Hosted, KAJO_ANSI, Key as Pressed, Mark, PaneFrame as Frame, Plain, ROW,
+};
 pub use kajo_host::{Matches, Shape};
 mod bar;
 mod blink;
@@ -53,7 +56,10 @@ impl Source {
 pub enum Event {
     /// A local shell started, with its process ID.
     Started(u32),
-    /// The program in a local shell set this title, or cleared it.
+    /// The process ID of an attached shell on this computer, or none once it ended. Programs it
+    /// left behind can still draw.
+    Shell(Option<u32>),
+    /// The program set this title, or cleared it.
     Title(String),
     /// The terminal bell rang, once or more.
     Bell,
@@ -62,8 +68,15 @@ pub enum Event {
     Exited(Option<u8>),
     /// An attached pane has control.
     Hosted,
-    /// An attached pane can only watch.
+    /// An attached pane can only watch. Enter takes control. Also sent for each other key
+    /// that does nothing because of that.
     ReadOnly,
+    /// Enter was pressed for control. It takes a second one.
+    Again,
+    /// Control could not be taken from another device, and why.
+    Refused(String),
+    /// What was typed last may have arrived in part, and since then the pane can only watch.
+    Unsure,
     /// An attached shell ended. The pane keeps its last screen and never finishes.
     Ended,
     /// The user asked to leave an attached shell.
@@ -91,7 +104,6 @@ pub struct Pane {
     area: gtk::DrawingArea,
     im: gtk::IMMulticontext,
     cell: Size,
-    limit: [u16; 2],
     visible: Rc<RefCell<Viewport>>,
     tx: Rc<Viewer>,
     closed: Rc<Cell<bool>>,
@@ -104,9 +116,10 @@ pub struct Pane {
 }
 
 impl Pane {
-    /// GTK must be initialized. The worker starts at once.
-    pub fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Self> {
-        open(source, notify)
+    /// GTK must be initialized. The worker starts at once, so a program that asks for the
+    /// colors gets those of `look`.
+    pub fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<Self> {
+        open(source, look, notify)
     }
 
     pub fn widget(&self) -> &gtk::Widget {
@@ -137,7 +150,7 @@ impl Pane {
         self.tx.preview.borrow_mut().take();
         let (width, height) = (self.area.width(), self.area.height());
         if width > 0 && height > 0 {
-            self.tx.fit((width, height), (w, h), self.limit);
+            self.tx.fit((width, height), (w, h));
         }
         self.area.queue_draw();
     }
@@ -156,6 +169,8 @@ impl Pane {
         if self.visible.borrow().look == look {
             return;
         }
+        self.tx
+            .offer(Input::Theme([look.text, look.ground, look.cursor]));
         self.visible.borrow_mut().look = look;
         #[cfg(feature = "wayland-preview")]
         self.tx.preview.borrow_mut().take();
@@ -169,11 +184,12 @@ impl Pane {
     }
 
     /// Go to the next match of `text`, up or down, from the newest one. ASCII
-    /// letters match in either case. `found` hears where the search stands. False if this pane cannot
-    /// search: a host keeps the earlier output of its shells.
+    /// letters match in either case. `found` hears where the search stands. False if this pane
+    /// cannot search: a shell of a host that an older Kajo started.
     pub fn find(&self, text: &str, up: bool, found: impl Fn(Matches) + 'static) -> bool {
         let running = (self.watch.as_ref()).is_some_and(|watch| !watch.finished.get());
-        if self.hosted || !running || text.is_empty() {
+        let knows = !self.hosted || self.visible.borrow().frame.view != 0;
+        if !knows || !running || text.is_empty() {
             return false;
         }
         self.hears.found.replace(Some(Box::new(found)));
@@ -246,6 +262,8 @@ enum Input {
     Find(String, bool),
     /// How many rows to keep above the screen.
     Keep(u32),
+    /// The view's text, ground and cursor, for programs that ask.
+    Theme([[u8; 3]; 3]),
     /// A change to the selection, with its number.
     Mark(u32, Mark),
     /// Tell the selected text for the clipboard, or for the primary one, and which copy it is.
@@ -253,6 +271,8 @@ enum Input {
         primary: bool,
         copy: u32,
     },
+    /// Take control from the device that has it.
+    TakeOver,
 }
 
 /// A key as it went down or up. The program may have stopped asking for whole keys by the
@@ -269,6 +289,23 @@ struct Press {
     otherwise: Option<Box<Input>>,
 }
 
+impl Press {
+    fn key(&self) -> Pressed<'_> {
+        Pressed {
+            code: self.acts_as,
+            mods: self.mods,
+            consumed: if self.text.is_empty() {
+                0
+            } else {
+                self.mods & 1
+            },
+            text: &self.text,
+            plain: self.plain,
+            action: self.action,
+        }
+    }
+}
+
 /// A pointer event for the program, in xterm's button codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Mouse {
@@ -281,7 +318,7 @@ struct Mouse {
 // Batch adjacent text only. Keys must be encoded using the terminal mode
 // at their position in the stream. Never hold this lock across PTY I/O.
 const CHUNK: usize = 8192;
-const MAX_PASTE: usize = CHUNK - b"paste:".len();
+const HOSTED_PASTE: usize = CHUNK - b"paste:".len();
 const SLOTS: usize = 32;
 /// Whole keys that share a slot, as the letters of a text do.
 const KEYS: usize = 32;
@@ -354,6 +391,7 @@ impl Copies {
 #[derive(Default)]
 struct Report {
     started: Option<u32>,
+    shell: Option<Option<u32>>,
     title: Option<String>,
     bell: bool,
     exited: Option<Option<u8>>,
@@ -361,13 +399,14 @@ struct Report {
     found: Option<Matches>,
     /// The selected text, and whether it is for the primary clipboard.
     copied: Vec<Copied>,
-    /// `Hosted`, `ReadOnly` or `Ended`, for an attached pane.
+    /// `Hosted`, `ReadOnly`, `Refused` or `Ended`, for an attached pane.
     attached: Option<Event>,
 }
 
 impl Report {
     fn is_empty(&self) -> bool {
         self.started.is_none()
+            && self.shell.is_none()
             && self.title.is_none()
             && !self.bell
             && self.exited.is_none()
@@ -379,6 +418,7 @@ impl Report {
     fn events(self) -> impl Iterator<Item = Event> {
         [
             self.started.map(Event::Started),
+            self.shell.map(Event::Shell),
             self.title.map(Event::Title),
             self.bell.then_some(Event::Bell),
             self.exited.map(Event::Exited),
@@ -392,13 +432,23 @@ impl Report {
 #[derive(Default)]
 struct Inbox {
     access: Access,
+    /// The shell belongs to a host, which takes a paste in one request.
+    hosted: bool,
     pending: VecDeque<Input>,
+    /// Something was typed and not sent when another device took control.
+    unsent: bool,
+    /// The clipboard is still being read for a paste that was dropped with it.
+    reading: bool,
+    take_over: bool,
+    /// What was typed last may have arrived in part, and nobody asked for control since.
+    unsure: bool,
     paused: bool,
     resize: Option<(u16, u16)>,
     /// Sends nothing to the program, so it need not wait behind keys.
     scroll: Option<i32>,
     place: Option<i64>,
     keep: Option<u32>,
+    theme: Option<[[u8; 3]; 3]>,
     /// Only the last text counts, and every step for it.
     find: VecDeque<(String, bool)>,
     /// Changes to the selection and requests for its text, in order.
@@ -410,9 +460,11 @@ struct Inbox {
     /// Something was typed, so the view goes back to the running screen. Not when the
     /// keys are sent: a search or the wheel may have moved the view since.
     home: bool,
-    /// The parts of the Kitty keyboard protocol that the program asked for. Always 0 for
-    /// a shell of a host, which does not say.
+    /// The parts of the Kitty keyboard protocol that the program asked for.
     keyboard: u8,
+    /// A host has the shell, and takes whole keys. What the program asked for can be newer than
+    /// the screen here, so the host finds out for each key that is not just text.
+    whole_keys: bool,
     /// The keys and buttons that are down as far as the program knows.
     down: HashSet<(bool, u16)>,
     report: Report,
@@ -421,11 +473,21 @@ struct Inbox {
 impl Inbox {
     fn ready(&self) -> bool {
         self.keep.is_some()
+            || self.theme.is_some()
             || !self.find.is_empty()
             || !self.marks.is_empty()
             || self.scroll.is_some()
             || self.place.is_some()
+            || self.take_over
             || self.ready_to_send()
+    }
+
+    fn longest_paste(&self) -> usize {
+        if self.hosted {
+            HOSTED_PASTE
+        } else {
+            LOCAL_PASTE
+        }
     }
 
     fn ready_to_send(&self) -> bool {
@@ -457,6 +519,9 @@ impl Inbox {
     }
 
     fn finish_paste(&mut self, bytes: Option<Vec<u8>>) -> bool {
+        if std::mem::take(&mut self.reading) {
+            return false;
+        }
         if self.access != Access::Writable {
             // Keep the unresolved slot and its suffix for detach accounting.
             return false;
@@ -469,8 +534,8 @@ impl Inbox {
             return true;
         }
         if let Some(text) = bytes
-            && text.len() <= MAX_PASTE
-            && kajo_client_core::protocol::submittable(&text).is_ok()
+            && text.len() <= self.longest_paste()
+            && std::str::from_utf8(&text).is_ok()
         {
             self.pending[at] = Input::Paste(text);
             return true;
@@ -486,6 +551,28 @@ impl Inbox {
         }
         self.paused = true;
         false
+    }
+
+    /// Another device has control. What was still to be sent never is: the terminal may have
+    /// changed by the time that control comes back.
+    fn lose(&mut self, socket: &mut UnixStream) -> Result<()> {
+        if self.take_over {
+            // Asked for since. The worker has still to send that.
+            return Ok(());
+        }
+        let woken = self.ready();
+        self.access = Access::ReadOnly;
+        for input in std::mem::take(&mut self.pending) {
+            self.unsent |= !input.passes() && !input.lets_go();
+            self.reading |= input.waiting();
+        }
+        self.resize = None;
+        // Whoever has control by the time that it comes back never heard of these.
+        self.down.clear();
+        if woken && !self.ready() {
+            socket.read_exact(&mut [0])?;
+        }
+        Ok(())
     }
 
     /// The program is gone. Nothing can be typed. Of what was, only the last size still
@@ -522,7 +609,7 @@ impl Inbox {
     }
 
     fn check_detached(&self) -> Result<()> {
-        if self.pending.iter().any(|i| !matches!(i, Input::Resize(..))) {
+        if self.unsent || (self.pending.iter()).any(|input| !input.passes() && !input.lets_go()) {
             return Err(Error::other(
                 "Detached with unsent keys. Check the line before continuing.",
             ));
@@ -550,6 +637,10 @@ impl Inbox {
     fn accept(&mut self, input: Input) -> bool {
         if let Input::Keep(rows) = input {
             self.keep = Some(rows);
+            return true;
+        }
+        if let Input::Theme(colors) = input {
+            self.theme = Some(colors);
             return true;
         }
         if let Input::Find(text, up) = input {
@@ -589,6 +680,15 @@ impl Inbox {
             self.scroll = Some(self.scroll.unwrap_or(0).saturating_add(rows));
             return true;
         }
+        if let Input::TakeOver = input {
+            if self.access != Access::ReadOnly {
+                return false;
+            }
+            // Whoever asks looks at the line first. The size goes along, as at the start.
+            (self.access, self.unsent) = (Access::Connecting, false);
+            (self.take_over, self.unsure) = (true, false);
+            return true;
+        }
         let wraps = self.over && matches!(input, Input::Resize(..));
         if matches!(self.access, Access::ReadOnly | Access::Ended) && !wraps
             || (self.access == Access::Connecting && !matches!(input, Input::Resize(..)))
@@ -620,7 +720,7 @@ impl Inbox {
             }
             _ => (),
         }
-        if input.waiting() && self.pending.iter().any(Input::waiting) {
+        if input.waiting() && (self.reading || self.pending.iter().any(Input::waiting)) {
             self.paused = true;
             return false;
         }
@@ -677,6 +777,15 @@ impl Input {
         )
     }
 
+    /// Nobody misses it if it is never sent.
+    fn passes(&self) -> bool {
+        match self {
+            Self::Resize(..) | Self::Wheel(_) => true,
+            Self::Mouse(mouse) => mouse.button >= 32,
+            _ => false,
+        }
+    }
+
     fn typed(&self) -> bool {
         match self {
             Self::Text(_) | Self::Paste(_) | Self::Key(_) => true,
@@ -684,6 +793,108 @@ impl Input {
             _ => false,
         }
     }
+}
+
+/// What letting go of a key does.
+#[derive(Debug, PartialEq, Eq)]
+enum Tapped {
+    Nothing,
+    /// The first of two.
+    Once,
+    Takes,
+    /// An input method used it.
+    Kept,
+}
+
+/// Enter has to go up twice, with no other key between, before control moves. The first time
+/// can be the end of an Enter that was held for something else, or of a line typed by
+/// mistake. The second time it was pressed for this: a key that is held goes up only once.
+#[derive(Default)]
+struct Tap {
+    taking: Cell<Option<(u32, Step)>>,
+    /// The input method did not keep the last press to itself.
+    passed: Cell<bool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Down,
+    Up,
+    DownAgain,
+}
+
+impl Tap {
+    /// A key goes down, before the input method has seen it. True if that ends what had begun.
+    fn press(&self, code: u32, takes: bool) -> bool {
+        let was = self.taking.get();
+        let same = was.filter(|(taking, _)| *taking == code);
+        let step = match same {
+            // It repeats.
+            Some((_, step @ (Step::Down | Step::DownAgain))) => step,
+            Some((_, Step::Up)) => Step::DownAgain,
+            None => Step::Down,
+        };
+        if !matches!(same, Some((_, Step::Down | Step::DownAgain))) {
+            self.passed.set(false);
+        }
+        self.taking.set(takes.then_some((code, step)));
+        was.is_some() && !(takes && same.is_some())
+    }
+
+    /// The input method let this key through.
+    fn pass(&self, code: u32) {
+        if self.taking.get().is_some_and(|(taking, _)| taking == code) {
+            self.passed.set(true);
+        }
+    }
+
+    fn release(&self, code: u32) -> Tapped {
+        match self.taking.get() {
+            Some((taking, Step::Down | Step::DownAgain))
+                if taking == code && !self.passed.get() =>
+            {
+                self.taking.set(None);
+                Tapped::Kept
+            }
+            Some((taking, Step::Down)) if taking == code => {
+                self.taking.set(Some((code, Step::Up)));
+                Tapped::Once
+            }
+            Some((taking, Step::DownAgain)) if taking == code => {
+                self.taking.set(None);
+                Tapped::Takes
+            }
+            _ => Tapped::Nothing,
+        }
+    }
+
+    /// Start over. True if it had begun.
+    fn forget(&self) -> bool {
+        self.taking.take().is_some()
+    }
+}
+
+/// An input method uses Enter too, for what it offers. That one was not pressed for control.
+fn forget_composed(im: &gtk::IMMulticontext, forget: &Rc<dyn Fn()>) {
+    let composed = forget.clone();
+    im.connect_commit(move |_, _| composed());
+    let (composed, composing) = (forget.clone(), Cell::new(false));
+    im.connect_preedit_changed(move |im| {
+        // Some say it for every key, also when there is nothing.
+        let now = !im.preedit_string().0.is_empty();
+        if composing.replace(now) || now {
+            composed();
+        }
+    });
+}
+
+/// Enter by itself. With a modifier it is a program's own key.
+fn takes_over(key: gdk::Key, state: gdk::ModifierType) -> bool {
+    use gdk::ModifierType as M;
+    matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)
+        && !state.intersects(
+            M::CONTROL_MASK | M::SHIFT_MASK | M::ALT_MASK | M::SUPER_MASK | M::META_MASK,
+        )
 }
 
 /// Whether `text` is what this key types by itself.
@@ -733,17 +944,29 @@ impl Viewer {
     }
 
     /// Tell the shell how many cells the pane has room for, if that changed.
-    fn fit(&self, (width, height): (i32, i32), (w, h): (f64, f64), limit: [u16; 2]) {
+    fn fit(&self, (width, height): (i32, i32), (w, h): (f64, f64)) {
         let count = |length: i32, cell: f64, least: f64, most: u16| {
             (f64::from(length) / cell).floor().clamp(least, most.into()) as u16
         };
         let next = (
-            count(width, w, 10., limit[0]),
-            count(height, h, 2., limit[1]),
+            count(width, w, 10., LOCAL_LIMIT[0]),
+            count(height, h, 2., LOCAL_LIMIT[1]),
         );
         if self.grid.replace(next) != next {
             self.offer(Input::Resize(next.0, next.1));
         }
+    }
+
+    /// The clipboard answered a paste. True if input has to stop for that. A paste from before
+    /// control was lost is over, and stops nothing that was typed since.
+    fn pasted(&self, text: Option<Vec<u8>>) -> bool {
+        !self.update(|queue| queue.finish_paste(text)) && self.input.lock().unwrap().paused
+    }
+
+    /// Take control from another device, with the size of this pane.
+    fn take_over(&self) -> bool {
+        let (w, h) = self.grid.get();
+        self.offer(Input::TakeOver) && (w == 0 || self.offer(Input::Resize(w, h)))
     }
 
     fn offer(&self, input: Input) -> bool {
@@ -787,8 +1010,25 @@ impl Viewer {
         accepted
     }
 
-    fn keyboard(&self) -> u8 {
-        self.input.lock().unwrap().keyboard
+    /// Another device has control, and nobody has asked for it here.
+    fn watches(&self) -> bool {
+        self.input.lock().unwrap().access == Access::ReadOnly
+    }
+
+    /// Why keys do nothing in a pane that only watches.
+    fn only_watches(&self) -> Event {
+        if self.input.lock().unwrap().unsure {
+            Event::Unsure
+        } else {
+            Event::ReadOnly
+        }
+    }
+
+    /// Whether a key goes to the program whole. One that types `text` goes along with the rest
+    /// of it, unless the program is known to ask for more.
+    fn goes_whole(&self, text: bool) -> bool {
+        let inbox = self.input.lock().unwrap();
+        inbox.keyboard != 0 || inbox.whole_keys && !text
     }
 
     /// The key of `event` for a program that wants whole keys: the `text` it types, or
@@ -872,6 +1112,7 @@ impl Viewer {
 }
 
 impl Inbox {
+    #[cfg(test)]
     fn pop(&mut self, socket: &mut UnixStream) -> Result<Option<Input>> {
         Ok(self.take(socket, false)?.1)
     }
@@ -883,8 +1124,12 @@ impl Inbox {
         if !self.ready() {
             return Ok((home, None));
         }
-        let next = if let Some(rows) = self.keep.take() {
+        let next = if std::mem::take(&mut self.take_over) {
+            Some(Input::TakeOver)
+        } else if let Some(rows) = self.keep.take() {
             Some(Input::Keep(rows))
+        } else if let Some(colors) = self.theme.take() {
+            Some(Input::Theme(colors))
         } else if let Some((text, up)) = self.find.pop_front() {
             Some(Input::Find(text, up))
         } else if let Some(mark) = self.marks.pop_front() {
@@ -920,52 +1165,149 @@ thread_local!(static TURNS: Cell<usize> = const { Cell::new(0) });
 #[cfg(test)]
 thread_local!(static CUTS: Cell<usize> = const { Cell::new(0) });
 
+/// How an attached pane stands with its host, as far as that is known.
+fn standing(
+    frame: &mut Frame,
+    told: Option<&Event>,
+    watches: bool,
+    controls: bool,
+) -> Option<Event> {
+    if frame.ended {
+        Some(Event::Ended)
+    } else if let Some(why) = frame.refusal.take() {
+        Some(Event::Refused(why))
+    } else if frame.unsure {
+        Some(Event::Unsure)
+    } else if watches {
+        // Until control is asked for again, what it was refused or lost for stays said.
+        (!matches!(told, Some(Event::Refused(_) | Event::Unsure))).then_some(Event::ReadOnly)
+    } else {
+        controls.then_some(Event::Hosted)
+    }
+}
+
 fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStream) -> Result<()> {
     let mut told = None;
+    // The copies that were asked for, and the last change to the selection.
+    let (mut copies, mut marks) = (VecDeque::new(), 0);
     while host.wait_for_activity(socket.as_fd())? {
-        if let Some(mut frame) = host.read_frame()? {
+        let frame = host.read_frame()?;
+        let mut report = false;
+        if let Some(title) = host.take_title() {
+            report |= rx.lock().unwrap().tell(|r| r.title = Some(title));
+        }
+        if let Some(shell) = host.take_shell() {
+            report |= rx.lock().unwrap().tell(|r| r.shell = Some(shell));
+        }
+        if host.take_bell() {
+            report |= rx.lock().unwrap().tell(|r| r.bell = true);
+        }
+        while let Some(heard) = host.heard() {
+            let mut inbox = rx.lock().unwrap();
+            match heard {
+                Heard::Found(matches) => report |= inbox.tell_found(matches),
+                Heard::Copied(text) => {
+                    let copy = copies.pop_front();
+                    if let (Some((primary, copy, marks)), Some(text)) = (copy, text) {
+                        let copied = Copied {
+                            primary,
+                            marks,
+                            copy,
+                            text,
+                        };
+                        report |= inbox.tell(|r| r.copied.push(copied));
+                    }
+                }
+            }
+        }
+        if frame.is_none() && report && !wake(&mut socket)? {
+            return Ok(());
+        }
+        if let Some(mut frame) = frame {
             if let Some(message) = frame.notice.take() {
                 eprintln!("{message}");
             }
             let ended = frame.ended;
-            if frame.read_only {
-                rx.lock().unwrap().access = if ended {
-                    Access::Ended
-                } else {
-                    Access::ReadOnly
-                };
+            {
+                let mut inbox = rx.lock().unwrap();
+                inbox.unsure |= frame.unsure;
+                if ended {
+                    inbox.access = Access::Ended;
+                } else if host.watching() {
+                    inbox.lose(&mut socket)?;
+                } else if host.controls() && inbox.access == Access::ReadOnly {
+                    // Writable once its screen is drawn.
+                    inbox.access = Access::Connecting;
+                }
             }
             // Not from the draw function: a background tab is never drawn.
-            let state = if ended {
-                Event::Ended
-            } else if frame.read_only {
-                Event::ReadOnly
-            } else {
-                Event::Hosted
-            };
-            let mut report = false;
-            if told.as_ref() != Some(&state) {
+            let state = standing(&mut frame, told.as_ref(), host.watching(), host.controls());
+            if let Some(state) = state.filter(|state| told.as_ref() != Some(state)) {
                 told = Some(state.clone());
-                report = rx.lock().unwrap().tell(|r| r.attached = Some(state));
+                report |= rx.lock().unwrap().tell(|r| r.attached = Some(state));
             }
             if !publish(&latest, &mut socket, frame, report)? || ended {
                 return Ok(());
             }
         }
-        if host.controls() {
-            let next = rx.lock().unwrap().pop(&mut socket)?;
-            match next {
-                Some(Input::Resize(w, h)) => host.resize(w, h)?,
-                Some(Input::Key(key)) => host.cursor_key(key)?,
-                Some(Input::Paste(text)) => host.paste(&text)?,
-                Some(Input::Text(text)) => host.text(&text)?,
-                // The host keeps the scrollback. Its view cannot move yet.
-                Some(Input::Scroll(_) | Input::Place(_) | Input::Keep(_)) | None => (),
-                // The pane does not offer these for a host yet.
-                Some(Input::Press(_) | Input::Mouse(_) | Input::Wheel(_) | Input::Find(..)) => (),
-                // Its frames have no number, so nothing asks.
-                Some(Input::Mark(..) | Input::Copy { .. }) => (),
+        let controls = host.controls();
+        if !controls && !host.watching() {
+            continue;
+        }
+        let (home, next) = {
+            let mut inbox = rx.lock().unwrap();
+            (inbox.keyboard, inbox.whole_keys) = (host.keyboard(), host.whole_keys());
+            inbox.take(&mut socket, !controls)?
+        };
+        if home {
+            host.home();
+        }
+        match next {
+            // To look needs no control.
+            Some(Input::Scroll(rows)) => host.scroll(rows),
+            Some(Input::Place(up)) => host.scroll_to(up),
+            Some(Input::Find(text, up)) => host.find(text, up),
+            Some(Input::Mark(number, mark)) => {
+                marks = number;
+                host.mark(number, mark);
             }
+            Some(Input::Copy { primary, copy }) => {
+                copies.push_back((primary, copy, marks));
+                host.copy();
+            }
+            Some(Input::TakeOver) if !controls => {
+                told = None;
+                host.take_over()?;
+            }
+            Some(Input::Resize(w, h)) if controls => host.resize(w, h)?,
+            Some(Input::Key(key)) if controls => host.cursor_key(key)?,
+            Some(Input::Paste(text)) if controls => host.paste(&text)?,
+            Some(Input::Text(text)) if controls => host.text(&text)?,
+            Some(Input::Press(mut press)) if controls => {
+                let otherwise = press.otherwise.take().and_then(|input| match *input {
+                    Input::Key(key) => Some(Plain::Key(key)),
+                    Input::Text(text) => Some(Plain::Text(text)),
+                    _ => None,
+                });
+                host.press(&press.key(), otherwise)?;
+            }
+            Some(Input::Mouse(Mouse { button, up, x, y })) if controls => {
+                host.pointer(button, up, x, y)?;
+            }
+            Some(Input::Wheel(rows)) if controls => host.wheel(rows)?,
+            // Only who has control sends these, and only who has not takes it.
+            Some(
+                Input::Resize(..)
+                | Input::Key(_)
+                | Input::Paste(_)
+                | Input::Text(_)
+                | Input::Press(_)
+                | Input::Mouse(_)
+                | Input::Wheel(_)
+                | Input::TakeOver,
+            ) => (),
+            // A host has its own scrollback and colors.
+            Some(Input::Keep(_) | Input::Theme(_)) | None => (),
         }
     }
 
@@ -1012,9 +1354,17 @@ fn drive(cmd: Command, rx: Inputs, latest: Latest, socket: UnixStream) -> Result
 fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream) -> Result<()> {
     // Sent with the first frame, which always wakes the viewer.
     rx.lock().unwrap().report.started = Some(direct.pid());
+    // Before its first output is read: a program can ask at once.
+    let theme = rx.lock().unwrap().theme;
+    if let Some(colors) = theme {
+        direct.show_in(colors)?;
+    }
     let mut title = String::new();
     let mut exited = false;
-    let mut frame = Frame::default();
+    let mut frame = Frame {
+        hand: true,
+        ..Frame::default()
+    };
     let mut initial = true;
     let mut suffix = Vec::new();
     let mut offset = 0;
@@ -1023,10 +1373,11 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
     loop {
         #[cfg(test)]
         TURNS.set(TURNS.get() + 1);
-        let mut dirty = direct.drain_desktop()? || initial || std::mem::take(&mut last);
+        let output = direct.drain_desktop()?;
+        let mut dirty = initial || std::mem::take(&mut last);
         let mut interactive = std::mem::take(&mut initial);
         let mut report = false;
-        if dirty {
+        if output || dirty {
             // Before the viewer can see anything of this output, its title included.
             rx.lock().unwrap().keyboard = direct.keyboard()?;
             let now = direct.title()?;
@@ -1054,6 +1405,9 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
         if let Some(Input::Keep(rows)) = next {
             direct.keep_rows(rows as usize)?;
             dirty = true;
+        }
+        if let Some(Input::Theme(colors)) = next {
+            direct.show_in(colors)?;
         }
         if let Some(Input::Find(text, up)) = &next {
             direct.find(text, *up)?;
@@ -1107,18 +1461,7 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                             offset = 0;
                         }
                         Some(Input::Press(press)) => {
-                            let whole = direct.press_bytes(&Pressed {
-                                code: press.acts_as,
-                                mods: press.mods,
-                                consumed: if press.text.is_empty() {
-                                    0
-                                } else {
-                                    press.mods & 1
-                                },
-                                text: &press.text,
-                                plain: press.plain,
-                                action: press.action,
-                            })?;
+                            let whole = direct.press_bytes(&press.key())?;
                             suffix = match (whole, press.otherwise.map(|input| *input)) {
                                 (Some(whole), _) => whole,
                                 (None, Some(Input::Key(key))) => direct.cursor_bytes(key)?,
@@ -1148,9 +1491,11 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                             | Input::Scroll(_)
                             | Input::Place(_)
                             | Input::Keep(_)
+                            | Input::Theme(_)
                             | Input::Find(..)
                             | Input::Mark(..)
-                            | Input::Copy { .. },
+                            | Input::Copy { .. }
+                            | Input::TakeOver,
                         )
                         | None => (),
                     }
@@ -1170,6 +1515,7 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
                 draining = true;
             }
         }
+        let dirty = direct.shows(output, dirty)?;
         if let Some(cut) = direct.present_if_due(dirty, interactive)? {
             #[cfg(test)]
             CUTS.set(CUTS.get() + 1);
@@ -1297,13 +1643,9 @@ fn async_paste_losing_control_remains_accounted_for_at_detach() {
 
 #[test]
 fn failed_clipboard_reads_cannot_submit_a_partial_line_or_discard_resize() {
-    for bad in [
-        None,
-        Some(vec![0xff]),
-        Some(b"\x1b[201~".to_vec()),
-        Some(vec![b'x'; MAX_PASTE + 1]),
-    ] {
+    for bad in [None, Some(vec![0xff]), Some(vec![b'x'; HOSTED_PASTE + 1])] {
         let (viewer, mut worker) = Viewer::pair().unwrap();
+        viewer.input.lock().unwrap().hosted = true;
         worker.set_nonblocking(true).unwrap();
         assert!(viewer.offer(Input::Paste(Vec::new())));
         assert!(viewer.offer(Input::Text(vec![13])));
@@ -1317,6 +1659,27 @@ fn failed_clipboard_reads_cannot_submit_a_partial_line_or_discard_resize() {
         ));
         assert!(queue.pop(&mut worker).unwrap().is_none());
     }
+}
+
+#[test]
+fn a_shell_here_takes_a_long_paste_and_one_with_control_characters() {
+    for text in [
+        vec![b'x'; HOSTED_PASTE + 1],
+        vec![b'x'; LOCAL_PASTE],
+        b"a\x1b[201~b".to_vec(),
+    ] {
+        let (viewer, mut worker) = Viewer::pair().unwrap();
+        worker.set_nonblocking(true).unwrap();
+        assert!(viewer.offer(Input::Paste(Vec::new())));
+        assert!(viewer.offer(Input::Text(vec![13])));
+        assert!(viewer.update(|q| q.finish_paste(Some(text.clone()))));
+        let mut queue = viewer.input.lock().unwrap();
+        assert!(matches!(queue.pop(&mut worker).unwrap(), Some(Input::Paste(v)) if v == text));
+        assert!(matches!(queue.pop(&mut worker).unwrap(), Some(Input::Text(v)) if v == [13]));
+    }
+    let (viewer, _worker) = Viewer::pair().unwrap();
+    assert!(viewer.offer(Input::Paste(Vec::new())));
+    assert!(!viewer.update(|q| q.finish_paste(Some(vec![b'x'; LOCAL_PASTE + 1]))));
 }
 
 #[test]
@@ -1459,10 +1822,16 @@ fn wait_for(latest: &Latest, needle: &str) {
 /// The worker of a shell that ended stays with what the shell left. Close the pane then.
 #[cfg(test)]
 fn close_at_the_end(viewer: &Viewer) {
+    close_once(viewer, || true);
+}
+
+/// Close the pane of a shell that ended, but not before it shows this.
+#[cfg(test)]
+fn close_once(viewer: &Viewer, shown: impl Fn() -> bool + Send + 'static) {
     let (input, socket) = (viewer.input.clone(), viewer.socket.try_clone().unwrap());
     std::thread::spawn(move || {
         let until = std::time::Instant::now() + Duration::from_secs(20);
-        while !input.lock().unwrap().over && std::time::Instant::now() < until {
+        while !(input.lock().unwrap().over && shown()) && std::time::Instant::now() < until {
             std::thread::sleep(Duration::from_millis(1));
         }
         let _ = socket.shutdown(Shutdown::Both);
@@ -1546,6 +1915,47 @@ fn continuous_output_paces_projections_and_shows_the_tail_before_exit() {
         cuts <= 4 + elapsed.as_millis() as usize / 8,
         "{cuts} frames in {elapsed:?}"
     );
+}
+
+#[test]
+fn a_pane_shows_only_whole_frames_and_rests_while_one_is_drawn() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        "sleep .1; for n in 1 2 3 4 5 6; do printf '\\033[?2026h\\033[HTOP%s\\n' $n; sleep .03; \
+         printf 'END%s\\033[?2026l' $n; done; sleep .03; \
+         printf '\\033[?2026h\\033[Hstuck'; sleep 1.5; printf DONE",
+    ]);
+    let latest = Latest::default();
+    let (viewer, socket) = Viewer::pair().unwrap();
+    let (rx, output) = (viewer.input.clone(), latest.clone());
+    let worker = std::thread::spawn(move || {
+        drive(cmd, rx, output, socket).unwrap();
+        TURNS.get()
+    });
+    let (mut whole, mut stuck) = (String::new(), false);
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while !shows(&latest, "DONE") {
+        assert!(std::time::Instant::now() < until, "no end");
+        let rows: Vec<String> = (latest.lock().unwrap().iter())
+            .flat_map(|frame| frame.rows.iter().take(2).map(|row| row.text.clone()))
+            .collect();
+        if let [top, end] = &rows[..] {
+            stuck |= top == "stuck";
+            if let Some(n) = top.strip_prefix("TOP") {
+                assert_eq!(end, &format!("END{n}"), "half of a frame");
+                if !whole.ends_with(n) {
+                    whole += n;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let turns = join(&viewer, worker);
+    // A busy machine can miss one, but never the last.
+    assert!(whole.len() >= 3 && whole.ends_with('6'), "{whole}");
+    assert!(stuck, "a frame that never ends was not shown");
+    assert!(turns < 150, "{turns} worker turns");
 }
 
 #[test]
@@ -1858,7 +2268,10 @@ fn a_paste_that_waits_for_the_clipboard_at_the_end_holds_up_nothing() {
         }
         std::thread::sleep(Duration::from_millis(1));
     }
-    join(&tx, worker).unwrap();
+    // The shell is over a moment before the last picture is there.
+    let shown = latest.clone();
+    close_once(&tx, move || grid(&shown) == (91, 27));
+    worker.join().unwrap().unwrap();
     assert_eq!(grid(&latest), (91, 27));
 }
 
@@ -3227,7 +3640,7 @@ fn check_two_panes_in_one_window() {
     let events = Rc::new(RefCell::new(Vec::new()));
     let open = |name: &'static str, script: &str| {
         let events = events.clone();
-        Pane::open(shell(script), move |event| {
+        Pane::open(shell(script), Look::default(), move |event| {
             events.borrow_mut().push((name, event))
         })
         .unwrap()
@@ -3355,7 +3768,7 @@ fn gtk_private_clipboards() {
     let primary = area.primary_clipboard();
     let regular = area.clipboard();
     let read = |clipboard| {
-        let read = clipboard_text(clipboard);
+        let read = clipboard_text(clipboard, HOSTED_PASTE);
         glib::MainContext::default().block_on(async {
             glib::future_with_timeout(Duration::from_secs(3), read)
                 .await
@@ -3366,9 +3779,9 @@ fn gtk_private_clipboards() {
     primary.set_text("界e\u{301}\n👩‍💻");
     assert_eq!(read(primary).unwrap(), "界e\u{301}\n👩‍💻".as_bytes());
     assert_eq!(read(regular.clone()).unwrap(), b"unchanged");
-    regular.set_text(&"x".repeat(MAX_PASTE));
-    assert_eq!(read(regular.clone()).unwrap().len(), MAX_PASTE);
-    regular.set_text(&"x".repeat(MAX_PASTE + 1));
+    regular.set_text(&"x".repeat(HOSTED_PASTE));
+    assert_eq!(read(regular.clone()).unwrap().len(), HOSTED_PASTE);
+    regular.set_text(&"x".repeat(HOSTED_PASTE + 1));
     assert!(read(regular.clone()).is_none());
     check_other_owners(&regular, &read);
     check_late_copies(area.upcast_ref(), &read);
@@ -3386,13 +3799,24 @@ fn check_other_owners(
 ) {
     let app = gdk::Display::open(None::<&str>).unwrap();
     let theirs = app.clipboard();
-    let hear = |local: bool| {
+    let changes = Rc::new(Cell::new(0));
+    let count = changes.clone();
+    let changed = clipboard.connect_changed(move |_| count.set(count.get() + 1));
+    // GTK tells of a new owner first and of what it has after that.
+    let hear = |kind: Option<&str>| {
         app.sync();
         let start = std::time::Instant::now();
-        while clipboard.is_local() != local || start.elapsed() < Duration::from_millis(50) {
-            assert!(start.elapsed() < Duration::from_secs(3), "no new owner");
+        let there = || {
+            let formats = clipboard.formats();
+            changes.get() > 0
+                && !clipboard.is_local()
+                && kind.map_or(is_empty(clipboard), |kind| formats.contain_mime_type(kind))
+        };
+        while !there() {
+            assert!(start.elapsed() < Duration::from_secs(8), "no new owner");
             glib::MainContext::default().iteration(false);
         }
+        changes.set(0);
     };
     let bytes = |kind: &str, text: &str| {
         let bytes = glib::Bytes::from_owned(text.to_owned());
@@ -3400,27 +3824,28 @@ fn check_other_owners(
     };
     let text = |text: &str| bytes("text/plain;charset=utf-8", text);
     theirs.set_content(Some(&text("theirs"))).unwrap();
-    hear(false);
+    hear(Some("text/plain;charset=utf-8"));
     assert_eq!(read(clipboard.clone()).unwrap(), b"theirs");
-    let long = "x".repeat(MAX_PASTE + 1);
+    let long = "x".repeat(HOSTED_PASTE + 1);
     theirs.set_content(Some(&text(&long))).unwrap();
-    hear(false);
+    hear(Some("text/plain;charset=utf-8"));
     assert_eq!(read(clipboard.clone()), None, "too long");
     theirs
         .set_content(Some(&bytes("image/png", "no text")))
         .unwrap();
-    hear(false);
+    hear(Some("image/png"));
     assert_eq!(read(clipboard.clone()), None, "a picture");
     theirs.set_content(None::<&gdk::ContentProvider>).unwrap();
-    hear(false);
+    hear(None);
     assert_eq!(read(clipboard.clone()).as_deref(), Some(&[][..]), "empty");
     // There was something, but it is gone by the time we ask for it.
     theirs.set_content(Some(&text("gone"))).unwrap();
-    hear(false);
+    hear(Some("text/plain;charset=utf-8"));
     assert!(!is_empty(clipboard));
     theirs.set_content(None::<&gdk::ContentProvider>).unwrap();
     app.sync();
     assert_eq!(read(clipboard.clone()), None, "gone");
+    clipboard.disconnect(changed);
     app.close();
 }
 
@@ -3473,7 +3898,7 @@ fn check_long_selection(read: impl Fn(gdk::Clipboard) -> Option<Vec<u8>>) {
     let mut cmd = Command::new("/bin/sh");
     let script = r"stty -echo; seq 1001 1300; printf 'key \033[8msecret\033[m\nREADY'; read a; seq 2001 2300; printf THERE; read a; printf '\033[?1000h'";
     cmd.args(["-c", script]);
-    let pane = Pane::open(Source::Shell(cmd), |_| ()).unwrap();
+    let pane = Pane::open(Source::Shell(cmd), Look::default(), |_| ()).unwrap();
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
     // Room above the pane for the pointer.
     let head = gtk::Label::new(None);
@@ -3684,7 +4109,7 @@ fn check_scroll_bar() {
     let mut cmd = Command::new("/bin/sh");
     let script = r"stty -echo; seq 1001 1300; printf READY; read a; printf '\033[?1000hMOUSE'; read a; printf '\033[?1000l\033[?1049hFULL'; read a; printf '\033[?1049l'; read a";
     cmd.args(["-c", script]);
-    let pane = Pane::open(Source::Shell(cmd), |_| ()).unwrap();
+    let pane = Pane::open(Source::Shell(cmd), Look::default(), |_| ()).unwrap();
     let window = gtk::Window::builder()
         .title("KajoScrollBar")
         .decorated(false)
@@ -3815,10 +4240,11 @@ fn check_scroll_bar() {
     // Back at the end, the bar goes at once.
     pane.tx.offer(Input::Scroll(-5 * ROW));
     pump("no bar over earlier output", &|| bar.widget.is_visible());
+    bar.rest();
     pane.tx.offer(Input::Place(0));
     pump("not back at the end", &|| place().0 == 0);
-    let gone = turn(Duration::from_millis(300), &|| !bar.widget.is_visible());
-    assert!(gone, "the bar is over a program's screen");
+    pump("the bar stays", &|| !bar.widget.is_visible());
+    assert!(!bar.rested(), "the bar is over a program's screen");
     // Unless the pointer holds it. Then it goes with the button.
     pane.tx.offer(Input::Scroll(-50 * ROW));
     pump("no bar to drag", &|| bar.widget.is_visible());
@@ -3837,8 +4263,8 @@ fn check_scroll_bar() {
     turn(Duration::from_millis(100), &|| false);
     assert!(bar.widget.is_visible(), "the bar left the pointer's hand");
     pointer("mouseup 1");
-    let gone = turn(Duration::from_millis(300), &|| !bar.widget.is_visible());
-    assert!(gone, "the bar stays over a program's screen");
+    pump("the bar stays", &|| !bar.widget.is_visible());
+    assert!(!bar.rested(), "the bar stays over a program's screen");
 
     // A program takes the whole screen while the pointer holds the bar.
     pane.tx.offer(Input::Scroll(-5 * ROW));
@@ -3876,7 +4302,7 @@ fn check_blinking() {
     let mut cmd = Command::new("/bin/sh");
     let script = r"stty -echo; printf READY; read a; printf '\033[2 qSTEADY'; read a; printf '\033[5 qBAR'; read a; printf MORE; read a";
     cmd.args(["-c", script]);
-    let pane = Pane::open(Source::Shell(cmd), |_| ()).unwrap();
+    let pane = Pane::open(Source::Shell(cmd), Look::default(), |_| ()).unwrap();
     let window = gtk::Window::builder()
         .title("KajoBlinking")
         .child(pane.widget())
@@ -4331,6 +4757,168 @@ fn watch_frames(
 }
 
 #[test]
+fn what_was_typed_before_control_was_lost_is_never_sent_after_it_comes_back() {
+    let (viewer, mut worker) = Viewer::pair().unwrap();
+    worker.set_nonblocking(true).unwrap();
+    viewer.input.lock().unwrap().hosted = true;
+    viewer.grid.set((90, 30));
+    // Nothing to take while this pane has control.
+    assert!(!viewer.take_over());
+    assert!(viewer.offer(Input::Text(b"rm old".to_vec())));
+    assert!(viewer.offer(Input::Paste(Vec::new())));
+    assert!(viewer.offer(Input::Text(vec![13])));
+    viewer.input.lock().unwrap().lose(&mut worker).unwrap();
+    // The worker does not wake again for it, and it is accounted for at detach.
+    let idle = |worker: &mut UnixStream| {
+        let none = worker.read(&mut [0]).unwrap_err().kind();
+        assert_eq!(none, ErrorKind::WouldBlock);
+    };
+    idle(&mut worker);
+    assert!(viewer.watches());
+    assert!(viewer.input.lock().unwrap().check_detached().is_err());
+    assert!(!viewer.offer(Input::Text(vec![b'x'])));
+    assert!(viewer.take_over());
+    assert!(!viewer.take_over(), "asked twice");
+    // An older frame that still says "read-only" does not take the request back.
+    let mut inbox = viewer.input.lock().unwrap();
+    inbox.lose(&mut worker).unwrap();
+    let next = inbox.take(&mut worker, true).unwrap().1;
+    assert!(matches!(next, Some(Input::TakeOver)));
+    inbox.access = Access::Writable;
+    drop(inbox);
+    // The clipboard answers for the paste that is gone: not into a newer one.
+    assert!(!viewer.offer(Input::Paste(Vec::new())));
+    viewer.input.lock().unwrap().paused = false;
+    assert!(!viewer.pasted(Some(b"old".to_vec())));
+    assert!(viewer.offer(Input::Paste(Vec::new())));
+    assert!(!viewer.pasted(Some(b"new".to_vec())));
+    let mut inbox = viewer.input.lock().unwrap();
+    let first = inbox.pop(&mut worker).unwrap();
+    assert!(matches!(first, Some(Input::Resize(90, 30))));
+    let second = inbox.pop(&mut worker).unwrap();
+    assert!(matches!(second, Some(Input::Paste(v)) if v == b"new"));
+    assert!(inbox.pop(&mut worker).unwrap().is_none());
+    assert!(inbox.check_detached().is_ok());
+    drop(inbox);
+    idle(&mut worker);
+}
+
+#[test]
+fn an_enter_that_an_input_method_used_does_not_count_for_control() {
+    gtk::test_synced(|| {
+        const ENTER: u32 = 36;
+        let (tap, im) = (Rc::new(Tap::default()), gtk::IMMulticontext::new());
+        let begun = tap.clone();
+        forget_composed(&im, &(Rc::new(move || _ = begun.forget()) as Rc<dyn Fn()>));
+        // One that goes on after it, as some do.
+        tap.press(ENTER, true);
+        im.emit_by_name::<()>("commit", &[&"界"]);
+        tap.pass(ENTER);
+        assert_eq!(tap.release(ENTER), Tapped::Nothing);
+        // It has nothing to do with these two.
+        for tapped in [Tapped::Once, Tapped::Takes] {
+            tap.press(ENTER, true);
+            im.emit_by_name::<()>("preedit-changed", &[]);
+            tap.pass(ENTER);
+            assert_eq!(tap.release(ENTER), tapped);
+        }
+    });
+}
+
+#[test]
+fn control_moves_only_when_enter_goes_up_twice_with_no_other_key_between() {
+    use Tapped::{Kept, Nothing, Once, Takes};
+    const ENTER: u32 = 36;
+    const KEYPAD: u32 = 104;
+    const LETTER: u32 = 38;
+    let tap = Tap::default();
+    let enter = |repeats: usize| {
+        for _ in 0..=repeats {
+            tap.press(ENTER, true);
+            tap.pass(ENTER);
+        }
+        tap.release(ENTER)
+    };
+    assert_eq!([enter(0), enter(0)], [Once, Takes]);
+    // It starts over after that.
+    assert_eq!([enter(0), enter(0)], [Once, Takes]);
+    // However long either one is held, and however often it repeats.
+    assert_eq!([enter(9), enter(9)], [Once, Takes]);
+    // Down since before the pane had the focus, and let go without a repeat.
+    assert_eq!(tap.release(ENTER), Nothing);
+    assert_eq!(enter(0), Once);
+    // Up twice, but down only once.
+    assert_eq!(tap.release(ENTER), Nothing);
+    assert!(tap.forget());
+    // Held for the program while another device takes control.
+    assert!(!tap.press(ENTER, false));
+    assert_eq!(enter(3), Once);
+    // An input method keeps one to itself, without a word: that was not for control.
+    assert!(!tap.press(ENTER, true));
+    assert_eq!(tap.release(ENTER), Kept);
+    assert_eq!([enter(0), enter(0)], [Once, Takes]);
+    assert_eq!(enter(0), Once);
+    // Two lines typed by mistake. The first key says that it has to start over.
+    assert!(tap.press(LETTER, false) && !tap.press(LETTER, false));
+    assert_eq!(tap.release(LETTER), Nothing);
+    assert_eq!(enter(0), Once);
+    // A key that was down already goes up between.
+    assert_eq!(tap.release(LETTER), Nothing);
+    assert!(tap.press(KEYPAD, true));
+    tap.pass(KEYPAD);
+    assert_eq!(tap.release(ENTER), Nothing);
+    assert_eq!(tap.release(KEYPAD), Once);
+    // The focus went elsewhere.
+    assert!(tap.forget() && !tap.forget());
+    assert_eq!(enter(0), Once);
+}
+
+#[test]
+fn who_typed_when_the_way_to_the_host_broke_hears_that_and_not_of_another_device() {
+    let state = |unsure, refusal: Option<&str>, told: Option<&Event>| {
+        let mut frame = Frame {
+            unsure,
+            refusal: refusal.map(Into::into),
+            ..Frame::default()
+        };
+        standing(&mut frame, told, true, false)
+    };
+    assert_eq!(state(false, None, None), Some(Event::ReadOnly));
+    assert_eq!(state(true, None, None), Some(Event::Unsure));
+    // It stays said when the next screen comes.
+    assert_eq!(state(false, None, Some(&Event::Unsure)), None);
+    assert_eq!(
+        state(false, Some("too old"), Some(&Event::Unsure)),
+        Some(Event::Refused("too old".into()))
+    );
+    // Also after a first Enter that led to nothing, until somebody asks for control.
+    let (viewer, _worker) = Viewer::pair().unwrap();
+    viewer.input.lock().unwrap().access = Access::ReadOnly;
+    assert_eq!(viewer.only_watches(), Event::ReadOnly);
+    viewer.input.lock().unwrap().unsure = true;
+    assert_eq!(viewer.only_watches(), Event::Unsure);
+    assert!(viewer.offer(Input::TakeOver));
+    assert_eq!(viewer.only_watches(), Event::ReadOnly);
+}
+
+#[test]
+fn only_enter_by_itself_takes_control() {
+    use gdk::{Key, ModifierType as M};
+    let none = M::empty();
+    assert!(takes_over(Key::Return, none) && takes_over(Key::KP_Enter, M::LOCK_MASK));
+    for (key, state) in [
+        (Key::Return, M::CONTROL_MASK),
+        (Key::Return, M::SHIFT_MASK),
+        (Key::Return, M::ALT_MASK),
+        (Key::space, none),
+        (Key::a, none),
+        (Key::Escape, none),
+    ] {
+        assert!(!takes_over(key, state), "{key:?} {state:?}");
+    }
+}
+
+#[test]
 fn only_geometry_can_wait_for_control_and_no_input_survives_end() {
     let (viewer, mut worker) = Viewer::pair().unwrap();
     viewer.input.lock().unwrap().access = Access::Connecting;
@@ -4358,7 +4946,10 @@ fn only_geometry_can_wait_for_control_and_no_input_survives_end() {
 // Read one byte past the limit to distinguish an exact fit from a prefix.
 /// The text to paste. None if there is some that cannot be pasted: then the paste failed,
 /// and what is typed after it has to wait.
-fn clipboard_text(clipboard: gdk::Clipboard) -> impl Future<Output = Option<Vec<u8>>> {
+fn clipboard_text(
+    clipboard: gdk::Clipboard,
+    longest: usize,
+) -> impl Future<Output = Option<Vec<u8>>> {
     // Nothing to paste is not a failed paste. Only the answer tells: until the owner of an X11
     // clipboard gives one, a full one looks empty too. GTK also reads nothing, without an
     // error, from a picture or from an owner that has just left. So look now, and not when
@@ -4372,9 +4963,9 @@ fn clipboard_text(clipboard: gdk::Clipboard) -> impl Future<Output = Option<Vec<
             return nothing();
         };
         let mut bytes = Vec::new();
-        while bytes.len() <= MAX_PASTE {
+        while bytes.len() <= longest {
             let chunk = stream
-                .read_bytes_future(MAX_PASTE + 1 - bytes.len(), priority)
+                .read_bytes_future((longest + 1 - bytes.len()).min(1 << 20), priority)
                 .await
                 .ok()?;
             if chunk.is_empty() {
@@ -4406,13 +4997,11 @@ fn paste(clipboard: gdk::Clipboard, sender: &Rc<Viewer>, banner: &gtk::Button) {
     }
     let sender = sender.clone();
     let banner = banner.clone();
-    let read = clipboard_text(clipboard);
+    let read = clipboard_text(clipboard, sender.input.lock().unwrap().longest_paste());
     glib::spawn_future_local(async move {
         let text = glib::future_with_timeout(Duration::from_secs(3), read).await;
         let text = text.ok().flatten();
-        if !sender.update(|queue| queue.finish_paste(text))
-            && sender.input.lock().unwrap().access == Access::Writable
-        {
+        if sender.pasted(text) {
             banner.set_visible(true);
             gdk::Display::default().unwrap().beep();
         }
@@ -4697,7 +5286,8 @@ impl Viewport {
     /// mouse for the pane, and so does looking at earlier output.
     fn program(&self, state: gdk::ModifierType) -> Option<Program> {
         let meta = &self.frame.meta;
-        if self.frame.scrolled || state.contains(gdk::ModifierType::SHIFT_MASK) {
+        if !self.frame.hand || self.frame.scrolled || state.contains(gdk::ModifierType::SHIFT_MASK)
+        {
             None
         } else if meta[9] > 0 {
             Some(Program::Mouse)
@@ -5173,6 +5763,7 @@ fn a_busy_program_loses_movement_but_never_a_release() {
 fn the_pane_keeps_the_mouse_with_shift_or_above_the_screen() {
     use gdk::ModifierType as Mods;
     let mut view = Viewport::default();
+    view.frame.hand = true;
     assert_eq!(view.program(Mods::empty()), None);
     view.frame.meta[4] = 1;
     assert_eq!(view.program(Mods::empty()), Some(Program::Keys));
@@ -5180,6 +5771,9 @@ fn the_pane_keeps_the_mouse_with_shift_or_above_the_screen() {
     assert_eq!(view.program(Mods::CONTROL_MASK), Some(Program::Mouse));
     assert_eq!(view.program(Mods::SHIFT_MASK), None);
     view.frame.scrolled = true;
+    assert_eq!(view.program(Mods::empty()), None);
+    // Another device has control: the wheel and a selection are for reading here.
+    (view.frame.scrolled, view.frame.hand) = (false, false);
     assert_eq!(view.program(Mods::empty()), None);
 }
 
@@ -5791,6 +6385,70 @@ fn typing_stops_a_glide() {
 }
 
 #[test]
+fn a_program_that_asks_gets_the_colours_of_the_pane() {
+    let mut cmd = Command::new("/bin/sh");
+    let ask = "printf '\\033]11;?\\007'; head -c 24 | tail -c 20 | head -c 19";
+    cmd.arg("-c").arg(format!(
+        "stty raw -echo; {ask}; printf ,; head -c 1 >/dev/null; {ask}; printf ,"
+    ));
+    let (viewer, socket) = Viewer::pair().unwrap();
+    let latest = Latest::default();
+    let (rx, output) = (viewer.input.clone(), latest.clone());
+    // As a pane does at once, and again for every other theme.
+    assert!(viewer.offer(Input::Theme([[1; 3], [0x19, 0x18, 0x16], [2; 3]])));
+    let worker = std::thread::spawn(move || drive(cmd, rx, output, socket));
+    let wait = |wanted: &str| {
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let shown =
+                (latest.lock().unwrap().as_ref()).map_or(String::new(), |f| f.rows[0].text.clone());
+            if shown.trim_end() == wanted {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "{shown:?}, not {wanted:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let ink = ";rgb:1919/1818/1616,";
+    wait(ink);
+    assert!(viewer.offer(Input::Theme([[1; 3], [0xf2, 0xe8, 0xd5], [2; 3]])));
+    assert!(viewer.offer(Input::Text(b"x".to_vec())));
+    wait(&format!("{ink};rgb:f2f2/e8e8/d5d5,"));
+    drop(viewer);
+    worker.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_program_that_asks_at_once_gets_the_theme_of_the_settings() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c").arg(
+        "stty raw -echo; printf '\\033]11;?\\007'; head -c 24 | tail -c 20 | head -c 19; printf ,",
+    );
+    let (viewer, socket) = Viewer::pair().unwrap();
+    let latest = Latest::default();
+    let (rx, output) = (viewer.input.clone(), latest.clone());
+    assert!(viewer.offer(Input::Theme([[1; 3], [0xf2, 0xe8, 0xd5], [2; 3]])));
+    let worker = std::thread::spawn(move || {
+        let direct = Direct::spawn(cmd)?;
+        // The question is there before the worker looks for the first time.
+        std::thread::sleep(Duration::from_millis(200));
+        serve(direct, rx, output, socket)
+    });
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    let shown =
+        || (latest.lock().unwrap().as_ref()).map_or(String::new(), |f| f.rows[0].text.clone());
+    while shown().trim_end() != ";rgb:f2f2/e8e8/d5d5," {
+        assert!(std::time::Instant::now() < until, "{:?}", shown());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(viewer);
+    worker.join().unwrap().unwrap();
+}
+
+#[test]
 fn the_number_of_rows_to_keep_can_change_while_a_shell_runs() {
     let mut cmd = Command::new("/bin/sh");
     cmd.args([
@@ -5971,6 +6629,23 @@ fn a_key_is_held_from_an_accepted_press_until_it_goes_up_or_the_keyboard_leaves(
 }
 
 #[test]
+fn a_host_finds_out_for_each_key_that_is_not_text_how_the_program_wants_it() {
+    let (viewer, _socket) = Viewer::pair().unwrap();
+    for (keyboard, whole_keys, goes) in [
+        (0, false, [false, false]),
+        // The screen can be older than what the program asked for.
+        (0, true, [false, true]),
+        (1, true, [true, true]),
+        (1, false, [true, true]),
+    ] {
+        let mut inbox = viewer.input.lock().unwrap();
+        (inbox.keyboard, inbox.whole_keys) = (keyboard, whole_keys);
+        drop(inbox);
+        assert_eq!([true, false].map(|text| viewer.goes_whole(text)), goes);
+    }
+}
+
+#[test]
 fn a_program_that_stopped_asking_for_whole_keys_gets_the_usual_bytes() {
     let mut cmd = Command::new("/bin/sh");
     cmd.args([
@@ -6098,7 +6773,7 @@ fn keys_send_what_xterm_sends() {
     }
 }
 
-fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
+fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<Pane> {
     let hosted = matches!(source, Source::Attached(_));
     let closed = Rc::new(Cell::new(false));
     let silent = closed.clone();
@@ -6122,7 +6797,11 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
     let layers = gtk::Overlay::new();
     layers.set_child(Some(&area));
     content.append(&layers);
-    let mut view = Viewport::default();
+    let theme = Input::Theme([look.text, look.ground, look.cursor]);
+    let mut view = Viewport {
+        look,
+        ..Viewport::default()
+    };
     let cell: Size = Rc::new(Cell::new(view.face.measure(&area, 1.)));
     let visible = Rc::new(RefCell::new(view));
     let latest = Latest::default();
@@ -6131,14 +6810,15 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
     let tx = Rc::new(viewer);
     let rx = tx.input.clone();
     if hosted {
-        rx.lock().unwrap().access = Access::Connecting;
+        let mut inbox = rx.lock().unwrap();
+        (inbox.access, inbox.hosted) = (Access::Connecting, true);
     }
+    tx.offer(theme);
     let owner = std::thread::spawn(move || run(source, rx, output, socket));
     let sender = tx.clone();
-    let limit = if hosted { HOSTED_LIMIT } else { LOCAL_LIMIT };
     let size = cell.clone();
     area.connect_resize(move |_, width, height| {
-        sender.fit((width, height), size.get(), limit);
+        sender.fit((width, height), size.get());
     });
     let (keys, im) = clipboard_controls(&area, &visible, &tx, &resume, &cell);
     let blink = Blink::new(&area, &visible);
@@ -6155,10 +6835,8 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
     });
     let bar = Bar::new(&area, &visible, &tx);
     layers.add_overlay(&bar.widget);
-    if !hosted {
-        area.add_controller(wheel(&tx, &visible, &cell));
-        area.add_controller(pointer(&tx, &visible, &cell));
-    }
+    area.add_controller(wheel(&tx, &visible, &cell));
+    area.add_controller(pointer(&tx, &visible, &cell));
     let sender = tx.clone();
     resume.connect_clicked(move |button| {
         sender.input.lock().unwrap().paused = false;
@@ -6167,7 +6845,11 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
     let sender = tx.clone();
     let banner = resume.clone();
     let typing = keys.downgrade();
+    let tell = notify.clone();
     im.connect_commit(move |_, s| {
+        if sender.watches() {
+            return tell(sender.only_watches());
+        }
         if sender.input.lock().unwrap().access != Access::Writable {
             gdk::Display::default().unwrap().beep();
             return;
@@ -6185,7 +6867,7 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
                 .and_then(|e| e.downcast_ref::<gdk::KeyEvent>())
                 && event.event_type() == gdk::EventType::KeyPress
                 && types(event.keyval(), s)
-                && sender.keyboard() != 0
+                && sender.goes_whole(true)
             {
                 input = sender.whole(event, gdk::Key::VoidSymbol, s, input);
             }
@@ -6196,9 +6878,47 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
             gdk::Display::default().unwrap().beep();
         }
     });
+    let tap = Rc::new(Tap::default());
+    let (begun, viewer, tell) = (tap.clone(), tx.clone(), notify.clone());
+    let forget: Rc<dyn Fn()> = Rc::new(move || {
+        if begun.forget() && viewer.watches() {
+            tell(viewer.only_watches());
+        }
+    });
+    forget_composed(&im, &forget);
     let sender = tx.clone();
     let tell = notify.clone();
     let screen = visible.clone();
+    if hosted {
+        // Before the input method, which keeps some keys to itself.
+        let all = gtk::EventControllerKey::new();
+        all.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let (pressed, viewer, tell) = (tap.clone(), tx.clone(), notify.clone());
+        all.connect_key_pressed(move |all, key, code, state| {
+            let event = all.current_event();
+            let event = event.and_then(|e| e.downcast::<gdk::KeyEvent>().ok());
+            // Also a shortcut that no other handler tells of.
+            if !event.is_some_and(|key| key.is_modifier())
+                && pressed.press(code, viewer.watches() && takes_over(key, state))
+                && viewer.watches()
+            {
+                tell(viewer.only_watches());
+            }
+            glib::Propagation::Proceed
+        });
+        let (released, viewer, tell) = (tap.clone(), tx.clone(), notify.clone());
+        all.connect_key_released(move |_, _, code, _| match released.release(code) {
+            Tapped::Nothing => (),
+            Tapped::Once if viewer.watches() => tell(Event::Again),
+            Tapped::Kept if viewer.watches() => tell(viewer.only_watches()),
+            Tapped::Once | Tapped::Kept => (),
+            Tapped::Takes => {
+                viewer.take_over();
+            }
+        });
+        area.add_controller(all);
+    }
+    let pressed = tap.clone();
     keys.connect_key_pressed(move |controller, key, code, state| {
         use gdk::Key;
         let key = latin(key, code, state);
@@ -6210,7 +6930,13 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
             return glib::Propagation::Stop;
         }
         // Also after the end.
-        if !hosted && let Some(rows) = scroll_rows(key, state, screen.borrow().frame.meta[1]) {
+        let (view, page) = {
+            let screen = screen.borrow();
+            (screen.frame.view, screen.frame.meta[1])
+        };
+        if (!hosted || view != 0)
+            && let Some(rows) = scroll_rows(key, state, page)
+        {
             match controller.widget() {
                 Some(area) if rows.abs_diff(0) < u32::from(u16::MAX) => {
                     glide(&area, &sender, |glide| glide.rest += f64::from(rows));
@@ -6219,6 +6945,15 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
                     sender.glide.set(Glide::default());
                     sender.offer(Input::Scroll(rows));
                 }
+            }
+            return glib::Propagation::Stop;
+        }
+        if sender.watches() {
+            let event = controller.current_event();
+            let event = event.and_then(|e| e.downcast::<gdk::KeyEvent>().ok());
+            pressed.pass(code);
+            if pressed.taking.get().is_none() && !event.is_some_and(|key| key.is_modifier()) {
+                tell(sender.only_watches());
             }
             return glib::Propagation::Stop;
         }
@@ -6243,7 +6978,7 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
         if let Some(event) = event
             .as_ref()
             .and_then(|e| e.downcast_ref::<gdk::KeyEvent>())
-            && sender.keyboard() != 0
+            && sender.goes_whole(false)
         {
             input = sender.whole(event, key, "", input);
         }
@@ -6259,7 +6994,10 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
     });
     let sender = tx.clone();
     let focus = gtk::EventControllerFocus::new();
-    focus.connect_leave(move |_| sender.let_go());
+    focus.connect_leave(move |_| {
+        sender.let_go();
+        forget();
+    });
     area.add_controller(focus);
     let finished = Cell::new(false);
     let tell = notify.clone();
@@ -6349,7 +7087,6 @@ fn open(source: Source, notify: impl Fn(Event) + 'static) -> Result<Pane> {
         area,
         im: context,
         cell,
-        limit,
         visible: screen,
         tx,
         closed,

@@ -1,10 +1,11 @@
 //! Experimental AppKit adapter. One background thread owns this value from
 //! open through drop. Only decoded rows cross into the native view.
 use super::*;
-use crate::execution::FrameClock;
+use crate::execution::{FrameClock, LINE_LOOK};
 use crate::{Direct, Mark, Shape, wire::RowSet};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char};
 use std::os::fd::{AsRawFd, RawFd};
 
@@ -17,6 +18,8 @@ struct Launch {
     attach: Option<String>,
     /// How many rows of earlier output to keep. A host decides for its own shells.
     keep: Option<u32>,
+    /// The view's text, ground and cursor.
+    theme: Option<[u32; 3]>,
 }
 
 #[derive(Deserialize)]
@@ -30,6 +33,7 @@ enum Action {
     Size(u16, u16),
     Focus(bool),
     Keep(u32),
+    Theme([u32; 3]),
     /// Move the view by parts of a row, up when negative.
     Scroll(i32),
     /// Move it to a place above the running screen, in parts of a row.
@@ -75,10 +79,12 @@ struct Press {
     input: String,
 }
 
-fn history_event(page: std::result::Result<HistoryPage, HistoryError>) -> Value {
+/// `limit` is how many rows a page may have. The next one ends that many further down.
+fn history_event(limit: u32, page: std::result::Result<HistoryPage, HistoryError>) -> Value {
     match page {
         Ok(page) => json!({"status":if page.total == 0 {"empty"} else {"ready"},
             "sequence":page.sequence,"start":page.start,"total":page.total,
+            "newer":(page.start + page.lines.len() as u32 + limit).min(page.total),
             "lines":page.lines,"wraps":page.wraps,"partial":page.partial()}),
         Err(HistoryError::Expired) => json!({"status":"expired"}),
         Err(HistoryError::Unavailable) => json!({"status":"unavailable"}),
@@ -139,9 +145,14 @@ impl Drain {
 
 /// Bytes for the program, typed by the user: the view goes back to the running screen.
 /// True if it was elsewhere.
-fn typed(d: &mut Direct, pending: &mut Vec<u8>, bytes: Vec<u8>) -> Result<bool> {
+fn rgb(color: u32) -> [u8; 3] {
+    let [_, r, g, b] = color.to_be_bytes();
+    [r, g, b]
+}
+
+fn typed(d: &mut Direct, pending: &mut VecDeque<u8>, bytes: Vec<u8>) -> Result<bool> {
     let any = !bytes.is_empty();
-    *pending = bytes;
+    *pending = bytes.into();
     if any {
         d.stop_finding();
         d.seen();
@@ -163,6 +174,9 @@ impl Source {
         let mut direct = Direct::spawn(command)?;
         if let Some(rows) = config.keep {
             direct.keep_rows(rows as usize)?;
+        }
+        if let Some(theme) = config.theme {
+            direct.show_in(theme.map(rgb))?;
         }
         Ok(Self::Local(Box::new(direct)))
     }
@@ -189,10 +203,17 @@ impl Source {
                 }
                 (
                     e.master.as_raw_fd(),
-                    frames.timeout(now, if replies { 5 } else { 500 }),
+                    frames.timeout(now, d.patience(if replies { 5 } else { 500 })),
                 )
             }
             Self::Remote(h) => (h.wake.as_raw_fd(), 500),
+        };
+        // The terminal takes bytes all the time, but the program is not ready for them.
+        let waits = pending && matches!(self, Self::Local(d) if d.line_waits());
+        let timeout = if waits {
+            timeout.min(LINE_LOOK)
+        } else {
+            timeout
         };
         // A search goes on between two looks at the terminal and the viewer.
         let searching = matches!(self, Self::Local(d) if d.searching());
@@ -203,7 +224,9 @@ impl Source {
             revents: 0,
         });
         if pending {
-            fds[0].events |= libc::POLLOUT;
+            if !waits {
+                fds[0].events |= libc::POLLOUT;
+            }
             // Do not spin on more input behind an unwritten suffix. Closing
             // the wake pipe still interrupts the wait with POLLHUP.
             fds[1].events = 0;
@@ -225,7 +248,7 @@ impl Source {
         Ok(Drain::Full)
     }
 
-    fn act(&mut self, action: Action, pending: &mut Vec<u8>) -> Result<bool> {
+    fn act(&mut self, action: Action, pending: &mut VecDeque<u8>) -> Result<bool> {
         match action {
             Action::History(_) => unreachable!("history is not terminal input"),
             Action::Size(c, r) => {
@@ -238,7 +261,7 @@ impl Source {
                 return Ok(true);
             }
             Action::Mouse(button, release, x, y) => match self {
-                Self::Local(d) => *pending = d.pointer_bytes(button, release, x, y)?,
+                Self::Local(d) => *pending = d.pointer_bytes(button, release, x, y)?.into(),
                 Self::Remote(h) => {
                     let mut b = vec![button, release.into()];
                     b.extend(x.to_le_bytes());
@@ -261,7 +284,7 @@ impl Source {
                 Self::Remote(_) => (),
             },
             Action::Wheel(rows) => match self {
-                Self::Local(d) => *pending = d.wheel_bytes(rows)?,
+                Self::Local(d) => *pending = d.wheel_bytes(rows)?.into(),
                 Self::Remote(_) => (),
             },
             Action::Find(text, up, _, waiting) => {
@@ -318,7 +341,7 @@ impl Source {
                         action: p.action,
                     })?;
                     if p.action == 0 {
-                        *pending = bytes;
+                        *pending = bytes.into();
                         return Ok(false);
                     }
                     return typed(d, pending, bytes);
@@ -339,11 +362,16 @@ impl Source {
                 }
                 return Ok(true);
             }
+            Action::Theme(theme) => {
+                if let Self::Local(d) = self {
+                    d.show_in(theme.map(rgb))?;
+                }
+            }
             Action::Focus(focused) => {
                 if let Self::Local(d) = self
                     && d.desktop().term.focus_reporting()?
                 {
-                    pending.extend_from_slice(if focused { b"\x1b[I" } else { b"\x1b[O" });
+                    pending.extend(if focused { b"\x1b[I" } else { b"\x1b[O" });
                 }
             }
             Action::Input(s) => match self {
@@ -650,7 +678,9 @@ impl Frames {
 struct Pane {
     // At most one user action. Keep the unaccepted suffix, not a deadline
     // that would forcibly terminate a healthy but temporarily busy shell.
-    pending: Vec<u8>,
+    /// What the program has not read yet. Taking from the front does not move the rest of a
+    /// long paste.
+    pending: VecDeque<u8>,
     source: Result<Source>,
     answer: CString,
     serial: u64,
@@ -711,7 +741,8 @@ impl Pane {
                     false
                 }
                 Source::Remote(h) => {
-                    let result = match h.core.history.request(older, 32) {
+                    let page = kajo_client_core::earlier::page(h.core.replica.grid().meta[0]);
+                    let result = match h.core.history.request(older, page as u16) {
                         Ok(q) => {
                             // A read must not retire an otherwise healthy attachment if
                             // the non-blocking relay input pipe is full. One atomic write.
@@ -728,7 +759,7 @@ impl Pane {
                         Err(_) => Err(HistoryError::Unavailable),
                     };
                     return Ok(StepStart::Reply(Some(
-                        json!({"history":history_event(result)}),
+                        json!({"history":history_event(page, result)}),
                     )));
                 }
             }
@@ -802,9 +833,9 @@ impl Pane {
             Source::Local(d) => {
                 let running = d.desktop().status.is_none();
                 let mut wrote = false;
-                let mut changed = dirty || self.serial == 0;
+                let mut moved = dirty || self.serial == 0;
                 if !self.pending.is_empty() {
-                    match d.try_input(&self.pending) {
+                    match d.try_input(self.pending.make_contiguous()) {
                         Ok(written) => {
                             self.pending.drain(..written);
                             wrote = self.pending.is_empty();
@@ -814,26 +845,27 @@ impl Pane {
                                 return Err(e);
                             }
                             self.pending.clear();
-                            changed = true;
+                            moved = true;
                         }
                     }
                 }
-                changed |= drain.read(d, &mut self.frames)?;
+                let output = drain.read(d, &mut self.frames)?;
                 finds = d.find_step()?;
-                changed |= finds.is_some();
+                moved |= finds.is_some();
                 let ended = d.ended();
-                if changed {
+                if output || moved {
                     self.history_sequence += 1;
                 }
                 // Even an uninterrupted run of page requests must drain the
                 // PTY and deliver fresh live frames between reads.
                 if let Some(q) = local_page {
                     let data = crate::history_reply(&d.desktop().term, self.history_sequence, q);
-                    page = Some(history_event(q.read(&data)));
+                    page = Some(history_event(q.limit.into(), q.read(&data)));
                 }
                 let lifecycle = (ended && !self.over)
                     || finds.is_some()
                     || running != d.desktop().status.is_none();
+                let changed = d.shows(output, moved)?;
                 let now = Instant::now();
                 let present = if wrote && !lifecycle {
                     self.frames.after_write(now, changed)
@@ -908,7 +940,8 @@ impl Pane {
             Source::Remote(h) => {
                 let ready = h.receive()?;
                 notice = h.notice.take();
-                page = h.page.take().map(history_event);
+                let limit = kajo_client_core::earlier::page(h.core.replica.grid().meta[0]);
+                page = h.page.take().map(|page| history_event(limit, page));
                 if !ready {
                     return Ok((notice.is_some() || page.is_some())
                         .then(|| json!({"notice":notice,"history":page})));
@@ -1035,7 +1068,7 @@ unsafe extern "C" fn kajo_pane_open(raw: *const c_char) -> *mut Pane {
         .and_then(Source::open);
     Box::into_raw(Box::new(Pane {
         source,
-        pending: Vec::new(),
+        pending: VecDeque::new(),
         answer: CString::default(),
         serial: 0,
         frames: Frames::default(),
@@ -1100,7 +1133,7 @@ mod tests {
     fn pane(d: Direct) -> Pane {
         Pane {
             source: Ok(Source::Local(Box::new(d))),
-            pending: Vec::new(),
+            pending: VecDeque::new(),
             answer: CString::default(),
             serial: 0,
             frames: Frames::default(),
@@ -1128,7 +1161,7 @@ mod tests {
         };
         assert_eq!(after(&mut source)?, 0, "from the start");
         for rows in [5000, 500] {
-            assert!(source.act(Action::Keep(rows), &mut Vec::new())?);
+            assert!(source.act(Action::Keep(rows), &mut VecDeque::new())?);
             let kept = after(&mut source)?;
             assert!(kept >= rows as usize, "{kept} rows");
         }
@@ -1162,7 +1195,7 @@ mod tests {
             d.scroll(-2560)?;
             let start = d.desktop().term.scrolled()?;
             let mut source = Source::Local(Box::new(d));
-            let mut pending = Vec::new();
+            let mut pending = VecDeque::new();
             source.act(Action::Find("hit".into(), true, 1, false), &mut pending)?;
             let Source::Local(d) = &mut source else {
                 unreachable!()
@@ -1523,7 +1556,7 @@ mod tests {
             unreachable!()
         };
         while d.try_input(b"x")? == 1 {}
-        p.pending = b"x".to_vec();
+        p.pending = b"x".to_vec().into();
         far.shutdown(std::net::Shutdown::Write)?;
         let end = p
             .step(reader.as_raw_fd(), Some(Action::Scroll(0)))?
@@ -2126,11 +2159,60 @@ mod tests {
             generation,
             renew: Instant::now(),
             notice: None,
+            unsure: false,
+            joined: false,
+            taking: false,
+            refusal: None,
             page: None,
+            look: Default::default(),
+            signs: Default::default(),
+            room: (0, 0),
             previous: Vec::new(),
         };
         assert!(h.send(INPUT, &vec![b'x'; 1024 * 1024]).is_err());
         assert!(h.link.as_ref().unwrap().w.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn pages_of_a_wide_terminal_follow_each_other_in_both_directions() -> Result<()> {
+        for columns in [80, 512] {
+            let mut term = crate::Engine::new(crate::engine::Config {
+                cols: columns,
+                rows: 5,
+                cell_pixels: (9, 18),
+                palette: crate::palette(),
+                scrollback_bytes: 8 << 20,
+                continuation_bytes: 4096,
+                reply_bytes: 8192,
+            })?;
+            for n in 0..200 {
+                term.feed(format!("line {n}\r\n").as_bytes());
+            }
+            let limit = kajo_client_core::earlier::page(columns);
+            assert_eq!(limit < 32, columns == 512);
+            let read = |before: u32| {
+                let q = HistoryRequest {
+                    ticket: 1,
+                    sequence: 7,
+                    before,
+                    limit: limit as u16,
+                };
+                let page = history_event(limit, q.read(&crate::history_reply(&term, 7, q)));
+                let at = |key: &str| page[key].as_u64().unwrap() as u32;
+                let end = at("start") + page["lines"].as_array().unwrap().len() as u32;
+                (at("start"), end, at("newer"), at("total"))
+            };
+            let (start, _, newer, total) = read(read(150).0);
+            assert_eq!(newer, start + 2 * limit);
+            // Down again to the newest row, and none is left out.
+            let (mut end, mut next) = (start + limit, newer);
+            while end < total {
+                let page = read(next);
+                assert!(page.0 <= end && page.1 > end, "{page:?} after {end}");
+                (end, next) = (page.1, page.2);
+            }
+        }
         Ok(())
     }
 
@@ -2157,6 +2239,68 @@ mod tests {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(1));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_pane_shows_only_whole_frames_and_rests_while_one_is_drawn() -> Result<()> {
+        let mut p = pane(shell(
+            "sleep .1; for n in 1 2 3 4 5 6; do printf '\\033[?2026h\\033[HTOP%s\\n' $n; sleep .03; \
+             printf 'END%s\\033[?2026l' $n; done; sleep .03; \
+             printf '\\033[?2026h\\033[Hstuck'; sleep 1.5",
+        )?);
+        let (reader, _writer) = UnixStream::pair()?;
+        let mut rows = vec![String::new(); 2];
+        let (mut whole, mut stuck, mut steps) = (String::new(), false, 0);
+        loop {
+            steps += 1;
+            let Some(frame) = p.step(reader.as_raw_fd(), None)? else {
+                continue;
+            };
+            for (i, text) in frame["text"].as_array().unwrap().iter().enumerate() {
+                let y = frame["changed"]
+                    .get(i)
+                    .map_or(i as u64, |y| y.as_u64().unwrap());
+                if let Some(row) = rows.get_mut(y as usize) {
+                    *row = text.as_str().unwrap().to_owned();
+                }
+            }
+            if frame["status"] == "ended" {
+                break;
+            }
+            stuck |= rows[0].starts_with("stuck");
+            if let Some(n) = rows[0].strip_prefix("TOP") {
+                assert_eq!(rows[1], format!("END{n}"), "half of a frame");
+                if !whole.ends_with(n) {
+                    whole += n;
+                }
+            }
+        }
+        // A busy machine can miss one, but never the last.
+        assert!(whole.len() >= 3 && whole.ends_with('6'), "{whole}");
+        assert!(stuck, "a frame that never ends was not shown");
+        assert!(steps < 150, "{steps} steps");
+        Ok(())
+    }
+
+    #[test]
+    fn a_pane_waits_with_a_long_line_for_a_program_that_is_still_starting() -> Result<()> {
+        let mut p = pane(shell(
+            "sleep .4; stty raw -echo; head -c 3001 | wc -c; sleep 9",
+        )?);
+        let (reader, _writer) = UnixStream::pair()?;
+        let line = [vec![b'a'; 3000], vec![b'\r']].concat();
+        p.pending = line.into();
+        let (start, mut steps, mut shown) = (Instant::now(), 0, String::new());
+        while !shown.contains("3001") {
+            assert!(start.elapsed() < Duration::from_secs(3), "{shown}");
+            steps += 1;
+            if let Some(frame) = p.step(reader.as_raw_fd(), None)? {
+                shown = frame["text"].to_string();
+            }
+        }
+        // It looks often enough to go soon, but does nothing else meanwhile.
+        assert!((12..200).contains(&steps), "{steps} steps");
         Ok(())
     }
 
@@ -2206,6 +2350,64 @@ mod tests {
         }
         assert_eq!(line, format!("READY{}", checksum.trim()));
         Ok(())
+    }
+
+    /// A program that reads as many bytes as `wanted` has gets exactly those from this paste.
+    fn pastes(text: &str, bracketed: bool, wanted: &str) -> Result<()> {
+        let file = std::env::temp_dir().join(format!(
+            "kajo-paste-{}-{}-{bracketed}",
+            std::process::id(),
+            text.len()
+        ));
+        let mode = if bracketed { "\\033[?2004h" } else { "" };
+        let mut p = pane(shell(&format!(
+            "stty raw -echo; printf '{mode}READY'; head -c {} > '{}'; printf DONE",
+            wanted.len(),
+            file.display()
+        ))?);
+        let limit = Instant::now() + Duration::from_secs(20);
+        let until = |p: &mut Pane, action, sign: &str| -> Result<()> {
+            let mut frame = p.step(-1, action)?;
+            while !frame.is_some_and(|v| v["text"][0].as_str().is_some_and(|t| t.ends_with(sign))) {
+                assert!(Instant::now() < limit, "no {sign}");
+                frame = p.step(-1, None)?;
+            }
+            Ok(())
+        };
+        until(&mut p, None, "READY")?;
+        until(&mut p, Some(Action::Paste(text.into())), "DONE")?;
+        let got = String::from_utf8(std::fs::read(&file)?).unwrap();
+        std::fs::remove_file(&file)?;
+        if got.len() < 1000 {
+            assert_eq!(got, wanted);
+        }
+        assert!(got == wanted, "{} bytes, not {}", got.len(), wanted.len());
+        Ok(())
+    }
+
+    #[test]
+    fn a_paste_of_megabytes_arrives_whole() -> Result<()> {
+        let line = "a line of a long log, with \u{754c} in it\n";
+        let text = line.repeat((16 << 20) / line.len());
+        pastes(&text, true, &["\x1b[200~", &text, "\x1b[201~"].concat())
+    }
+
+    #[test]
+    fn a_control_character_in_a_paste_is_a_space_and_no_key() -> Result<()> {
+        pastes(
+            "a\x03b\x1b[201~c\u{9b}201~d\x7f\te\n",
+            true,
+            "\x1b[200~a b [201~c 201~d \te\n\x1b[201~",
+        )
+    }
+
+    #[test]
+    fn a_program_without_bracketed_paste_gets_return_for_every_line() -> Result<()> {
+        // Ctrl-J is another key than Return to an editor such as nano.
+        pastes("one\ntwo\n", false, "one\rtwo\r")?;
+        // Copied from Windows, a line break is one line break too.
+        pastes("one\r\ntwo\r\n", false, "one\rtwo\r")?;
+        pastes("one\r\ntwo", true, "\x1b[200~one\ntwo\x1b[201~")
     }
 
     #[test]

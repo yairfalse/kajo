@@ -118,8 +118,15 @@ final class Dictation {
         finish()
     }
 
+#if targetEnvironment(simulator)
+    /// For the live check: as after `start`, while the permission question shows.
+    func pretendToListen() { isListening = true }
+#endif
+
     private func finish() {
         isListening = false
+        // Stopped before anything was opened: the microphone is not touched for it.
+        guard request != nil else { return }
         // The tap goes whether or not the engine still runs: a call or a change of
         // headphones stops the engine and leaves the tap.
         engine.stop()

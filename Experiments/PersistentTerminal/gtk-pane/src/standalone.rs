@@ -61,9 +61,14 @@ fn run() -> Result<()> {
     let view = window.downgrade();
     let pane = Pane::open(
         handle.map_or_else(Source::shell, Source::Attached),
+        kajo_gtk_pane::Look::default(),
         move |event| {
             let title = match event {
-                Event::Started(_) | Event::Title(_) | Event::Bell | Event::Exited(_) => return,
+                Event::Started(_)
+                | Event::Shell(_)
+                | Event::Title(_)
+                | Event::Bell
+                | Event::Exited(_) => return,
                 Event::Finished => return done.quit(),
                 Event::Detach => {
                     if let Some(window) = view.upgrade() {
@@ -72,7 +77,8 @@ fn run() -> Result<()> {
                     return;
                 }
                 Event::Hosted => "Kajo · Hosted",
-                Event::ReadOnly => "Kajo · Hosted — Read-only",
+                Event::ReadOnly | Event::Again | Event::Refused(_) => "Kajo · Hosted — Read-only",
+                Event::Unsure => "Kajo · Hosted — Read-only, last input may be partial",
                 Event::Ended => "Kajo · Hosted — Ended",
             };
             if let Some(window) = view.upgrade() {

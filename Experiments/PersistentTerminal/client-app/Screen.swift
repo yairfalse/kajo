@@ -51,8 +51,16 @@ struct Theme {
     var ground = RGB(0x19, 0x18, 0x16)
     var text = RGB(0xF2, 0xE8, 0xD5)
     var cursor = RGB(0xE8, 0x3B, 0x18)
+    /// The sixteen colours that a program names by number.
+    var ansi = Theme.ink
     /// The cursor's shape while no program asks for one.
     var shape = CursorShape.block
+
+    /// The sixteen that every engine sends, whatever the theme (KAJO_ANSI in src/lib.rs).
+    static let ink: [RGB] = [
+        0x2A2825, 0xEE5232, 0x9DB868, 0xF4C300, 0x6F95E0, 0xC68AB8, 0x6FB5B0, 0xD8CFBE,
+        0x7A756B, 0xFF6E4A, 0xB5CF7F, 0xFFD83D, 0x93B1F0, 0xDDA6CF, 0x8FD0CA, 0xFFF8EA,
+    ].compactMap { RGB(packed: $0) }
 }
 
 // JSON booleans bridge to NSNumber too; intValue would also truncate fractions.
@@ -145,6 +153,12 @@ struct Screen: Equatable {
     var live = false
     /// The view is above the running screen.
     var scrolled = false
+    /// The program scrolls by itself: what came earlier is the program's to show.
+    var scrolls = false
+    /// Rows the host keeps above the screen.
+    var above = 0
+    /// The host's number for this state of the terminal.
+    var sequence = 0
     /// How much of the first row is above the top edge, from 0 to 1. `below` is the row
     /// that shows at the bottom then.
     var part: CGFloat = 0
@@ -177,11 +191,14 @@ struct Screen: Equatable {
         cursorShape = CursorShape(rawValue: event["cursor_shape"] as? Int ?? 0)
         live = event["status"] as? String == "live"
         scrolled = event["scrolled"] as? Bool ?? false
+        scrolls = event["scrolls"] as? Bool ?? false
+        above = max(0, (event["above"] as? NSNumber)?.intValue ?? 0)
+        sequence = (event["sequence"] as? NSNumber)?.intValue ?? 0
     }
 }
 
-/// The wire crate's HOSTED_LIMIT and LOCAL_LIMIT. Only a local shell, whose
-/// screen never crosses the attachment protocol, may use the larger grid.
+/// The wire crate's HOSTED_LIMIT and LOCAL_LIMIT: how large a grid this app may ask for. It
+/// draws the larger one for a hosted shell too, but does not hear whether its owner takes it.
 func gridLimit(hosted: Bool) -> (columns: Int, rows: Int) { hosted ? (160, 60) : (512, 256) }
 
 /// One accepted native cut. A patch is relative to the frame this session
@@ -259,6 +276,7 @@ final class Painter {
 
     /// Regular, bold, italic, bold italic: indexed by flags bits 0 and 1.
     private let fonts: [CTFont]
+    private let spacing: CGFloat
     private let baseline: CGFloat
     private let thin: CGFloat
     /// A light box-drawing line: an eighth of a cell, so lines weigh about what text does.
@@ -271,11 +289,14 @@ final class Painter {
     private var batchGlyphs: [CGGlyph] = []
     private var batchPositions: [CGPoint] = []
     private var cache: [Int: (runs: [Run], columns: Int, image: CGImage)] = [:]
+    /// The theme's colour for each of the sixteen, empty when they are the same.
+    private let themed: [RGB: RGB]
 
     /// `spacing` makes the rows that many times as high as the font's.
     init(font: CTFont, scale: CGFloat, theme: Theme = Theme(), spacing: CGFloat = 1) {
         self.theme = theme
-        self.scale = scale
+        themed = theme.ansi == Theme.ink ? [:] : Dictionary(zip(Theme.ink, theme.ansi)) { first, _ in first }
+        (self.scale, self.spacing) = (scale, spacing)
         func styled(_ traits: CTFontSymbolicTraits) -> CTFont {
             CTFontCreateCopyWithSymbolicTraits(font, 0, nil, traits, traits) ?? font
         }
@@ -297,9 +318,23 @@ final class Painter {
         strike = CTFontGetXHeight(font) / 2
     }
 
+    /// The one it was made with.
+    var font: CTFont { fonts[0] }
+
     /// The size of a screen, in points.
     func size(of screen: Screen) -> CGSize {
         CGSize(width: CGFloat(screen.columns) * cell.width, height: CGFloat(screen.rows) * cell.height)
+    }
+
+    /// This painter, or for a screen of more than `most` pixels the finest one that makes no
+    /// more of them, down to one for each point. `last` is used again if it is that one.
+    func within(_ most: CGFloat, for screen: Screen, last: Painter) -> Painter {
+        let size = size(of: screen)
+        let pixels = size.width * size.height * scale * scale
+        guard pixels > most else { return self }
+        // In halves, so a window that is pulled larger does not change it at every step.
+        let coarse = max(1, (scale * (most / pixels).squareRoot() * 2).rounded(.down) / 2)
+        return last.scale == coarse ? last : Painter(font: fonts[0], scale: coarse, theme: theme, spacing: spacing)
     }
 
     /// Paints `screen` with its top-left corner at the origin of a context whose y axis
@@ -521,8 +556,11 @@ final class Painter {
 
     /// Colours of a run after inverse and faint.
     private func colours(_ run: Run) -> (fg: RGB, bg: RGB?) {
-        var fg = run.fg ?? theme.text
-        var bg = run.bg
+        // Runs carry colours, not their numbers. A program that asks for exactly one of
+        // the sixteen in true colour gets the theme's too.
+        func shown(_ color: RGB) -> RGB { themed[color] ?? color }
+        var fg = run.fg.map(shown) ?? theme.text
+        var bg = run.bg.map(shown)
         if run.flags & 1 << 4 != 0 {
             (fg, bg) = (bg ?? theme.ground, fg)
         }
@@ -612,8 +650,12 @@ final class Painter {
             return kept
         }
         let units = Array(String(scalar).utf16)
+        // Unicode shows many symbols as text unless a program asks for the picture, but the
+        // system's fallback takes the picture for them: a coloured key for Claude's ⏺.
+        let known = scalar.properties
+        let asked = String(scalar) + (known.isEmoji && !known.isEmojiPresentation ? "\u{FE0E}" : "")
         var found: (CTFont, CGGlyph, CGFloat)?
-        for candidate in [font, CTFontCreateForString(font, String(scalar) as CFString, CFRange(location: 0, length: units.count))] {
+        for candidate in [font, CTFontCreateForString(font, asked as CFString, CFRange(location: 0, length: asked.utf16.count))] {
             var g = [CGGlyph](repeating: 0, count: units.count)
             if CTFontGetGlyphsForCharacters(candidate, units, &g, units.count), g[0] != 0 {
                 var advance = CGSize.zero

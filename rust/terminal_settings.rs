@@ -142,6 +142,7 @@ struct Form {
     cursor: gtk::DropDown,
     scrollback: gtk::SpinButton,
     shell: gtk::Entry,
+    unset: gtk::Entry,
     custom: gtk::Label,
     colors: Rc<RefCell<Option<kajo::preferences::Colors>>>,
 }
@@ -169,6 +170,7 @@ impl Form {
             .set_value(f64::from(preferences.scrollback_lines));
         self.shell
             .set_text(preferences.shell.as_deref().unwrap_or_default());
+        self.unset.set_text(&preferences.lasting_unset.join(" "));
     }
 
     fn draft(&self) -> Preferences {
@@ -194,6 +196,7 @@ impl Form {
             colors: self.colors.borrow().clone(),
             scrollback_lines: self.scrollback.value_as_int() as u32,
             shell: optional(&self.shell),
+            lasting_unset: Preferences::names(&self.unset.text()),
         }
     }
 }
@@ -247,17 +250,28 @@ pub fn open(window: &gtk::ApplicationWindow, deck: Deck, data: PathBuf) -> gtk::
     setting(&grid, 4, "_Cursor", &cursor);
     setting(&grid, 5, "Sc_rollback (lines)", &scrollback);
     setting(&grid, 6, "_Shell executable", &shell);
+    let unset = gtk::Entry::builder()
+        .placeholder_text("Names of variables")
+        .build();
+    if cfg!(feature = "ghostty-pane") {
+        setting(&grid, 7, "Lasting shells lea_ve out", &unset);
+    }
     let custom = gtk::Label::new(Some(
         "Custom colors from the settings file override this preset.",
     ));
     custom.set_wrap(true);
     custom.set_xalign(0.0);
     body.append(&custom);
-    let hint = gtk::Label::new(Some(
+    let hint = gtk::Label::new(Some(if cfg!(feature = "ghostty-pane") {
+        "Open panes preview appearance as you change it; Cancel restores the saved look. \
+         Reducing scrollback can discard older lines, but an open lasting shell keeps the \
+         number it started with, which is at most 60,000. The shell executable and the \
+         variables to leave out apply only to new terminals."
+    } else {
         "Open panes preview appearance as you change it; Cancel restores the saved look. \
          Reducing scrollback can discard older lines; the shell executable applies only \
-         to new terminals.",
-    ));
+         to new terminals."
+    }));
     hint.set_xalign(0.0);
     hint.set_wrap(true);
     hint.add_css_class("dim-label");
@@ -275,6 +289,7 @@ pub fn open(window: &gtk::ApplicationWindow, deck: Deck, data: PathBuf) -> gtk::
         cursor,
         scrollback,
         shell,
+        unset,
         custom,
         colors: Rc::default(),
     };
@@ -287,12 +302,13 @@ pub fn open(window: &gtk::ApplicationWindow, deck: Deck, data: PathBuf) -> gtk::
             if quiet.get() {
                 return;
             }
-            // Scrollback and the shell wait for Save: shrinking scrollback
-            // discards lines, and the shell applies only to new terminals.
+            // Scrollback and what a shell starts with wait for Save: shrinking scrollback
+            // discards lines, and the rest applies only to new terminals.
             let saved = saved.borrow();
             deck.set_preferences(Preferences {
                 scrollback_lines: saved.scrollback_lines,
                 shell: saved.shell.clone(),
+                lasting_unset: saved.lasting_unset.clone(),
                 ..form.draft()
             });
         }
@@ -520,6 +536,67 @@ mod tests {
                 !data.join(FILE).exists(),
                 "previewing never writes the settings file"
             );
+            window.close();
+            std::fs::remove_dir_all(&data).unwrap();
+        });
+    }
+
+    #[cfg(feature = "ghostty-pane")]
+    #[test]
+    #[allow(deprecated)]
+    fn variables_to_leave_out_wait_for_save_and_are_shown_again() {
+        gtk::test_synced(|| {
+            let data = std::env::temp_dir().join(format!("kajo-unset-{}", std::process::id()));
+            std::fs::create_dir_all(&data).unwrap();
+            let deck = Deck::new(&gtk::Label::new(None), Preferences::default());
+            let window = gtk::ApplicationWindow::builder()
+                .child(&deck.widget)
+                .build();
+            window.present();
+            let context = glib::MainContext::default();
+            let settle = |done: &dyn Fn() -> bool, what: &str| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while !done() {
+                    assert!(std::time::Instant::now() < deadline, "{what}");
+                    context.iteration(false);
+                }
+            };
+            let field = |dialog: &gtk::Dialog| {
+                let mut entries: Vec<gtk::Entry> = Vec::new();
+                find(dialog.upcast_ref(), &mut entries);
+                let named = |entry: &gtk::Entry| {
+                    entry.placeholder_text().as_deref() == Some("Names of variables")
+                };
+                entries.into_iter().find(named).expect("a field for them")
+            };
+            let dialog = open(&window, deck.clone(), data.clone());
+            settle(&|| dialog.is_visible(), "the dialog did not open");
+            field(&dialog).set_text("HOME");
+            dialog.response(gtk::ResponseType::Accept);
+            let mut labels: Vec<gtk::Label> = Vec::new();
+            find(dialog.upcast_ref(), &mut labels);
+            let refused = || {
+                labels
+                    .iter()
+                    .any(|label| label.text().contains("HOME cannot be left out"))
+            };
+            settle(&refused, "it does not say why");
+            assert!(!data.join(FILE).exists());
+
+            field(&dialog).set_text("MY_SOCKET, OTHER");
+            assert!(deck.preferences().lasting_unset.is_empty(), "before Save");
+            settle(&|| !context.pending(), "it never rests");
+            dialog.response(gtk::ResponseType::Accept);
+            settle(&|| !dialog.is_visible(), "Save did not close the dialog");
+            let names = ["MY_SOCKET", "OTHER"];
+            assert_eq!(deck.preferences().lasting_unset, names);
+            assert_eq!(Preferences::load(&data).unwrap().lasting_unset, names);
+
+            let dialog = open(&window, deck.clone(), data.clone());
+            settle(&|| dialog.is_visible(), "the dialog did not open again");
+            assert_eq!(field(&dialog).text(), "MY_SOCKET OTHER");
+            dialog.response(gtk::ResponseType::Cancel);
+            settle(&|| !dialog.is_visible(), "Cancel did not close the dialog");
             window.close();
             std::fs::remove_dir_all(&data).unwrap();
         });

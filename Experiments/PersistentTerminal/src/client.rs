@@ -1,5 +1,8 @@
 use crate::{
-    Rpc, bad, io, lease,
+    Hand, Rpc, bad,
+    flow::{Flow, Update},
+    io, lease,
+    look::{Act, Looking},
     protocol::*,
     registry::{secret, send},
     rpc, rpc_frame, submit, view, wire,
@@ -7,10 +10,10 @@ use crate::{
 use kajo_client_core::session::{Event, Intent, Reason, Session};
 use std::{
     env,
-    io::{IsTerminal, Read, Result, Write},
+    io::{ErrorKind, IsTerminal, Read, Result, Write},
     os::unix::net::UnixStream,
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
@@ -28,7 +31,17 @@ pub struct Hosted {
     generation: u64,
     renew: Instant,
     notice: Option<String>,
+    unsure: bool,
+    /// The relay said once whether this pane has control.
+    joined: bool,
+    /// Control was asked for although another device has it, and no answer has come.
+    taking: bool,
+    refusal: Option<String>,
     page: Option<std::result::Result<HistoryPage, HistoryError>>,
+    look: Looking,
+    signs: crate::signs::Heeded,
+    /// The columns and rows that there is room for, as last asked for.
+    room: (u16, u16),
     #[cfg(target_os = "macos")]
     previous: Vec<Arc<view::PaintedRow>>,
 }
@@ -36,11 +49,11 @@ impl Hosted {
     /// One lease check, one mode snapshot, one owner write. Older owners
     /// reject the unknown key without typing any part of the paste.
     pub fn paste(&mut self, text: &[u8]) -> Result<()> {
-        submittable(text).map_err(bad)?;
+        let text = pasteable(text).map_err(bad)?;
         if text.is_empty() || text.len() > 8192 - b"paste:".len() {
             return Err(bad("invalid paste length"));
         }
-        self.send(KEY, &[b"paste:", text].concat())
+        self.send(KEY, &[b"paste:", text.as_bytes()].concat())
     }
 
     pub fn open(handle: &str) -> Result<Self> {
@@ -89,7 +102,19 @@ impl Hosted {
             generation,
             renew: Instant::now(),
             notice: None,
+            unsure: false,
+            joined: false,
+            taking: false,
+            refusal: None,
             page: None,
+            // The Mac app does not read this way yet.
+            look: if cfg!(target_os = "linux") {
+                Looking::new()
+            } else {
+                Looking::default()
+            },
+            signs: Default::default(),
+            room: (0, 0),
             #[cfg(target_os = "macos")]
             previous: Vec::new(),
         })
@@ -100,12 +125,17 @@ impl Hosted {
         }
         let link = self.link.as_mut().unwrap();
         let writer = link.w.as_mut().ok_or_else(|| bad("relay input closed"))?;
-        if send(writer, op, 0, bytes).is_err() {
-            // A nonblocking write may have sent just a frame prefix. Never
+        let mut frame = Vec::with_capacity(17 + bytes.len());
+        send(&mut frame, op, 0, bytes)?;
+        // Not without an end: the relay may be waiting for this pane to read.
+        let (done, error) = io::write_counted(&mut *writer, &frame, RELAY_WRITE);
+        if error.is_some() || done < frame.len() {
+            // The write may have sent just a frame prefix. Never
             // append RELEASE (or any other frame) to that unfinished payload.
             drop(link.w.take());
             #[cfg(target_os = "linux")]
             {
+                self.unsure = true;
                 self.notice = Some("Relay write failed; input delivery unknown.".into());
                 let _ = self.core.intent(Intent::Release);
             }
@@ -138,20 +168,54 @@ impl Hosted {
                 continue;
             }
             let (k, seq, p) = f.map_err(|_| bad("host disconnected; delivery unknown"))?;
-            if k == ERR && self.core.acknowledged_role().is_none() {
+            if k == ERR && !self.joined {
                 return Err(bad(&format!("Could not take control: {}", clean(&p))));
             }
-            match self.core.frame(n, k, seq, &p) {
-                Event::Screen => changed = true,
+            if k == LOOK {
+                self.look.hear(&p);
+                continue;
+            }
+            if k == SIGNS {
+                let limit = self.signs.limit();
+                changed |= self.signs.hear(&p);
+                let (cols, rows) = self.room;
+                let more = self.signs.limit() != limit && (cols > limit[0] || rows > limit[1]);
+                if more && self.core.controls() {
+                    self.resize(cols, rows)?;
+                }
+                continue;
+            }
+            let event = self.core.frame(n, k, seq, &p);
+            self.joined |= matches!(event, Event::Role(_));
+            match event {
+                Event::Screen => changed |= self.look.changed(),
                 Event::Features => changed = true,
                 Event::Page => {
                     if let Some(result) = self.core.history.receive(&p, None) {
                         self.page = Some(result);
                     }
                 }
-                Event::Role(_) if self.core.controls() => changed = true,
-                Event::End => return Ok(true),
-                Event::Refusal(_) => {
+                Event::Role(_) if self.core.controls() => {
+                    self.taking = false;
+                    changed = true;
+                }
+                Event::End => {
+                    self.look.end();
+                    return Ok(true);
+                }
+                // An answer to what was typed before control was asked for again.
+                Event::Refusal(why)
+                    if self.taking && (why == ControlRefusal::Lost || p == UNSENT) => {}
+                Event::Refusal(_) if self.taking => {
+                    self.taking = false;
+                    self.refusal = Some(clean(&p));
+                    changed = true;
+                }
+                // The role that came with it says enough.
+                Event::Refusal(ControlRefusal::Busy) if cfg!(target_os = "linux") => (),
+                Event::Refusal(why) => {
+                    // These two say that nothing of it arrived.
+                    self.unsure |= why != ControlRefusal::Lost && p != UNSENT;
                     self.notice = Some(format!("Host input may be partial. {}", clean(&p)));
                 }
                 Event::Lost(_, why) => {
@@ -169,7 +233,11 @@ impl Hosted {
                 _ => (),
             }
         }
-        Ok(changed && self.core.acknowledged_role().is_some())
+        if self.joined {
+            self.look_on();
+        }
+        changed |= std::mem::take(&mut self.look.fresh);
+        Ok(changed && self.joined)
     }
 }
 impl Drop for Hosted {
@@ -198,7 +266,10 @@ pub struct PaneFrame {
     pub place: (usize, usize),
     /// The match a search stands on, if it is in view.
     pub found: Option<crate::Found>,
-    /// The cursor a program asked for. Hosts do not pass it on yet.
+    /// The mouse can go to the program from here. Not while another device has control, nor
+    /// if a host from before that owns it.
+    pub hand: bool,
+    /// The cursor a program asked for.
     pub shape: Option<crate::Shape>,
     /// That cursor, or the viewer's own, is to blink.
     pub blinks: bool,
@@ -213,7 +284,17 @@ pub struct PaneFrame {
     pub ended: bool,
     pub read_only: bool,
     pub notice: Option<String>,
+    /// What was typed last may have arrived in part. That ended the control over it.
+    pub unsure: bool,
+    /// Why control could not be taken from another device.
+    pub refusal: Option<String>,
 }
+
+/// How long a frame may wait for a relay that is behind to read more. One that keeps reading,
+/// however slowly, gets some more of these, as [`crate::io::write_counted`] does.
+const RELAY_WRITE: Duration = Duration::from_millis(250);
+/// The same for a request about the view. It types nothing, so it can be given up sooner.
+const LOOK_WRITE: Duration = Duration::from_millis(50);
 
 impl Hosted {
     pub fn controls(&self) -> bool {
@@ -228,8 +309,76 @@ impl Hosted {
         self.send(KEY, &[key])
     }
 
+    fn hands(&self) -> bool {
+        self.controls() && self.signs.hand()
+    }
+
+    /// Whether the host takes whole keys, and makes of each what the program wants by then.
+    pub fn whole_keys(&self) -> bool {
+        self.hands()
+    }
+
+    /// The parts of the Kitty keyboard protocol that the program asked for, as of the screen
+    /// here. 0 if its host takes no whole keys.
+    pub fn keyboard(&self) -> u8 {
+        if self.hands() {
+            self.core.replica.grid().meta[7] as u8
+        } else {
+            0
+        }
+    }
+
+    /// A whole key, and what it is to a program that no longer asks for those.
+    pub fn press(&mut self, key: &crate::Key, otherwise: Option<crate::Plain>) -> Result<()> {
+        self.hand(&Hand::press(key, otherwise))
+    }
+
+    /// A pointer event, in xterm's button codes.
+    pub fn pointer(&mut self, button: u8, up: bool, x: u16, y: u16) -> Result<()> {
+        self.hand(&Hand::Mouse { button, up, x, y })
+    }
+
+    /// Rows turned on the wheel in a full-screen program, up when negative.
+    pub fn wheel(&mut self, rows: i32) -> Result<()> {
+        self.hand(&Hand::Wheel(rows))
+    }
+
+    fn hand(&mut self, hand: &Hand) -> Result<()> {
+        if self.controls() && !self.signs.hand() {
+            // An owner that never said it takes these gets what it knows.
+            return match hand {
+                Hand::Press { otherwise, .. } => match otherwise {
+                    Some(crate::Plain::Key(key)) => self.cursor_key(*key),
+                    Some(crate::Plain::Text(text)) => self.text(text),
+                    None => Ok(()),
+                },
+                _ => Ok(()),
+            };
+        }
+        if hand.passes() && self.behind().is_none_or(|bytes| bytes > 1024) {
+            return Ok(());
+        }
+        self.send(HAND, &serde_json::to_vec(hand)?)
+    }
+
+    /// How many bytes the relay has still to read. A full pipe costs the control of the
+    /// terminal. Moving the mouse may not do that, nor take the room that a paste needs.
+    fn behind(&self) -> Option<usize> {
+        use std::os::fd::AsRawFd;
+        let writer = self.link.as_ref()?.w.as_ref()?;
+        let mut bytes: libc::c_int = 0;
+        // SAFETY: the descriptor stays borrowed, and the kernel writes one integer.
+        let asked = unsafe { libc::ioctl(writer.as_raw_fd(), libc::FIONREAD, &mut bytes) };
+        (asked == 0).then_some(bytes as usize)
+    }
+
+    /// Ask for as much of this as the owner takes. If it says later that it takes more, the
+    /// rest is asked for then.
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
-        self.send(SIZE, &[cols.to_le_bytes(), rows.to_le_bytes()].concat())
+        self.room = (cols, rows);
+        let [most, tallest] = self.signs.limit();
+        let size = [cols.min(most), rows.min(tallest)];
+        self.send(SIZE, &size.map(u16::to_le_bytes).concat())
     }
 
     pub fn read_frame(&mut self) -> Result<Option<PaneFrame>> {
@@ -241,23 +390,137 @@ impl Hosted {
             // A descendant can outlive the shell and keep writing indefinitely.
             let _ = self.core.intent(Intent::Release);
         }
-        Ok((changed || notice.is_some()).then(|| PaneFrame {
-            rows: self.core.replica.painted_rows(),
-            meta: self.core.replica.grid().meta,
+        if !changed && notice.is_none() {
+            return Ok(None);
+        }
+        let live = self.core.replica.grid().meta;
+        let view = self.look.view(self.core.replica.sequence());
+        let (shape, blinks) = self.signs.cursor();
+        let mut frame = PaneFrame {
+            meta: live,
             ended: matches!(self.core.replica.status(), view::Status::Ended { .. }),
-            scrolled: false,
-            part: 0,
-            place: (0, 0),
-            found: None,
-            finds: 0,
-            view: 0,
-            marks: 0,
-            marked: None,
-            shape: None,
-            blinks: true,
+            place: (0, if view == 0 { 0 } else { live[8].into() }),
+            shape,
+            blinks,
+            finds: self.look.finds,
+            view,
+            marks: self.look.marks,
             read_only: !self.controls(),
+            hand: self.hands(),
             notice,
-        }))
+            unsure: std::mem::take(&mut self.unsure),
+            refusal: self.refusal.take(),
+            ..PaneFrame::default()
+        };
+        match &self.look.sight {
+            Some(sight) => {
+                frame.rows = sight.rows.clone();
+                (frame.meta, frame.place, frame.part) = (sight.meta, sight.place, sight.part);
+                frame.scrolled = sight.place.0 > 0;
+                (frame.found, frame.marked) = (sight.found, sight.marked);
+                (frame.shape, frame.blinks) = (sight.shape, sight.blinks);
+            }
+            None => frame.rows = self.core.replica.painted_rows(),
+        }
+        Ok(Some(frame))
+    }
+
+    /// Send the next request about the view, unless one is on its way.
+    fn look_on(&mut self) {
+        let Some(ask) = self.look.next() else {
+            return;
+        };
+        let bytes = frame(LOOK, 0, &ask);
+        let link = self.link.as_mut().unwrap();
+        let written = link
+            .w
+            .as_mut()
+            .map_or(0, |writer| io::write_counted(writer, &bytes, LOOK_WRITE).0);
+        if written < bytes.len() {
+            // It types nothing, so a full pipe alone is no reason to end the attachment. After
+            // a part of a frame nothing else can follow.
+            if written > 0 {
+                drop(link.w.take());
+            }
+            self.look.hear(&[]);
+        }
+    }
+
+    fn look(&mut self, act: Act) {
+        self.look.ask(act);
+        self.look_on();
+    }
+
+    /// Scroll the view by parts of a [`crate::ROW`], up when negative. This and what follows
+    /// needs no control. A terminal that an older Kajo started stays as it is.
+    pub fn scroll(&mut self, by: i32) {
+        self.look(Act::Scroll(by));
+    }
+
+    /// Move the view to a place above the running screen, in parts of a [`crate::ROW`].
+    pub fn scroll_to(&mut self, up: i64) {
+        self.look(Act::Place(up));
+    }
+
+    /// Something was typed: back to the running screen, whatever was looked for.
+    pub fn home(&mut self) {
+        if self.look.away() {
+            let full = self.core.replica.grid().meta[4] != 0;
+            self.look(Act::Home(full));
+        }
+    }
+
+    /// Go to the next match of `text`, up or down. An empty text ends the search.
+    pub fn find(&mut self, text: String, up: bool) {
+        self.look.find(text, up);
+        self.look_on();
+    }
+
+    /// Change what is selected, as the change with this number.
+    pub fn mark(&mut self, number: u32, mark: crate::Mark) {
+        self.look.mark(number, mark);
+        self.look_on();
+    }
+
+    /// Ask for the selected text.
+    pub fn copy(&mut self) {
+        self.look(Act::Copy);
+    }
+
+    /// The title that the program set, if it changed since the last call.
+    pub fn take_title(&mut self) -> Option<String> {
+        self.signs.take_title()
+    }
+
+    /// The process ID of the shell, or none once it ended, if that changed since the last call.
+    pub fn take_shell(&mut self) -> Option<Option<u32>> {
+        self.signs.take_shell()
+    }
+
+    /// Whether the terminal bell rang since the last call.
+    pub fn take_bell(&mut self) -> bool {
+        self.signs.take_bell()
+    }
+
+    /// What was found or copied since.
+    pub fn heard(&mut self) -> Option<crate::Heard> {
+        self.look.heard.pop_front()
+    }
+
+    /// Whether another device has control, as far as is known, and nobody asked for it here.
+    pub fn watching(&self) -> bool {
+        self.joined && !self.controls() && !self.taking
+    }
+
+    /// Asks for control also while another device has it. Nothing typed before is sent.
+    pub fn take_over(&mut self) -> Result<()> {
+        let asked = self.core.intent(Intent::TakeOver);
+        let (op, data) = asked.map_err(|why| bad(why.detail()))?;
+        let writer = self.link.as_mut().and_then(|link| link.w.as_mut());
+        let writer = writer.ok_or_else(|| bad("relay input closed"))?;
+        send(writer, op, 0, &data)?;
+        (self.taking, self.renew) = (true, Instant::now());
+        Ok(())
     }
 
     /// Closing stdin asks the local relay to release control. Keep reading
@@ -286,7 +549,8 @@ impl Hosted {
     }
 
     /// Ignore queued geometry until control is granted, but always watch for
-    /// close. Idle panes only need to wake up to renew or time out the grant.
+    /// close. Without control the viewer can still ask to take it over. Idle panes
+    /// only need to wake up to renew or time out the grant.
     pub fn wait_for_activity(&self, viewer: std::os::fd::BorrowedFd<'_>) -> Result<bool> {
         use std::os::fd::AsRawFd;
         let mut fds = [
@@ -297,7 +561,11 @@ impl Hosted {
             },
             libc::pollfd {
                 fd: viewer.as_raw_fd(),
-                events: if self.controls() { libc::POLLIN } else { 0 },
+                events: if self.controls() || self.watching() {
+                    libc::POLLIN
+                } else {
+                    0
+                },
                 revents: 0,
             },
         ];
@@ -310,7 +578,7 @@ impl Hosted {
                     .saturating_sub(self.renew.elapsed())
                     .as_millis() as i32
                     + 1
-            } else if self.core.acknowledged_role().is_some() {
+            } else if self.joined && !self.taking {
                 -1
             } else {
                 let left = REATTACH_LIMIT
@@ -332,10 +600,20 @@ impl Hosted {
 struct RelayOutput<W> {
     writer: W,
     ended: bool,
+    flow: Flow,
 }
 type Sink = Arc<Mutex<RelayOutput<std::io::Stdout>>>;
 fn emit(out: &Mutex<RelayOutput<impl Write>>, k: u8, n: u64, b: &[u8]) -> Result<()> {
     let mut out = out.lock().map_err(|_| bad("output closed"))?;
+    if k == ROWS {
+        let next = out.flow.offer(n, b, Instant::now()).map_err(bad)?;
+        return update(&mut out, next);
+    }
+    // The last screen comes before the end, whatever was seen.
+    if k == END || k == ERR && n != 0 {
+        let rest = out.flow.rest(Instant::now());
+        update(&mut out, rest)?;
+    }
     // The view and control RPCs race. Order the role with END under the
     // same lock as the frame writes. Receipts can legitimately follow END.
     let payload = if out.ended && k == ACK && b == b"controller" {
@@ -347,21 +625,53 @@ fn emit(out: &Mutex<RelayOutput<impl Write>>, k: u8, n: u64, b: &[u8]) -> Result
     out.ended |= k == END;
     Ok(())
 }
-pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Result<()> {
+/// Sends one or several joined updates.
+fn update(out: &mut RelayOutput<impl Write>, next: Option<Update>) -> Result<()> {
+    match next {
+        Some((k, n, p)) => send(&mut out.writer, k, n, &p),
+        None => Ok(()),
+    }
+}
+/// A viewer that can say what it has seen: whether it only asked for that, or did it.
+fn told(out: &Mutex<RelayOutput<impl Write>>, op: u8, seq: u64) -> Result<()> {
+    let mut out = out.lock().map_err(|_| bad("output closed"))?;
+    if op == RENEW {
+        out.flow.listen();
+        return send(&mut out.writer, SEEN, 0, &[]);
+    }
+    let next = out.flow.seen(seq, Instant::now());
+    update(&mut out, next)
+}
+pub(super) fn bridge(
+    dir: &Path,
+    inc: [u8; 16],
+    policy: &str,
+    pane: bool,
+    large: bool,
+) -> Result<()> {
     let query = |op, key, data| rpc(dir, Req { op, key, inc, data });
     if query(CAPS, [0; 32], vec![])?.as_slice() != PROFILE {
         return Err(bad("incompatible owner profile"));
     }
-    let mut view = UnixStream::connect(dir.join("socket"))?;
-    io::peer(&view)?;
-    Req {
-        op: B,
-        key: [0; 32],
-        inc,
-        data: u32::MAX.to_le_bytes().to_vec(),
-    }
-    .write(&mut view)?;
-    let (k, seq, p) = super::protocol::read(&mut view)?;
+    // Before the screen, so that a bell which this does not count yet rang in the open tab.
+    let mut signs = if pane { ask_signs(dir, inc).ok() } else { None };
+    let stands = (signs.as_mut()).and_then(|owner| super::protocol::read(owner).ok());
+    let attach = |large: bool| {
+        let mut view = UnixStream::connect(dir.join("socket"))?;
+        io::peer(&view)?;
+        let mut data = u32::MAX.to_le_bytes().to_vec();
+        data.extend(large.then_some(1));
+        let (op, key) = (B, [0; 32]);
+        let req = Req { op, key, inc, data };
+        req.write(&mut view)?;
+        let first = super::protocol::read(&mut view)?;
+        Ok::<_, std::io::Error>((view, first))
+    };
+    let (mut view, (k, seq, p)) = match attach(large)? {
+        // An owner that an older Kajo started has no larger grid, and asks nobody.
+        (_, (ERR, _, why)) if large && why == crate::BAD_ATTACH.as_bytes() => attach(false)?,
+        answer => answer,
+    };
     if k == ERR {
         return Err(bad(&clean(&p)));
     }
@@ -371,9 +681,15 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
     let out = Arc::new(Mutex::new(RelayOutput {
         writer: std::io::stdout(),
         ended: false,
+        flow: Flow::default(),
     }));
     emit(&out, CAPS, seq, PROFILE)?;
     emit(&out, k, seq, &p)?;
+    match stands {
+        Some((SIGNS, _, said)) => emit(&out, SIGNS, 0, &said)?,
+        // It is busy, and gets asked again. One that an older Kajo started refuses again.
+        _ => signs = None,
+    }
     enum Msg {
         Command(u8, u64, Vec<u8>),
         ViewEnded,
@@ -384,14 +700,26 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
         History(Vec<u8>),
     }
     let (tx, rx) = mpsc::sync_channel(8);
+    // Gone once there is nothing more to hear of what the program tells its tab.
+    let (hears, unheard) = mpsc::channel::<()>();
     // Read the view from now on, so the owner never waits on it.
     {
         let tx = tx.clone();
         let out = out.clone();
         thread::spawn(move || {
-            let done = relay_view(&mut view, &out);
+            let done = relay_view(&mut view, &out, &unheard);
             let _ = tx.send(if done { Msg::ViewEnded } else { Msg::Lost });
         });
+    }
+    // Also of a shell that has ended: its last title belongs to its last screen.
+    if pane {
+        let (dir, out) = (dir.to_owned(), out.clone());
+        thread::spawn(move || {
+            let _ = relay_signs(signs, &dir, inc, &out);
+            drop(hears);
+        });
+    } else {
+        drop(hears);
     }
     // Once the owner has seen its PTY end, this view gets an end too (right behind the
     // first screen, or the one sent to every viewer) unless the owner dropped the view.
@@ -406,9 +734,15 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
     if ended()? {
         return final_view();
     }
+    let mut refused = None;
     let mut token = if policy == "control" {
-        match lease(dir, inc, secret(dir)?, LEASE_MS) {
+        match lease(dir, inc, secret(dir)?, LEASE_MS, false) {
             Ok(key) => Some(key),
+            // A pane shows a terminal that another device types in, and can take it over.
+            Err(e) if pane && is_busy(&e.to_string()) => {
+                refused = Some(e.to_string());
+                None
+            }
             // EOF can win between INSPECT and ACQUIRE. Do not lose the
             // final rows or turn a live owner's refusal into an attachment.
             Err(_) if ended()? => return final_view(),
@@ -418,9 +752,17 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
         None
     };
     let submitted = tx.clone();
+    let seen = out.clone();
     thread::spawn(move || {
         let mut r = std::io::stdin().lock();
         while let Ok((op, flags, b)) = super::protocol::read_max(&mut r, 8192) {
+            // Not behind the commands: one of them may wait for the owner.
+            if op == SEEN || op == RENEW && flags == ASK_SEEN {
+                if told(&seen, op, flags).is_err() {
+                    break;
+                }
+                continue;
+            }
             if tx.send(Msg::Command(op, flags, b)).is_err() {
                 break;
             }
@@ -433,8 +775,9 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
     let mut repeat_totals = false;
     let mut cli_refusals = false;
     let mut view_ended = false;
-    let mut fenced = false;
+    let mut fenced = refused.is_some();
     let mut warned_unsent = false;
+    let mut look = None;
 
     let result = (|| {
         if token.is_some() {
@@ -442,26 +785,42 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
         } else {
             emit(&out, ACK, 0, b"observer")?
         }
+        if let Some(why) = refused {
+            emit(&out, ERR, 0, why.as_bytes())?;
+        }
         let mut last_renewal = Instant::now();
         loop {
             match rx.recv_timeout(Duration::from_secs(1)) {
                 Ok(Msg::Command(op, flags, b)) => {
+                    // It stands behind every key that was typed before control was lost.
+                    // Those are dropped, and what is typed after it counts again.
+                    let over = pane && op == ACQUIRE && b == TAKE_OVER;
                     // The view thread can publish END before its message
                     // reaches this queue. Never forward a key after that cut.
                     if view_ended
-                        || fenced
+                        // What this relay can do is asked right at the start. It types nothing.
+                        || (fenced && !over && op != FEATURES && op != LOOK)
                         || (pane && out.lock().map_err(|_| bad("output closed"))?.ended)
                     {
-                        if pane && !warned_unsent && matches!(op, INPUT | KEY | MOUSE) {
-                            emit(&out, ERR, 0, b"queued input not sent")?;
+                        let typed = match op {
+                            INPUT | KEY | MOUSE => true,
+                            HAND => !serde_json::from_slice(&b).is_ok_and(|h: Hand| !h.typed()),
+                            _ => false,
+                        };
+                        if pane && !warned_unsent && typed {
+                            emit(&out, ERR, 0, UNSENT)?;
                             warned_unsent = true;
                         }
                         continue;
                     }
+                    if over {
+                        (token, fenced, warned_unsent) = (None, false, false);
+                    }
                     let action = (|| -> Result<()> {
                         match op {
                             ACQUIRE if policy != "observe" && token.is_none() => {
-                                token = Some(lease(dir, inc, secret(dir)?, LEASE_MS)?);
+                                let over = b == TAKE_OVER;
+                                token = Some(lease(dir, inc, secret(dir)?, LEASE_MS, over)?);
                                 last_renewal = Instant::now();
                                 emit(&out, ACK, 0, b"controller")?;
                             }
@@ -515,6 +874,9 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
                                 let p = query(PAGE, [0; 32], b)?;
                                 emit(&out, PAGE, 0, &p)?
                             }
+                            LOOK if pane => look
+                                .get_or_insert_with(|| Look::start(dir, inc, out.clone()))
+                                .ask(b)?,
                             RELEASE => {
                                 let reply = token.take().map(|t| query(RELEASE, t, vec![]));
                                 emit(&out, ACK, 0, b"observer")?;
@@ -575,12 +937,15 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
                             // Typing could overtake the submission on its way and,
                             // with Enter, run the line before the submitted text
                             // arrives: refuse it until the receipt, without queueing.
-                            INPUT | KEY | MOUSE if outstanding => {
+                            HAND if !pane => {
+                                return Err(bad("operation denied for attachment"));
+                            }
+                            INPUT | KEY | MOUSE | HAND if outstanding => {
                                 return Err(bad(
                                     "a submission is outstanding; nothing was typed; wait for its receipt",
                                 ));
                             }
-                            INPUT | KEY | SIZE | MOUSE => {
+                            INPUT | KEY | SIZE | MOUSE | HAND => {
                                 query(
                                     op,
                                     token.ok_or_else(|| bad("read-only: take control first"))?,
@@ -642,6 +1007,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
             }
         }
     })();
+    drop(look);
     if let Some(t) = token {
         // END means the owner already revoked every lease. Stop can
         // retire its socket before we even see that last frame.
@@ -660,6 +1026,94 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
         }
     }
     result
+}
+/// Asks an owner what the program tells its tab: how it stands, and then each change.
+fn ask_signs(dir: &Path, inc: [u8; 16]) -> Result<UnixStream> {
+    let mut owner = UnixStream::connect(dir.join("socket"))?;
+    io::peer(&owner)?;
+    let ask = Req {
+        op: SIGNS,
+        key: [0; 32],
+        inc,
+        data: vec![],
+    };
+    // One with too many calls says so and hangs up, perhaps before it was asked.
+    let _ = ask.write(&mut owner);
+    Ok(owner)
+}
+/// How soon an owner is asked again for what the program tells its tab.
+const ASK_AGAIN: Duration = Duration::from_millis(100);
+/// Passes on what the program tells its tab, for as long as both ends are there. An owner that
+/// an older Kajo started refuses to say, and then the tab shows what it did before.
+fn relay_signs(
+    mut asked: Option<UnixStream>,
+    dir: &Path,
+    inc: [u8; 16],
+    out: &Mutex<RelayOutput<impl Write>>,
+) -> Result<()> {
+    loop {
+        let mut owner = match asked.take() {
+            Some(owner) => owner,
+            None => ask_signs(dir, inc)?,
+        };
+        while let Ok((kind, _, b)) = super::protocol::read(&mut owner) {
+            match kind {
+                SIGNS => emit(out, SIGNS, 0, &b)?,
+                ERR if b != crate::UNSUPPORTED.as_bytes() => break,
+                _ => return Ok(()),
+            }
+        }
+        // It could not keep up, or is busy. If it is gone, there is no socket soon.
+        thread::sleep(ASK_AGAIN);
+    }
+}
+/// Reads for this viewer, apart from the commands, so that neither waits for the other.
+struct Look {
+    asks: Option<mpsc::Sender<Vec<u8>>>,
+    left: mpsc::Receiver<()>,
+}
+impl Look {
+    fn start(dir: &Path, inc: [u8; 16], out: Sink) -> Self {
+        let (asks, asked) = mpsc::channel::<Vec<u8>>();
+        let (leaves, left) = mpsc::channel();
+        let dir = dir.to_owned();
+        thread::spawn(move || {
+            let name: [u8; crate::look::NAME] = io::random()?;
+            let ask = |act: &[u8]| Req {
+                op: LOOK,
+                key: [0; 32],
+                inc,
+                data: [&name, act].concat(),
+            };
+            for act in asked {
+                // An owner that does not know how, or does not answer, says nothing.
+                let answer = rpc(&dir, ask(&act)).unwrap_or_default();
+                emit(&out, LOOK, 0, &answer)?;
+            }
+            // It would keep the place until others need the room.
+            let bye = serde_json::to_vec(&Act::Leave)?;
+            let _ = crate::rpc_within(&dir, ask(&bye), Self::BYE);
+            let _ = leaves.send(());
+            Result::Ok(())
+        });
+        Self {
+            asks: Some(asks),
+            left,
+        }
+    }
+
+    const BYE: Duration = Duration::from_millis(100);
+
+    fn ask(&self, act: Vec<u8>) -> Result<()> {
+        let asks = self.asks.as_ref().ok_or_else(|| bad("output closed"))?;
+        asks.send(act).map_err(|_| bad("output closed"))
+    }
+}
+impl Drop for Look {
+    fn drop(&mut self) {
+        self.asks = None;
+        let _ = self.left.recv_timeout(Self::BYE * 2);
+    }
 }
 /// Whether the owner's status (its INSPECT reply) says its PTY has ended. A status
 /// the relay could not read is an error, not "still running": the relay would then
@@ -760,7 +1214,11 @@ fn receipt_from(
     }
 }
 /// Passes the owner's view frames on until its end (true) or until the view breaks.
-fn relay_view(view: &mut UnixStream, out: &Sink) -> bool {
+fn relay_view(
+    view: &mut UnixStream,
+    out: &Mutex<RelayOutput<impl Write>>,
+    unheard: &mpsc::Receiver<()>,
+) -> bool {
     loop {
         match super::protocol::read(view) {
             // The owner says why a view ends (content it cannot project); pass that
@@ -770,6 +1228,11 @@ fn relay_view(view: &mut UnixStream, out: &Sink) -> bool {
                 return false;
             }
             Ok((k, n, p)) if k == ROWS || k == END => {
+                // A pane stops reading at the end. What the program told its tab comes first,
+                // also if the owner has to be asked for it again.
+                if k == END {
+                    let _ = unheard.recv_timeout(ASK_AGAIN * 10);
+                }
                 if emit(out, k, n, &p).is_err() {
                     return false;
                 }
@@ -792,14 +1255,24 @@ fn inert(s: &str) -> bool {
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         })
 }
-fn start(alias: Option<&str>) -> Result<Child> {
+/// A name from the SSH settings, or user@address: never an option or a command.
+fn one_machine(alias: &str) -> bool {
+    let plain = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with('-')
+            && (part.bytes()).all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    };
+    let (user, address) = alias.split_once('@').unwrap_or(("me", alias));
+    plain(user) && plain(address)
+}
+/// Runs the helper on a host, for the shell there. A command over SSH often gets a shorter
+/// PATH than a terminal does, so the folders where Kajo is installed come after it.
+const HELPER: &str = r#"/bin/sh -c 'PATH="$PATH:$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$HOME/Applications/Kajo.app/Contents/MacOS:/Applications/Kajo.app/Contents/MacOS"; exec kajo-host "$@"' kajo-host"#;
+/// Starts the relay, on the host over `ssh` or on this machine, with its errors going
+/// to `errors`.
+fn start(alias: Option<&str>, errors: Stdio) -> Result<Child> {
     let mut cmd = if let Some(alias) = alias {
-        if alias.is_empty()
-            || alias.starts_with('-')
-            || !alias
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-        {
+        if !one_machine(alias) {
             return Err(bad("invalid SSH alias"));
         }
         let mut c = Command::new("/usr/bin/ssh");
@@ -826,14 +1299,23 @@ fn start(alias: Option<&str>) -> Result<Child> {
             "ServerAliveInterval=10",
             "-o",
             "ServerAliveCountMax=3",
+            // Also for a host that takes the connection and then says nothing.
+            "-o",
+            "ConnectTimeout=10",
             "--",
             alias,
         ]);
-        let bin = env::var("KAJO_REMOTE_HOST_BIN").unwrap_or_else(|_| "kajo-host".into());
-        if bin != "kajo-host" && !inert(&bin) {
-            return Err(bad("unsafe remote helper path"));
+        match env::var("KAJO_REMOTE_HOST_BIN") {
+            Ok(bin) if bin != "kajo-host" => {
+                if !inert(&bin) {
+                    return Err(bad("unsafe remote helper path"));
+                }
+                c.arg(bin);
+            }
+            _ => {
+                c.arg(HELPER);
+            }
         }
-        c.arg(bin).stderr(Stdio::null());
         c
     } else {
         Command::new(env::current_exe()?)
@@ -841,9 +1323,119 @@ fn start(alias: Option<&str>) -> Result<Child> {
     cmd.arg("rpc")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(errors)
         .spawn()
 }
-const HELP: &str = "kajo terminal [--ssh ALIAS] new NAME [HOST_DIRECTORY [PROJECT]] | create NAME [HOST_DIRECTORY [PROJECT]] | list | inspect HANDLE | attach HANDLE [--control|--observe] | watch HANDLE [--until SEQUENCE | --quiet MS] [--timeout MS] | send HANDLE TEXT [--timeout MS] | history HANDLE [START [LIMIT [SEQUENCE]]] | search HANDLE TEXT | result HANDLE FILE:LINE MESSAGE | stop HANDLE | remove HANDLE [--lost]\nAttached view: Ctrl-] d detach, Ctrl-] a take control, Ctrl-] r release, Ctrl-] h history, Ctrl-] s send a line with a receipt (Enter sends it once, Esc cancels; needs control). An observer never changes the PTY.";
+/// Where a relay that stays open says its errors: `ssh` says nothing over the view it
+/// carries.
+fn quiet(alias: Option<&str>) -> Stdio {
+    alias.map_or_else(Stdio::inherit, |_| Stdio::null())
+}
+/// Longer than any request takes on a host, stop included. A helper that stalls in the
+/// middle of its answer must not keep the caller for good.
+const ANSWER: Duration = Duration::from_secs(20);
+/// Sends one request over a connection of its own. Returns the host's answer, and
+/// whether the connection then ended as it should: without that the answer still
+/// holds, such as the handle of a terminal that was created.
+fn ask(alias: Option<&str>, request: &[String]) -> Result<(Vec<u8>, bool)> {
+    let mut c = start(alias, alias.map_or_else(Stdio::inherit, |_| Stdio::piped()))?;
+    let said = c.stderr.take().map(last_words);
+    let mut w = c.stdin.take().unwrap();
+    let mut out = c.stdout.take().unwrap();
+    let (tx, answered) = mpsc::channel();
+    thread::spawn(move || tx.send(super::protocol::read(&mut out)));
+    let answer = send(&mut w, CAPS, 0, &serde_json::to_vec(request)?).and_then(|()| {
+        answered
+            .recv_timeout(ANSWER)
+            .unwrap_or_else(|_| Err(ErrorKind::TimedOut.into()))
+    });
+    drop(w);
+    // A connection that stays open must not keep the answer from the caller, nor
+    // something that is not Kajo keep the caller.
+    let exit = end(&mut c, Duration::from_secs(5))?;
+    match (answer, alias) {
+        (Ok((ACK, _, b)), _) => Ok((b, exit.success())),
+        (Ok((_, _, b)), _) => Err(bad(&clean(&b))),
+        // Nothing came back: `ssh` or the shell on the host knows why.
+        (Err(e), Some(alias))
+            if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::BrokenPipe) =>
+        {
+            let said = said.map_or_else(Vec::new, |said| said());
+            Err(bad(&unanswered(alias, exit.code(), &said)))
+        }
+        (Err(e), _) if e.kind() == ErrorKind::TimedOut => Err(bad(&format!(
+            "{} gave no answer in {} s; what was asked may still have been done",
+            alias.unwrap_or("the host"),
+            ANSWER.as_secs()
+        ))),
+        (Err(e), Some(alias)) => Err(bad(&format!(
+            "{alias} did not answer as Kajo does ({e}); a login script there may print text"
+        ))),
+        (Err(e), None) => Err(e),
+    }
+}
+/// Waits for the relay to end, and kills it if it has not within `patience`.
+fn end(c: &mut Child, patience: Duration) -> Result<ExitStatus> {
+    let last = Instant::now() + patience;
+    loop {
+        if let Some(exit) = c.try_wait()? {
+            return Ok(exit);
+        }
+        if Instant::now() > last {
+            let _ = c.kill();
+            return c.wait();
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+/// Follows what `ssh` says, so it can never block on it, and keeps the end of it. The
+/// returned call gives that end. It waits only briefly, because a program that `ssh`
+/// started for the connection can hold the pipe open after `ssh` has exited.
+fn last_words(mut from: impl Read + Send + 'static) -> impl FnOnce() -> Vec<u8> {
+    const KEPT: usize = 4096;
+    let kept = Arc::new(Mutex::new(vec![]));
+    let into = kept.clone();
+    let reading = thread::spawn(move || {
+        let mut b = [0; KEPT];
+        while let Ok(n @ 1..) = from.read(&mut b) {
+            let mut kept = into.lock().unwrap();
+            kept.extend_from_slice(&b[..n]);
+            let over = kept.len().saturating_sub(KEPT);
+            kept.drain(..over);
+        }
+    });
+    move || {
+        let end = Instant::now() + Duration::from_millis(500);
+        while !reading.is_finished() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
+        }
+        kept.lock().unwrap().clone()
+    }
+}
+/// Why a host gave no answer, in one line. `ssh` exits with 255 for a failure of its
+/// own and explains it last; 126 and 127 come from the shell on the host, for a helper
+/// it cannot start.
+fn unanswered(alias: &str, exit: Option<i32>, said: &[u8]) -> String {
+    let lines: Vec<_> = said
+        .split(|b| *b == b'\n')
+        .map(clean)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let why = match lines.as_slice() {
+        [] => "ssh gave no reason".into(),
+        // The line before this one says which key, and whether it is new or changed.
+        [.., detail, last] if last.starts_with("Host key verification failed") => detail.clone(),
+        [.., last] => last.clone(),
+    };
+    match exit {
+        Some(255) => format!("no connection to {alias}: {why}"),
+        Some(126 | 127) => format!(
+            "{alias} cannot run Kajo's helper: {why}. Install Kajo there, or put the helper's full path in KAJO_REMOTE_HOST_BIN"
+        ),
+        _ => format!("Kajo's helper on {alias} ended without an answer: {why}"),
+    }
+}
+pub(super) const HELP: &str = "kajo terminal [--ssh ALIAS] new NAME [HOST_DIRECTORY [PROJECT]] [--lines N] | create NAME [HOST_DIRECTORY [PROJECT]] [--lines N] | list | work | inspect HANDLE | attach HANDLE [--control|--observe] | watch HANDLE [--until SEQUENCE | --quiet MS] [--timeout MS] | send HANDLE TEXT [--timeout MS] | history HANDLE [START [LIMIT [SEQUENCE]]] | search HANDLE TEXT | result HANDLE FILE:LINE MESSAGE | stop HANDLE | remove HANDLE [--lost]\nAttached view: Ctrl-] d detach, Ctrl-] a take control, Ctrl-] r release, Ctrl-] h history, Ctrl-] s send a line with a receipt (Enter sends it once, Esc cancels; needs control). An observer never changes the PTY.";
 pub(super) fn front(mut a: Vec<String>) -> Result<()> {
     if a.is_empty() || a == ["--help"] {
         println!("{HELP}");
@@ -865,16 +1457,11 @@ pub(super) fn front(mut a: Vec<String>) -> Result<()> {
             return Err(bad("new needs a terminal; use create for scripting"));
         }
         a[0] = "create".into();
-        let mut c = start(alias.as_deref())?;
-        let mut w = c.stdin.take().unwrap();
-        send(&mut w, CAPS, 0, &serde_json::to_vec(&a)?)?;
-        drop(w);
-        let (k, _, b) = super::protocol::read(&mut c.stdout.take().unwrap())?;
-        let exit = c.wait()?;
-        if k != ACK || !exit.success() {
-            return Err(bad(&clean(&b)));
+        let (answer, confirmed) = ask(alias.as_deref(), &a)?;
+        let id = clean(&answer);
+        if !confirmed {
+            return Err(bad(&format!("connection ended after creating {id}")));
         }
-        let id = clean(&b);
         if id.len() != 98 || !id.split(':').all(|i| io::unhex::<16>(i).is_ok()) {
             return Err(bad("malformed created handle"));
         }
@@ -912,27 +1499,13 @@ pub(super) fn front(mut a: Vec<String>) -> Result<()> {
         }
         return Ok(());
     }
-    let mut c = start(alias.as_deref())?;
-    let mut w = c.stdin.take().unwrap();
-    let mut r = c.stdout.take().unwrap();
-    send(&mut w, CAPS, 0, &serde_json::to_vec(&a)?)?;
-    let res = {
-        let (k, _, b) = super::protocol::read(&mut r)?;
-        if k == ACK {
-            let (out, partial) = management_output(&a[0], &b)?;
-            println!("{out}");
-            if partial {
-                std::process::exit(4)
-            }
-            Ok(())
-        } else {
-            Err(bad(&clean(&b)))
-        }
-    };
-    drop(w);
-    let x = c.wait()?;
-    res?;
-    if !x.success() {
+    let (answer, confirmed) = ask(alias.as_deref(), &a)?;
+    let (out, partial) = management_output(&a[0], &answer)?;
+    println!("{out}");
+    if partial {
+        std::process::exit(4)
+    }
+    if !confirmed {
         return Err(bad("connection ended without confirmation"));
     }
     Ok(())
@@ -952,13 +1525,13 @@ fn send_command(alias: Option<&str>, args: &[String]) -> Result<()> {
         }
         _ => return Err(bad(HELP)),
     };
-    let mut c = start(alias)?;
+    let mut c = start(alias, quiet(alias))?;
     let mut w = c.stdin.take().unwrap();
     let r = c.stdout.take().unwrap();
     send(
         &mut w,
         CAPS,
-        0,
+        wire::LARGE,
         &serde_json::to_vec(&["attach", handle.as_str(), "control"])?,
     )?;
     let id = u64::from_le_bytes(io::random::<8>()?);
@@ -968,15 +1541,7 @@ fn send_command(alias: Option<&str>, args: &[String]) -> Result<()> {
     // Closing the request side ends the relay, which releases control. Kill it only
     // if it does not end: a killed relay leaves its lease to expire.
     drop(w);
-    let end = Instant::now() + Duration::from_secs(3);
-    while c.try_wait()?.is_none() {
-        if Instant::now() > end {
-            let _ = c.kill();
-            break;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    let _ = c.wait();
+    end(&mut c, Duration::from_secs(3))?;
     println!("{}", submit_json(&composer, sequence, problem.as_deref()));
     send_verdict(composer.shown())
 }
@@ -1135,13 +1700,13 @@ fn watch_command(alias: Option<&str>, args: &[String]) -> Result<()> {
             _ => return Err(bad(HELP)),
         }
     }
-    let mut c = start(alias)?;
+    let mut c = start(alias, quiet(alias))?;
     let mut w = c.stdin.take().unwrap();
     let r = c.stdout.take().unwrap();
     send(
         &mut w,
         CAPS,
-        0,
+        wire::LARGE,
         &serde_json::to_vec(&["attach", handle.as_str(), "observe"])?,
     )?;
     let (replica, reached) = watch(r, target, timeout);
@@ -1285,7 +1850,10 @@ pub(super) fn management_output<'a>(operation: &str, b: &'a [u8]) -> Result<(&'a
     if out.chars().any(char::is_control) {
         return Err(bad("unsafe management response"));
     }
-    let partial = if matches!(operation, "list" | "inspect" | "history" | "search") {
+    let partial = if matches!(
+        operation,
+        "list" | "work" | "inspect" | "history" | "search"
+    ) {
         let v: serde_json::Value = serde_json::from_str(out)?;
         v.get("partial").and_then(|x| x.as_bool()) == Some(true)
     } else {
@@ -1860,7 +2428,16 @@ fn link(
     tx: &mpsc::SyncSender<Tagged>,
     notify: &UnixStream,
 ) -> Result<Link> {
-    link_child(start(alias)?, handle, policy, number, tx, notify)
+    let child = start(alias, quiet(alias))?;
+    listened_to(link_child(child, handle, policy, number, tx, notify)?)
+}
+
+/// A relay that knows this holds back what goes too far beyond what the viewer has seen.
+fn listened_to(mut link: Link) -> Result<Link> {
+    // Right behind the attachment, not after the first screen: what a busy terminal wrote
+    // meanwhile would be on its way already. If it cannot be sent, reading says why.
+    let _ = send(link.writer(), RENEW, ASK_SEEN, &[]);
+    Ok(link)
 }
 
 fn link_child(
@@ -1880,7 +2457,7 @@ fn link_child(
     send(
         link.writer(),
         CAPS,
-        0,
+        wire::LARGE,
         &serde_json::to_vec(&["attach", handle, policy])?,
     )?;
     thread::spawn(move || {
@@ -2951,7 +3528,7 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
             }
             // History hides live changes. On return we repaint the whole
             // grid, so no old grid is needed for a cell-by-cell diff.
-            if k == ROWS && history.visible().is_none() {
+            if matches!(k, ROWS | JOINED) && history.visible().is_none() {
                 old.get_or_insert_with(|| session.replica.grid().clone());
             }
             match session.frame(attachment, k, n, &p) {
@@ -3039,6 +3616,14 @@ fn interactive(alias: Option<&str>, handle: &str, policy: &str) -> Result<Option
                 }
                 Event::Ignore | Event::Profile => {}
             }
+        }
+        // The relay holds back what goes too far beyond what this view has.
+        if !lost
+            && !write_failed
+            && let Some(seq) = session.seen()
+            && let Some(l) = link.as_mut()
+        {
+            write_failed = send(l.writer(), SEEN, seq, &[]).is_err();
         }
         // The host said it confirms sends after Enter waited for it: send the draft now,
         // if this view still holds control on this connection.
@@ -3298,28 +3883,170 @@ mod final_frames {
         assert_eq!(r.frame(g, ROWS, seq, &first), Event::Screen);
         (r, g)
     }
+    #[cfg(target_os = "linux")]
+    fn hosted(link: Option<Link>) -> (Hosted, impl FnMut(u8, u64, Vec<u8>)) {
+        let (core, generation) = live_at(7);
+        let (mut notify, wake) = UnixStream::pair().unwrap();
+        wake.set_nonblocking(true).unwrap();
+        let (tx, rx) = mpsc::sync_channel(8);
+        let pane = Hosted {
+            link,
+            wake,
+            rx,
+            core,
+            generation,
+            renew: Instant::now(),
+            notice: None,
+            unsure: false,
+            joined: false,
+            taking: false,
+            refusal: None,
+            page: None,
+            look: Looking::default(),
+            signs: Default::default(),
+            room: (0, 0),
+        };
+        let push = move |kind, seq, bytes| {
+            tx.send((generation, Ok((kind, seq, bytes)))).unwrap();
+            notify.write_all(&[1]).unwrap();
+        };
+        (pane, push)
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn moving_the_mouse_leaves_room_for_keys_when_the_relay_is_behind() {
+        use std::os::fd::AsRawFd;
+        let mut relay = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let w = relay.stdin.take();
+        let fd = w.as_ref().unwrap().as_raw_fd();
+        let size = unsafe {
+            assert_ne!(libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK), -1);
+            libc::fcntl(fd, libc::F_GETPIPE_SZ)
+        };
+        let (mut pane, mut push) = hosted(Some(Link { child: relay, w }));
+        push(ACK, 0, b"controller".to_vec());
+        let frame = pane.read_frame().unwrap().unwrap();
+        assert!(!frame.hand && !frame.read_only, "the owner did not say it");
+        let key = crate::Key {
+            code: 36,
+            mods: 1,
+            consumed: 0,
+            text: "",
+            plain: 13,
+            action: 1,
+        };
+        // It gets what it knows: nothing of a click, and Return as text.
+        pane.pointer(0, false, 1, 1).unwrap();
+        pane.press(&key, None).unwrap();
+        assert_eq!(pane.behind(), Some(0));
+        pane.press(&key, Some(crate::Plain::Text(b"\r".to_vec())))
+            .unwrap();
+        assert_eq!(pane.behind(), Some(17 + 1));
+        let signs = br#"{"title":"","bells":0,"shape":null,"steady":true,"hand":true}"#;
+        push(SIGNS, 0, signs.to_vec());
+        assert!(pane.read_frame().unwrap().unwrap().hand);
+        for n in 0..5000 {
+            pane.pointer(35, false, 1 + n % 80, 1).unwrap();
+            pane.wheel(1).unwrap();
+        }
+        // The longest paste, and what is typed after it. Somebody who has very many pipes
+        // gets small ones, which hold half of that.
+        let longest = 8192 - b"paste:".len();
+        pane.paste(&vec![b'a'; longest.min(size as usize - 4096)])
+            .unwrap();
+        for _ in 0..8 {
+            pane.press(&key, None).unwrap();
+        }
+        assert!(pane.controls() && pane.notice.is_none());
+        pane.link.as_mut().unwrap().child.kill().unwrap();
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_pane_asks_an_owner_for_no_more_than_it_takes() {
+        let mut relay = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut asked = relay.stdout.take().unwrap();
+        let mut size = || {
+            let (kind, _, b) = crate::protocol::read(&mut asked).unwrap();
+            assert_eq!(kind, SIZE);
+            [b[0], b[1], b[2], b[3]]
+        };
+        let w = relay.stdin.take();
+        let (mut pane, mut push) = hosted(Some(Link { child: relay, w }));
+        push(ACK, 0, b"controller".to_vec());
+        pane.read_frame().unwrap();
+        // Nothing is known of the owner yet.
+        pane.resize(300, 90).unwrap();
+        assert_eq!(size(), [160, 0, 60, 0]);
+        let signs = |more: &str| {
+            let now = r#"{"title":"","bells":0,"shape":null,"steady":true"#;
+            format!("{now}{more}}}").into_bytes()
+        };
+        // An older one says that it is there, and no more.
+        push(SIGNS, 0, signs(r#","hand":true"#));
+        pane.read_frame().unwrap();
+        pane.resize(80, 90).unwrap();
+        assert_eq!(size(), [80, 0, 60, 0]);
+        // This one takes more, so it is asked for the rest at once, and only once.
+        for bells in [r#","large":true"#, r#","large":true,"hand":true"#] {
+            push(SIGNS, 0, signs(bells));
+            pane.read_frame().unwrap();
+        }
+        pane.resize(300, 90).unwrap();
+        assert_eq!(size(), [80, 0, 90, 0]);
+        assert_eq!(size(), [44, 1, 90, 0]);
+        pane.link.as_mut().unwrap().child.kill().unwrap();
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_paste_waits_for_a_relay_that_is_behind_and_not_forever() {
+        use std::os::fd::AsRawFd;
+        for (relay, reads) in [
+            ("sleep .1; exec cat > /dev/null", true),
+            ("sleep 30", false),
+        ] {
+            let mut relay = Command::new("/bin/sh")
+                .args(["-c", relay])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut w = relay.stdin.take();
+            let fd = w.as_ref().unwrap().as_raw_fd();
+            // As small as Linux makes them for somebody who has very many. No pipe is smaller
+            // than a page, which can be much more. Then only so much of it is free.
+            let size = unsafe {
+                assert_ne!(libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK), -1);
+                libc::fcntl(fd, libc::F_SETPIPE_SZ, 8192)
+            };
+            let taken = vec![0; usize::try_from(size).unwrap() - 8192];
+            w.as_mut().unwrap().write_all(&taken).unwrap();
+            let (mut pane, mut push) = hosted(Some(Link { child: relay, w }));
+            push(ACK, 0, b"controller".to_vec());
+            let signs = br#"{"title":"","bells":0,"shape":null,"steady":true,"hand":true}"#;
+            push(SIGNS, 0, signs.to_vec());
+            pane.read_frame().unwrap();
+            for n in 0..100 {
+                pane.pointer(35, false, 1 + n % 80, 1).unwrap();
+            }
+            let start = Instant::now();
+            pane.paste(&[b'a'; 8192 - b"paste:".len()]).unwrap();
+            assert_eq!(pane.controls(), reads);
+            assert!(start.elapsed() < Duration::from_secs(2));
+            pane.link.as_mut().unwrap().child.kill().unwrap();
+        }
+    }
     #[test]
     #[cfg(target_os = "linux")]
     fn hosted_pane_requires_a_grant_for_live_rows_and_a_contiguous_end_for_final_rows() {
         for end in [None, Some(9), Some(10), Some(513)] {
-            let (core, generation) = live_at(7);
-            let (mut notify, wake) = UnixStream::pair().unwrap();
-            wake.set_nonblocking(true).unwrap();
-            let (tx, rx) = mpsc::sync_channel(8);
-            let mut pane = Hosted {
-                link: None,
-                wake,
-                rx,
-                core,
-                generation,
-                renew: Instant::now(),
-                notice: None,
-                page: None,
-            };
-            let mut push = |kind, seq, bytes| {
-                tx.send((generation, Ok((kind, seq, bytes)))).unwrap();
-                notify.write_all(&[1]).unwrap();
-            };
+            let (mut pane, mut push) = hosted(None);
             let final_rows = wire::delta([1, 1, 0, 0, 0, 0, 0, 0, 0, 0], &[(0, row(b'B'))]);
             push(ROWS, 8, final_rows);
             assert!(pane.read_frame().unwrap().is_none());
@@ -3331,11 +4058,24 @@ mod final_frames {
                     let refused = pane.read_frame().unwrap().unwrap();
                     assert!(refused.read_only && !refused.ended && refused.notice.is_some());
                     assert!(pane.text(b"\r").is_err());
-                    // A queued key is still readable. Only relay output or
-                    // viewer close can wake this read-only worker.
+                    // The viewer can ask to take over. Without that, only relay
+                    // output or viewer close can wake this read-only worker.
                     use std::os::fd::AsFd;
-                    let (mut viewer, worker) = UnixStream::pair().unwrap();
+                    let (mut viewer, mut worker) = UnixStream::pair().unwrap();
+                    assert!(pane.watching());
                     viewer.write_all(&[1]).unwrap();
+                    thread::scope(|scope| {
+                        let (done, woke) = mpsc::channel();
+                        let (waiting, fd) = (&mut pane, worker.as_fd());
+                        scope.spawn(move || done.send(waiting.wait_for_activity(fd)).unwrap());
+                        let activity = woke.recv_timeout(Duration::from_secs(2));
+                        if activity.is_err() {
+                            // Closing is the other way to wake it, so that this can fail.
+                            viewer.shutdown(std::net::Shutdown::Both).unwrap();
+                        }
+                        assert!(activity.unwrap().unwrap());
+                    });
+                    worker.read_exact(&mut [0]).unwrap();
                     thread::scope(|scope| {
                         let (done, woke) = mpsc::channel();
                         let waiting = &mut pane;
@@ -3387,10 +4127,108 @@ mod final_frames {
                 let lost = pane.read_frame().unwrap().unwrap();
                 assert!(lost.read_only);
                 assert_eq!(lost.notice.as_deref(), Some("input delivery unknown"));
-                drop(notify);
+                drop(push);
+                io::wait_for_last_close(&pane.wake);
                 assert!(pane.read_frame().is_err(), "EOF is not END");
             }
         }
+    }
+
+    /// The relay's answers are pushed here. `cat` stands in for it, and keeps nothing.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_pane_that_takes_over_waits_for_its_own_answer() {
+        let (core, generation) = live_at(7);
+        let (mut notify, wake) = UnixStream::pair().unwrap();
+        wake.set_nonblocking(true).unwrap();
+        let (tx, rx) = mpsc::sync_channel(8);
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let w = child.stdin.take();
+        let mut pane = Hosted {
+            link: Some(Link { w, child }),
+            wake,
+            rx,
+            core,
+            generation,
+            renew: Instant::now(),
+            notice: None,
+            unsure: false,
+            joined: false,
+            taking: false,
+            refusal: None,
+            page: None,
+            look: Looking::default(),
+            signs: Default::default(),
+            room: (0, 0),
+        };
+        let mut push = |kind, bytes: &[u8]| {
+            tx.send((generation, Ok((kind, 0, bytes.to_vec()))))
+                .unwrap();
+            notify.write_all(&[1]).unwrap();
+        };
+        let busy = ControlRefusal::Busy.tag("controller busy");
+        let lost = ControlRefusal::Lost.tag("control expired");
+        // Opened while another device has control: shown, not an error.
+        push(ACK, b"observer");
+        push(ERR, busy.as_bytes());
+        let frame = pane.read_frame().unwrap().unwrap();
+        assert!(frame.read_only && frame.refusal.is_none() && pane.watching());
+        // What the relay still says of older keys is not the answer.
+        pane.take_over().unwrap();
+        assert!(!pane.watching());
+        push(ERR, UNSENT);
+        push(ERR, lost.as_bytes());
+        assert!(pane.read_frame().unwrap().is_none());
+        assert!(!pane.watching() && !pane.controls());
+        push(ERR, b"too old");
+        let frame = pane.read_frame().unwrap().unwrap();
+        assert_eq!(frame.refusal.as_deref(), Some("too old"));
+        assert!(frame.read_only && pane.watching());
+        // Asked again, it is granted. Then lost to a key that was only partly written, which
+        // leaves the relay's last role as it was, and taken once more.
+        for _ in 0..2 {
+            pane.take_over().unwrap();
+            push(ACK, b"controller");
+            assert!(!pane.read_frame().unwrap().unwrap().read_only);
+            assert!(pane.controls());
+            push(ERR, b"partly written");
+            let frame = pane.read_frame().unwrap().unwrap();
+            assert!(frame.read_only && frame.notice.is_some() && pane.watching());
+            assert!(
+                frame.unsure,
+                "it reads as if another device had taken control"
+            );
+        }
+        // Refused whole, because another device did take it.
+        pane.take_over().unwrap();
+        push(ACK, b"controller");
+        assert!(!pane.read_frame().unwrap().unwrap().unsure);
+        push(ACK, b"observer");
+        push(ERR, lost.as_bytes());
+        push(ERR, UNSENT);
+        let frame = pane.read_frame().unwrap().unwrap();
+        assert!(frame.read_only && !frame.unsure && pane.watching());
+        pane.take_over().unwrap();
+        push(ERR, b"too old");
+        let frame = pane.read_frame().unwrap().unwrap();
+        assert!(
+            frame.refusal.is_some() && pane.watching(),
+            "gave up on the terminal"
+        );
+        // The way to the relay breaks under a key. How much of it arrived, nobody can say.
+        pane.take_over().unwrap();
+        push(ACK, b"controller");
+        assert!(!pane.read_frame().unwrap().unwrap().unsure);
+        let relay = &mut pane.link.as_mut().unwrap().child;
+        relay.kill().unwrap();
+        relay.wait().unwrap();
+        pane.text(b"x").unwrap();
+        let frame = pane.read_frame().unwrap().unwrap();
+        assert!(frame.unsure && frame.read_only && frame.notice.is_some());
     }
 
     #[test]
@@ -3935,6 +4773,7 @@ mod relay_status {
         let out = Mutex::new(RelayOutput {
             writer: Vec::new(),
             ended: false,
+            flow: Flow::default(),
         });
         emit(&out, END, 7, b"PTY ended").unwrap();
         emit(&out, ACK, 0, b"controller").unwrap();
@@ -3950,6 +4789,84 @@ mod relay_status {
             crate::protocol::read(&mut reader).unwrap(),
             (RECEIPT, 6, b"receipt".to_vec())
         );
+    }
+
+    fn sent(out: &Mutex<RelayOutput<Vec<u8>>>) -> Vec<u8> {
+        let mut said = std::mem::take(&mut out.lock().unwrap().writer);
+        let mut kinds = vec![];
+        let mut rest = said.as_mut_slice() as &[u8];
+        while let Ok((kind, ..)) = crate::protocol::read(&mut rest) {
+            kinds.push(kind);
+        }
+        kinds
+    }
+    fn quiet() -> Mutex<RelayOutput<Vec<u8>>> {
+        Mutex::new(RelayOutput {
+            writer: Vec::new(),
+            ended: false,
+            flow: Flow::default(),
+        })
+    }
+
+    #[test]
+    fn what_the_program_told_its_tab_last_comes_before_the_end() -> Result<()> {
+        let out = quiet();
+        let (mut owner, mut view) = UnixStream::pair()?;
+        owner.write_all(&crate::frame(END, 7, b"PTY ended"))?;
+        let (hears, unheard) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(50));
+                emit(&out, SIGNS, 0, b"{}").unwrap();
+                drop(hears);
+            });
+            assert!(relay_view(&mut view, &out, &unheard));
+        });
+        assert_eq!(sent(&out), [SIGNS, END]);
+        // An owner that says no more does not keep a tab open.
+        let (_hears, unheard) = mpsc::channel();
+        owner.write_all(&crate::frame(END, 8, b"PTY ended"))?;
+        assert!(relay_view(&mut view, &out, &unheard));
+        assert_eq!(sent(&out), [END]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_busy_owner_is_asked_again_for_what_the_program_tells_its_tab() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("kajo-signs-{}", crate::hex(&io::random::<8>()?)));
+        std::fs::create_dir(&dir)?;
+        let asked = std::os::unix::net::UnixListener::bind(dir.join("socket"))?;
+        asked.set_nonblocking(true)?;
+        for (last, told) in [
+            (vec![(SIGNS, b"{}".as_slice()), (END, b"")], vec![SIGNS]),
+            // One that an older Kajo started.
+            (vec![(ERR, crate::UNSUPPORTED.as_bytes())], vec![]),
+        ] {
+            let out = quiet();
+            thread::scope(|scope| {
+                let relay = scope.spawn(|| relay_signs(None, &dir, [1; 16], &out));
+                // It is busy, then it hangs up without a word.
+                for answers in [vec![(ERR, crate::BUSY)], vec![], last] {
+                    let mut owner = loop {
+                        match asked.accept() {
+                            Ok((owner, _)) => break owner,
+                            Err(_) => assert!(!relay.is_finished(), "it does not ask again"),
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    };
+                    owner.set_nonblocking(false)?;
+                    Req::read(&mut owner)?;
+                    for (kind, said) in answers {
+                        owner.write_all(&crate::frame(kind, 0, said))?;
+                    }
+                }
+                relay.join().unwrap()
+            })?;
+            assert_eq!(sent(&out), told);
+        }
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
@@ -4234,6 +5151,11 @@ fn renewed(
     }
     Err(bad("control not renewed yet; last grant unconfirmed"))
 }
+/// What a pane's relay says once of keys that were on their way when control was lost.
+const UNSENT: &[u8] = b"queued input not sent";
+fn is_busy(error: &str) -> bool {
+    ControlRefusal::parse(error.as_bytes()) == ControlRefusal::Busy
+}
 fn lease_is_gone(error: &str) -> bool {
     ControlRefusal::parse(error.as_bytes()) == ControlRefusal::Lost
 }
@@ -4279,6 +5201,27 @@ mod renewal {
 #[cfg(test)]
 mod phase_tests {
     use super::*;
+
+    #[test]
+    fn a_view_asks_to_be_told_before_the_first_screen_is_there() -> Result<()> {
+        let (tx, rx) = mpsc::sync_channel::<Tagged>(8);
+        let (notify, _wake) = UnixStream::pair()?;
+        // It says what it is told, and never shows a screen.
+        let mut cat = Command::new("/bin/cat");
+        cat.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let link = link_child(cat.spawn()?, "h", "observe", 0, &tx, &notify)?;
+        let mut link = listened_to(link)?;
+        for wanted in [(CAPS, wire::LARGE), (RENEW, ASK_SEEN)] {
+            let (_, frame) = rx
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| bad("nothing"))?;
+            let (kind, seq, _) = frame?;
+            assert_eq!((kind, seq), wanted);
+        }
+        link.w = None;
+        link.child.wait()?;
+        Ok(())
+    }
 
     fn reattaching(profile: bool, delay: Duration) -> Phase {
         Phase::Reattaching {
@@ -5135,5 +6078,74 @@ mod drafts {
         assert!(!state.is_open());
         assert_eq!(state.bytes(), None);
         assert!(state.status(true, 80, None).is_none());
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+
+    /// What the shell on a host finds, which SSH gives a short PATH.
+    fn found(installed: &[&str], path: &str) -> std::process::Output {
+        let at = crate::io::hex(&crate::io::random::<8>().unwrap());
+        let home = env::temp_dir().join(format!("kajo-helper-{at}"));
+        for folder in installed {
+            let folder = home.join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            let helper = folder.join("kajo-host");
+            // Written by another process: a child that another test starts can hold a file
+            // this one writes, which then cannot be run yet.
+            let write = r#"printf '#!/bin/sh\necho "$0 $*"\n' > "$1" && /bin/chmod 755 "$1""#;
+            let written = Command::new("/bin/sh")
+                .args(["-c", write, "sh"])
+                .arg(&helper)
+                .status();
+            assert!(written.unwrap().success());
+        }
+        let path = path.replace('~', home.to_str().unwrap());
+        // This machine may have a Kajo of its own, in any of these or in /usr/bin: look only in
+        // the same folders under `home`. The shell and the stand-in need no PATH.
+        let helper = HELPER.replace(":/", ":$HOME/");
+        let output = Command::new("/bin/sh")
+            .args(["-c", &format!("{helper} rpc")])
+            .env("HOME", &home)
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+        output
+    }
+
+    #[test]
+    fn the_helper_is_found_where_kajo_is_installed_and_the_path_of_the_host_comes_first() {
+        let said = |installed: &[&str], path: &str| {
+            let output = found(installed, path);
+            assert!(output.status.success(), "{installed:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let app = "Applications/Kajo.app/Contents/MacOS";
+        for folder in [".local/bin", "usr/local/bin", "opt/homebrew/bin", app] {
+            let said = said(&[folder], "~/none");
+            assert!(
+                said.ends_with(&format!("/{folder}/kajo-host rpc\n")),
+                "{said}"
+            );
+        }
+        let said = said(&[".local/bin", "own"], "~/none:~/own");
+        assert!(said.ends_with("/own/kajo-host rpc\n"), "{said}");
+        // Said as "cannot run Kajo's helper", with the reason.
+        assert_eq!(found(&[], "~/none").status.code(), Some(127));
+    }
+
+    #[test]
+    fn a_machine_is_never_an_option_or_a_command() {
+        for good in ["desk", "me@desk", "me@192.0.2.7", "a_b.c-d"] {
+            assert!(one_machine(good), "{good}");
+        }
+        for bad in [
+            "", "-oX", "me@-oX", "-me@desk", "@desk", "me@", "a@b@c", "a b", "a;b", "a\n",
+        ] {
+            assert!(!one_machine(bad), "{bad:?}");
+        }
     }
 }

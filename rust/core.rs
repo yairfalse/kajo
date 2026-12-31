@@ -27,6 +27,11 @@ impl Error {
     pub fn new(message: impl Into<String>) -> Self {
         Self(message.into())
     }
+
+    /// The message with one full stop at its end. Some messages bring theirs.
+    pub fn sentence(&self) -> String {
+        format!("{}.", self.0.trim_end_matches('.'))
+    }
 }
 
 impl fmt::Display for Error {

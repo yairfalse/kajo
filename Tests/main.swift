@@ -1,3 +1,5 @@
+import Carbon
+import CoreText
 import Darwin
 import Foundation
 
@@ -356,8 +358,78 @@ func verifyGrid() throws {
     print("PASS a clicked line has the text that the engine has for it")
 }
 
+/// A program's sixteen colours are the theme's, as text and behind it. The engine always
+/// sends Kajo Ink's. Read back from what a pane draws.
+func verifyThemeColours() throws {
+    let ink = try TerminalPreferences.defaults.palette().ansi
+    try require(Theme().ansi == ink.map { RGB(packed: Int($0)) }, "The painter and the core disagree about Kajo Ink's sixteen")
+    func drawn(_ sent: [UInt32], _ palette: CorePalette, flags: Int = 0, behind: Bool = false) throws -> [UInt32] {
+        let painter = Painter(font: CTFontCreateWithName("Menlo" as CFString, 13, nil), scale: 1,
+                              theme: Theme(palette, shape: .block))
+        var screen = Screen()
+        (screen.columns, screen.rows) = (sent.count, 1)
+        screen.lines = [sent.enumerated().map { x, color in
+            let color = RGB(packed: Int(color))
+            return Run(x: x, text: behind ? " " : "\u{2588}", flags: flags, fg: behind ? nil : color, bg: behind ? color : nil)
+        }]
+        guard let image = painter.image(screen, role: .controller), let ctx = painter.bitmap(painter.size(of: screen)) else {
+            throw KajoError("The painter drew nothing")
+        }
+        ctx.draw(image, in: CGRect(origin: .zero, size: painter.size(of: screen)))
+        guard let pixels = ctx.data else { throw KajoError("The painter has no pixels") }
+        return sent.indices.map { x in
+            let column = Int((CGFloat(x) + 0.5) * painter.cell.width)
+            let pixel = pixels.load(fromByteOffset: ctx.height / 2 * ctx.bytesPerRow + column * 4, as: UInt32.self)
+            return UInt32(littleEndian: pixel) & 0xFFFFFF
+        }
+    }
+    func names(_ colors: [UInt32]) -> [String] { colors.map { String(format: "#%06X", $0) } }
+    for theme in TerminalTheme.allCases {
+        var preferences = TerminalPreferences.defaults
+        preferences.theme = theme
+        let palette = try preferences.palette()
+        for behind in [false, true] {
+            let found = try drawn(ink, palette, behind: behind)
+            try require(found == palette.ansi, "The \(theme) theme draws the sixteen \(behind ? "behind text " : "")as "
+                        + "\(names(found)), not \(names(palette.ansi))")
+        }
+        let swapped = try drawn(ink, palette, flags: 1 << 4)
+        try require(swapped == Array(repeating: palette.background, count: 16), "Inverse text in the \(theme) theme is \(names(swapped))")
+        // Other colours stay as they are. Runs have no numbers, so one of the sixteen asked
+        // for in true colour cannot be told apart, here or on Linux.
+        let own: [UInt32] = [0x123456, 0xFFFFFF, 0x000000, 0x5FD7AF]
+        let kept = try drawn(own, palette)
+        try require(kept == own, "The \(theme) theme changed other colours to \(names(kept))")
+    }
+    print("PASS a pane draws a program's sixteen colours in the theme's, and others as they are")
+}
+
+/// Option is Meta, except where a layout has no other way to an ASCII character.
+func verifyOptionKeys() throws {
+    func needs(_ name: String, _ key: Int, shift: Bool = false) throws -> Bool {
+        let wanted = [kTISPropertyInputSourceID as String: "com.apple.keylayout." + name] as CFDictionary
+        guard let source = (TISCreateInputSourceList(wanted, true)?.takeRetainedValue() as? [TISInputSource])?.first,
+              let layout = KeyboardLayout(source) else { throw KajoError("This Mac has no \(name) keyboard layout") }
+        return layout.needsOption(UInt16(key), shift: shift)
+    }
+    for layout in ["German", "French", "Italian"] {
+        let composes = try needs(layout, kVK_ANSI_N)
+        try require(composes, "Nobody can type ~ on a \(layout) keyboard")
+    }
+    // An accent, or a character that has a key of its own.
+    for (layout, key, shift) in [("US", kVK_ANSI_N, false), ("US", kVK_ANSI_E, false), ("US", kVK_ANSI_Grave, false),
+                                 ("Dutch", kVK_ANSI_N, false), ("German", kVK_ANSI_U, false), ("German", kVK_ANSI_6, true),
+                                 ("German", kVK_ANSI_B, false)] {
+        let composes = try needs(layout, key, shift: shift)
+        try require(!composes, "Option with key \(key) is no longer Meta on a \(layout) keyboard")
+    }
+    print("PASS Option composes ~ on layouts that have no other way to it, and stays Meta elsewhere")
+}
+
 func verify(in dir: URL, coreOnly: Bool) throws {
     try verifyGrid()
+    try verifyOptionKeys()
+    try verifyThemeColours()
     let previous = ProcessInfo.processInfo.environment["KAJO_DATA_DIR"]
     func resolveDirectory(_ path: String) throws -> URL {
         setenv("KAJO_DATA_DIR", path, 1)

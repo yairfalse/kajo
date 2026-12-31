@@ -66,13 +66,15 @@ final class Bench {
         let what = intent["act"] as? String ?? "?"
         acts.append(
             what == "submit" ? "submit \(String(reflecting: intent["text"] as? String ?? ""))"
-                : what == "key" ? "key \(intent["key"] ?? "?")" : what)
+                : what == "key" ? "key \(intent["key"] ?? "?")"
+                : what == "scroll" ? "scroll \(intent["rows"] ?? "?") at \(intent["column"] ?? "?"),\(intent["row"] ?? "?")"
+                : what)
     }
-    func ask(_ intent: Composing.Intent) {
-        composing.ask(intent, id: 7, act: act)
+    func ask(_ intent: Composing.Intent, then next: Composing.Intent? = nil) {
+        composing.ask(intent, then: next, id: 7, act: act)
     }
     func take(_ event: [String: Any], inFront: Bool = true) {
-        if composing.take(SessionEvent(event), draft: draft, inFront: inFront, id: 9, act: act) { draft = "" }
+        if let left = composing.take(SessionEvent(event), draft: draft, inFront: inFront, id: 9, act: act) { draft = left }
     }
     /// Attached and live, as an observer.
     static func live() -> Bench {
@@ -318,6 +320,53 @@ enum PhoneLogicTests {
             lane.drainForTest()
             check(sent.wait(timeout: .now()) == .success, "follow-up sent")
         }
+        test("a Return held behind a line that ends in Tab follows the Tab, also while that is on its way") {
+            let started = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+            var written: [String] = []
+            let lane = ActionLane(write: { action in
+                written.append(action.request["act"] as! String)
+                if case .key = action {
+                    started.signal()
+                    _ = resume.wait(timeout: .now()+3)
+                }
+            }, close: {})
+            var composer = Bench.live().composing
+            _ = composer.take(SessionEvent(["event":"role","role":"controller"]), draft: "", inFront: true, id: 1, act: lane.offer)
+            composer.ask(.text("cd pro"), then: Composing.tab, id: 1, act: lane.offer)
+            composer.hold()
+            lane.drainForTest()
+            let receipt = SessionEvent(["event":"receipt","state":"written"])
+            lane.observed(receipt)
+            _ = composer.take(receipt, draft: "cd pro", inFront: true, id: 2, act: lane.offer)
+            check(started.wait(timeout: .now()+1) == .success, "Tab started")
+            check(composer.takeHeld(), "the held Return is due")
+            composer.ask(.enter, id: 3, act: lane.offer)
+            check(composer.sending?.isReturn == true, "Return was lost: \(composer.outcome)")
+            // Behind that line nothing more is taken while the writer stalls.
+            for more in [SessionAction.key("tab"), .submit(4, "x")] {
+                check((try? lane.offer(more)) == nil, "a stalled writer took more")
+            }
+            resume.signal()
+            lane.drainForTest()
+            check(written == ["submit", "key", "submit"], "\(written)")
+        }
+        test("a line behind a stalled key is not sent once the terminal is left") {
+            let started = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+            var written: [String] = []
+            let lane = ActionLane(write: { action in
+                written.append(action.request["act"] as! String)
+                started.signal()
+                _ = resume.wait(timeout: .now()+3)
+            }, close: {})
+            try! lane.offer(.key("tab"))
+            check(started.wait(timeout: .now()+1) == .success, "Tab started")
+            check((try? lane.offer(.submit(1, "\r"))) != nil, "the line follows")
+            try! lane.offer(.release)
+            check(lane.takeFailure()?.receipt == .refused, "it is known that it was not sent")
+            resume.signal()
+            lane.drainForTest()
+            check(written == ["key"], "\(written)")
+        }
         test("a failed release cannot skip a receipt already queued by the binding") {
             let lane = ActionLane(write: { action in
                 if case .release = action { throw Failure(why: "relay closed") }
@@ -343,6 +392,455 @@ enum PhoneLogicTests {
             unblock.signal()
             check((try? lane.offer(.control)) == nil, "retired route cannot reacquire")
         }
+        test("a new size follows a grant, goes before what is typed next and never past an unanswered line") {
+            let hold = DispatchSemaphore(value: 0), lock = NSLock()
+            var written: [String] = []
+            let lane = ActionLane(write: { action in
+                lock.withLock { written.append(action.request["act"] as? String ?? "?") }
+                if case .control = action { hold.wait() }
+            }, close: {})
+            try! lane.offer(.control)
+            check((try? lane.offer(.resize(50, 24))) == nil, "a size went out before control was granted")
+            lane.observed(SessionEvent(["event": "role", "role": "controller"]))
+            check((try? lane.offer(.resize(50, 24))) != nil, "the grant did not make way for the size")
+            check((try? lane.offer(.submit(1, "ls"))) != nil, "the size stands in the way of a line")
+            hold.signal()
+            lane.drainForTest()
+            check((try? lane.offer(.resize(50, 40))) != nil, "no new size after a line was written")
+            lane.drainForTest()
+            check(lock.withLock { written } == ["control", "resize", "submit", "resize"], "\(written)")
+            let request = SessionAction.resize(50, 24).request
+            check(request["cols"] as? Int == 50 && request["rows"] as? Int == 24, "\(request)")
+        }
+
+        test("opening the keyboard asks for control, sends nothing and says only a refusal") {
+            let b = Bench.live()
+            b.composing.takeControl(act: b.act)
+            check(b.acts == ["control"] && b.composing.goesWell, "\(b.acts) \(b.composing.outcome)")
+            b.composing.takeControl(act: b.act)
+            b.draft = "ls"
+            b.composing.hold()
+            b.granted()
+            check(b.acts == ["control"] && b.composing.controller && b.composing.free, "\(b.acts)")
+            check(b.composing.outcome.isEmpty, b.composing.outcome)
+            check(b.composing.takeHeld(), "the Return pressed meanwhile was lost")
+            b.composing.takeControl(act: b.act)
+            check(b.acts == ["control"], "asked again with control: \(b.acts)")
+
+            let busy = Bench.live()
+            busy.composing.takeControl(act: busy.act)
+            busy.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            check(busy.composing.outcome == "Another device has control. You can look, but not type.",
+                  busy.composing.outcome)
+            check(!busy.composing.goesWell && busy.composing.free, "the refusal is not said")
+
+            // Nothing was to be sent, so nothing is said not to have been.
+            for event in [["event": "screen", "status": "last-seen"], ["event": "disconnected", "why": "gone"]] {
+                let cut = Bench.live()
+                cut.composing.takeControl(act: cut.act)
+                cut.take(event)
+                check(cut.composing.waiting == nil && !cut.composing.outcome.contains("Not sent"), cut.composing.outcome)
+            }
+            let left = Bench.live()
+            left.composing.takeControl(act: left.act)
+            left.composing.left(act: left.act)
+            check(!left.composing.outcome.contains("Not sent"), left.composing.outcome)
+        }
+
+        test("control is taken from another device only after that device was named, and by a tap") {
+            let b = Bench.live()
+            check(!b.composing.canTakeOver, "offered though nobody has it")
+            b.composing.takeOver(act: b.act)
+            check(b.acts.isEmpty, "\(b.acts)")
+            b.ask(.text("ls"))
+            b.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            check(b.composing.canTakeOver && b.acts == ["control"], "\(b.acts)")
+            b.composing.takeOver(act: b.act)
+            check(b.acts == ["control", "take-over"] && !b.composing.canTakeOver, "\(b.acts)")
+            b.composing.takeOver(act: b.act)
+            b.granted()
+            // The line that was refused is not sent by it; the person looks and runs it.
+            check(b.acts == ["control", "take-over"] && b.composing.controller, "\(b.acts)")
+            check(b.composing.goesWell && !b.composing.canTakeOver, b.composing.outcome)
+
+            // Taken back at the other device: said, and it can be taken again.
+            b.take(["event": "role", "role": "observer"])
+            b.take(["event": "refused", "reason": "lease-lost", "why": "gone"])
+            check(!b.composing.controller && b.composing.canTakeOver, "\(b.composing.outcome)")
+            check(b.composing.outcome.contains("Another device may have taken it"), b.composing.outcome)
+            // The answer to a key from before that comes late changes none of it.
+            b.take(["event": "refused", "reason": "previous-control", "why": "no longer yours"])
+            check(b.composing.canTakeOver && b.composing.outcome.contains("may have taken it"), b.composing.outcome)
+
+            // A host that cannot do it says why, and it is not offered again.
+            b.composing.takeOver(act: b.act)
+            b.take(["event": "refused", "why": "this terminal was started by an older Kajo"])
+            check(b.composing.outcome.contains("older Kajo") && !b.composing.canTakeOver, b.composing.outcome)
+
+            // Nor by a helper from before it, which hears only that control is asked for.
+            let old = Bench.live()
+            old.composing.takeControl(act: old.act)
+            old.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            old.composing.takeOver(act: old.act)
+            old.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            check(old.composing.outcome.contains("too old") && !old.composing.canTakeOver, old.composing.outcome)
+            // Asked for in the ordinary way again, it is as before.
+            old.composing.takeControl(act: old.act)
+            old.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            check(!old.composing.outcome.contains("too old") && old.composing.canTakeOver, old.composing.outcome)
+
+            // One that was given up does not colour the next refusal.
+            let gone = Bench.live()
+            gone.composing.takeControl(act: gone.act)
+            gone.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            gone.composing.takeOver(act: gone.act)
+            gone.composing.left(act: gone.act)
+            gone.take(["event": "refused", "why": "no"])
+            gone.composing.takeControl(act: gone.act)
+            gone.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            check(!gone.composing.outcome.contains("too old") && gone.composing.canTakeOver, gone.composing.outcome)
+
+            // A warning that a line may have arrived outlives it, granted or not.
+            let warned = Bench.live()
+            warned.ask(.text("ls"))
+            warned.granted()
+            warned.take(["event": "receipt", "state": "partly-written", "written": 1, "of": 2])
+            let warning = warned.composing.outcome
+            check(warned.composing.needsDeliveryReview, warning)
+            for refused in [true, false] {
+                warned.take(["event": "role", "role": "observer"])
+                warned.take(["event": "refused", "reason": "lease-lost", "why": "gone"])
+                check(warned.composing.outcome.hasPrefix(warning)
+                    && warned.composing.outcome.contains("may have taken it"), warned.composing.outcome)
+                warned.composing.takeOver(act: warned.act)
+                if refused { warned.take(["event": "refused", "why": "no"]) } else { warned.granted() }
+                check(warned.composing.needsDeliveryReview && warned.composing.outcome.hasPrefix(warning),
+                      warned.composing.outcome)
+                check(warned.composing.outcome.contains("The host refused: no.") == refused, warned.composing.outcome)
+            }
+
+            // Why it was refused is not said any more once control came in the ordinary way.
+            let later = Bench.live()
+            later.ask(.text("ls"))
+            later.granted()
+            later.take(["event": "receipt", "state": "partly-written", "written": 1, "of": 2])
+            let kept = later.composing.outcome
+            later.take(["event": "role", "role": "observer"])
+            later.take(["event": "refused", "reason": "lease-lost", "why": "gone"])
+            later.composing.takeOver(act: later.act)
+            later.take(["event": "refused", "why": "no"])
+            check(later.composing.outcome != kept, "the refusal is not said")
+            later.composing.takeControl(act: later.act)
+            later.granted()
+            check(later.composing.outcome == kept, later.composing.outcome)
+
+            // Nor on a connection that is gone.
+            let cut = Bench.live()
+            cut.composing.takeControl(act: cut.act)
+            cut.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            cut.take(["event": "disconnected", "why": "gone"])
+            check(!cut.composing.canTakeOver, "offered without a connection")
+        }
+
+        func page(_ start: Int, _ lines: [String], fresh: Bool = false, newest: Bool = true, at sequence: Int = 1) -> [String: Any] {
+            ["status": "ready", "sequence": sequence, "start": start, "lines": lines, "wraps": lines.map { _ in false },
+             "fresh": fresh, "newest": newest]
+        }
+
+        test("rows above the screen join what is known, and only a fresh page replaces it") {
+            var above = Above()
+            above.reads(true)
+            above.take(page(4, ["e", "f"], fresh: true), columns: 9)
+            above.take(page(2, ["c", "d"]), columns: 9)
+            above.take(page(6, ["g"]), columns: 9)
+            check(above.start == 2 && above.rows.compactMap(\.first?.text) == ["c", "d", "e", "f", "g"], "\(above)")
+            check(above.row(1) == nil && above.row(7) == nil && above.row(6)?.first?.text == "g", "\(above)")
+            // An answer that came too late, or one with a gap, changes nothing.
+            above.take(["status": "expired"], columns: 9)
+            above.take(page(0, ["x"]), columns: 9)
+            above.take(page(9, ["x"]), columns: 9)
+            check(above.start == 2 && above.end == 7, "\(above)")
+            // The text page has them where nothing is missing before the screen.
+            var screen = Screen()
+            (screen.columns, screen.rows, screen.lines, screen.above) = (9, 1, [[Run(x: 0, text: "now")]], 7)
+            screen.sequence = 1
+            func text(_ row: Int?, of total: Int = 7) -> String {
+                let whole = above.over(screen, pressed: row, of: total)
+                let word = Reading(whole.screen, at: whole.row.map { .init(row: $0, column: 0) })
+                return word.text + "|" + (word.word.map { (word.text as NSString).substring(with: $0) } ?? "")
+            }
+            check(text(nil) == "c\nd\ne\nf\ng\nnow|" && text(0) == "c\nd\ne\nf\ng\nnow|now", text(0))
+            check(text(-4) == "c\nd\ne\nf\ng\nnow|d", text(-4))
+            // With a gap, a press takes the part it was in. Its row was counted on an older screen.
+            screen.above = 8
+            check(text(0) == "now|now" && text(-4) == "c\nd\ne\nf\ng|d" && text(-7) == "c\nd\ne\nf\ng|", text(-4))
+            check(text(-5, of: 8) == "c\nd\ne\nf\ng|d", text(-5, of: 8))
+            above.take(page(0, ["new"], fresh: true), columns: 9)
+            check(above.start == 0 && above.end == 1, "\(above)")
+        }
+
+        test("rows above a wide and low screen do not take all the memory") {
+            func pixels(_ size: CGSize) -> CGFloat { size.width * size.height * pow(Above.scale(3, for: size), 2) }
+            check(Above.scale(3, for: CGSize(width: 1344, height: 800)) == 3, "a usual one is painted as finely as its screen")
+            // 512 columns and as many rows as fit on a phone when all of them are in view.
+            for rows in [400, 1000] {
+                let size = CGSize(width: 512 * 8.4, height: CGFloat(rows) * 18)
+                check(pixels(size) <= 16_000_000 && pixels(size) > 4_000_000, "\(rows) rows: \(pixels(size))")
+            }
+            check(Above.scale(3, for: .zero) == 3, "no rows")
+        }
+
+        test("rows above the screen are kept only while they are read") {
+            var above = Above()
+            above.saw(sequence: 5)
+            above.take(page(0, ["a"], fresh: true, at: 5), columns: 9)
+            check(above.rows.isEmpty, "nobody reads")
+            above.reads(true)
+            above.take(page(0, ["a"], fresh: true, at: 4), columns: 9)
+            check(above.rows.isEmpty, "an answer from before the reading")
+            above.take(page(0, ["a"], at: 5), columns: 9)
+            check(above.rows.isEmpty, "an answer that goes on with rows of the reading before")
+            above.take(page(0, ["a"], fresh: true, at: 5), columns: 9)
+            check(above.row(0) != nil, "\(above)")
+            // More output does not take them away, but they are not put before its screen
+            // until they were found to fit.
+            above.saw(sequence: 6)
+            check(above.row(0) != nil, "\(above)")
+            func text(_ sequence: Int, pressed: Int? = nil) -> String {
+                var screen = Screen()
+                (screen.columns, screen.rows, screen.lines) = (9, 1, [[Run(x: 0, text: "now")]])
+                (screen.above, screen.sequence) = (1, sequence)
+                return Reading(above.over(screen, pressed: pressed, of: 1).screen).text
+            }
+            check(text(5) == "a\nnow" && text(6) == "now" && text(6, pressed: -1) == "a", text(6))
+            above.take(page(1, [], newest: false, at: 6), columns: 9)
+            check(text(6) == "now", "older rows say nothing about the newest")
+            above.take(page(1, [], at: 6), columns: 9)
+            check(text(6) == "a\nnow", "\(above)")
+            above.reads(false)
+            check(above.rows.isEmpty && text(6, pressed: -1) == "now", "\(above)")
+            above.take(page(0, ["a"], fresh: true, at: 7), columns: 9)
+            check(above.rows.isEmpty, "an answer after the reading")
+        }
+
+        test("the host is asked for rows that are missing or may have moved, and no others") {
+            var above = Above()
+            above.saw(sequence: 1)
+            above.reads(true)
+            check(above.asks(from: 60, of: 60) && !above.asks(from: 0, of: 0), "none known")
+            above.take(page(28, (28..<60).map { "\($0)" }, fresh: true), columns: 9)
+            above.moved()
+            check(!above.asks(from: 44, of: 60), "all there")
+            check(above.asks(from: 43, of: 60) && above.asks(from: 44, of: 61), "missing")
+            // Another screen costs nothing until the person goes on. Then older rows that are
+            // as they were do not settle it, only the newest do, also if another came since.
+            above.saw(sequence: 2)
+            check(!above.asks(from: 44, of: 60), "nobody went on")
+            above.moved()
+            check(above.asks(from: 44, of: 60), "moved")
+            above.take(page(0, (0..<28).map { "\($0)" }, newest: false, at: 2), columns: 9)
+            check(above.asks(from: 44, of: 60), "the older rows settled it")
+            above.saw(sequence: 3)
+            above.take(page(60, [], at: 2), columns: 9)
+            check(!above.asks(from: 0, of: 60), "asked without end")
+        }
+
+        test("a row of plain text takes the cells it took in the terminal") {
+            func at(_ line: String, columns: Int = 20, wraps: Bool = false) -> [String] {
+                Above.runs(line, wraps: wraps, columns: columns).map { "\($0.x) \($0.text) \($0.span ?? 0) \($0.flags >> 15)" }
+            }
+            check(at("ls -la") == ["0 ls -la 0 0"], "\(at("ls -la"))")
+            check(at("a日本b") == ["0 a 0 0", "1 日 2 0", "3 本 2 0", "5 b 0 0"], "\(at("a日本b"))")
+            check(at("ok ✅ e\u{301}x") == ["0 ok  0 0", "3 ✅ 2 0", "5   0 0", "6 e\u{301} 1 0", "7 x 0 0"],
+                  "\(at("ok ✅ e\u{301}x"))")
+            check(at("│ ✓ →") == ["0 │ ✓ → 0 0"], "\(at("│ ✓ →"))")
+            check(at("abc日", columns: 4) == ["0 abc 0 0"], "a row runs over the edge")
+            check(at("", wraps: true) == ["0   0 1"] && at("ab", wraps: true) == ["0 ab 0 1"], "a line that runs on is cut")
+        }
+
+        test("a finger's rows go as whole rows, in one send, and turning back takes them back") {
+            var turning = Turning()
+            turning.touched()
+            for _ in 0..<5 { turning.turned(-0.5) }
+            check(turning.owed == -2, "half rows: \(turning.owed)")
+            turning.turned(-0.5)
+            check(turning.owed == -3, "the parts were lost: \(turning.owed)")
+            turning.turned(5)
+            check(turning.owed == 2, "turned back: \(turning.owed)")
+            turning.turned(1e300)
+            turning.turned(.nan)
+            check(turning.owed == Turning.most, "more than one send takes: \(turning.owed)")
+            turning.turned(-1e300)
+            check(turning.owed == -Turning.most, "\(turning.owed)")
+            turning.touched()
+            check(turning.owed == 0, "a new touch goes on with the old rows")
+        }
+
+        test("a turn asks for control once for each touch and keeps its rows for the grant") {
+            let b = Bench.live()
+            var turning = Turning()
+            func turn(_ rows: Double, on bench: Bench) {
+                turning.turned(rows)
+                bench.composing.turn(&turning, column: 3, row: 4, act: bench.act)
+            }
+            turning.touched()
+            for _ in 0..<3 { turn(-1, on: b) }
+            check(b.acts == ["control"] && turning.owed == -3, "\(b.acts) \(turning.owed)")
+            check(b.composing.goesWell, b.composing.outcome)
+            b.granted()
+            turn(-1, on: b)
+            check(b.acts == ["control", "scroll -4 at 3,4"] && turning.owed == 0, "\(b.acts) \(turning.owed)")
+            check(b.composing.outcome.isEmpty, b.composing.outcome)
+            // The turn before is still on its way: the rows wait and go together.
+            b.refuses = "Previous action still pending."
+            turn(-2, on: b)
+            turn(-3, on: b)
+            check(turning.owed == -5 && b.composing.outcome.isEmpty, "\(turning.owed) \(b.composing.outcome)")
+            b.refuses = nil
+            turn(0, on: b)
+            check(b.acts.last == "scroll -5 at 3,4" && turning.owed == 0, "\(b.acts)")
+            // Nothing is typed into a line on its way, and then the rows go.
+            b.ask(.text("ls"))
+            turn(2, on: b)
+            check(b.acts.last == "submit \"ls\"" && turning.owed == 2, "\(b.acts)")
+            b.take(["event": "receipt", "state": "written", "written": 2])
+            turn(0, on: b)
+            check(b.acts.last == "scroll 2 at 3,4", "\(b.acts)")
+
+            // Somebody else has control: said once, and not asked again under the same finger.
+            let busy = Bench.live()
+            turning.touched()
+            turn(-1, on: busy)
+            busy.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            check(busy.composing.outcome == "Another device has control. You can look, but not type.",
+                  busy.composing.outcome)
+            for _ in 0..<3 { turn(-1, on: busy) }
+            check(busy.acts == ["control"] && turning.owed == 0, "\(busy.acts) \(turning.owed)")
+            turning.touched()
+            turn(-1, on: busy)
+            check(busy.acts == ["control", "control"], "a new touch does not ask: \(busy.acts)")
+
+            // Left before the grant: control goes straight back and nothing turns.
+            let left = Bench.live()
+            turning.touched()
+            turn(-1, on: left)
+            left.composing.left(act: left.act)
+            left.granted()
+            turn(-1, on: left)
+            check(left.acts == ["control", "release"], "\(left.acts)")
+
+            // Not live: forgotten, not kept for the next connection.
+            let gone = Bench.live()
+            gone.granted()
+            gone.take(["event": "screen", "status": "last-seen"])
+            turning.touched()
+            turn(-1, on: gone)
+            check(gone.acts.isEmpty && turning.owed == 0, "\(gone.acts) \(turning.owed)")
+        }
+
+        test("a program that ends under the finger is said in plain words and keeps the connection") {
+            let b = Bench.live()
+            b.granted()
+            var turning = Turning()
+            turning.touched()
+            turning.turned(-1)
+            b.composing.turn(&turning, column: 1, row: 1, act: b.act)
+            // As the binding labels every refusal of a controller that is not about control.
+            b.take(["event": "refused", "why": "pointer outside enabled terminal", "reason": "previous-control"])
+            check(b.composing.outcome == "The program did not take the scroll." && b.composing.controller,
+                  b.composing.outcome)
+            // The refusal of anything else is told as the host has it.
+            b.ask(.key(name: "tab", said: "Tab"))
+            b.take(["event": "refused", "why": "child ended"])
+            check(b.composing.outcome.contains("child ended"), b.composing.outcome)
+
+            let closed = NSLock()
+            var closes = 0
+            let lane = ActionLane(write: { action in
+                if case .scroll = action { throw Failure(why: "this program does not scroll by itself") }
+            }, close: { closed.withLock { closes += 1 } })
+            try! lane.offer(.scroll(-1, column: 1, row: 1))
+            lane.drainForTest()
+            check(lane.takeFailure() == nil, "a turn that was not sent is reported")
+            check((try? lane.offer(.key("tab"))) != nil, "the connection was given up for a turn")
+            lane.drainForTest()
+            check(closed.withLock { closes } == 0, "the connection was closed")
+        }
+
+        test("turns do not pile up, and what is typed next follows them") {
+            let hold = DispatchSemaphore(value: 0), lock = NSLock()
+            var written: [String] = []
+            let lane = ActionLane(write: { action in
+                lock.withLock { written.append(action.request["act"] as? String ?? "?") }
+                if written.count == 1 { hold.wait() }
+            }, close: {})
+            try! lane.offer(.scroll(-1, column: 1, row: 1))
+            check((try? lane.offer(.scroll(-1, column: 1, row: 1))) == nil, "a turn overtook the one before")
+            check((try? lane.offer(.key("escape"))) != nil, "a key waits for a turn")
+            hold.signal()
+            lane.drainForTest()
+            check(lock.withLock { written.prefix(2) } == ["scroll", "key"], "\(written)")
+            let request = SessionAction.scroll(-3, column: 7, row: 9).request
+            check(request["rows"] as? Int == -3 && request["column"] as? Int == 7 && request["row"] as? Int == 9, "\(request)")
+            // Leaving in the middle of a turn gives control back on the same connection.
+            let calm = DispatchSemaphore(value: 0)
+            var shut = false
+            let leaving = ActionLane(write: { _ in calm.wait() }, close: { lock.withLock { shut = true } })
+            try! leaving.offer(.scroll(-1, column: 1, row: 1))
+            try! leaving.offer(.release)
+            calm.signal()
+            calm.signal()
+            leaving.drainForTest()
+            check(!lock.withLock { shut }, "leaving in the middle of a turn closed the connection")
+        }
+
+        test("what is pressed while the keyboard asks for control goes with the grant, once") {
+            let b = Bench.live()
+            b.composing.takeControl(act: b.act)
+            check(b.composing.ready && !b.composing.free, "a key does nothing until control is there")
+            b.ask(.key(name: "tab", said: "Tab"))
+            check(b.acts == ["control"], "asked for control twice: \(b.acts)")
+            check(!b.composing.ready, "a second key would replace the first")
+            b.ask(.key(name: "escape", said: "Escape"))
+            b.granted()
+            check(b.acts == ["control", "key tab"], "\(b.acts)")
+
+            // Refused, it is said not to have gone, as if control had been asked for with it.
+            let busy = Bench.live()
+            busy.composing.takeControl(act: busy.act)
+            busy.ask(.key(name: "tab", said: "Tab"))
+            busy.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            check(busy.composing.outcome == "Another device has control. The key was not sent.", busy.composing.outcome)
+            check(busy.acts == ["control"], "\(busy.acts)")
+
+            // Leaving still takes it back before the grant.
+            let left = Bench.live()
+            left.composing.takeControl(act: left.act)
+            left.ask(.key(name: "tab", said: "Tab"))
+            left.composing.left(act: left.act)
+            left.granted()
+            check(!left.acts.contains("key tab"), "sent after leaving: \(left.acts)")
+            check(left.composing.outcome.contains("Not sent"), left.composing.outcome)
+        }
+
+        test("Return may follow a receipt that beat the writer's return, but no unanswered line") {
+            let entered = DispatchSemaphore(value: 0), hold = DispatchSemaphore(value: 0)
+            let lock = NSLock()
+            var written: [String] = []
+            let lane = ActionLane(write: { action in
+                lock.withLock { written.append(action.request["text"] as? String ?? "?") }
+                if case .submit(1, _) = action { entered.signal(); hold.wait() }
+            }, close: {})
+            try! lane.offer(.submit(1, "make"))
+            entered.wait()
+            check((try? lane.offer(.submit(2, "\r"))) == nil, "Return overtook an unanswered line")
+            lane.observed(SessionEvent(["event": "receipt", "state": "written"]))
+            check((try? lane.offer(.submit(2, "\r"))) != nil, "the receipt did not make way for Return")
+            hold.signal()
+            lane.drainForTest()
+            check(lock.withLock { written } == ["make", "\r"], "\(written)")
+        }
+
         test("a stalled writer cannot hold Back or replay a retired action") {
             let started = DispatchSemaphore(value: 0), unblock = DispatchSemaphore(value: 0)
             let cancelled = DispatchSemaphore(value: 0), late = DispatchSemaphore(value: 0)
@@ -586,6 +1084,28 @@ enum PhoneLogicTests {
             }
             check(ink == [1], "only the middle cell has ink")
         }
+        test("a desktop's screen takes no more memory on a phone than a usual one") {
+            let fine = Painter(font: CTFontCreateWithName("Menlo" as CFString, 14, nil), scale: 3)
+            func pixels(_ painter: Painter, _ screen: Screen) -> CGFloat {
+                let size = painter.size(of: screen)
+                return size.width * size.height * painter.scale * painter.scale
+            }
+            let most: CGFloat = 16_000_000
+            var last = fine
+            for (columns, rows, scale) in [(80, 24, 3), (160, 60, 3), (251, 58, 2.5), (380, 100, 1.5), (512, 256, 1)] {
+                var screen = Screen()
+                (screen.columns, screen.rows) = (columns, rows)
+                let painter = fine.within(most, for: screen, last: last)
+                check(painter.scale == scale, "\(columns) x \(rows) at \(painter.scale), not \(scale)")
+                // A letter's box is whole pixels, so it can take a little more than its share.
+                check(pixels(painter, screen) < most * 1.2, "\(pixels(painter, screen)) pixels")
+                check(fine.within(most, for: screen, last: painter) === painter, "the same one again")
+                check(abs(painter.cell.height - fine.cell.height) <= 1, "about as large on the screen")
+                last = painter
+            }
+            let small = Screen(event: ["columns": 2, "rows": 1, "runs": [[0, "A"]]])
+            check(fine.within(most, for: small, last: last) === fine, "fine again when it is small again")
+        }
         test("compact rows preserve one-cell graphemes and distinguish black from default") {
             let accent = "e\u{301}"
             let runs = Run.row([6, 0, accent, 1, 0, -1, 0, 1, "x", 0, 1, 0, -1], columns: 2)
@@ -690,7 +1210,7 @@ enum PhoneLogicTests {
             check(b.composing.outcome.contains("Another device"), b.composing.outcome)
             let c = Bench()
             c.take(["event":"failed", "retry":"stop", "why":"open: changed"])
-            check(c.composing.again == nil, "retried a permanent failure")
+            check(c.composing.again == .infinity && c.composing.gaveUp, "a permanent failure is retried by itself")
         }
         test("nothing is sent before the terminal is shown") {
             let b = Bench()
@@ -731,14 +1251,165 @@ enum PhoneLogicTests {
             check(b.draft == "half a command", "Return cleared the draft")
         }
 
-        test("a draft changed while it was on its way is not cleared") {
+        test("what is typed while a line is on its way stays, without the line that arrived") {
+            for (typed, left) in [("ls", ""), ("lscd x", "cd x"), ("l", "l"), ("sl", "sl"), ("", "")] {
+                let b = Bench.live()
+                b.granted()
+                b.draft = "ls"
+                b.ask(.text("ls"))
+                b.draft = typed
+                b.take(["event": "receipt", "state": "written"])
+                check(b.draft == left, "\(typed) left \(b.draft)")
+            }
+        }
+
+        test("a line replaced while it is on its way stays whole, and Return runs it whole") {
+            // Asked for with and without control: the draft can change in both waits.
+            for control in [true, false] {
+                let b = Bench.live()
+                if control { b.granted() }
+                b.draft = "echo"
+                b.ask(.text("echo"), then: .enter)
+                b.draft = "echo rm -rf build"
+                b.composing.changed(from: 0)
+                // What is typed behind it later does not make the old line part of it again.
+                b.composing.changed(from: 17)
+                b.composing.hold()
+                if !control { b.granted() }
+                b.take(["event": "receipt", "state": "written"])
+                check(b.draft == "echo rm -rf build", "cut to \(b.draft)")
+                b.take(["event": "receipt", "state": "written"])
+                check(b.composing.takeHeld() && b.draft == "echo rm -rf build", b.draft)
+                // The next line is a new one.
+                b.ask(.text(b.draft))
+                b.take(["event": "receipt", "state": "written"])
+                check(b.draft.isEmpty, "the sent draft stays: \(b.draft)")
+            }
             let b = Bench.live()
             b.granted()
-            b.draft = "ls"
-            b.ask(.text("ls"))
-            b.draft = "ls -la"
+            b.draft = "\u{1F600}"
+            b.ask(.text(b.draft))
+            b.draft += "ls"
+            b.composing.changed(from: 2)
             b.take(["event": "receipt", "state": "written"])
-            check(b.draft == "ls -la", b.draft)
+            check(b.draft == "ls", "typed behind, by the editor's own count: \(b.draft)")
+        }
+
+        test("Return follows a line once all of it is written, and only then") {
+            let b = Bench.live()
+            b.draft = "make"
+            b.ask(.text("make"), then: .enter)
+            check(b.acts == ["control"], "\(b.acts)")
+            b.granted()
+            check(b.acts == ["control", "submit \"make\""], "Return did not wait: \(b.acts)")
+            check(!b.composing.free && b.composing.goesWell, b.composing.outcome)
+            b.take(["event": "receipt", "state": "written"])
+            check(b.acts == ["control", "submit \"make\"", "submit \"\\r\""], "\(b.acts)")
+            check(b.draft.isEmpty && !b.composing.free, "the line stays, or Return is not waited for")
+            b.take(["event": "receipt", "state": "written"])
+            check(b.acts.count == 3 && b.composing.free && b.composing.goesWell, "\(b.acts) \(b.composing.outcome)")
+        }
+
+        test("Return never follows a line that did not arrive whole, or arrived after control was given back") {
+            for state in ["partly-written", "may-have-been-sent", "busy", "duplicate", "refused"] {
+                let b = Bench.live()
+                b.granted()
+                b.draft = "rm -r build/old"
+                b.ask(.text(b.draft), then: .enter)
+                b.take(["event": "receipt", "state": state, "written": 11, "of": 15])
+                check(b.acts.count == 1 && !b.composing.goesWell, "\(state): \(b.acts) \(b.composing.outcome)")
+                // Nor does it come with the next thing that is written.
+                b.ask(.text("x"))
+                b.take(["event": "receipt", "state": "written"])
+                check(b.acts.count == 2, "\(state), then: \(b.acts)")
+            }
+            let b = Bench.live()
+            b.granted()
+            b.ask(.text("make"), then: .enter)
+            b.composing.left(act: b.act)
+            b.take(["event": "receipt", "state": "written"], inFront: false)
+            check(b.acts == ["submit \"make\"", "release"], "\(b.acts)")
+            check(b.composing.outcome == "Your text reached the terminal. Return was not pressed.", b.composing.outcome)
+            check(!b.composing.goesWell, "a Return that was not pressed is not said")
+
+            let refused = Bench.live()
+            refused.granted()
+            refused.ask(.text("make"), then: .enter)
+            refused.refuses = "Not connected."
+            refused.take(["event": "receipt", "state": "written"])
+            check(refused.composing.outcome == "Your text reached the terminal. Return was not pressed.",
+                  refused.composing.outcome)
+            check(refused.composing.free, "still waiting for a Return that was not sent")
+        }
+
+        test("Tab follows a half-written word, so the shell completes it") {
+            let b = Bench.live()
+            b.granted()
+            b.draft = "cd pro"
+            b.ask(.text("cd pro"), then: .key(name: "tab", said: "Tab"))
+            check(b.acts == ["submit \"cd pro\""], "\(b.acts)")
+            b.take(["event": "receipt", "state": "written"])
+            check(b.acts == ["submit \"cd pro\"", "key tab"] && b.draft.isEmpty && b.composing.free, "\(b.acts)")
+        }
+
+        test("a Return pressed while a line is on its way runs the next one, unless something came between") {
+            func typedAhead() -> Bench {
+                let b = Bench.live()
+                b.granted()
+                b.draft = "ls"
+                b.ask(.text("ls"), then: .enter)
+                b.draft = "lscd x"
+                b.composing.hold()
+                check(!b.composing.takeHeld(), "a held Return ran before the line")
+                return b
+            }
+            let b = typedAhead()
+            b.take(["event": "receipt", "state": "written"])
+            check(!b.composing.takeHeld(), "a held Return overtook the first one")
+            b.take(["event": "receipt", "state": "written"])
+            check(b.composing.takeHeld() && b.draft == "cd x", b.draft)
+            check(!b.composing.takeHeld(), "one Return ran two lines")
+
+            let edited = typedAhead()
+            edited.composing.edited()
+            let left = typedAhead()
+            left.composing.left(act: left.act)
+            let broken = typedAhead()
+            broken.take(["event": "receipt", "state": "partly-written", "written": 1, "of": 2])
+            for (what, b) in [("edited", edited), ("left", left), ("broken", broken)] {
+                for _ in 0..<2 { b.take(["event": "receipt", "state": "written"]) }
+                b.granted()
+                check(!b.composing.takeHeld(), "\(what): a held Return ran")
+            }
+            let cut = typedAhead()
+            cut.take(["event": "disconnected", "why": "gone", "retry": "backoff"])
+            cut.take(["event": "screen", "status": "live"])
+            check(!cut.composing.takeHeld(), "a held Return ran on a new connection")
+        }
+
+        test("Return with nothing on its way is not held, and says why nothing ran") {
+            let b = Bench.live()
+            b.composing.hold()
+            check(!b.composing.takeHeld(), "held with nothing on its way")
+            b.take(["event": "screen", "status": "last-seen"])
+            b.composing.hold()
+            check(b.composing.outcome == "Not sent: the terminal is not live." && !b.composing.goesWell,
+                  b.composing.outcome)
+        }
+
+        test("only news that asks for a look is not going well") {
+            let b = Bench.live()
+            check(b.composing.goesWell, "nothing said yet")
+            b.ask(.key(name: "tab", said: "Tab"))
+            check(b.composing.goesWell, b.composing.outcome)
+            b.granted()
+            check(b.composing.goesWell, b.composing.outcome)
+            b.composing.say("The microphone is off.")
+            check(!b.composing.goesWell, b.composing.outcome)
+            let refused = Bench.live()
+            refused.ask(.enter)
+            refused.take(["event": "refused", "reason": "busy", "why": "held"])
+            check(!refused.composing.goesWell, refused.composing.outcome)
         }
 
         test("a receipt cannot clear a byte-different spelling of the same name") {
@@ -1140,6 +1811,13 @@ enum PhoneLogicTests {
             check(holes.rows.count == 1, "\(holes.rows)")
             check(holes.note == "2 terminals are not shown: the machine gave them no handle.", holes.note)
 
+            // More work than any machine names is counted, not compared one by one.
+            let many = (1...30_000).map { ["program": "make", "session": $0, "within": $0 + 1] as [String: Any] }
+            let started = ContinuousClock.now
+            let flood = Listing.read(["list": ["terminals": [], "work": many, "partial": false]])
+            check(ContinuousClock.now - started < .seconds(2), "took \(ContinuousClock.now - started)")
+            check(!flood.whole && flood.note.hasPrefix("29800 more are open there"), flood.note)
+
             // A partial list says so, with the machine's own warnings.
             let partial = Listing.read(["list": ["terminals": [["handle": "a:b:c"]], "partial": true,
                 "warnings": ["store unreadable: /x", "second"]]])
@@ -1225,13 +1903,44 @@ enum PhoneLogicTests {
             check(b.composing.status == "open: could not connect: No route to host", b.composing.status)
         }
 
-        test("a machine that is not the pinned one, or refuses the key, is not tried again") {
-            for why in ["open: the host's key is not the pinned one", "open: the host refused the key"] {
+        test("a machine that is not the pinned one, or refuses the key, is tried again only by the person") {
+            for why in ["open: the host's key is not the pinned one", "open: the host refused the key", "Kajo is not installed there, or its helper cannot run: not found"] {
                 let b = Bench()
                 b.take(["event": "failed", "retry": "stop", "why": why])
-                check(b.composing.again == nil, "\(why): tried again")
+                check(b.composing.again == .infinity, "\(why): \(String(describing: b.composing.again))")
                 check(b.composing.status == why, b.composing.status)
+                check(b.composing.gaveUp, "\(why): not said to be final")
+                b.composing.trying()
+                check(!b.composing.gaveUp, "given up while it tries")
             }
+            let b = Bench.live()
+            b.take(["event": "disconnected", "retry": "stop", "why": "changed"])
+            check(b.composing.gaveUp && b.composing.again == .infinity, "a lost connection that is final")
+            for (event, retry) in [("disconnected", "backoff"), ("failed", "backoff"), ("failed", "foreground")] {
+                let b = Bench()
+                b.take(["event": event, "retry": retry, "why": "x"])
+                check(!b.composing.gaveUp, "\(event), \(retry): given up")
+            }
+        }
+
+        test("a grant or a refusal of control does not wipe what was said meanwhile") {
+            let mic = "The microphone is off for Kajo. Turn it on in Settings."
+            for leaves in [false, true] {
+                let b = Bench.live()
+                b.composing.takeControl(act: b.act)
+                b.composing.say(mic)
+                if leaves { b.composing.left(act: b.act) } else { b.granted() }
+                check(b.composing.outcome == mic, "leaves \(leaves): “\(b.composing.outcome)”")
+            }
+            let busy = Bench.live()
+            busy.composing.takeControl(act: busy.act)
+            busy.composing.say(mic)
+            busy.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            check(busy.composing.outcome == mic + " Another device has control. You can look, but not type.", busy.composing.outcome)
+            let quiet = Bench.live()
+            quiet.composing.takeControl(act: quiet.act)
+            quiet.granted()
+            check(quiet.composing.outcome.isEmpty, quiet.composing.outcome)
         }
 
         test("a failure on the phone itself waits for the person to come back, then tries again") {
@@ -1315,6 +2024,81 @@ enum PhoneLogicTests {
             check(no?.again == false, "\(String(describing: no))")
         }
 
+        test("a screen reads as lines: rows that run on are joined, the empty end is dropped") {
+            let wrapped = 1 << 15
+            var screen = Screen()
+            (screen.columns, screen.rows) = (10, 6)
+            screen.lines = [
+                [Run(x: 0, text: "cargo test", flags: wrapped)], [Run(x: 1, text: "--lib")],
+                [], [Run(x: 0, text: "ok"), Run(x: 2, text: "    ", flags: 4)], [], [Run(x: 0, text: "  ", flags: 4)],
+            ]
+            let reading = Reading(screen)
+            check(reading.text == "cargo test --lib\n\nok", "\(reading.text.debugDescription)")
+            screen.lines[5] = [Run(x: 0, text: "end")]
+            check(Reading(screen).text == "cargo test --lib\n\nok    \n\nend", "\(Reading(screen).text.debugDescription)")
+            check(Reading(screen).copied() == "cargo test --lib\n\nok\n\nend", "\(Reading(screen).copied().debugDescription)")
+            let part = NSRange(location: 6, length: 16)
+            check(Reading(screen).copied(part) == "test --lib\n\nok", "\(Reading(screen).copied(part).debugDescription)")
+            // A blank that was chosen between words stays; one at the end of a line does not.
+            for (from, length, copied) in [(0, 6, "cargo "), (17, 4, "\nok"), (18, 3, "ok"), (5, 1, " "), (0, 0, "")] {
+                let part = NSRange(location: from, length: length)
+                check(Reading(screen).copied(part) == copied, "\(Reading(screen).copied(part).debugDescription)")
+            }
+            check(Reading(Screen()).text.isEmpty, "an empty screen has text")
+            check(Reading(Screen()).copied().isEmpty, "an empty screen copies something")
+        }
+
+        test("the text of a screen that is not live says so where it cannot be scrolled away") {
+            check(Reading.when(ended: false, old: false, time: "14:03") == "14:03", "live")
+            check(Reading.when(ended: false, old: true, time: "14:03") == "not live since 14:03", "lost")
+            check(Reading.when(ended: false, old: true, time: nil) == "not live", "lost, time unknown")
+            check(Reading.when(ended: true, old: false, time: "14:03") == "final screen", "ended")
+        }
+
+        test("a long press takes the whole word under it, or none") {
+            var screen = Screen()
+            (screen.columns, screen.rows) = (24, 3)
+            screen.lines = [[Run(x: 0, text: "see src/main.rs now")], [], [Run(x: 0, text: "In a/b.rs, why?... , or.")]]
+            func word(_ row: Int, _ column: Int) -> String? {
+                let reading = Reading(screen, at: .init(row: row, column: column))
+                return reading.word.map { (reading.text as NSString).substring(with: $0) }
+            }
+            check(word(0, 7) == "src/main.rs", "\(String(describing: word(0, 7)))")
+            check(word(0, 18) == "now", "\(String(describing: word(0, 18)))")
+            // Without what belongs to the sentence; a mark that stands alone is itself.
+            check(word(2, 4) == "a/b.rs", "\(String(describing: word(2, 4)))")
+            check(word(2, 12) == "why", "\(String(describing: word(2, 12)))")
+            check(word(2, 19) == ",", "\(String(describing: word(2, 19)))")
+            check(word(2, 22) == "or", "\(String(describing: word(2, 22)))")
+            for (row, column) in [(0, 3), (0, 21), (1, 2), (3, 0), (0, -1), (0, 24), (-1, 0)] {
+                check(word(row, column) == nil, "\(row) \(column): \(String(describing: word(row, column)))")
+            }
+        }
+
+        test("only a web address that is written out can be opened") {
+            var screen = Screen()
+            (screen.columns, screen.rows) = (40, 5)
+            let wrapped = 1 << 15
+            screen.lines = [
+                [Run(x: 0, text: "Read README.md, main.rs or example.com.")],
+                [Run(x: 0, text: "Open https://example.com/login?code=abcd", flags: wrapped)], [Run(x: 0, text: "efgh, then go on")],
+                [Run(x: 0, text: "(http://localhost:3000/a) file:///etc/x")], [Run(x: 0, text: "mailto:a@example.com tel:123456789")],
+            ]
+            let found = Reading(screen).links.map(\.address.absoluteString)
+            check(found == ["https://example.com/login?code=abcdefgh", "http://localhost:3000/a"], "\(found)")
+            // Pressed anywhere, it is selected whole, over the wrap as well; beside it, not.
+            func word(_ row: Int, _ column: Int) -> String? {
+                let reading = Reading(screen, at: .init(row: row, column: column))
+                return reading.word.map { (reading.text as NSString).substring(with: $0) }
+            }
+            for (row, column) in [(1, 5), (1, 10), (1, 12), (1, 30), (2, 3)] {
+                check(word(row, column) == found.first, "\(row), \(column): \(String(describing: word(row, column)))")
+            }
+            check(word(3, 17) == found.last, "\(String(describing: word(3, 17)))")
+            check(word(1, 1) == "Open", "\(String(describing: word(1, 1)))")
+            check(word(2, 7) == "then", "\(String(describing: word(2, 7)))")
+        }
+
         test("coming back ends a wait at once, also one that would never end") {
             let turn = Turn()
             let long = waited(turn, limit: 3) {
@@ -1332,6 +2116,30 @@ enum PhoneLogicTests {
             // Without anyone coming back it does wait.
             let still = waited(turn, limit: 0.6) { turn.decide(.infinity) }
             check(still == nil, "an endless wait ended by itself: \(String(describing: still))")
+        }
+
+        test("another network ends a wait for a time, never a wait for the person") {
+            let turn = Turn()
+            let long = waited(turn, limit: 3) {
+                turn.decide(15)
+                Thread.sleep(forTimeInterval: 0.2)
+                turn.move()
+            }
+            check(long?.again == true && (long?.took ?? 9) < 2, "\(String(describing: long))")
+            let early = waited(turn, limit: 3) {
+                turn.move()
+                turn.decide(15)
+            }
+            check(early?.again == true && (early?.took ?? 9) < 2, "\(String(describing: early))")
+            // The phone may be locked: only the person ends this one.
+            let person = Turn()
+            let still = waited(person, limit: 3) {
+                person.decide(.infinity)
+                person.move()
+                Thread.sleep(forTimeInterval: 0.5)
+                person.hurry()
+            }
+            check(still?.again == true && (still?.took ?? 0) >= 0.45, "\(String(describing: still))")
         }
 
         test("coming back while the screen is still deciding is not lost") {
@@ -1495,6 +2303,50 @@ enum PhoneLogicTests {
             check(storage.values[MachineStore.machinesKey] == nil, "failed write published data")
         }
 
+        test("the type of a terminal has steps, and is remembered") {
+            check(TypeSize(12).points == 12 && TypeSize(12.6).points == 13 && TypeSize(15.4).points == 16, "nearest")
+            check(TypeSize(0).points == 8 && TypeSize(400).points == 20, "within the steps")
+            check(TypeSize(.nan).points == 12 && TypeSize(-.infinity).points == 12, "not a number")
+            check(TypeSize(14).stepped(1) == TypeSize(16) && TypeSize(9).stepped(-1) == TypeSize(8), "stepped")
+            check(TypeSize(20).stepped(1) == nil && TypeSize(8).stepped(-1) == nil, "past the last step")
+
+            let storage = MemoryMachineStorage()
+            let store = memoryMachineStore(storage, canonicalize: canonicalTestAddress)
+            check(store.typeSize(usual: 13) == TypeSize(13), "nothing was set")
+            try! store.keep(TypeSize(18))
+            check(store.typeSize(usual: 13) == TypeSize(18), "forgotten")
+            storage.values[MachineStore.typeKey] = Data("large".utf8)
+            check(store.typeSize(usual: 13) == TypeSize(13), "one that cannot be read")
+        }
+
+        test("two fingers reach every size, and the whole width where no size makes it fit") {
+            func left(_ points: CGFloat, _ whole: CGFloat?, _ fits: CGFloat? = nil) -> CGFloat? {
+                TypeSize.left(at: points, whole: whole, fitting: fits.map { TypeSize($0) })?.points
+            }
+            check(left(8, nil) == 8 && left(12.4, nil) == 12 && left(19.5, nil) == 20, "all columns are in view anyway")
+            // A little wider than the phone: some step makes every column fit.
+            check(left(8, 11.3, 11) == 8 && left(10.4, 11.3, 11) == 10 && left(11.3, 11.3, 11) == 11, "all columns fit")
+            check(left(11.6, 11.3, 11) == 12 && left(15.5, 11.3, 11) == 16, "not all of them")
+            // Whole pixels make a step a little narrower or wider than its points say.
+            check(left(7.82, 7.82, 8) == 8 && left(7.9, 7.82, 8) == 8, "the smallest step fits after all")
+            check(left(8.9, 8.9, 9) == 9 && left(8.4, 8.9, 9) == 8, "the largest step that fits")
+            check(left(11.02, 11.02, 10) == 10, "a step that is too wide after all")
+            // Much wider: the smallest step does not make it fit.
+            check(left(3, 3) == nil && left(5.4, 3) == nil && left(8.02, 8.02) == nil, "the whole width")
+            check(left(5.6, 3) == 8 && left(17.8, 3) == 18, "a step again")
+        }
+
+        test("only a screen of very many cells is painted smaller than was set") {
+            let large = TypeSize(20)
+            for (columns, rows) in [(160, 60), (251, 80), (512, 60), (20, 256)] {
+                check(large.within(columns: columns, rows: rows) == large, "\(columns) x \(rows)")
+            }
+            check(TypeSize(9).within(columns: 40, rows: 20) == TypeSize(9), "larger than was set")
+            let largest = large.within(columns: 512, rows: 256)
+            check(largest == TypeSize(12), "the largest screen there is: \(largest)")
+            check(TypeSize(10).within(columns: 512, rows: 256) == TypeSize(10), "smaller than was set")
+        }
+
         test("unexpected defaults types are not missing records") {
             let suite = "kajo.tests.\(UUID().uuidString)"
             let defaults = UserDefaults(suiteName: suite)!
@@ -1629,6 +2481,437 @@ enum PhoneLogicTests {
             check((try? store.forget(a)) != nil, "damaged shortcut blocked forget")
             check(try! store.all().isEmpty, "machine still there")
             check(storage.values[MachineStore.lastTerminalKey] == nil, "unreadable shortcut retained")
+        }
+
+        // The page of all work.
+        let home = Machine(address: "home:22", user: "ada", hostKey: "k1")
+        let lab = Machine(address: "lab:22", user: "ada", hostKey: "k2")
+        let (noon, later) = (Date(timeIntervalSince1970: 43_200), Date(timeIntervalSince1970: 46_800))
+        func clock(_ date: Date) -> String { date == noon ? "12:00" : "13:00" }
+        func terminal(_ handle: String, _ name: String, _ state: String = "running", at folder: String = "/tmp") -> [String: Any] {
+            ["handle": handle, "name": name, "state": state, "cwd": folder]
+        }
+        func list(_ rows: [[String: Any]], work: Any = [Any](), partial: Bool = false) -> [String: Any] {
+            ["list": ["terminals": rows, "work": work, "partial": partial, "warnings": []]]
+        }
+        /// Work as its machine tells it, `hours` before noon.
+        func open(
+            _ program: String, _ hours: Double, for intent: String? = nil, session: Int = 1, within: Int? = nil,
+            in handle: String? = nil
+        ) -> [String: Any] {
+            ["program": program, "intent": intent ?? NSNull(), "directory": "/home/ada/kajo", "since": 43_200 - 3600 * hours,
+             "pid": session * 10, "session": session, "within": within ?? NSNull(), "terminal": handle ?? NSNull()]
+        }
+        /// The lines of a machine's part of the page, in words.
+        func lines(_ host: Work.Host) -> [String] {
+            (host.seen?.items ?? []).map { item in
+                switch item {
+                case .terminal(let row): return "\(row.doing?.title ?? row.name) [\(row.handle)]"
+                case .window(let doing):
+                    return "\(doing.title) (\(doing.facts(for: "ada", now: noon)))" + (doing.handle.map { " [\($0)]" } ?? "")
+                }
+            }
+        }
+        func working(remembered: @escaping (Machine) -> Seen? = { _ in nil }) -> Work {
+            var work = Work()
+            work.know([home, lab], remembered: remembered)
+            return work
+        }
+
+        test("equal names on two machines stay two terminals") {
+            var work = working()
+            let (a, b) = (work.ask(home), work.ask(lab))
+            _ = work.answer(list([terminal("h:1:1", "build")]), to: a, at: noon)
+            _ = work.answer(list([terminal("l:1:1", "build")]), to: b, at: noon)
+            check(work.hosts.map { $0.seen!.rows.map(\.handle) } == [["h:1:1"], ["l:1:1"]], "\(work.hosts)")
+            check(work.count == (2, true), "\(work.count)")
+        }
+
+        test("a machine out of reach keeps its last list, as that, and the others keep theirs") {
+            var work = working()
+            for (machine, handle) in [(home, "h:1:1"), (lab, "l:1:1")] {
+                _ = work.answer(list([terminal(handle, "build")]), to: work.ask(machine), at: noon)
+            }
+            let question = work.ask(lab)
+            check(work.hosts[1].age(clock) == "asked 12:00" && !work.hosts[1].stale, "asking hides what was just said")
+            check(work.answer(["error": "the host did not answer in time"], to: question, at: later) == nil, "remembered an error")
+            let (near, far) = (work.hosts[0], work.hosts[1])
+            check(far.seen?.rows.map(\.handle) == ["l:1:1"] && far.stale, "\(far)")
+            check(far.age(clock) == "last seen 12:00" && far.note == "the host did not answer in time", "\(far)")
+            check(!near.stale && near.age(clock) == "asked 12:00" && near.note.isEmpty, "\(near)")
+            check(!work.isGone("l:1:1", on: lab) && !work.isGone("l:9:9", on: lab), "a silent machine proved an end")
+            check(work.count == (2, false), "\(work.count)")
+            // Back in reach, it is what the machine says now.
+            _ = work.answer(list([terminal("l:1:1", "build")]), to: work.ask(lab), at: later)
+            check(!work.hosts[1].stale && work.hosts[1].note.isEmpty && work.count == (2, true), "\(work.hosts[1])")
+        }
+
+        test("a list from an earlier day is last seen until its machine answers") {
+            let old = Seen(rows: [Listed(handle: "h:1:1", name: "build", state: "running")], whole: true, at: noon)
+            var work = working { $0 == home ? old : nil }
+            check(work.hosts[0].stale && work.hosts[0].age(clock) == "last seen 12:00", "\(work.hosts[0])")
+            check(!work.isGone("h:9:9", on: home), "an old list proved an end")
+            let question = work.ask(home)
+            check(work.hosts[0].age(clock) == "asking · last seen 12:00", work.hosts[0].age(clock))
+            check(work.hosts[1].age(clock) == "not reached", work.hosts[1].age(clock))
+            _ = work.answer(list([]), to: question, at: later)
+            check(!work.hosts[0].stale && work.isGone("h:1:1", on: home), "\(work.hosts[0])")
+        }
+
+        test("only a machine's whole list says a terminal is gone") {
+            var work = working()
+            _ = work.answer(list([terminal("h:1:1", "a")], partial: true), to: work.ask(home), at: noon)
+            check(!work.isGone("h:2:2", on: home), "a partial list proved an end")
+            check(!work.hosts[0].stale && work.hosts[0].note.contains("could not read everything"), "\(work.hosts[0])")
+            _ = work.answer(list([terminal("h:1:1", "a")]), to: work.ask(home), at: noon)
+            check(work.isGone("h:2:2", on: home) && !work.isGone("h:1:1", on: home), "whole list")
+        }
+
+        test("an answer to an older question changes nothing") {
+            var work = working()
+            let (first, second) = (work.ask(home), work.ask(home))
+            check(work.answer(list([terminal("h:2:2", "new")]), to: second, at: later) != nil, "the newest was dropped")
+            check(work.answer(list([terminal("h:1:1", "old")]), to: first, at: later) == nil, "an old answer was taken")
+            check(work.answer(["error": "late"], to: first, at: later) == nil && !work.hosts[0].stale, "a late error")
+            check(work.hosts[0].seen?.rows.map(\.name) == ["new"], "\(work.hosts[0])")
+        }
+
+        test("a forgotten or replaced machine takes its list with it") {
+            var work = working()
+            _ = work.answer(list([terminal("h:1:1", "a")]), to: work.ask(home), at: noon)
+            let question = work.ask(home)
+            var other = home
+            other.hostKey = "k9"
+            work.know([other, lab], remembered: { _ in nil })
+            check(work.answer(list([terminal("h:1:1", "a")]), to: question, at: noon) == nil, "an answer from the old key")
+            check(work.hosts[0].seen == nil, "\(work.hosts[0])")
+        }
+
+        test("a swipe goes through every terminal in reach, in the page's order, and stops at the ends") {
+            var work = working()
+            _ = work.answer(list([terminal("h:1:1", "a"), terminal("h:2:1", "b", "child-exited"), terminal("h:3:1", "c", "stopped")]),
+                            to: work.ask(home), at: noon)
+            _ = work.answer(list([terminal("l:1:1", "a"), terminal("l:2:1", "z", "unknown")]), to: work.ask(lab), at: noon)
+            func at(_ machine: Machine, _ handle: String) -> Stop { Stop(machine: machine, on: "", handle: handle, name: "") }
+            func next(_ step: Int, _ stop: Stop) -> String? { work.round.next(step, from: stop)?.handle }
+            check(work.round.stops.map(\.handle) == ["h:1:1", "h:2:1", "l:1:1", "l:2:1"], "\(work.round)")
+            check(work.round.next(1, from: at(home, "h:2:1")) == Stop(machine: lab, on: "lab", handle: "l:1:1", name: "a"), "to the next machine")
+            check(next(-1, at(lab, "l:1:1")) == "h:2:1", "and back")
+            check(next(-1, at(home, "h:1:1")) == nil && next(1, at(lab, "l:2:1")) == nil, "past an end")
+            check(work.round.place(of: at(lab, "l:1:1")) == "3/4" && work.round.place(of: at(lab, "x")) == nil, "place")
+            // One that is not in the list, as the last terminal before any machine answered.
+            check(next(1, at(lab, "x")) == "h:1:1" && next(-1, at(lab, "x")) == nil, "from outside")
+            // A machine out of reach is passed over.
+            _ = work.answer(["error": "gone"], to: work.ask(home), at: later)
+            check(work.round.stops.map(\.handle) == ["l:1:1", "l:2:1"], "\(work.round)")
+            check(Round().next(1, from: at(lab, "x")) == nil && Round().place(of: at(lab, "x")) == nil, "nothing known")
+        }
+
+        test("a list that was not whole is still not whole when its machine is out of reach") {
+            var work = working()
+            _ = work.answer(list([terminal("h:1:1", "a")], partial: true), to: work.ask(home), at: noon)
+            check(!work.hosts[0].note.contains("last seen"), "of a list that is new: \(work.hosts[0].note)")
+            _ = work.answer(["error": "gone"], to: work.ask(home), at: later)
+            check(work.hosts[0].note == "gone\nWhat was last seen was not the whole list.", work.hosts[0].note)
+            // Also after a start of the app, and only for a list that was not whole.
+            for whole in [false, true] {
+                let kept = working(remembered: { _ in Seen(rows: [], whole: whole, at: noon) })
+                check(kept.hosts[0].note.isEmpty == whole, "whole \(whole): “\(kept.hosts[0].note)”")
+            }
+        }
+
+        test("a machine saved under two addresses is gone through once, from either of them") {
+            var work = Work()
+            var away = home
+            away.address = "away:22"
+            work.know([home, away, lab], remembered: { _ in nil })
+            for machine in [home, away] {
+                _ = work.answer(
+                    list([terminal("h:1:1", "a"), terminal("h:2:1", "b")], work: [open("make", 1, in: "h:1:1"), open("vim", 2, session: 2)]),
+                    to: work.ask(machine), at: noon)
+            }
+            _ = work.answer(list([terminal("l:1:1", "c")]), to: work.ask(lab), at: noon)
+            for machine in [home, away] {
+                var (stop, seen) = (Stop(machine: machine, on: "", handle: "h:1:1", name: "a"), ["h:1:1"])
+                while let next = work.round.next(1, from: stop), seen.count < 9 {
+                    stop = next
+                    seen.append(next.handle)
+                }
+                check(seen == ["h:1:1", "h:2:1", "l:1:1"], "\(seen)")
+            }
+            check(work.count == (4, true) && work.machines == 2, "\(work.count), \(work.machines) machines")
+            check(work.summary.words == ["2 running on 2 machines"], "\(work.summary)")
+        }
+
+        test("a late answer from a machine's other address does not bring its terminals round again") {
+            var away = home
+            away.address = "away:22"
+            for slow in [home, away] {
+                var work = Work()
+                work.know([home, lab, away], remembered: { _ in nil })
+                let late = work.ask(slow)
+                _ = work.answer(list([terminal("l:1:1", "c")]), to: work.ask(lab), at: noon)
+                _ = work.answer(list([terminal("h:1:1", "a")]), to: work.ask(slow == home ? away : home), at: noon)
+                let before = work.round.stops.map(\.handle)
+                _ = work.answer(list([terminal("h:1:1", "a")]), to: late, at: later)
+                check(before == ["h:1:1", "l:1:1"], "\(before)")
+                check(work.round.stops.map(\.handle) == before, "\(before), then \(work.round.stops.map(\.handle))")
+            }
+            // Nor does one that lists only some of them.
+            var work = Work()
+            work.know([home, away], remembered: { _ in nil })
+            let late = work.ask(home)
+            _ = work.answer(list([terminal("h:1:1", "a"), terminal("h:2:1", "b")]), to: work.ask(away), at: noon)
+            _ = work.answer(list([terminal("h:2:1", "b")], partial: true), to: late, at: later)
+            check(work.round.stops.map(\.handle) == ["h:1:1", "h:2:1"], "\(work.round.stops.map(\.handle))")
+        }
+
+        test("a question that was out when the page was emptied does not answer a later one") {
+            var work = working()
+            let old = work.ask(home)
+            work.know([], remembered: { _ in nil })
+            work.know([home, lab], remembered: { _ in nil })
+            _ = work.ask(home)
+            check(work.answer(list([terminal("h:1:1", "old")]), to: old, at: later) == nil, "an old answer was taken")
+        }
+
+        test("a machine cannot take the place of another's terminal by naming its handle") {
+            var work = working()
+            _ = work.answer(list([terminal("h:1:1", "claimed")]), to: work.ask(home), at: noon)
+            _ = work.answer(list([terminal("h:1:1", "real"), terminal("l:2:1", "then")]), to: work.ask(lab), at: noon)
+            check(work.round.stops.map(\.name) == ["claimed", "real", "then"], "\(work.round)")
+            let real = Stop(machine: lab, on: "lab", handle: "h:1:1", name: "real")
+            check(work.round.next(1, from: real)?.name == "then" && work.round.place(of: real) == "2/3", "\(work.round)")
+        }
+
+        test("two logins on one address have two names, on the page and over their terminals") {
+            var work = Work()
+            var other = home
+            other.user = "bob"
+            work.know([home, other, lab], remembered: { _ in nil })
+            check([home, other, lab].map(work.name) == ["ada@home", "bob@home", "lab"], "\([home, other, lab].map(work.name))")
+            _ = work.answer(list([terminal("b:1:1", "build")]), to: work.ask(other), at: noon)
+            check(work.round.stops.map(\.on) == ["bob@home"], "\(work.round)")
+            check(work.machines == 2, "\(work.machines) machines")
+            // Out of reach, one of them is named with its login.
+            _ = work.answer(list([]), to: work.ask(lab), at: noon)
+            check(work.summary.words == ["ada@home out of reach", "1 did not answer"], "\(work.summary)")
+            _ = work.answer(["error": "gone"], to: work.ask(other), at: later)
+            check(work.summary.words == ["2 did not answer"], "\(work.summary)")
+            // A third login there answers: nothing says that the machine is out of reach.
+            var third = home
+            third.user = "cy"
+            work.know([home, other, third, lab], remembered: { _ in nil })
+            _ = work.answer(list([]), to: work.ask(third), at: later)
+            check(work.summary.words == ["2 did not answer"], "\(work.summary)")
+            var (long, longer) = (home, home)
+            long.user = String(repeating: "a", count: 40) + "1"
+            longer.user = String(repeating: "a", count: 40) + "2"
+            work.know([long, longer], remembered: { _ in nil })
+            check(work.name(of: long) != work.name(of: longer), "two long logins look the same")
+            // Also where there is room for less: both ends stay.
+            let cut = [long, longer].map { Listing.ends(work.name(of: $0), most: 18) }
+            check(cut[0] != cut[1] && cut.allSatisfy { $0.count == 18 }, "\(cut)")
+            check(Listing.ends("lab", most: 18) == "lab", "a short one is cut")
+        }
+
+        test("a machine whose saved keys disagree is counted, and its list is missing") {
+            var work = Work()
+            check(work.machines == 0 && work.summary == (["no machines yet"], false), "\(work.summary)")
+            work.know([], unsettled: ["odd:22"], remembered: { _ in nil })
+            check(work.machines == 1 && work.summary == (["1 key to check"], true), "\(work.summary)")
+            work.know([home], unsettled: ["odd:22"], remembered: { _ in nil })
+            _ = work.answer(list([terminal("h:1:1", "a")]), to: work.ask(home), at: noon)
+            check(work.machines == 2 && work.count == (1, false), "\(work.count)")
+            check(work.summary == (["1 key to check"], true), "\(work.summary)")
+            _ = work.answer(["error": "gone"], to: work.ask(home), at: later)
+            check(work.summary == (["1 key to check, home out of reach", "1 key to check, 1 did not answer"], true), "\(work.summary)")
+        }
+
+        test("the page in a line says what is known, and no more") {
+            var work = working()
+            let (a, b) = (work.ask(home), work.ask(lab))
+            check(work.summary == (["asking 2 machines"], false), "\(work.summary)")
+            _ = work.answer(list([terminal("h:1:1", "a")], work: [open("make", 1, in: "h:1:1")]), to: a, at: noon)
+            check(work.summary == (["asking 2 machines"], false), "\(work.summary)")
+            _ = work.answer(list([]), to: b, at: noon)
+            check(work.summary == (["1 running on 2 machines"], false), "\(work.summary)")
+            // A terminal at its prompt is no work.
+            _ = work.answer(list([terminal("h:1:1", "a")]), to: work.ask(home), at: noon)
+            check(work.summary == (["nothing is running on 2 machines"], false), "\(work.summary)")
+            _ = work.answer(list([], work: [open("make", 1)], partial: true), to: work.ask(lab), at: noon)
+            check(work.summary == (["1 running, not the whole list"], false), "\(work.summary)")
+        }
+
+        test("all open work is on the page, what can be opened among what cannot, the newest first") {
+            var work = working()
+            let told = [
+                open("claude", 11, for: "Fix the redirect", session: 1), open("make", 1, session: 2, in: "h:1:1"),
+                open("codex", 5, session: 3), open("vim", 8, for: "Notes", session: 4, in: "h:3:1"),
+            ]
+            _ = work.answer(
+                list([terminal("h:2:1", "idle"), terminal("h:1:1", "build"), terminal("h:3:1", "a")], work: told),
+                to: work.ask(home), at: noon)
+            check(lines(work.hosts[0]) == [
+                "make [h:1:1]", "codex (~/kajo · 5h)", "Notes [h:3:1]", "Fix the redirect (claude · ~/kajo · 11h)", "idle [h:2:1]",
+            ], "\(lines(work.hosts[0]))")
+            check(work.hosts[0].note.isEmpty && work.count.shown == 5, "\(work.hosts[0].note), \(work.count)")
+            // Only what can be opened is swiped through, in the page's order.
+            check(work.round.stops.map(\.handle) == ["h:1:1", "h:3:1", "h:2:1"], "\(work.round.stops)")
+        }
+
+        test("two pieces of work in one terminal are both shown, and both open it") {
+            var work = working()
+            let told = [open("claude", 1, for: "Fix", in: "h:1:1"), open("claude", 2, for: "Review", in: "h:1:1")]
+            _ = work.answer(list([terminal("h:1:1", "a")], work: told), to: work.ask(home), at: noon)
+            check(lines(work.hosts[0]) == ["Fix [h:1:1]", "Review (claude · ~/kajo · 2h) [h:1:1]"], "\(lines(work.hosts[0]))")
+            check(work.round.stops.map(\.handle) == ["h:1:1"], "one terminal, one stop: \(work.round.stops)")
+        }
+
+        test("only a whole list says that a terminal is at its prompt") {
+            func word(_ row: [String: Any], work told: Any, partial: Bool) -> String {
+                let read = Listing.read(["list": ["terminals": [row], "work": told, "partial": partial, "warnings": []]])
+                let seen = Seen(rows: read.rows, whole: read.whole, at: noon, windows: read.windows)
+                return seen.word(seen.rows[0])
+            }
+            let row = terminal("h:1:1", "a")
+            check(word(row, work: [], partial: false) == "prompt", "whole")
+            check(word(row, work: [], partial: true) == "open", "its work may be what is missing")
+            check(word(row, work: ["x"], partial: false) == "open", "an entry that cannot be read may be its work")
+            check(word(row, work: NSNull(), partial: false) == "running", "the machine does not tell")
+            check(word(row, work: [["terminal": "h:1:1"]], partial: true) == "running", "work in it")
+        }
+
+        test("work that cannot be read is counted, and the machine is not called idle") {
+            var work = working()
+            _ = work.answer(list([]), to: work.ask(lab), at: noon)
+            for told in [["x"], [NSNull(), 7]] as [[Any]] {
+                _ = work.answer(list([], work: told), to: work.ask(home), at: noon)
+                let note = work.hosts[0].note
+                check(note.hasPrefix("\(told.count) more ") && !note.contains("Nothing is open"), note)
+                check(!work.count.whole, "\(work.count)")
+            }
+        }
+
+        test("work that no terminal in the list has is shown as work in a window") {
+            var work = working()
+            _ = work.answer(list([], work: [open("make", 1, in: "h:9:9")]), to: work.ask(home), at: noon)
+            check(lines(work.hosts[0]) == ["make (~/kajo · 1h)"], "\(lines(work.hosts[0]))")
+        }
+
+        test("what work opened for itself is named with the one on the page, and nothing is lost") {
+            let shown = { @MainActor (told: [[String: Any]]) -> [String] in
+                var work = working()
+                _ = work.answer(list([], work: told), to: work.ask(home), at: noon)
+                return lines(work.hosts[0])
+            }
+            let nested = [open("make", 0, session: 3, within: 2), open("nvim", 1, session: 2, within: 1), open("xterm", 2, session: 1)]
+            check(shown(nested) == ["xterm (~/kajo · 2h · opened make, nvim)"], "\(shown(nested))")
+            let own = shown([open("codex", 1, for: "Review", session: 2, within: 1), open("claude", 2, session: 1)])
+            check(own == ["Review (codex · ~/kajo · 1h)", "claude (~/kajo · 2h)"], "\(own)")
+            check(shown([open("make", 1, session: 2, within: 7)]) == ["make (~/kajo · 1h)"], "its opener has ended")
+            check(shown([open("a", 1, session: 1, within: 2), open("b", 2, session: 2, within: 1)]).count == 2, "a circle")
+        }
+
+        test("a machine that does not say what is open is not called idle, and one that does can be") {
+            var work = working()
+            _ = work.answer(list([]), to: work.ask(lab), at: noon)
+            var old = list([terminal("h:1:1", "build")])
+            var said = old["list"] as! [String: Any]
+            for silent in [nil, NSNull()] as [Any?] {
+                said["work"] = silent
+                old["list"] = said
+                _ = work.answer(old, to: work.ask(home), at: noon)
+                let host = work.hosts[0]
+                check(host.seen?.windows == nil && host.note.contains("Update Kajo there"), "\(host)")
+                check(host.seen?.rows.count == 1 && !work.count.whole, "\(work.count)")
+            }
+            _ = work.answer(list([]), to: work.ask(home), at: noon)
+            check(work.hosts[0].note == "Nothing is open on this machine." && work.count.whole, "\(work.hosts[0])")
+            _ = work.answer(list([], work: [open("make", 1)]), to: work.ask(home), at: noon)
+            check(work.hosts[0].note.isEmpty, work.hosts[0].note)
+        }
+
+        test("work of which its machine knows little is shown with what it knows") {
+            var work = working()
+            let hidden: [String: Any] = ["program": NSNull(), "intent": NSNull(), "directory": "/srv", "since": NSNull(), "session": 4]
+            let odd: [String: Any] = ["program": "a\u{1b}[2J\u{202e}b", "intent": 7, "since": "x", "session": 5]
+            _ = work.answer(list([], work: [hidden, odd, "x", open("make", 1)]), to: work.ask(home), at: noon)
+            let drawn = lines(work.hosts[0])
+            check(drawn == ["make (~/kajo · 1h)", "A program of another user (/srv)", "a[2Jb ()"], "\(drawn)")
+            func age(_ seconds: Double) -> String { Doing(since: noon).age(noon.addingTimeInterval(seconds)) }
+            check([-5, 59, 60, 7200, 86_400].map(age) == ["just now", "just now", "1m", "2h", "1d"], "ages")
+        }
+
+        test("work is remembered with its machine, and a list from before this is still read") {
+            let seen = Seen(rows: [], whole: true, at: noon, windows: [Doing(intent: "Fix it", program: "claude", since: noon, key: "1")])
+            let back = try! JSONDecoder().decode(Seen.self, from: JSONEncoder().encode(seen))
+            check(back == seen, "\(back)")
+            let before = #"{"rows":[{"handle":"h:1:1","name":"a","state":"running","folder":"","project":""}],"whole":true,"at":0}"#
+            let old = try? JSONDecoder().decode(Seen.self, from: Data(before.utf8))
+            check(old?.rows.count == 1 && old?.windows == nil, "\(String(describing: old))")
+        }
+
+        test("the running come first and the order does not depend on the machine's") {
+            let rows = [
+                terminal("h:4:1", "b", "stopped"), terminal("h:3:1", "build", at: "/z"), terminal("h:9:1", "x", "unknown"),
+                terminal("h:2:1", "Build", at: "/a"), terminal("h:5:1", "a", "child-exited"), terminal("h:6:1", "build", at: "/a"),
+            ]
+            let orders = [rows, rows.reversed()].map { rows -> [String] in
+                var work = working()
+                _ = work.answer(list(rows), to: work.ask(home), at: noon)
+                return work.hosts[0].seen!.rows.map(\.handle)
+            }
+            check(orders[0] == ["h:2:1", "h:6:1", "h:3:1", "h:5:1", "h:9:1", "h:4:1"], "\(orders[0])")
+            check(orders[0] == orders[1], "\(orders[1])")
+        }
+
+        test("a terminal says where it works in few words, and never more than its state") {
+            func row(_ folder: String, _ project: String = "", _ state: String = "running") -> Listed {
+                Listed(handle: "h", name: "n", state: state, folder: folder, project: project)
+            }
+            check(row("/home/ada/kajo").place(for: "ada") == "~/kajo", "Linux home")
+            check(row("/Users/ada").place(for: "ada") == "~", "Mac home")
+            check(row("/home/adam/kajo").place(for: "ada") == "/home/adam/kajo", "someone else's home")
+            check(row("/home/ada/kajo", "kajo").place(for: "ada") == "~/kajo", "said twice")
+            check(row("/srv/x", "kajo").place(for: "ada") == "/srv/x · kajo", "project left out")
+            check(row("", "kajo").place(for: "ada") == "kajo" && row("").place(for: "ada").isEmpty, "no folder")
+            check(row("/", "", "unknown").word == "no answer", "unknown was given a meaning")
+            check(row("/", "", "child-exited").word == "ended" && row("/", "", "novel").word == "novel", "other states")
+        }
+
+        test("folders and projects are read as plain bounded text") {
+            let read = Listing.read(list([["handle": "h", "cwd": "/a\u{1b}[2J" + String(repeating: "x", count: 900), "project": 7]]))
+            check(read.rows[0].folder.hasPrefix("/a[2Jx") && read.rows[0].folder.count == 300, read.rows[0].folder)
+            check(read.rows[0].project.isEmpty, read.rows[0].project)
+        }
+
+        test("remembered lists survive a restart and go with their machine") {
+            let storage = MemoryMachineStorage()
+            let store = memoryMachineStore(storage)
+            let seen = Seen(rows: [Listed(handle: "h:1:1", name: "build", state: "running", folder: "/x")], whole: true, at: noon)
+            try! store.keepSeen(seen, of: home)
+            check(store.seen(home) == nil, "remembered a machine that is not saved")
+            try! store.pin(home)
+            try! store.pin(lab)
+            try! store.keepSeen(seen, of: home)
+            try! store.keepSeen(seen, of: lab)
+            check(memoryMachineStore(storage).seen(home) == seen, "lost at a restart")
+            // A failure is not hidden, and leaves the machine there to try again.
+            storage.failingKey = MachineStore.seenKey
+            check((try? store.forget(home)) == nil && (try! store.all()).contains(home), "failure was hidden")
+            storage.failingKey = nil
+            try! store.forget(home)
+            check(!String(decoding: storage.values[MachineStore.seenKey]!, as: UTF8.self).contains("home:22"), "names kept")
+            check(store.seen(lab) == seen, "another machine's list went too")
+            try! store.forget(lab)
+            check(storage.values[MachineStore.seenKey] == nil, "an empty memory kept")
+            // It is only a copy: a broken one is no list, not an error.
+            storage.values[MachineStore.seenKey] = Data("bad".utf8)
+            try! store.pin(home)
+            check(store.seen(home) == nil, "broken memory")
+            try! store.keepSeen(seen, of: home)
+            check(store.seen(home) == seen, "not written over")
         }
 
         print(failures == 0 ? "phone logic: all passed" : "phone logic: \(failures) failed")

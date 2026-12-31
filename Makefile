@@ -123,9 +123,14 @@ PHONE_BINDING = $(CARGO_TARGET_DIR)/$(PHONE_RUST_$(PHONE_FOR))/release/libkajo_c
 .PHONY: phone-app phone-device
 # Screen decoding and the composer's decisions: no simulator and no host.
 PHONE_LOGIC = Experiments/PersistentTerminal/client-app/Screen.swift \
+	Experiments/PersistentTerminal/client-app/GridText.swift \
 	Experiments/PersistentTerminal/client-app/SessionEvent.swift \
 	Experiments/PersistentTerminal/phone-app/MachineStore.swift \
 	Experiments/PersistentTerminal/phone-app/Composing.swift \
+	Experiments/PersistentTerminal/phone-app/Work.swift \
+	Experiments/PersistentTerminal/phone-app/Reading.swift \
+	Experiments/PersistentTerminal/phone-app/Above.swift \
+	Experiments/PersistentTerminal/phone-app/TypeSize.swift \
 	Experiments/PersistentTerminal/phone-app/ComposingTests.swift
 .PHONY: phone-logic-test
 phone-logic-test:
@@ -164,10 +169,18 @@ phone-app: $(if $(filter simulator,$(PHONE_FOR)),phone-logic-test)
 		Experiments/PersistentTerminal/phone-app/MachineStore.swift \
 		Experiments/PersistentTerminal/phone-app/SSH.swift \
 		Experiments/PersistentTerminal/phone-app/Home.swift \
+		Experiments/PersistentTerminal/phone-app/Work.swift \
 		Experiments/PersistentTerminal/phone-app/AddMachine.swift \
 		Experiments/PersistentTerminal/phone-app/Terminals.swift \
 		Experiments/PersistentTerminal/phone-app/Attachment.swift \
 		Experiments/PersistentTerminal/phone-app/Watch.swift \
+		Experiments/PersistentTerminal/phone-app/Runway.swift \
+		Experiments/PersistentTerminal/phone-app/Reading.swift \
+		Experiments/PersistentTerminal/phone-app/Above.swift \
+		Experiments/PersistentTerminal/phone-app/TypeSize.swift \
+		Experiments/PersistentTerminal/phone-app/AboveView.swift \
+		Experiments/PersistentTerminal/phone-app/TextPage.swift \
+		Experiments/PersistentTerminal/client-app/GridText.swift \
 		Experiments/PersistentTerminal/phone-app/Composing.swift \
 		Experiments/PersistentTerminal/phone-app/Dictation.swift \
 		Experiments/PersistentTerminal/client-app/SessionEvent.swift \
@@ -179,7 +192,7 @@ phone-app: $(if $(filter simulator,$(PHONE_FOR)),phone-logic-test)
 	cp Experiments/PersistentTerminal/phone-app/fonts/Geist-Variable.ttf \
 		Experiments/PersistentTerminal/phone-app/fonts/GeistMono-Variable.ttf \
 		Experiments/PersistentTerminal/phone-app/fonts/OFL.txt $(PHONE_APP).new/
-	cp assets/branding/kajo-512.png $(PHONE_APP).new/
+	sips -z 512 512 assets/branding/kajo-master.png --out $(PHONE_APP).new/kajo-512.png >/dev/null
 	sips -z 120 120 assets/branding/kajo-square-1024.png --out $(PHONE_APP).new/AppIcon60x60@2x.png >/dev/null
 	sips -z 180 180 assets/branding/kajo-square-1024.png --out $(PHONE_APP).new/AppIcon60x60@3x.png >/dev/null
 	@out=$$(nm -u $(PHONE_APP).new/KajoPhone); rc=$$?; \
@@ -204,6 +217,7 @@ phone-device: phone-logic-test
 .PHONY: phone-test
 phone-test: phone-app
 	@test -n "$(KAJO_VT_LIB_DIR)" || { echo 'Provision .build/persistent-vt with the verified engine first.' >&2; exit 2; }
+	$(CARGO) build --locked --bin kajo
 	$(CARGO) test --locked --manifest-path Experiments/PersistentTerminal/Cargo.toml --test lifecycle -- --ignored --nocapture the_phone_app
 
 # The client core (docs/platform-boundary.md): its tests pass, it builds for iOS, and it
@@ -257,6 +271,7 @@ OS = $(shell uname -s)
 ARCH = $(shell uname -m)
 # The one version, from Cargo.toml; archives and packages are named with it.
 VERSION = $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+ARCHIVE_SUFFIX =
 # Distribution builds name their packaged Rust, such as cargo-1.97.
 CARGO ?= cargo
 PREFIX ?= $(HOME)/.local
@@ -291,6 +306,8 @@ DESKTOP_TEST = LD_LIBRARY_PATH="$(LINUX_DIR)" $(CARGO) test
 build: ghostty-desktop
 else ifeq ($(KAJO_ENGINE),vte)
 LINUX_DIR = $(abspath .build)
+# Only the default build carries the plain archive name.
+ARCHIVE_SUFFIX = $(if $(filter ghostty,$(QUALIFIED_ENGINE)),-vte)
 DESKTOP_FEATURE = linux-desktop
 DESKTOP_TEST = $(CARGO) test
 build: $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN) .build/kajo-desktop
@@ -315,10 +332,14 @@ ghostty-library:
 
 ghostty-desktop: ghostty-library $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN)
 	$(CARGO) rustc --locked --release --features ghostty-pane --bin kajo-desktop -- $(GHOSTTY_RPATH)
-	$(CARGO) rustc --locked --release --manifest-path Experiments/PersistentTerminal/Cargo.toml --bin kajo-host -- $(GHOSTTY_RPATH)
+	KAJO_VT_BESIDE_APP=1 $(CARGO) rustc --locked --release --manifest-path Experiments/PersistentTerminal/Cargo.toml --bin kajo-host -- $(GHOSTTY_RPATH)
 	install -d "$(GHOSTTY_DESKTOP)"
 	install -m 755 "$(CARGO_TARGET_DIR)/release/kajo-desktop" "$(CARGO_TARGET_DIR)/release/kajo-host" $(CLI) $(GIT_PLUGIN) $(WORKFLOW_PLUGIN) "$(GHOSTTY_DESKTOP)/"
 	install -m 755 "$(KAJO_VT_LIB_DIR)/libghostty-vt.so" "$(GHOSTTY_DESKTOP)/libghostty-vt.so.1"
+	@for program in kajo-desktop kajo-host; do \
+		folders=$$(readelf -d "$(GHOSTTY_DESKTOP)/$$program" | sed -n 's/.*R[UN]*PATH.*\[\(.*\)\]/\1/p'); \
+		test "$$folders" = '$$ORIGIN:$$ORIGIN/../lib/kajo' || { \
+		echo "$$program looks for the engine in '$$folders', not only beside itself" >&2; exit 1; }; done
 
 run-ghostty: ghostty-desktop
 	install -d -m 700 "$(GHOSTTY_DESKTOP)/profile"
@@ -345,19 +366,12 @@ endif
 	done
 	install -m 644 LICENSE "$(PREFIX)/share/doc/kajo/"
 
-# What is released has VTE until a package with the engine in it is approved (#106).
-# Ask for one by name: make KAJO_ENGINE=ghostty package.
-ifeq ($(origin KAJO_ENGINE),file)
-package:
-	$(MAKE) KAJO_ENGINE=vte package
-else
 package: build
 	@set -e; stage=$$(mktemp -d "$(abspath .build)/package.XXXXXX"); \
 		trap 'rm -rf "$$stage"' EXIT; \
 		$(MAKE) install PREFIX="$$stage"; \
 		tar -czf "$$stage/kajo.tar.gz" -C "$$stage" bin share $(if $(filter ghostty,$(KAJO_ENGINE)),lib); \
-		mv "$$stage/kajo.tar.gz" ".build/kajo-$(VERSION)-linux-$(ARCH)$(if $(filter ghostty,$(KAJO_ENGINE)),-ghostty).tar.gz"
-endif
+		mv "$$stage/kajo.tar.gz" ".build/kajo-$(VERSION)-linux-$(ARCH)$(ARCHIVE_SUFFIX).tar.gz"
 
 test-core test:
 	$(CARGO) test --locked --lib --test git_plugin --test contract --test plugin_host
@@ -365,8 +379,12 @@ test-core test:
 test-desktop: build
 	$(DESKTOP_TEST) --locked --release --features $(DESKTOP_FEATURE) --test desktop
 
+# The terminal probes send X11 keys and clicks, so they get a display of their own and stay
+# off the desktop, also under Wayland. TEST_DISPLAY= uses the display that is there.
+TEST_SCREEN ?= 1280x1024x24
+TEST_DISPLAY ?= env -u WAYLAND_DISPLAY xvfb-run -a -s "-screen 0 $(TEST_SCREEN)"
 test-terminal: build
-	$(DESKTOP_TEST) --locked --release --features $(DESKTOP_FEATURE) --bin kajo-desktop --test terminal
+	$(TEST_DISPLAY) env GDK_BACKEND=x11 $(DESKTOP_TEST) --locked --release --features $(DESKTOP_FEATURE) --bin kajo-desktop --test terminal
 
 GHOSTTY ?= ghostty
 .PHONY: compare-terminal probe-typing probe-views
@@ -384,14 +402,13 @@ KAJO_ENGINE ?= $(QUALIFIED_ENGINE)
 ifeq ($(KAJO_ENGINE),ghostty)
 MAC_DIR = .build/ghostty
 MAC_TOOLS = kajo kajo-git kajo-workflow kajo-host
-MAC_SUFFIX =
 VENDOR_SYNC = --sync Experiments/PersistentTerminal/Cargo.toml
 build: desktop
 else ifeq ($(KAJO_ENGINE),swiftterm)
 MAC_DIR = .build
 MAC_TOOLS = kajo kajo-git kajo-workflow
 # Only the default build carries the plain archive name.
-MAC_SUFFIX = $(if $(filter ghostty,$(QUALIFIED_ENGINE)),-swiftterm)
+ARCHIVE_SUFFIX = $(if $(filter ghostty,$(QUALIFIED_ENGINE)),-swiftterm)
 build: $(APP_EXECUTABLE) $(CLI)
 else
 $(error Set KAJO_ENGINE to swiftterm or ghostty)
@@ -404,7 +421,7 @@ mac-pane: $(APP_EXECUTABLE) persistent
 	$(CARGO) rustc --release --locked --manifest-path Experiments/PersistentTerminal/Cargo.toml --lib --crate-type staticlib
 	xcrun swiftc -target $(TARGET) -swift-version 5 -warnings-as-errors -O -whole-module-optimization -D KAJO_NATIVE \
 		-I include -I "$(SWIFT_BUILD)/release" -import-objc-header $(PANE_DIR)/pane.h \
-		$(MAC_SOURCES) $(PANE_DIR)/*.swift Experiments/PersistentTerminal/client-app/Screen.swift \
+		$(MAC_SOURCES) $(PANE_DIR)/*.swift Experiments/PersistentTerminal/client-app/GridText.swift Experiments/PersistentTerminal/client-app/Screen.swift \
 		"$(SWIFT_BUILD)/release/SwiftTerm.o" "$(RUST_CORE)" "$(CARGO_TARGET_DIR)/release/libkajo_host.a" \
 		-o .build/kajo-mac-pane
 
@@ -468,7 +485,7 @@ typecheck-swift:
 	xcrun swiftc -target $(TARGET) -swift-version 5 -warnings-as-errors -typecheck -I include \
 		-I "$$(xcrun swift build --scratch-path "$(SWIFT_BUILD)" --disable-automatic-resolution --show-bin-path)" \
 		-D KAJO_NATIVE -import-objc-header $(PANE_DIR)/pane.h $(MAC_SOURCES) \
-		$(PANE_DIR)/*.swift Experiments/PersistentTerminal/client-app/Screen.swift
+		$(PANE_DIR)/*.swift Experiments/PersistentTerminal/client-app/GridText.swift Experiments/PersistentTerminal/client-app/Screen.swift
 
 test-core: .build/kajo-tests
 	.build/kajo-tests --core-only
@@ -532,10 +549,10 @@ package: build
 	@set -e; archive=$$(mktemp "$(abspath .build)/package.XXXXXX"); \
 		trap 'rm -f "$$archive"' EXIT; \
 		COPYFILE_DISABLE=1 tar --no-xattrs -czf "$$archive" -C $(MAC_DIR) Kajo.app $(MAC_TOOLS); \
-		mv "$$archive" ".build/kajo-$(VERSION)-macos-$(ARCH)$(MAC_SUFFIX).tar.gz"
+		mv "$$archive" ".build/kajo-$(VERSION)-macos-$(ARCH)$(ARCHIVE_SUFFIX).tar.gz"
 
 # The pane's text and places need no window.
-GRID_SOURCES = $(PANE_DIR)/GridText.swift Experiments/PersistentTerminal/client-app/Screen.swift
+GRID_SOURCES = Experiments/PersistentTerminal/client-app/GridText.swift $(PANE_DIR)/PaneTheme.swift $(PANE_DIR)/KeyboardLayout.swift Experiments/PersistentTerminal/client-app/Screen.swift
 .build/kajo-tests: $(CORE_SOURCES) $(GRID_SOURCES) Tests/main.swift include/kajo.h include/module.modulemap $(RUST_CORE) $(GIT_PLUGIN) Makefile
 	mkdir -p .build
 	xcrun swiftc -target $(TARGET) -warnings-as-errors -I include $(CORE_SOURCES) $(GRID_SOURCES) Tests/main.swift "$(RUST_CORE)" -o $@
@@ -547,7 +564,7 @@ cli: $(CLI)
 # network (Copr, Launchpad): .build/kajo-$(VERSION).tar.gz.
 source:
 	mkdir -p .build
-	CARGO="$(CARGO)" packaging/source.sh "$(VERSION)" "$(abspath .build)/kajo-$(VERSION)$(MAC_SUFFIX).tar.gz" $(VENDOR_SYNC)
+	CARGO="$(CARGO)" packaging/source.sh "$(VERSION)" "$(abspath .build)/kajo-$(VERSION)$(ARCHIVE_SUFFIX).tar.gz" $(VENDOR_SYNC)
 
 $(CLI): $(RUST_SOURCES) Makefile
 	mkdir -p .build

@@ -11,6 +11,7 @@ view beside it, and focus stays where you were typing. Local only: no
 account, no daemon, no cloud. Agents are welcome, never required.
 
 [Install](#install) · [Try it](#try-it-in-one-minute) · [What it does](#what-it-does) ·
+[Salomoniko](#salomoniko-one-terminal-several-screens) ·
 [Instruments](#instruments--plugins) · [Agents](#agent-workflows) · [Philosophy](#philosophy) ·
 [Contributing](#contributing)
 
@@ -46,8 +47,8 @@ The rest is in the palette, and in [all shortcuts](docs/shortcuts.md).
 
 ## What it does
 
-- **A terminal first.** Ghostty's engine on macOS and VTE in the Linux packages.
-  Tabs and splits are independent shells that start where you are. Font, size,
+- **A terminal first.** Ghostty's engine on macOS and Linux. Tabs and splits
+  are independent shells that start where you are. Font, size,
   cursor and theme preview live on open panes, and find searches scrollback.
   [Workspaces](docs/workspaces.md) jumps between live shells and reopens
   saved layouts.
@@ -74,6 +75,43 @@ The rest is in the palette, and in [all shortcuts](docs/shortcuts.md).
 | **Kajo Paper.** The same scene, printed. | **The palette** floats over the terminal and is ready to type in. |
 
 *Screens are real Kajo windows with disposable demo repositories.*
+
+## Salomoniko: one terminal, several screens
+
+![A large terminal prompt points into a round portrait of the actor Reuven Bar-Yotam, printed in dots, one half yellow and one half red. Beside it, a yellow half circle on blue and a red cursor.](assets/branding/salomoniko/salomoniko.png)
+
+*A tribute to* Salomonico *(1972), Alfred Steinhardt's film about a worker in the
+port of Tel Aviv, played by Reuven Bar-Yotam. The shapes are Bauhaus, like the city.
+Photo: Fritz Cohen, 1970, National Photo Collection of Israel, [public domain](https://commons.wikimedia.org/wiki/File:Reuven_Bar_Yotam,_1970.jpg).*
+
+Salomoniko is the idea behind Kajo 0.3.0: the work stays up while you change
+screens. A window is only a view. Close it, sit down somewhere else, and carry on
+in the same terminal.
+
+- **The load is not put down.** A lasting shell runs in a small process of its
+  own. It goes on when its tab or Kajo closes. It does not survive a restart
+  of the computer, and Kajo does not pretend that it did.
+- **Looking disturbs nobody.** Another screen shows the terminal as it is now. It
+  does not take the keyboard or change the size.
+- **One carries, the others watch.** One screen types at a time. Taking over is
+  something you do on purpose, never something that happens to you by a stray key.
+- **The same terminal, or it says so.** Each run has an identity of its own. A new
+  shell with an old name is never shown as the old one.
+- **Sent, refused, or not known.** When a connection breaks as you send a line,
+  the phone app says that it may have been sent. It never sends it again by itself.
+- **Your machines, your SSH.** There is no server between them and no account.
+
+An ordinary tab is still an ordinary shell and needs none of this. Until 0.3.0 is
+released, what follows needs a build from source; the downloads are 0.2.1.
+
+| Where | Today |
+| --- | --- |
+| Linux app | **New Lasting Shell** and **Open Lasting Shell** in the palette ([how they work](docs/terminal.md#lasting-shells-in-the-linux-app)) |
+| Command line, macOS and Linux | `kajo terminal new`, `list` and `attach`, also over SSH to a Linux host. [Experimental](docs/persistent-v0/README.md) |
+| Phone | An experimental iPhone app, built from source. [The design](docs/mobile-companion.md) |
+| macOS app | Not in the app's own menus yet; use the command line |
+
+[The design behind it](docs/salomoniko.md) · [When is it the same terminal?](docs/execution-backbone.md)
 
 ## Install
 
@@ -243,6 +281,11 @@ For a review, `kajo review 'Two tests passed'` puts the tool's summary,
 the live worktree diff, and the originating terminal in one Return entry.
 You can [attach a saved diagnostic](docs/return.md#leave-a-review-in-one-place).
 
+**Open Work** shows what runs in the terminals of this machine
+and of each one you added with `kajo machine add NAME`, over your own SSH.
+[Open work, on every machine](docs/workspaces.md#open-work-on-every-machine)
+says what it reads.
+
 The bundled **Workflow** plugin adds a command for each of these tools it
 finds. **Toimija: Work**, pinned beside **Git Graph**, shows where the work
 is: every branch in progress against the remote's default branch, drawn as
@@ -281,16 +324,15 @@ not permission to run it.
 ![Native Kajo connects a terminal to a local shell and worktree. The CLI sends inspections to the Rust core over a Unix socket; the core provides the native inspector model.](assets/branding/diagrams/local-machine.svg)
 
 The macOS app is Swift, and since 0.3.0 its panes are on **libghostty-vt**,
-Ghostty's terminal engine. The Linux app is Rust with **GTK 4**; its packages
-have **VTE GTK 4** as the engine. Both use the Rust core for local workspace data
+Ghostty's terminal engine. The Linux app is Rust with **GTK 4** on the same
+engine. Both use the Rust core for local workspace data
 and inspector requests. The CLI uses an [authenticated Unix socket](docs/protocol.md)
 to publish to the running app. Plugins run as separate processes.
 
-When you build from source, every pane is on libghostty-vt on
-[Linux](docs/terminal.md#ghostty-desktop-on-linux) too, as on
-[Apple silicon](docs/terminal.md#ghostty-desktop-on-macos). The workbench, CLI and native
-instruments are the same. The Linux packages have VTE until one with the engine in it is
-ready. An Intel Mac builds with SwiftTerm.
+The engine comes with Kajo on [Apple silicon](docs/terminal.md#ghostty-desktop-on-macos)
+and on [Linux](docs/terminal.md#ghostty-desktop-on-linux), in the downloads and in
+builds from source. The older engines, SwiftTerm and **VTE GTK 4**, can still be built,
+as a way back. An Intel Mac builds with SwiftTerm.
 
 Kajo has no account, network listener, daemon, or terminal recording.
 It owns the local PTYs it opens. Closing the app does not detach those
@@ -298,7 +340,7 @@ shells, and restoring a workspace does not restart commands.
 
 For an opt-in alternative, see [Persistent Terminal v0](docs/persistent-v0/README.md):
 a separate experimental host keeps a named shell alive while Kajo is closed.
-The Mac release and a build from source include that host, `kajo-host`, but nothing starts it until you ask; the Linux packages do not have it. Read the [research index](research/README.md) or the [mobile companion design](docs/mobile-companion.md) for the evidence and proposed phone experience.
+Kajo includes that host, `kajo-host`, but nothing starts it until you ask. Read the [research index](research/README.md) or the [mobile companion design](docs/mobile-companion.md) for the evidence and proposed phone experience.
 
 ## Contributing
 
@@ -309,8 +351,9 @@ it also needs the pinned [libghostty-vt archive](docs/terminal.md#ghostty-deskto
 `pkg-config`, the GTK 4 (4.14 or later) and VTE GTK 4 development packages:
 `libgtk-4-dev` and `libvte-2.91-gtk4-dev` on Ubuntu 24.04;
 `gtk4-devel` and `vte291-gtk4-devel` on Fedora. It also needs the pinned
-[libghostty-vt library](docs/terminal.md#ghostty-desktop-on-linux), which is not
-published for Linux yet: `make KAJO_ENGINE=vte build` works without it.
+[libghostty-vt library](docs/terminal.md#ghostty-desktop-on-linux), which each release
+has from 0.3.0 on. Until 0.3.0 is on the [releases page](https://github.com/yairfalse/kajo/releases),
+and without the library, use `make KAJO_ENGINE=vte build`.
 
 ```sh
 make build        # Native app and CLI under .build/
@@ -324,8 +367,8 @@ make probe-views  # Check the bundled overview views and save demo images
                   # to .build/views/ (macOS; personal views are opt-in)
 ```
 
-Use `make test-terminal` on macOS. On Linux, use
-`xvfb-run -a make test-terminal` with Xvfb, xdotool, setxkbmap, zsh, and Vim.
+Use `make test-terminal`. On Linux it needs
+Xvfb, xdotool, setxkbmap, zsh, and Vim, and opens no window on your desktop.
 The Linux probe exercises X11, not Wayland. See the
 [contributor guide](AGENTS.md), [terminal notes](docs/terminal.md), and
 [visual design guide](DESIGN.md).

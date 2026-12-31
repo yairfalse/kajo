@@ -50,6 +50,7 @@ final class HistoryReader: NSObject {
     private var sequence: UInt64 = 0
     private(set) var start = 0
     private var end = 0
+    private var after = 0
     private var total = 0
     private var needle = ""
     private var scanning = false
@@ -118,7 +119,7 @@ final class HistoryReader: NSObject {
     @objc private func search() { refresh(query.stringValue) }
     @objc private func reload() { refresh(query.stringValue) }
     @objc func previous() { browse(start) }
-    @objc private func next() { browse(min(total, end + 32)) }
+    @objc private func next() { browse(after) }
 
     private func browse(_ before: Int) {
         guard valid, !busy, before > 0 else { return }
@@ -169,7 +170,8 @@ final class HistoryReader: NSObject {
         valid = false
         guard page["status"] as? String == "ready",
               let cut = page["sequence"] as? NSNumber, let first = page["start"] as? Int,
-              let count = page["total"] as? Int, let rows = page["lines"] as? [String],
+              let count = page["total"] as? Int, let next = page["newer"] as? Int,
+              let rows = page["lines"] as? [String],
               let wraps = page["wraps"] as? [Bool], rows.count == wraps.count else {
             switch page["status"] as? String {
             case "empty": report("No retained rows.")
@@ -181,6 +183,7 @@ final class HistoryReader: NSObject {
         sequence = cut.uint64Value
         start = first
         end = first + rows.count
+        after = next
         total = count
         valid = true
         var output = ""
@@ -367,6 +370,8 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     private var spacing: CGFloat = 1
     /// Rows of earlier output, passed on when the shell starts and when it changes.
     private var keep: UInt32?
+    /// The colours that programs are told if they ask.
+    private var told: [UInt32]?
     private var started = false
     /// Turns of the wheel that are not a whole step yet.
     private var turned: CGFloat = 0
@@ -465,8 +470,8 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         addSubview(cover)
         guard attach == nil else { return }
         bar.scrollerStyle = .overlay
-        bar.frame = NSRect(x: bounds.width - ScrollBar.width, y: 0, width: ScrollBar.width, height: bounds.height)
-        bar.autoresizingMask = [.minXMargin, .height]
+        placeBar()
+        bar.autoresizingMask = []
         bar.isEnabled = true
         bar.isHidden = true
         bar.target = self
@@ -482,6 +487,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         var config: [String:Any] = ["program":program, "args":args, "directory":directory, "environment":environment]
         if let attach { config["attach"] = attach }
         config["keep"] = keep
+        config["theme"] = told
         started = true
         worker.start(config, view: self)
     }
@@ -636,6 +642,8 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         if keep != preferences.scrollbackLines, !telling || ask("keep", preferences.scrollbackLines) {
             keep = preferences.scrollbackLines
         }
+        let shown = [colors.foreground, colors.background, colors.cursor]
+        if told != shown, !telling || ask("theme", shown) { told = shown }
         palette = colors
         caret = switch preferences.cursor {
         case .system, .block: .block
@@ -653,10 +661,8 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     var renderedScale: CGFloat? { painted == nil ? nil : painter.scale }
     var ground: RGB { painter.theme.ground }
     func rebuild(scale: CGFloat? = nil) {
-        let theme = Theme(ground: RGB(packed: Int(palette.background))!, text: RGB(packed: Int(palette.foreground))!,
-                          cursor: RGB(packed: Int(palette.cursor))!, shape: caret)
-        painter = Painter(font: font as CTFont, scale: scale ?? window?.backingScaleFactor ?? 2, theme: theme,
-                          spacing: spacing)
+        painter = Painter(font: font as CTFont, scale: scale ?? window?.backingScaleFactor ?? 2,
+                          theme: Theme(palette, shape: caret), spacing: spacing)
         painted = nil
         needsDisplay = true
         showCursor()
@@ -747,7 +753,14 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
+        placeBar()
         resizeOwner()
+    }
+
+    /// At the right edge. AppKit does not always move a hidden view along when the pane
+    /// changes size, and then the pointer would look for the bar in vain.
+    private func placeBar() {
+        bar.frame = NSRect(x: bounds.width - ScrollBar.width, y: 0, width: ScrollBar.width, height: bounds.height)
     }
 
     func hostNotice(_ message: String) {
@@ -875,9 +888,9 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
 
     private func type(_ text: String, paste: Bool = false) {
         guard !text.isEmpty else { return }
-        guard text.utf8.count <= (paste ? 8186 : 8192), !paste || text.unicodeScalars.allSatisfy({
-            $0.properties.generalCategory != .control || "\n\r\t".unicodeScalars.contains($0)
-        }) else { NSSound.beep(); return }
+        // A shell here takes as long a paste as on Linux (LOCAL_PASTE), a host what one request
+        // holds. The engine makes a space of what would act as a key.
+        guard text.utf8.count <= (!paste ? 8192 : attach == nil ? 16 << 20 : 8186) else { NSSound.beep(); return }
         let queued = if !paste, let pressing {
             press(pressing, input: text)
         } else {
@@ -991,12 +1004,14 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     }
 
     /// What Option with a character key sends after Escape. Nil if it is how this keyboard
-    /// layout types an ASCII character, such as [ on a German one.
+    /// layout types an ASCII character, such as [ on a German one, or ~ with a space after it.
     private func meta(_ event: NSEvent) -> String? {
         func ascii(_ text: String?) -> String? {
             text.flatMap { $0.utf8.count == 1 && (32..<127).contains($0.utf8.first!) ? $0 : nil }
         }
         guard ascii(event.characters) == nil else { return nil }
+        if event.characters?.isEmpty == true, let layout = KeyboardLayout.current,
+           layout.needsOption(event.keyCode, shift: event.modifierFlags.contains(.shift)) { return nil }
         // A Hebrew or Russian key: the Latin letter it has with Command.
         return ascii(event.charactersIgnoringModifiers)
             ?? ascii(event.characters(byApplyingModifiers: event.modifierFlags.intersection(.shift).union(.command)))

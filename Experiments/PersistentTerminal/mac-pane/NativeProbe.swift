@@ -369,6 +369,15 @@ extension KajoApp {
         try await wait("output for the scroll bar") { pane.content.contains("BAR42") }
         try await wait("no scroll bar for output that the view follows") { pane.bar.isHidden }
         guard pane.hitTest(edge) === pane else { throw KajoError("A hidden scroll bar takes the pointer") }
+        // AppKit can leave a hidden view behind when the pane changes size. Wherever it was, it is at the edge then.
+        let size = pane.frame.size
+        pane.bar.frame = NSRect(x: 2000, y: 0, width: ScrollBar.width, height: 9)
+        for size in [NSSize(width: size.width - 40, height: size.height - 40), size] {
+            pane.setFrameSize(size)
+            guard pane.bar.frame == NSRect(x: size.width - ScrollBar.width, y: 0, width: ScrollBar.width, height: size.height) else {
+                throw KajoError("The scroll bar is at \(pane.bar.frame) in a pane of \(size)")
+            }
+        }
         try turn(5)
         try await wait("the scroll bar") { !pane.bar.isHidden && pane.cut?.screen.scrolled == true }
         guard pane.hitTest(edge) === pane.bar, pane.bar.doubleValue > 0.9, pane.bar.doubleValue < 1, pane.bar.knobProportion < 0.2 else {
@@ -1381,6 +1390,8 @@ extension KajoApp {
         try await wait("erase before paste") { !pane.content.contains(draft) }
         pane.pasteText(from: board)
         try await wait("paste echo") { pane.content.contains(draft) }
+        try await checkLongPaste(pane, board)
+        try await checkColorAnswers(pane)
         pane.text("\u{15}printf '\\033]22;pointer\\007'\r")
         try await wait("OSC 22") { pane.shape == 3 }
         pane.text("printf '\\033]22;text\\007'\r")
@@ -1780,6 +1791,43 @@ extension KajoApp {
             throw KajoError("Disjoint patches not combined")
         }
         return (base.frame.screen, last)
+    }
+
+    /// A program that asks gets the theme's ground, and one that listens hears that it changed.
+    private func checkColorAnswers(_ pane: GhostPane) async throws {
+        var light = TerminalPreferences.defaults
+        light.theme = .light
+        let themes = [CorePalette.resolve(.defaults), CorePalette.resolve(light)]
+        defer { pane.configure(.defaults, themes[0]) }
+        // Escape cannot be read back from the screen, so only what follows it.
+        let ask = "printf '\\033]11;?\\007'; head -c 24 | tail -c 20 | head -c 19"
+        pane.text("\u{15}stty raw -echo; printf \"$TERM_PROGRAM,\"; \(ask); printf ',\\033[?2031h'; head -c 9 | tail -c 7; "
+            + "printf ,; \(ask); printf ',\\033[?2031l'; stty sane; echo\r")
+        func ground(_ theme: CorePalette) -> String {
+            let parts = [16, 8, 0].map { String(format: "%02x", (theme.background >> $0) & 255) }
+            return ";rgb:" + parts.map { $0 + $0 }.joined(separator: "/")
+        }
+        let first = "Kajo,\(ground(themes[0])),"
+        try await wait("the first answer") { pane.content.contains(first) }
+        pane.configure(light, themes[1])
+        try await wait("news of the light theme") { pane.content.contains(first + "?997;2n,\(ground(themes[1])),") }
+        print("PASS a program that asks gets the theme's colours and the name Kajo, and hears when a light theme comes")
+    }
+
+    /// More than fits in one request to a host, with an escape sequence in it.
+    private func checkLongPaste(_ pane: GhostPane, _ board: NSPasteboard) async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("kajo-paste-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let lines = String(repeating: "a line of a long log\n", count: 20_000)
+        let wanted = "\u{1b}[200~" + lines + " [201~end\u{1b}[201~"
+        pane.text("\u{15}stty raw -echo; printf '\\033[?2004hPASTE%d' $((40+2)); head -c \(wanted.utf8.count) > '\(file.path)'; "
+            + "printf '\\033[?2004l'; stty sane; printf 'PASTED%d\\n' $((40+2))\r")
+        try await wait("a program that reads a paste") { pane.content.contains("PASTE42") }
+        board.setString(lines + "\u{1b}[201~end", forType: .string)
+        pane.pasteText(from: board)
+        try await wait("a long paste") { pane.content.contains("PASTED42") }
+        guard try String(contentsOf: file, encoding: .utf8) == wanted else { throw KajoError("A long paste changed on its way") }
+        print("PASS a paste of \(lines.utf8.count) bytes arrives whole, and an escape sequence in it is text")
     }
 
     private func checkQueuedEcho(_ session: TerminalSession, _ frame: ScreenFrame, _ board: NSPasteboard) throws {

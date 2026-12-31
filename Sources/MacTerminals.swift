@@ -12,6 +12,15 @@ enum TerminalEnvironment {
         let path = (environment["PATH"] ?? "").split(separator: ":").map(String.init)
             + ["\(home)/.local/bin", "\(home)/.cargo/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
         environment["PATH"] = path.filter { seen.insert($0).inserted }.joined(separator: ":")
+        // The Dock starts Kajo without any of these, and then "ü" is two characters to a shell.
+        // The same rule as `characters` in Experiments/PersistentTerminal/src/io.rs.
+        if ["LC_ALL", "LC_CTYPE", "LANG"].allSatisfy({ (environment[$0] ?? "").isEmpty }) {
+            environment["LC_CTYPE"] = ["C.UTF-8", "en_US.UTF-8"].first {
+                guard let found = newlocale(LC_CTYPE_MASK, $0, nil) else { return false }
+                freelocale(found)
+                return true
+            }
+        }
         return environment
     }
 
@@ -292,6 +301,9 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
         }
         environment["TERM"] = "xterm-256color"
         environment["COLORTERM"] = "truecolor"
+        // Else a program sees the terminal that Kajo was started from.
+        environment["TERM_PROGRAM"] = "Kajo"
+        environment["TERM_PROGRAM_VERSION"] = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         environment["KAJO_ATTENTION_TOKEN"] = token
         environment["KAJO_PANE_TOKEN"] = paneToken
 #if KAJO_NATIVE
@@ -339,7 +351,8 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
             let size = Self.clampedFontSize(CGFloat(preferences.fontSize) + offset)
             terminal.font = preferences.font(at: size)
         }
-        if preferences.scrollbackLines != baseline.scrollbackLines {
+        // SwiftTerm starts with fewer lines than the default.
+        if previous == nil || preferences.scrollbackLines != baseline.scrollbackLines {
             terminal.changeScrollback(preferences.scrollbackLines == 0 ? nil : Int(preferences.scrollbackLines))
         }
         if preferences.lineSpacing != baseline.lineSpacing {

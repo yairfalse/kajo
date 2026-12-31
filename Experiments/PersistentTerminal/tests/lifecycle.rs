@@ -14,6 +14,8 @@ struct Peer {
     c: Child,
     w: Option<ChildStdin>,
     r: ChildStdout,
+    /// The sequence of the last frame.
+    seq: u64,
 }
 impl Drop for Peer {
     fn drop(&mut self) {
@@ -24,10 +26,13 @@ impl Drop for Peer {
 }
 impl Peer {
     fn send(&mut self, k: u8, b: &[u8]) -> R<()> {
+        self.say(k, 0, b)
+    }
+    fn say(&mut self, k: u8, seq: u64, b: &[u8]) -> R<()> {
         let w = self.w.as_mut().unwrap();
         w.write_all(b"KPT1")?;
         w.write_all(&[k])?;
-        w.write_all(&0u64.to_le_bytes())?;
+        w.write_all(&seq.to_le_bytes())?;
         w.write_all(&(b.len() as u32).to_le_bytes())?;
         w.write_all(b)?;
         w.flush()?;
@@ -52,6 +57,7 @@ impl Peer {
         let mut h = [0; 17];
         self.r.read_exact(&mut h)?;
         assert_eq!(&h[..4], b"KPT1");
+        self.seq = u64::from_le_bytes(h[5..13].try_into()?);
         let n = u32::from_le_bytes(h[13..].try_into()?) as usize;
         assert!(n <= 4194304);
         let mut b = vec![0; n];
@@ -105,6 +111,10 @@ impl Lab {
         self.relay(id, mode, "rpc")
     }
     fn relay(&self, id: &str, mode: &str, relay: &str) -> R<Peer> {
+        self.relayed(id, mode, relay, 0)
+    }
+    /// `said` is what the viewer says of itself beside its first frame.
+    fn relayed(&self, id: &str, mode: &str, relay: &str, said: u64) -> R<Peer> {
         let mut c = self
             .cmd()
             .arg(relay)
@@ -114,11 +124,14 @@ impl Lab {
             .spawn()?;
         let mut p = Peer {
             initial_bytes: 0,
+            seq: 0,
             w: c.stdin.take(),
             r: c.stdout.take().unwrap(),
             c,
         };
-        p.send(19, &serde_json::to_vec(&["attach", id, mode])?)?;
+        let attach = serde_json::to_vec(&["attach", id, mode])?;
+        let first = kajo_client_core::protocol::frame(19, said, &attach);
+        p.w.as_mut().unwrap().write_all(&first)?;
         Ok(p)
     }
     fn file(&self, name: &str) -> R<String> {
@@ -162,6 +175,377 @@ fn pane_relay_never_executes_a_queued_return_after_an_input_refusal() -> R<()> {
     next.send(INPUT, b"\x15echo ready > barrier\r")?;
     assert_eq!(l.file("barrier")?.trim(), "ready");
     assert!(!l.d.join("executed").exists());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_desk_pane_takes_a_terminal_back_without_the_keys_it_had_on_the_way() -> R<()> {
+    use kajo_client_core::protocol::{ACK, ACQUIRE, ERR, INPUT, RENEW, TAKE_OVER};
+    let l = lab("pfo")?;
+    let id = l.cli(&["create", "back", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut phone = l.attach(&id, "control")?;
+    // Opened while the phone types: shown, and said why it cannot be typed in.
+    let mut desk = l.relay(&id, "control", "pane-rpc")?;
+    assert_eq!(desk.until(ACK)?, b"observer");
+    let why = String::from_utf8(desk.until(ERR)?)?;
+    assert!(why.contains("controller busy"), "{why}");
+    // What the relay can do is still answered: a pane that waits for that would take a later
+    // refusal for the answer.
+    desk.send(FEATURES, &[])?;
+    desk.until(FEATURES)?;
+    // Asking is not enough for a pane that lost control: a key may stand before it.
+    desk.send(ACQUIRE, &[])?;
+    desk.send(INPUT, b"echo desk > early\r")?;
+    assert_eq!(desk.until(ERR)?, b"queued input not sent");
+    desk.send(ACQUIRE, TAKE_OVER)?;
+    assert_eq!(desk.until(ACK)?, b"controller");
+    desk.send(INPUT, b"echo -n desk >> typed\r")?;
+    settles_to(&l, "typed", "desk")?;
+    // The phone takes it; what the desk has on its way is dropped, and only that.
+    phone.send(RENEW, &[])?;
+    assert_eq!(phone.until(ACK)?, b"observer");
+    phone.until(ERR)?;
+    phone.send(ACQUIRE, TAKE_OVER)?;
+    assert_eq!(phone.until(ACK)?, b"controller");
+    desk.send(INPUT, b"echo -n lost >> typed")?;
+    desk.send(INPUT, b"\r")?;
+    desk.send(ACQUIRE, TAKE_OVER)?;
+    desk.send(INPUT, b"\x15echo -n back >> typed\r")?;
+    settles_to(&l, "typed", "deskback")?;
+    assert!(!l.d.join("early").exists());
+    drop(desk.w.take());
+    assert!(desk.c.wait()?.success());
+    Ok(())
+}
+
+#[test]
+fn a_lasting_shell_has_the_environment_of_whoever_asked_for_it() -> R<()> {
+    let l = lab("env")?;
+    let made = (l.cmd())
+        .envs([("SSH_AUTH_SOCK", "/run/agent"), ("MINE", "a b")])
+        .envs([("KAJO_PANE_TOKEN", "other"), ("KAJO_ATTENTION_TOKEN", "o")])
+        .envs([("SSH_CONNECTION", "1 2 3 4"), ("TMUX", "/tmp/t,1,0")])
+        .envs([("KITTY_WINDOW_ID", "3"), ("WEZTERM_PANE", "4")])
+        .envs([("WEZTERM_UNIX_SOCKET", "/tmp/w")])
+        .envs([("TERM", "dumb"), ("TERM_PROGRAM", "Other"), ("PWD", "/")])
+        .args(["create", "env", l.d.to_str().unwrap()])
+        .output()?;
+    assert!(made.status.success(), "{made:?}");
+    let id = String::from_utf8(made.stdout)?.trim().to_owned();
+    let _cleanup = Cleanup(&l, &id);
+    let mut desk = l.attach(&id, "control")?;
+    desk.send(5, b"env > seen; echo yes > done\r")?;
+    l.file("done")?;
+    let seen = l.file("seen")?;
+    let of = |name: &str| {
+        (seen.lines().filter_map(|line| line.split_once('=')))
+            .find_map(|(key, value)| (key == name).then_some(value))
+    };
+    assert_eq!(of("SSH_AUTH_SOCK"), Some("/run/agent"));
+    assert_eq!(of("MINE"), Some("a b"));
+    assert_eq!(of("TERM"), Some("xterm-256color"));
+    assert_eq!(of("TERM_PROGRAM"), Some("Kajo"));
+    assert_eq!(of("PWD"), fs::canonicalize(&l.d)?.to_str());
+    for gone in [
+        "KAJO_PANE_TOKEN",
+        "KAJO_ATTENTION_TOKEN",
+        "SSH_CONNECTION",
+        "TMUX",
+        "KITTY_WINDOW_ID",
+        "WEZTERM_PANE",
+        "WEZTERM_UNIX_SOCKET",
+    ] {
+        assert_eq!(of(gone), None, "{gone}");
+    }
+    Ok(())
+}
+
+/// What stands before the rows in an answer to a reader.
+#[cfg(target_os = "linux")]
+fn look(pane: &mut Peer, act: serde_json::Value) -> R<serde_json::Value> {
+    use kajo_client_core::protocol::LOOK;
+    pane.send(LOOK, act.to_string().as_bytes())?;
+    let answer = pane.until(LOOK)?;
+    let (length, rest) = answer.split_first_chunk().ok_or("no answer")?;
+    let head = &rest[..u32::from_le_bytes(*length) as usize];
+    Ok(serde_json::from_slice(head)?)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_desk_pane_hears_the_title_the_bell_and_the_cursor() -> R<()> {
+    use kajo_client_core::protocol::{ACK, END, ERR, INPUT, SIGNS};
+    let l = lab("pfh")?;
+    let id = l.cli(&["create", "signs", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut desk = l.relay(&id, "control", "pane-rpc")?;
+    // Beside the screens, and beside the notice that somebody else has control.
+    let hear = |desk: &mut Peer| -> R<serde_json::Value> {
+        loop {
+            if let (SIGNS, said) = desk.get()? {
+                return Ok(serde_json::from_slice(&said)?);
+            }
+        }
+    };
+    // A bell counts from when the tab is open. So by then it knows what rang before.
+    let mut first = serde_json::Value::Null;
+    loop {
+        match desk.get()? {
+            (SIGNS, said) => first = serde_json::from_slice(&said)?,
+            (ACK, _) => break,
+            _ => (),
+        }
+    }
+    assert_eq!((&first["title"], &first["bells"]), (&"".into(), &0.into()));
+    desk.send(INPUT, b"printf '\\033]2;building\\007\\007\\033[5 q'\r")?;
+    let mut said = hear(&mut desk)?;
+    while said["bells"] == 0 || said["title"] != "building" || said["shape"] != "Bar" {
+        said = hear(&mut desk)?;
+    }
+    assert_eq!(
+        (&said["bells"], &said["steady"]),
+        (&1.into(), &false.into())
+    );
+    // The shell's own number, so that a tab beside this one can start where it is.
+    let shell = said["shell"].as_u64().ok_or("no shell")?;
+    desk.send(
+        INPUT,
+        b"mkdir -p sub/way; cd sub/way; echo $$ > ../../number; pwd > ../../moved\r",
+    )?;
+    l.file("moved")?;
+    assert_eq!(l.file("number")?.trim(), shell.to_string());
+    let there = fs::read_link(format!("/proc/{shell}/cwd"))?;
+    assert_eq!(there, l.d.canonicalize()?.join("sub/way"));
+    // One that comes later learns how it stands, though it has no control.
+    let mut late = l.relay(&id, "control", "pane-rpc")?;
+    assert_eq!(hear(&mut late)?, said);
+    // It is no part of the screens' order, so both still end as they should, and know all.
+    desk.send(INPUT, b"printf '\\033]2;done\\007'; exit\r")?;
+    for pane in [&mut desk, &mut late] {
+        let mut title = String::new();
+        loop {
+            match pane.get()? {
+                (END, _) => break,
+                // The second was also told, at some point, that the first has control.
+                (ERR, why) => assert!(String::from_utf8(why)?.contains("controller busy")),
+                (SIGNS, said) => {
+                    let said: serde_json::Value = serde_json::from_slice(&said)?;
+                    title = said["title"].as_str().unwrap_or_default().into();
+                }
+                _ => (),
+            }
+        }
+        assert_eq!(title, "done");
+        drop(pane.w.take());
+        assert!(pane.c.wait()?.success());
+    }
+    // Whoever opens it after that sees the last screen, and the title that belongs to it.
+    let mut after = l.relay(&id, "control", "pane-rpc")?;
+    assert_eq!(hear(&mut after)?["title"], "done");
+    while after.get()?.0 != END {}
+    assert!(after.c.wait()?.success());
+    // The number may be another program's by now.
+    let inc = id.split(':').nth(2).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (kind, said) = raw(&l, &id, SIGNS, inc, &[0; 32], &[])?;
+        assert_eq!(kind, SIGNS, "{said}");
+        let said: serde_json::Value = serde_json::from_str(&said)?;
+        if said["shell"].is_null() {
+            break;
+        }
+        // The system can report that a program ended just after its terminal closed.
+        assert!(Instant::now() < until, "{said}");
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_desk_pane_hears_that_the_shell_ended_while_something_holds_its_terminal() -> R<()> {
+    use kajo_client_core::protocol::{END, INPUT, SIGNS};
+    let l = lab("pfq")?;
+    let id = l.cli(&["create", "held", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut desk = l.relay(&id, "control", "pane-rpc")?;
+    let said: serde_json::Value = serde_json::from_slice(&desk.until(SIGNS)?)?;
+    assert!(said["shell"].is_u64(), "{said}");
+    // From here on this side is silent, as one that only watches. The job never is.
+    let job =
+        "(trap '' HUP; for n in 1 2 3 4 5 6 7 8 9 10; do echo $n; sleep .2; done; echo x > left)";
+    desk.send(INPUT, format!("{job} & exit\r").as_bytes())?;
+    loop {
+        if let (SIGNS, said) = desk.get()? {
+            let said: serde_json::Value = serde_json::from_slice(&said)?;
+            if said["shell"].is_null() {
+                break;
+            }
+        }
+    }
+    // Before the terminal itself ended.
+    assert!(!l.d.join("left").exists());
+    desk.until(END)?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn as_many_desk_panes_as_there_can_be_leave_room_for_the_one_that_types() -> R<()> {
+    use kajo_client_core::protocol::{ACK, INPUT, SIGNS};
+    let l = lab("pfm")?;
+    let id = l.cli(&["create", "many", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut panes = Vec::new();
+    for _ in 0..12 {
+        let mut pane = l.relay(&id, "control", "pane-rpc")?;
+        // Open, and the first one has control before the next one asks. The host can also give
+        // every one of them what it follows beside the screen.
+        let (mut open, mut signs) = (false, false);
+        while !(open && signs) {
+            let kind = pane.get()?.0;
+            (open, signs) = (open || kind == ACK, signs || kind == SIGNS);
+        }
+        panes.push(pane);
+    }
+    for n in 0..3 {
+        panes[0].send(INPUT, format!("echo {n} > typed-{n}\r").as_bytes())?;
+        assert_eq!(l.file(&format!("typed-{n}"))?.trim(), n.to_string());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_desk_pane_gives_a_program_whole_keys_and_the_mouse_as_it_asks() -> R<()> {
+    use kajo_client_core::protocol::{END, ERR, HAND, INPUT, SIGNS};
+    use serde_json::json;
+    let l = lab("pfw")?;
+    let id = l.cli(&["create", "hand", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut desk = l.relay(&id, "control", "pane-rpc")?;
+    let titled = |desk: &mut Peer, title: &str| -> R<()> {
+        loop {
+            let said: serde_json::Value = serde_json::from_slice(&desk.until(SIGNS)?)?;
+            assert_eq!(said["hand"], true);
+            if said["title"] == title {
+                return Ok(());
+            }
+        }
+    };
+    titled(&mut desk, "")?;
+    let enter = json!({"Press": {"code": 36, "mods": 1, "consumed": 0, "text": "", "plain": 13,
+        "action": 1, "otherwise": {"Text": b"\r"}}});
+    let mouse = |button: u8| json!({"Mouse": {"button": button, "up": false, "x": 3, "y": 2}});
+    let hand = |desk: &mut Peer, hand: &serde_json::Value| -> R<()> {
+        desk.send(HAND, &serde_json::to_vec(hand)?)
+    };
+    let asks = "\\033[>5u\\033[?1000h\\033[?1006h\\033]2;asks\\007";
+    let leaves = "\\033[<u\\033[?1000l\\033]2;left\\007";
+    let program = format!(
+        "stty raw -echo; printf '{asks}'; head -c 16 > heard; stty sane; printf '{leaves}'\r"
+    );
+    desk.send(INPUT, program.as_bytes())?;
+    titled(&mut desk, "asks")?;
+    for event in [&enter, &mouse(35), &mouse(0)] {
+        hand(&mut desk, event)?;
+    }
+    titled(&mut desk, "left")?;
+    assert_eq!(l.file("heard")?, "\x1b[13;2u\x1b[<0;3;2M");
+    // The shell asks for neither. What comes late is Return again, and nothing.
+    desk.send(INPUT, b"echo on > typed")?;
+    for event in [&mouse(0), &mouse(64), &enter] {
+        hand(&mut desk, event)?;
+    }
+    assert_eq!(l.file("typed")?.trim(), "on");
+    // Nor does moving the mouse over a shell that ends cost the end.
+    desk.send(INPUT, b"exit\r")?;
+    let mut up = enter.clone();
+    up["Press"]["action"] = 0.into();
+    up["Press"]["otherwise"] = serde_json::Value::Null;
+    for _ in 0..50 {
+        if hand(&mut desk, &mouse(35)).is_err() || hand(&mut desk, &up).is_err() {
+            break;
+        }
+    }
+    // Nor is letting go of Return, which the shell did get, input that was lost.
+    loop {
+        match desk.get()? {
+            (END, _) => break,
+            (ERR, why) => return Err(String::from_utf8(why)?.into()),
+            _ => (),
+        }
+    }
+    let _ = hand(&mut desk, &up);
+    drop(desk.w.take());
+    while let Ok((kind, said)) = desk.get() {
+        assert_ne!(kind, ERR, "{}", String::from_utf8_lossy(&said));
+    }
+    Ok(())
+}
+
+/// Reading apart and whole keys are between a pane and its owner. A phone may not rely on them.
+#[test]
+fn another_computer_cannot_ask_for_a_reader_or_send_whole_keys() -> R<()> {
+    use kajo_client_core::protocol::{ACK, ERR, HAND, INPUT, LOOK};
+    let l = lab("pfn")?;
+    let id = l.cli(&["create", "far", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut phone = l.relay(&id, "control", "rpc")?;
+    assert_eq!(phone.until(ACK)?, b"controller");
+    for (op, data) in [(LOOK, "\"Stay\""), (HAND, "{\"Wheel\":1}")] {
+        phone.send(op, data.as_bytes())?;
+        assert_eq!(phone.until(ERR)?, b"operation denied for attachment");
+    }
+    phone.send(INPUT, b"printf on >> typed\r")?;
+    settles_to(&l, "typed", "on")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_desk_pane_reads_back_while_another_device_types() -> R<()> {
+    use kajo_client_core::protocol::{ACK, ERR, INPUT};
+    use serde_json::json;
+    let l = lab("pfl")?;
+    let id = l.cli(&["create", "read", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut phone = l.attach(&id, "control")?;
+    phone.send(INPUT, b"seq -f 'line %g.' 300; echo -n one >> typed\r")?;
+    settles_to(&l, "typed", "one")?;
+    let mut desk = l.relay(&id, "control", "pane-rpc")?;
+    assert_eq!(desk.until(ACK)?, b"observer");
+    assert!(String::from_utf8(desk.until(ERR)?)?.contains("controller busy"));
+    // At the running screen there is nothing to read apart.
+    assert_eq!(look(&mut desk, json!("Stay"))?["reading"], false);
+    let up = look(&mut desk, json!({"Place": 50 * kajo_host::ROW}))?;
+    assert_eq!(
+        (&up["reading"], &up["place"][0]),
+        (&json!(true), &json!(50))
+    );
+    let mut found = look(&mut desk, json!({"Find": ["line 7.", true]}))?;
+    while found["searching"] == true {
+        found = look(&mut desk, json!("Stay"))?;
+    }
+    assert_eq!(found["matches"]["total"], 1, "{found}");
+    look(&mut desk, json!("All"))?;
+    let copied = look(&mut desk, json!("Copy"))?["copied"].clone();
+    let copied = copied.as_str().ok_or("nothing copied")?;
+    assert!(copied.contains("line 1.\nline 2.\n") && copied.contains("line 300."));
+    // The phone still has control, and its output does not move the desk.
+    let before = look(&mut desk, json!({"Place": 50 * kajo_host::ROW}))?;
+    phone.send(INPUT, b"seq 20; echo -n two >> typed\r")?;
+    settles_to(&l, "typed", "onetwo")?;
+    let after = look(&mut desk, json!("Stay"))?;
+    assert!(after["place"][0].as_u64() >= before["place"][0].as_u64().map(|up| up + 20));
+    assert_eq!(look(&mut desk, json!({ "Home": false }))?["place"][0], 0);
+    // Nothing selected and the search closed: the running screen again, as everybody has it.
+    look(&mut desk, json!("Clear"))?;
+    let rest = look(&mut desk, json!({"Find": ["", true]}))?;
+    assert_eq!(rest["reading"], false);
+    drop(desk.w.take());
+    assert!(desk.c.wait()?.success());
     Ok(())
 }
 
@@ -411,6 +795,68 @@ fn real_owner_reattaches_to_state_rejects_observer_and_stale_control() -> R<()> 
     Ok(())
 }
 #[test]
+fn a_terminal_keeps_as_many_lines_as_it_was_told_when_it_began() -> R<()> {
+    let l = lab("phl")?;
+    let kept = |name: &str, lines: &[&str], printed: u32| -> R<(u64, String)> {
+        let mut args = vec!["create", name, l.d.to_str().unwrap()];
+        args.extend(lines);
+        let id = l.cli(&args)?;
+        let _cleanup = Cleanup(&l, &id);
+        let mut pane = l.attach(&id, "control")?;
+        // The count does not depend on how long a prompt is, or on what the shell says first.
+        let print = format!("clear; seq -f 'line-%.0f-' {printed}; echo yes > {name}\r");
+        pane.send(5, print.as_bytes())?;
+        l.file(name)?;
+        let page = || -> R<serde_json::Value> {
+            Ok(serde_json::from_str(&l.cli(&["history", &id, "0", "4"])?)?)
+        };
+        // The marker can be on disk before the owner has read the last lines.
+        let mut total = page()?["total"].as_u64().unwrap();
+        loop {
+            thread::sleep(Duration::from_millis(100));
+            let again = page()?["total"].as_u64().unwrap();
+            if std::mem::replace(&mut total, again) == again {
+                break;
+            }
+        }
+        Ok((total, page()?["lines"].to_string()))
+    };
+    // 80 columns: 512 KiB hold far less than this.
+    let (usual, _) = kept("usual", &[], 9000)?;
+    assert!((100..5000).contains(&usual), "{usual}");
+    let (told, oldest) = kept("told", &["--lines", "9500"], 9000)?;
+    assert!(told >= 8900, "{told}");
+    assert!(oldest.contains("line-1-"), "{oldest}");
+    assert_eq!(kept("none", &["--lines", "0"], 9000)?.0, 0);
+    // Viewers count lines in 16 bits, so there is an end to it, before that count is full.
+    let (most, _) = kept("most", &["--lines", "4000000000"], 70_000)?;
+    assert!((60_000..61_000).contains(&most), "{most}");
+    let here = l.d.to_str().unwrap();
+    for wrong in [
+        &["wrong", here, "--lines", ""][..],
+        &["wrong", here, "--lines", "-1"],
+        &["wrong", here, "--lines", "many"],
+        &["wrong", here, "--lines", "4294967296"],
+        // Without a number it is not the name of a project.
+        &["wrong", here, "--lines"],
+        &["wrong", here, "--lines=5"],
+        &["wrong", "--lines", "5", here],
+        &["wrong", "--lines"],
+    ] {
+        let error = l.cli(&[&["create"], wrong].concat()).unwrap_err();
+        assert!(
+            error.to_string().contains("--lines needs a number"),
+            "{wrong:?}: {error}"
+        );
+    }
+    assert!(!l.cli(&["list"])?.contains("wrong"));
+    // A name can begin alike, as that of a folder.
+    let id = l.cli(&["create", "--lines-demo", here, "--lines-too"])?;
+    let _cleanup = Cleanup(&l, &id);
+    assert!(l.cli(&["list"])?.contains("--lines-demo"));
+    Ok(())
+}
+#[test]
 fn owner_crash_is_unknown_not_exit_and_stale_handle_cannot_remove_live_resource() -> R<()> {
     let d = PathBuf::from("/tmp").join(format!("kf{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&d)?;
@@ -461,9 +907,85 @@ fn owner_crash_is_unknown_not_exit_and_stale_handle_cannot_remove_live_resource(
     l.cli(&["remove", &id, "--lost"])?;
     let new = l.cli(&["create", "crash", l.d.to_str().unwrap()])?;
     assert_ne!(new, id);
-    assert!(l.cli(&["inspect", &id]).is_err());
+    let removed = l.cli(&["inspect", &id]).unwrap_err().to_string();
+    assert!(
+        removed.contains("no terminal with this handle"),
+        "{removed}"
+    );
     l.cli(&["stop", &new])?;
     l.cli(&["remove", &new])?;
+    Ok(())
+}
+/// A stopped process, let go on when this is dropped.
+struct Frozen(i32);
+impl Frozen {
+    fn new(pid: i32) -> Self {
+        // SAFETY: a signal to an owner this test started.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+        Self(pid)
+    }
+}
+impl Drop for Frozen {
+    fn drop(&mut self) {
+        // SAFETY: as above.
+        unsafe { libc::kill(self.0, libc::SIGCONT) };
+    }
+}
+/// Name, state and what the owner said of each terminal, in the order of the list.
+fn listed(l: &Lab) -> R<Vec<(String, String, String)>> {
+    let list: serde_json::Value = serde_json::from_str(&l.cli(&["list"])?)?;
+    let word = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_owned();
+    Ok(list["terminals"]
+        .as_array()
+        .ok_or("no terminals")?
+        .iter()
+        .map(|t| (word(&t["name"]), word(&t["state"]), word(&t["observed"])))
+        .collect())
+}
+#[test]
+fn frozen_terminals_do_not_hold_up_the_list_or_change_what_it_says_of_the_rest() -> R<()> {
+    let l = lab("fz")?;
+    let dir = l.d.display().to_string();
+    let names = ["one", "two", "three", "four", "five", "six"];
+    let ids = names
+        .iter()
+        .map(|n| l.cli(&["create", n, &dir]))
+        .collect::<R<Vec<_>>>()?;
+    let _cleanup: Vec<_> = ids.iter().map(|id| Cleanup(&l, id)).collect();
+    let before = listed(&l)?;
+    assert!(before.iter().all(|t| t.1 == "running"), "{before:?}");
+    let owner = |name: &str| -> R<i32> {
+        let seen = &before.iter().find(|t| t.0 == name).ok_or("not listed")?.2;
+        let pid = seen.split(' ').find_map(|w| w.strip_prefix("owner_pid="));
+        Ok(pid.ok_or("no owner")?.parse()?)
+    };
+    // All but one: asked one after another they would take two seconds together.
+    let frozen = names[1..]
+        .iter()
+        .map(|name| Ok(Frozen::new(owner(name)?)))
+        .collect::<R<Vec<_>>>()?;
+    let asked = Instant::now();
+    let during = listed(&l)?;
+    let took = asked.elapsed();
+    assert!(took < Duration::from_millis(1500), "the list took {took:?}");
+    for (name, state, observed) in &during {
+        if name != "one" {
+            assert_eq!(
+                (state.as_str(), observed.as_str()),
+                ("unknown", ""),
+                "{name}"
+            );
+        } else {
+            assert_eq!(state, "running", "{name}");
+        }
+    }
+    let order = |t: &[(String, String, String)]| t.iter().map(|t| t.0.clone()).collect::<Vec<_>>();
+    assert_eq!(order(&during), order(&before), "the list changed its order");
+    drop(frozen);
+    wait_for("all to answer again", || {
+        listed(&l).is_ok_and(|t| t.iter().all(|t| t.1 == "running"))
+    })?;
+    println!("a list with 5 of 6 terminals frozen took {took:?}");
     Ok(())
 }
 #[test]
@@ -677,6 +1199,95 @@ fn existing_project_and_selected_return_result_when_integrated() -> R<()> {
     check
 }
 
+#[test]
+fn a_helper_without_its_kajo_still_lists_its_terminals_and_does_not_call_the_rest_empty() -> R<()> {
+    let l = lab("alone")?;
+    let bin = l.d.join("kajo-host");
+    fs::copy(&l.bin, &bin)?;
+    let ask = |args: &[&str]| -> R<(Option<i32>, String)> {
+        let cmd = l.cmd();
+        let out = Command::new(&bin)
+            .env_clear()
+            .envs(cmd.get_envs().filter_map(|(k, v)| Some((k, v?))))
+            .args(args)
+            .output()?;
+        Ok((
+            out.status.code(),
+            String::from_utf8(out.stdout)?.trim().into(),
+        ))
+    };
+    let (_, id) = ask(&["create", "alone", l.d.to_str().unwrap()])?;
+    let answer = ask(&["work"]);
+    let _ = ask(&["stop", &id]);
+    let _ = ask(&["remove", &id]);
+    let (code, answer) = answer?;
+    let open: serde_json::Value = serde_json::from_str(&answer)?;
+    assert_eq!(code, Some(4), "{open}");
+    assert!(open["work"].is_null() && open["partial"] == true, "{open}");
+    assert_eq!(open["terminals"][0]["handle"], id.as_str(), "{open}");
+    assert!(
+        open["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("update both")
+    );
+    Ok(())
+}
+
+#[test]
+fn open_work_names_the_terminal_that_shows_it_and_leaves_out_one_at_its_prompt() -> R<()> {
+    // Like the test above, it needs the Kajo core beside the helper.
+    if std::env::var_os("KPT_PROVE_PROJECT").is_none() {
+        return Ok(());
+    }
+    let l = lab("work")?;
+    let folder = l.d.join("project");
+    fs::create_dir(&folder)?;
+    let ask = |args: &[&str]| -> R<String> {
+        let out = l.cmd().args(args).output()?;
+        if !matches!(out.status.code(), Some(0 | 4)) {
+            return Err(String::from_utf8_lossy(&out.stderr).into_owned().into());
+        }
+        Ok(String::from_utf8(out.stdout)?.trim().into())
+    };
+    let busy = ask(&["create", "busy", folder.to_str().unwrap()])?;
+    let _busy = Cleanup(&l, &busy);
+    let idle = ask(&["create", "idle", folder.to_str().unwrap()])?;
+    let _idle = Cleanup(&l, &idle);
+    // In a folder of its own, so that nothing else on this machine looks like it.
+    ask(&["send", &busy, "mkdir deep && cd deep && exec sleep 600\n"])?;
+    let deep = folder.join("deep");
+    let until = Instant::now() + Duration::from_secs(20);
+    let (open, row) = loop {
+        let open: serde_json::Value = serde_json::from_str(&ask(&["work"])?)?;
+        let rows = open["work"].as_array().ok_or("no work")?;
+        let row = rows
+            .iter()
+            .find(|row| row["directory"] == deep.to_str().unwrap());
+        // `exec` replaces the shell: before that the shell itself is there.
+        if let Some(row) = row.filter(|row| row["program"] == "sleep").cloned() {
+            break (open, row);
+        }
+        if Instant::now() > until {
+            return Err(format!("never listed: {open}").into());
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(row["terminal"], busy.as_str());
+    assert!(
+        !open.to_string().contains("sleep 600"),
+        "an argument was told"
+    );
+    let rows = open["work"].as_array().unwrap();
+    assert!(rows.iter().all(|row| row["terminal"] != idle.as_str()));
+    let terminals = open["terminals"].as_array().ok_or("no terminals")?;
+    for handle in [&busy, &idle] {
+        assert!(terminals.iter().any(|row| row["handle"] == handle.as_str()));
+    }
+    assert_eq!(open["host"], busy.split(':').next().unwrap());
+    Ok(())
+}
+
 // ---- Review of pull request 46: each test below failed before its fix. ----
 
 fn lab(tag: &str) -> R<Lab> {
@@ -815,8 +1426,9 @@ fn direct_program_reads_the_terminal_reply_before_mode_encoded_input() -> R<()> 
     let mut d = kajo_host::Direct::spawn(cmd)?;
     local_frame(&mut d, "ready")?;
     d.key(b"A")?;
-    assert!(d.paste_bytes(b"x\x1b[201~").is_err());
-    assert!(d.paste_bytes(b"\xc2\x9b201~").is_err());
+    // Neither spelling of the closing marker can end the paste early.
+    assert_eq!(d.paste_bytes(b"x\x1b[201~")?, b"\x1b[200~x [201~\x1b[201~");
+    assert_eq!(d.paste_bytes(b"\xc2\x9b201~")?, b"\x1b[200~ 201~\x1b[201~");
     let paste = d.paste_bytes(b"x")?;
     send_local(&mut d, &paste)?;
     d.mouse(0, false, 2, 3)?;
@@ -866,7 +1478,11 @@ fn direct_and_lasting_shell_metrics() -> R<()> {
             .env_clear()
             .env("HOME", &l.d)
             .env("SHELL", "/bin/sh")
+            .env("KAJO_HOST_HOME", l.d.join("store"))
+            .env("PWD", &l.d)
             .env("TERM", "xterm-256color")
+            .env("COLORTERM", "truecolor")
+            .env("TERM_PROGRAM", "Kajo")
             .env("PATH", "/usr/bin:/bin")
             .env("LANG", "C.UTF-8");
         let mut d = kajo_host::Direct::spawn(cmd)?;
@@ -1254,6 +1870,183 @@ fn stop_ends_background_jobs_of_the_session_and_tells_viewers_it_ended() -> R<()
     viewer.until(15)?;
     wait_for("the background job to end", || gone(bg))?;
     l.cli(&["remove", &id])?;
+    Ok(())
+}
+
+/// A viewer that takes each screen as it comes.
+struct Watcher(Peer, kajo_client_core::wire::View);
+impl Watcher {
+    fn new(l: &Lab, id: &str) -> R<Self> {
+        let mut peer = l.open(id, "observe")?;
+        peer.until(19)?;
+        let mut grid = kajo_client_core::wire::View::default();
+        grid.apply(&peer.until(12)?)?;
+        Ok(Self(peer, grid))
+    }
+    /// Every screen up to one that says `last`, or to the end of the terminal.
+    fn screens(&mut self, last: &str) -> R<Vec<Vec<String>>> {
+        let mut seen = vec![];
+        for _ in 0..2000 {
+            let (kind, body) = self.0.get()?;
+            if kind == 15 {
+                return Ok(seen);
+            }
+            if kind == 12 {
+                self.1.apply(&body)?;
+                seen.push(kajo_client_core::view::text(&self.1));
+                if seen.last().unwrap().iter().any(|row| row.contains(last)) {
+                    return Ok(seen);
+                }
+            }
+        }
+        Err(format!("no {last}").into())
+    }
+}
+
+#[test]
+fn a_viewer_sees_only_whole_frames_of_a_program_that_marks_them() -> R<()> {
+    let l = lab("wf")?;
+    let id = l.cli(&["create", "frames", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.attach(&id, "control")?;
+    let mut watcher = Watcher::new(&l, &id)?;
+    // With a rest after each frame, and with the next one right behind it.
+    for (round, rest) in [("A", "sleep .04"), ("B", ":")] {
+        // In a script, as a shell at its prompt can print a complaint about its jobs.
+        fs::write(
+            l.d.join("frames.sh"),
+            format!(
+                "clear; for n in 1 2 3 4 5 6 7 8; do printf '\\033[?2026h\\033[HTOP%s\\n' {round}$n
+                 sleep .04; printf 'END%s\\033[?2026l' {round}$n; {rest}; done
+                 printf '\\nover{round}\\n'"
+            ),
+        )?;
+        p.send(5, b"sh frames.sh\n")?;
+        let mut whole = String::new();
+        for screen in watcher.screens(&format!("over{round}"))? {
+            if let Some(n) = screen[0].strip_prefix(&format!("TOP{round}")) {
+                assert_eq!(screen[1], format!("END{round}{n}"), "half of a frame");
+                if !whole.ends_with(n) {
+                    whole += n;
+                }
+            }
+        }
+        // A busy machine can miss one, but never the last.
+        assert!(whole.len() >= 4 && whole.ends_with('8'), "{whole}, {rest}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_frame_that_never_ends_is_shown_after_a_second_and_at_the_end() -> R<()> {
+    let l = lab("ne")?;
+    let id = l.cli(&["create", "stuck", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.attach(&id, "control")?;
+    let mut watcher = Watcher::new(&l, &id)?;
+    p.send(
+        5,
+        b"printf '\\033[?2026hst%s' uck; echo $$ > held; sleep 3\n",
+    )?;
+    l.file("held")?;
+    let begun = Instant::now();
+    watcher.screens("stuck")?;
+    let waited = begun.elapsed();
+    assert!(
+        waited > Duration::from_millis(700) && waited < Duration::from_millis(2500),
+        "{waited:?}"
+    );
+    p.send(5, b"printf '\\033[?2026hb%s' ye; exit\n")?;
+    watcher.screens("nothing says this")?;
+    let last = kajo_client_core::view::text(&watcher.1);
+    assert!(last.iter().any(|row| row.contains("bye")), "{last:?}");
+    Ok(())
+}
+
+#[test]
+fn pages_of_history_are_of_one_state_also_in_the_middle_of_a_frame() -> R<()> {
+    let l = lab("hf")?;
+    let id = l.cli(&["create", "pages", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.attach(&id, "control")?;
+    // It waits without starting a program: an interactive shell can complain about one.
+    p.send(
+        5,
+        b"seq 1 60; printf '\\033[?2026hop%s' en; read go; printf more; read go; seq 61 90; echo b > two; sleep 9\n",
+    )?;
+    wait_for("the frame", || {
+        cells_of(&l, &id).is_ok_and(|s| {
+            let rows = kajo_client_core::view::text(&s);
+            rows.iter().any(|row| row.trim_end() == "open")
+        })
+    })?;
+    // More of it, which nobody has seen: looking would show it. The owner counts what it read.
+    let read = || -> R<u64> {
+        let said = l.cli(&["inspect", &id])?;
+        let count = said
+            .split(" bytes=")
+            .nth(1)
+            .and_then(|it| it.split(' ').next());
+        Ok(count.ok_or("no count")?.parse()?)
+    };
+    let before = read()?;
+    p.send(5, b"\n")?;
+    let more = b"\r\nmore".len() as u64;
+    wait_for("the rest", || read().is_ok_and(|now| now >= before + more))?;
+    let page: serde_json::Value = serde_json::from_str(&l.cli(&["history", &id, "0", "4"])?)?;
+    let cut = page["sequence"].to_string();
+    // Nothing new came, also when the frame has taken too long.
+    for wait in [0, 1300] {
+        thread::sleep(Duration::from_millis(wait));
+        l.cli(&["history", &id, "4", "4", &cut])?;
+    }
+    p.send(5, b"\n")?;
+    l.file("two")?;
+    let next = l.cli(&["history", &id, "4", "4", &cut]);
+    let why = next.unwrap_err().to_string();
+    assert!(why.contains("history changed"), "{why}");
+    Ok(())
+}
+
+#[test]
+fn one_who_comes_in_a_frame_that_never_ends_does_not_delay_what_comes_later() -> R<()> {
+    let l = lab("ml")?;
+    let id = l.cli(&["create", "late", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.attach(&id, "control")?;
+    let mut watcher = Watcher::new(&l, &id)?;
+    p.send(
+        5,
+        b"printf '\\033[?2026hop%s' en; echo $$ > held; sleep 2; printf 'aft%s' er; echo $$ > late; sleep 9\n",
+    )?;
+    l.file("held")?;
+    cells_of(&l, &id)?;
+    l.file("late")?;
+    let begun = Instant::now();
+    watcher.screens("after")?;
+    assert!(
+        begun.elapsed() < Duration::from_millis(600),
+        "{:?}",
+        begun.elapsed()
+    );
+    Ok(())
+}
+
+#[test]
+fn one_who_comes_in_the_middle_of_a_frame_takes_nothing_from_the_others() -> R<()> {
+    let l = lab("mf")?;
+    let id = l.cli(&["create", "middle", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.attach(&id, "control")?;
+    let mut watcher = Watcher::new(&l, &id)?;
+    p.send(
+        5,
+        b"clear; printf '\\033[?2026h\\033[5;1Hfi%s\\033[9;1H' rst; echo $$ > held; sleep .5; printf '\\033[6;1Hsec%s\\033[?2026l' ond; sleep 9\n",
+    )?;
+    l.file("held")?;
+    cells_of(&l, &id)?;
+    watcher.screens("second")?;
+    assert_eq!(watcher.1.rows, cells_of(&l, &id)?.rows);
     Ok(())
 }
 
@@ -2971,6 +3764,118 @@ fn a_program_that_stops_reading_gets_a_partly_written_receipt() -> R<()> {
 }
 
 #[test]
+fn a_shell_is_told_of_utf_8_and_of_what_was_chosen_for_it() -> R<()> {
+    let l = lab("lu")?;
+    let told = |name: &str, chosen: &[(&str, &str)]| -> R<String> {
+        let made = (l.cmd().env_remove("LANG").envs(chosen.iter().copied()))
+            .args(["create", name, l.d.to_str().unwrap()])
+            .output()?;
+        let id = String::from_utf8(made.stdout)?.trim().to_owned();
+        let say = format!("echo \"$LANG|$LC_CTYPE|$LC_ALL|\" > {name}\n");
+        l.cli(&["send", &id, &say])?;
+        let told = l.file(name)?.trim().to_owned();
+        l.cli(&["stop", &id])?;
+        Ok(told)
+    };
+    // Which of the two names it is depends on the machine.
+    let none = told("none", &[])?;
+    assert!(["|C.UTF-8||", "|en_US.UTF-8||"].contains(&&*none), "{none}");
+    assert_eq!(told("all", &[("LC_ALL", "C")])?, "||C|");
+    assert_eq!(told("lang", &[("LANG", "C")])?, "C|||");
+    Ok(())
+}
+
+#[test]
+fn a_viewer_that_falls_behind_gets_the_newest_screen_next_and_the_end() -> R<()> {
+    use kajo_client_core::protocol::{ACK, ASK_SEEN, CAPS, END, JOINED, RENEW, ROWS, SEEN};
+    use kajo_client_core::session::{Event, Session};
+    let l = lab("sl")?;
+    let id = l.cli(&["create", "slow", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let mut p = l.open(&id, "observe")?;
+    let mut s = Session::default();
+    let g = s.attach();
+    // Takes in what comes until nothing does, and says how many updates that were.
+    let take = |p: &mut Peer, s: &mut Session| -> R<(usize, Option<u8>)> {
+        let (mut updates, mut last) = (0, None);
+        while p.readable(400)? {
+            let (kind, b) = p.get()?;
+            let event = s.frame(g, kind, p.seq, &b);
+            assert!(!matches!(event, Event::Lost(..)), "{event:?}");
+            updates += usize::from(matches!(kind, ROWS | JOINED));
+            if !matches!(kind, CAPS | ACK) {
+                last = Some(kind);
+            }
+            if kind == END {
+                break;
+            }
+        }
+        Ok((updates, last))
+    };
+    take(&mut p, &mut s)?;
+    p.say(RENEW, ASK_SEEN, &[])?;
+    assert_eq!(take(&mut p, &mut s)?, (0, Some(SEEN)));
+    let shows = |s: &Session, text: &str| {
+        let rows = kajo_client_core::view::text(s.replica.grid());
+        rows.iter().any(|row| row.trim_end() == text)
+    };
+    // Many updates, and the viewer is silent about them.
+    let run = "stty -echo; i=0; while [ $i -lt 60 ]; do i=$((i+1)); echo line $i; sleep .01; done; echo y > ran\n";
+    l.cmd().args(["send", &id, run]).output()?;
+    l.file("ran")?;
+    let (updates, last) = take(&mut p, &mut s)?;
+    assert!((2..60).contains(&updates), "{updates}");
+    assert_eq!(last, Some(ROWS));
+    assert!(!shows(&s, "line 60"));
+    // It hears of the newest next, in one.
+    let seen = s.seen().unwrap();
+    p.say(SEEN, seen, &[])?;
+    assert_eq!(take(&mut p, &mut s)?, (1, Some(JOINED)));
+    assert!(shows(&s, "line 60"));
+    assert!(p.seq > seen + 1, "{} after {seen}", p.seq);
+    // The last screen and the end come even if it says nothing more.
+    let run = "i=0; while [ $i -lt 30 ]; do i=$((i+1)); echo last $i; sleep .01; done; exit\n";
+    l.cmd().args(["send", &id, run]).output()?;
+    let until = Instant::now() + Duration::from_secs(8);
+    while take(&mut p, &mut s)?.1 != Some(END) {
+        assert!(Instant::now() < until, "no end");
+    }
+    assert!(shows(&s, "last 30"));
+    Ok(())
+}
+
+#[test]
+fn an_attached_view_goes_on_as_long_as_the_program_writes() -> R<()> {
+    let l = lab("lv")?;
+    let dir = l.d.display().to_string();
+    let watched = l.cli(&["create", "watched", &dir])?;
+    let _watched = Cleanup(&l, &watched);
+    let viewer = l.cli(&["create", "viewer", &dir])?;
+    let _viewer = Cleanup(&l, &viewer);
+    let store = l.d.join("store").display().to_string();
+    let attach = format!(
+        "KAJO_HOST_HOME='{store}' '{}' attach {watched} --observe\n",
+        l.bin
+    );
+    l.cmd().args(["send", &viewer, &attach]).output()?;
+    wait_for("the status line", || {
+        cells_of(&l, &viewer).is_ok_and(|s| {
+            let rows = kajo_client_core::view::text(&s);
+            rows.iter().any(|row| row.starts_with("observer"))
+        })
+    })?;
+    // Far more than the relay lets go without an answer: 150 screens of several KiB.
+    let run = "i=0; while [ $i -lt 150 ]; do i=$((i+1)); echo line $i of a program that writes; sleep .01; done\n";
+    l.cmd().args(["send", &watched, run]).output()?;
+    wait_for("the last line", || {
+        cells_of(&l, &viewer).is_ok_and(|s| {
+            let rows = kajo_client_core::view::text(&s);
+            rows.iter().any(|row| row.starts_with("line 150 of"))
+        })
+    })
+}
+
+#[test]
 fn send_says_what_happened_and_the_relay_refuses_what_it_must() -> R<()> {
     let l = lab("rs")?;
     let id = l.cli(&["create", "send", l.d.to_str().unwrap()])?;
@@ -3006,6 +3911,58 @@ fn send_says_what_happened_and_the_relay_refuses_what_it_must() -> R<()> {
     drop(holder);
     assert_eq!(submitted(&l, &id)?, 16, "nothing else was written");
     assert!(!l.d.join("observer-wrote").exists() && !l.d.join("held").exists());
+    Ok(())
+}
+
+#[test]
+fn a_line_that_the_terminal_would_cut_is_refused_until_the_program_reads_keys() -> R<()> {
+    let l = lab("ll")?;
+    let id = l.cli(&["create", "long", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let send = |text: &str| -> R<serde_json::Value> {
+        let o = l.cmd().args(["send", &id, text]).output()?;
+        Ok(serde_json::from_slice(o.stdout.trim_ascii())?)
+    };
+    send(
+        "echo a > lines; head -n 1 > short; stty raw -echo; echo b > keys; head -c 6000 > long; stty sane; echo c > end\n",
+    )?;
+    l.file("lines")?;
+    let long = "a".repeat(6000);
+    let v = send(&long)?;
+    assert_eq!(v["state"], "refused", "{v}");
+    assert_eq!(v["written"], 0, "{v}");
+    assert!(v["why"].as_str().unwrap().contains("whole lines"), "{v}");
+    // Nothing of it is in the way of what comes next, but what was sent of a line counts.
+    let part = "b".repeat(if cfg!(target_os = "macos") { 600 } else { 2100 });
+    assert_eq!(send(&part)?["state"], "written");
+    assert_eq!(send(&part)?["state"], "refused");
+    send("\n")?;
+    l.file("keys")?;
+    assert_eq!(l.file("short")?.trim(), part);
+    assert_eq!(send(&long)?["state"], "written");
+    l.file("end")?;
+    assert_eq!(l.file("long")?, long);
+    Ok(())
+}
+
+#[test]
+fn text_arrives_whole_in_a_program_that_answers_every_character() -> R<()> {
+    let l = lab("ec")?;
+    let id = l.cli(&["create", "echo", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let send = |text: &str| -> R<serde_json::Value> {
+        let o = l.cmd().args(["send", &id, text]).output()?;
+        Ok(serde_json::from_slice(o.stdout.trim_ascii())?)
+    };
+    // It reads the next character only when it could write the one before, as a shell
+    // does at its prompt.
+    send(
+        "stty raw -echo; echo a > keys; dd bs=1 count=6000 2> /dev/null && echo b > end; stty sane\n",
+    )?;
+    l.file("keys")?;
+    let v = send(&"a".repeat(6000))?;
+    assert_eq!(v["state"], "written", "{v}");
+    l.file("end")?;
     Ok(())
 }
 
@@ -3574,6 +4531,64 @@ fn a_desk_client_whose_control_lapsed_gets_a_refused_receipt_after_a_phone_takes
     assert_eq!(next_receipt(&mut phone)?.outcome, WRITTEN);
     settles_to(&l, "desk", "ab")?;
     assert_eq!(submitted(&l, &id)?, (a.len() + b.len()) as u64);
+    Ok(())
+}
+
+#[test]
+fn a_device_takes_control_only_when_asked_to_and_the_other_can_then_only_watch() -> R<()> {
+    use kajo_client_core::protocol::{ACK, ACQUIRE, ERR, RELEASE, RENEW, TAKE_OVER};
+    let l = lab("rtc")?;
+    let id = l.cli(&["create", "over", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let ready = |policy| -> R<Peer> {
+        let mut peer = l.attach(&id, policy)?;
+        peer.send(FEATURES, &[])?;
+        peer.until(FEATURES)?;
+        Ok(peer)
+    };
+    let role = |peer: &mut Peer| peer.until(ACK);
+    let mut desk = ready("control")?;
+    let mut phone = ready("interactive")?;
+    let a = b"printf a >> over\n";
+    desk.send(SUBMIT, &submission(1, a))?;
+    assert_eq!(next_receipt(&mut desk)?.outcome, WRITTEN);
+    // Asking is refused while the desk has it, and an unknown word is only asking.
+    for asked in [b"".as_slice(), b"please"] {
+        phone.send(ACQUIRE, asked)?;
+        let refused = role(&mut phone).unwrap_err().to_string();
+        assert!(refused.contains("controller busy"), "{refused}");
+    }
+    phone.send(ACQUIRE, TAKE_OVER)?;
+    assert_eq!(role(&mut phone)?, b"controller");
+    // What the desk still sends is not typed, and it is told that it only watches.
+    desk.send(SUBMIT, &submission(2, b"printf X >> over\n"))?;
+    let r = next_receipt(&mut desk)?;
+    assert_eq!((r.outcome, r.written), (REFUSED, 0), "{r:?}");
+    desk.send(RENEW, &[])?;
+    assert_eq!(role(&mut desk)?, b"observer");
+    let why = String::from_utf8(desk.until(ERR)?)?;
+    assert!(why.contains("take control again"), "{why}");
+    let b = b"printf b >> over\n";
+    phone.send(SUBMIT, &submission(3, b))?;
+    assert_eq!(next_receipt(&mut phone)?.outcome, WRITTEN);
+    // The desk goes on on the same attachment: refused when it asks, not when it takes.
+    desk.send(ACQUIRE, &[])?;
+    assert!(role(&mut desk).is_err());
+    desk.send(ACQUIRE, TAKE_OVER)?;
+    assert_eq!(role(&mut desk)?, b"controller");
+    // The phone leaves, which gives back nothing that is not its own any more.
+    phone.send(RELEASE, &[])?;
+    role(&mut phone)?;
+    let c = b"printf c >> over\n";
+    desk.send(SUBMIT, &submission(4, c))?;
+    assert_eq!(next_receipt(&mut desk)?.outcome, WRITTEN);
+    settles_to(&l, "over", "abc")?;
+    assert_eq!(submitted(&l, &id)?, (a.len() + b.len() + c.len()) as u64);
+    // Who only observes cannot take control either.
+    let mut watcher = ready("observe")?;
+    watcher.send(ACQUIRE, TAKE_OVER)?;
+    assert!(role(&mut watcher).is_err());
+    assert_eq!(observed(&l, &id, "controller_active")?, "true");
     Ok(())
 }
 
@@ -4586,6 +5601,8 @@ mod ssh_route {
         sent: Arc<AtomicUsize>,
         down: Arc<AtomicBool>,
         closed: Arc<AtomicBool>,
+        /// Hangs up on whoever connects, as a host does that is there but not serving.
+        refusing: Arc<AtomicBool>,
         connections: Arc<Mutex<Vec<Relayed>>>,
     }
     impl Proxy {
@@ -4597,8 +5614,10 @@ mod ssh_route {
                 sent: Default::default(),
                 down: Default::default(),
                 closed: Default::default(),
+                refusing: Default::default(),
                 connections: Default::default(),
             };
+            let refusing = p.refusing.clone();
             let (up, sent, down, closed, connections) = (
                 p.up.clone(),
                 p.sent.clone(),
@@ -4610,6 +5629,9 @@ mod ssh_route {
                 for client in listener.incoming().flatten() {
                     if closed.load(Ordering::SeqCst) {
                         break;
+                    }
+                    if refusing.load(Ordering::SeqCst) {
+                        continue;
                     }
                     let Ok(server) = TcpStream::connect(("127.0.0.1", target)) else {
                         continue;
@@ -4792,6 +5814,69 @@ mod ssh_route {
         assert_eq!(again.until("role")?["role"], "observer");
         thread::sleep(Duration::from_secs(1));
         assert_eq!(submitted(l, id)?, count);
+        Ok(())
+    }
+
+    #[test]
+    fn over_ssh_an_app_that_doubts_a_silent_connection_soon_knows() -> R<()> {
+        let l = lab("dc")?;
+        let id = l.cli(&["create", "doubt", l.d.to_str().unwrap()])?;
+        let _cleanup = Cleanup(&l, &id);
+        let s = sshd(&l)?;
+        let proxy = Proxy::to(s.port)?;
+        let b = bind_ssh(&l, &id, &s, proxy.port, &s.host_key, &s.key_file)?;
+        assert_eq!(b.until("role")?["role"], "observer");
+        // Nothing arrives any more, and nothing says so.
+        proxy.down.store(true, Ordering::SeqCst);
+        let start = Instant::now();
+        kajo_client_binding::kajo_client_check(b.s);
+        b.until("disconnected")?;
+        let took = start.elapsed();
+        assert!(took > Duration::from_secs(2), "{took:?}");
+        assert!(took < Duration::from_secs(8), "{took:?}");
+        // A session that is over, or never was, is no error.
+        kajo_client_binding::kajo_client_check(b.s);
+        kajo_client_binding::kajo_client_check(u64::MAX);
+        Ok(())
+    }
+
+    #[test]
+    fn over_ssh_an_app_hears_why_the_helper_did_not_run() -> R<()> {
+        let mut l = lab("nk")?;
+        let s = sshd(&l)?;
+        for (bin, why, said, retry) in [
+            (
+                "/nowhere/kajo-host",
+                "Kajo is not installed there, or its helper cannot run: ",
+                "/nowhere/kajo-host",
+                "stop",
+            ),
+            (
+                "/usr/bin/false",
+                "Kajo's helper there ended: ",
+                "status 1",
+                "backoff",
+            ),
+        ] {
+            l.bin = bin.into();
+            let b = bind_ssh(&l, "any", &s, s.port, &s.host_key, &s.key_file)?;
+            let end = b.until("disconnected")?;
+            let told = end["why"].as_str().unwrap_or_default();
+            assert!(told.starts_with(why) && told.contains(said), "{end}");
+            assert_eq!(end["retry"], retry, "{end}");
+            // Asked for its list, the host has the same to say.
+            let question = CString::new(
+                serde_json::json!({"ask": "terminals", "ssh": {
+                    "address": format!("127.0.0.1:{}", s.port), "user": s.user,
+                    "key_file": s.key_file, "host_key": s.host_key,
+                    "command": relay_command(&l),
+                }})
+                .to_string(),
+            )?;
+            // SAFETY: a valid C string for the call.
+            let list = answer(unsafe { kajo_client_binding::kajo_client_ssh(question.as_ptr()) })?;
+            assert_eq!(list["error"], told, "{list}");
+        }
         Ok(())
     }
 
@@ -5265,7 +6350,198 @@ mod ssh_route {
             report["warm_ms"]
         );
         watch_cursor(&phone, &l, &s)?;
-        stalls(&phone, &l, &s)
+        stalls(&phone, &l, &s)?;
+        wheel(&phone, &l, &s)?;
+        above(&phone, &l, &s)?;
+        all_work(&phone)
+    }
+
+    /// The app's first page with two hosts whose terminals have the same names, the first
+    /// of them saved under two addresses: one list of all, what is left of it while one host
+    /// is out of reach, the same terminals when it is back, and the way through all of them.
+    /// Both hosts are this Mac, so each also sees what runs in the other's terminals: as work
+    /// in a window that it cannot open.
+    #[cfg(target_os = "macos")]
+    fn all_work(phone: &str) -> R<()> {
+        let (a, b) = (lab("wa")?, lab("wb")?);
+        let mut ids = vec![];
+        for (l, names) in [(&a, ["build", "shell"]), (&b, ["build", "shell"])] {
+            for name in names {
+                ids.push((l, l.cli(&["create", name, l.d.to_str().unwrap()])?));
+            }
+        }
+        let _cleanup: Vec<_> = ids.iter().map(|(l, id)| Cleanup(l, id)).collect();
+        let handles: Vec<&str> = ids.iter().map(|(_, id)| id.as_str()).collect();
+        // Whatever Toimija runs on this Mac, each host's list is whole: only then does the
+        // page say that a terminal is at its prompt.
+        for l in [&a, &b] {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = l.d.join(".local/bin");
+            fs::create_dir_all(&bin)?;
+            let none = r#"{"sessions":[],"coverage":{"status":"available"}}"#;
+            fs::write(bin.join("toimija"), format!("#!/bin/sh\necho '{none}'\n"))?;
+            fs::set_permissions(bin.join("toimija"), fs::Permissions::from_mode(0o755))?;
+        }
+        // "build" builds on each, in a folder of its own; "shell" stays at its prompt.
+        for (l, id) in [(&a, handles[0]), (&b, handles[2])] {
+            l.cli(&["send", id, "mkdir deep && cd deep && exec sleep 900\n"])?;
+        }
+        let typed = ids
+            .iter()
+            .map(|(l, id)| submitted(l, id))
+            .collect::<R<Vec<_>>>()?;
+        let (sa, sb) = (sshd(&a)?, sshd(&b)?);
+        let far = Proxy::to(sb.port)?;
+        // The first host once more, under another address, as one at home and one away.
+        let away = Proxy::to(sa.port)?;
+        let route = |l: &Lab, s: &Sshd, port: u16| {
+            serde_json::json!({
+                "address": format!("127.0.0.1:{port}"), "user": s.user, "key_file": s.key_file,
+                "host_key": s.host_key.trim(), "command": relay_command(l),
+            })
+        };
+        let machines = a.d.join("machines");
+        let routes = [
+            route(&a, &sa, sa.port),
+            route(&b, &sb, far.port),
+            route(&a, &sa, away.port),
+        ];
+        fs::write(&machines, serde_json::to_vec(&routes)?)?;
+        let log = a.d.join("work.log");
+        let mut launch = Command::new("xcrun")
+            .args([
+                "simctl",
+                "launch",
+                "--console",
+                "--terminate-running-process",
+            ])
+            .args([phone, "app.kajo.phone", "--work-probe"])
+            .args([&machines, &a.d])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&log)?)
+            .spawn()?;
+        let check = (|| -> R<()> {
+            let said = || fs::read_to_string(&log).unwrap_or_default();
+            let mut until = |word: &str| -> R<serde_json::Value> {
+                let start = format!("work: {word} ");
+                let line = || {
+                    let said = said();
+                    let at = said.find(&start)? + start.len();
+                    let (line, _) = said[at..].split_once('\n')?;
+                    Some(line.to_owned())
+                };
+                wait_up_to(word, Duration::from_secs(60), || {
+                    line().is_some() || matches!(launch.try_wait(), Ok(Some(_)))
+                })?;
+                let line = line().ok_or_else(|| format!("expected {word}: {}", said()))?;
+                Ok(serde_json::from_str(&line)?)
+            };
+            let known = |v: &serde_json::Value, host: usize| -> Vec<String> {
+                let handles = v["hosts"][host]["handles"].as_array().unwrap();
+                handles
+                    .iter()
+                    .map(|h| h.as_str().unwrap().to_owned())
+                    .collect()
+            };
+            // Only this test's own: the page has everything else that is open on this Mac too.
+            let folder = |l: &Lab| l.d.display().to_string();
+            let drawn = |v: &serde_json::Value| -> Vec<String> {
+                let rows = v["drawn"].as_array().unwrap();
+                let rows = rows.iter().map(|r| r.as_str().unwrap().to_owned());
+                rows.filter(|r| r.contains(&folder(&a)) || r.contains(&folder(&b)))
+                    .collect()
+            };
+            // The three parts of the page, each with what runs, here and in the other's
+            // terminal, and with the terminal at its prompt.
+            let parts = |v: &serde_json::Value, silent: bool| {
+                let rows = drawn(v);
+                assert_eq!(rows.len(), 9, "{v}");
+                for (part, own, other) in [(0, &a, &b), (1, &b, &a), (2, &a, &b)] {
+                    let rows = &rows[part * 3..][..3];
+                    let state = |word: &str| {
+                        let seen =
+                            format!(", last seen {}", v["hosts"][part]["seen"].as_str().unwrap());
+                        if silent && part == 1 {
+                            seen
+                        } else {
+                            format!(", {word}")
+                        }
+                    };
+                    let one = |start: String, end: &str| {
+                        let fits = |r: &&String| r.starts_with(&start) && r.ends_with(&state(end));
+                        assert_eq!(rows.iter().filter(fits).count(), 1, "{start} … {end}: {v}");
+                    };
+                    one(format!("sleep, {}/deep · ", folder(own)), "running");
+                    one(
+                        format!("sleep, {}/deep · ", folder(other)),
+                        "in a window there",
+                    );
+                    one(
+                        format!("shell, {}, ", folder(own))
+                            .trim_end_matches(", ")
+                            .into(),
+                        "prompt",
+                    );
+                }
+            };
+
+            let both = until("both")?;
+            assert_eq!(known(&both, 0), handles[..2], "{both}");
+            assert_eq!(known(&both, 1), handles[2..], "{both}");
+            assert_eq!(known(&both, 2), handles[..2], "{both}");
+            parts(&both, false);
+
+            far.refusing.store(true, Ordering::SeqCst);
+            fs::write(a.d.join("cut"), b"ok")?;
+            let cut = until("cut")?;
+            assert_eq!(cut["hosts"][0]["stale"], false, "{cut}");
+            assert_eq!(cut["hosts"][1]["stale"], true, "{cut}");
+            assert_eq!(
+                known(&cut, 1),
+                handles[2..],
+                "a silent host lost its terminals"
+            );
+            assert_ne!(cut["hosts"][1]["note"], "", "no reason: {cut}");
+            parts(&cut, true);
+
+            far.refusing.store(false, Ordering::SeqCst);
+            fs::write(a.d.join("back"), b"ok")?;
+            let back = until("back")?;
+            assert_eq!(
+                (known(&back, 0), known(&back, 1)),
+                (known(&both, 0), known(&both, 1))
+            );
+            parts(&back, false);
+
+            let visited = until("visited")?;
+            // The first was left with control, which its host has back at once: a lease that
+            // was only left to run out would still be there.
+            assert_eq!(observed(&a, handles[0], "controller_active")?, "false");
+            // Each terminal once, though the first host is there twice.
+            assert_eq!(visited["handles"], serde_json::json!(handles), "{visited}");
+            let alone = until("alone")?;
+            assert_eq!(alone["handles"], serde_json::json!(handles[..2]), "{alone}");
+            wait_up_to("the page", Duration::from_secs(10), || {
+                matches!(launch.try_wait(), Ok(Some(_)))
+            })?;
+            assert!(said().contains("work: passed"), "{}", said());
+            // Nothing more was submitted, also not where it had control.
+            for ((l, id), before) in ids.iter().zip(&typed) {
+                assert_eq!(submitted(l, id)?, *before, "something was submitted");
+            }
+            println!(
+                "work: two hosts in one list, one out of reach ({}), both back, through all four terminals, and through one host's two",
+                cut["hosts"][1]["note"]
+            );
+            Ok(())
+        })();
+        if check.is_err() {
+            within(Command::new("xcrun").args(["simctl", "terminate", phone, "app.kajo.phone"]));
+            let _ = launch.kill();
+        }
+        let _ = launch.wait();
+        check
     }
 
     /// The app's own terminal screen while what it sends is held on the way: nothing it says
@@ -5287,21 +6563,7 @@ mod ssh_route {
         drop(flood);
         let proxy = Proxy::to(ssh.port)?;
         let log = l.d.join("stalls.log");
-        let mut launch = Command::new("xcrun")
-            .args([
-                "simctl",
-                "launch",
-                "--console",
-                "--terminate-running-process",
-            ])
-            .args([phone, "app.kajo.phone", "--stall-probe", &id])
-            .arg(format!("127.0.0.1:{}", proxy.port))
-            .args([&ssh.user, &ssh.key_file, &ssh.host_key])
-            .arg(relay_command(l))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(fs::File::create(&log)?)
-            .spawn()?;
+        let mut launch = probe(phone, "--stall-probe", &id, l, ssh, proxy.port, &log)?;
         let said = || fs::read_to_string(&log).unwrap_or_default();
         let check = (|| -> R<()> {
             let mut until = |word: &str| -> R<()> {
@@ -5384,6 +6646,210 @@ mod ssh_route {
         check
     }
 
+    /// The phone app at one of its checks, reaching the lab over SSH through `port`.
+    #[cfg(target_os = "macos")]
+    fn probe(
+        phone: &str,
+        check: &str,
+        id: &str,
+        l: &Lab,
+        ssh: &Sshd,
+        port: u16,
+        log: &std::path::Path,
+    ) -> R<Child> {
+        Ok(Command::new("xcrun")
+            .args([
+                "simctl",
+                "launch",
+                "--console",
+                "--terminate-running-process",
+            ])
+            .args([phone, "app.kajo.phone", check, id])
+            .arg(format!("127.0.0.1:{port}"))
+            .args([&ssh.user, &ssh.key_file, &ssh.host_key])
+            .arg(relay_command(l))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(log)?)
+            .spawn()?)
+    }
+
+    /// A program that scrolls by itself, as Claude Code does: it fills the screen, follows
+    /// the mouse and here writes down what it gets. A finger and the keys turn its wheel,
+    /// and nothing of that reaches the shell once the program has ended.
+    #[cfg(target_os = "macos")]
+    fn wheel(phone: &str, l: &Lab, ssh: &Sshd) -> R<()> {
+        let id = l.cli(&["create", "wheel", l.d.to_str().unwrap()])?;
+        let _cleanup = Cleanup(l, &id);
+        let program = r#"stty raw -echo; printf '\033[?1049h\033[?1000h\033[?1006h'
+cat <&3 > wheel & while [ ! -e wheeled ]; do sleep 0.1; done; kill $!
+printf '\033[?1006l\033[?1000l\033[?1049l'; exec cat <&3 > left"#;
+        fs::write(l.d.join("program"), program)?;
+        let desk = bind(l, &id)?;
+        desk.act(serde_json::json!({"act":"control"}))?;
+        while desk.until("role")?["role"] != "controller" {}
+        desk.act(serde_json::json!({"act":"submit","id":11,"text":"sh program 3<&0\n"}))?;
+        assert_eq!(desk.until("receipt")?["state"], "written");
+        // Wider than the phone, so that a finger can also move the screen sideways.
+        desk.act(serde_json::json!({"act":"resize","cols":140,"rows":24}))?;
+        while desk.settled(200)?["scrolls"] != true {}
+        desk.act(serde_json::json!({"act":"release"}))?;
+        while desk.until("role")?["role"] != "observer" {}
+        let log = l.d.join("wheel.log");
+        let mut launch = probe(phone, "--scroll-probe", &id, l, ssh, ssh.port, &log)?;
+        let said = || fs::read_to_string(&log).unwrap_or_default();
+        let check = (|| -> R<()> {
+            let mut told = |word: &str| -> R<String> {
+                let start = format!("scroll: {word} ");
+                let line = || {
+                    said()
+                        .lines()
+                        .find_map(|l| Some(l.strip_prefix(&start)?.to_owned()))
+                };
+                wait_up_to(word, Duration::from_secs(30), || {
+                    line().is_some() || matches!(launch.try_wait(), Ok(Some(_)))
+                })?;
+                line().ok_or_else(|| format!("expected {word}: {}", said()).into())
+            };
+            let answer = |word: &str| fs::write(format!("{}.{word}", ssh.key_file), b"ok");
+            let got = |want: &str| {
+                let _ = wait_for("the program to get the wheel", || {
+                    fs::read_to_string(l.d.join("wheel")).is_ok_and(|got| got.len() >= want.len())
+                });
+                thread::sleep(Duration::from_millis(200));
+                assert_eq!(
+                    fs::read_to_string(l.d.join("wheel")).unwrap_or_default(),
+                    want
+                );
+            };
+            let finger = format!("\x1b[<64;{}M", told("finger")?).repeat(3);
+            got(&finger);
+            answer("finger")?;
+            let key = told("key")?;
+            let (at, rows) = key.rsplit_once(';').ok_or("no rows")?;
+            got(&(finger + &format!("\x1b[<65;{at}M").repeat(rows.parse()?)));
+            answer("key")?;
+            fs::write(l.d.join("wheeled"), b"")?;
+            // The Escape pressed after the finger and the key is all that arrives.
+            assert_eq!(l.file("left")?, "\x1b", "a shell was scrolled by typing");
+            wait_for("the scroll probe to exit", || {
+                matches!(launch.try_wait(), Ok(Some(_)))
+            })?;
+            assert!(said().contains("scroll: passed\n"), "{}", said());
+            println!(
+                "scroll: 3 rows of a finger and {rows} of a key reached the program, none the shell"
+            );
+            Ok(())
+        })();
+        if check.is_err() {
+            within(Command::new("xcrun").args(["simctl", "terminate", phone, "app.kajo.phone"]));
+            let _ = launch.kill();
+        }
+        let _ = launch.wait();
+        check
+    }
+
+    /// A shell's earlier output, read on the phone while the shell prints more.
+    #[cfg(target_os = "macos")]
+    fn above(phone: &str, l: &Lab, ssh: &Sshd) -> R<()> {
+        let id = l.cli(&["create", "above", l.d.to_str().unwrap()])?;
+        let _cleanup = Cleanup(l, &id);
+        let desk = bind(l, &id)?;
+        desk.act(serde_json::json!({"act":"control"}))?;
+        while desk.until("role")?["role"] != "controller" {}
+        let print = |id: u32, from: u32, to: u32| -> R<()> {
+            let text = format!(
+                "clear; i={from}; while [ $i -le {to} ]; do echo row $i; i=$((i+1)); done\n"
+            );
+            let text = if from == 1 {
+                text
+            } else {
+                text.replace("clear; ", "")
+            };
+            desk.act(serde_json::json!({"act":"submit","id":id,"text":text}))?;
+            while desk.until("receipt")?["state"] != "written" {}
+            Ok(())
+        };
+        // Without a prompt or an echo, the rows are all there is.
+        desk.act(serde_json::json!({"act":"submit","id":10,"text":"PS1=; stty -echo\n"}))?;
+        assert_eq!(desk.until("receipt")?["state"], "written");
+        desk.settled(300)?;
+        print(11, 1, 300)?;
+        while desk.settled(200)?["above"].as_u64() < Some(200) {}
+        let log = l.d.join("above.log");
+        let mut launch = probe(phone, "--above-probe", &id, l, ssh, ssh.port, &log)?;
+        let said = || fs::read_to_string(&log).unwrap_or_default();
+        let check = (|| -> R<()> {
+            for word in [
+                "above: reading\n",
+                "above: full\n",
+                "above: clear\n",
+                "above: again\n",
+                "above: program\n",
+                "above: shell\n",
+                "above: mark\n",
+                "above: other\n",
+                "above: last\n",
+                "above: passed\n",
+            ] {
+                wait_up_to(word, Duration::from_secs(60), || {
+                    said().contains(word) || matches!(launch.try_wait(), Ok(Some(_)))
+                })?;
+                if !said().contains(word) {
+                    return Err(format!("expected {word}: {}", said()).into());
+                }
+                if word.contains("reading") {
+                    print(12, 301, 350)?;
+                } else if word.contains("full") {
+                    print(13, 351, 3000)?;
+                    let text = "until [ -e clear ]; do sleep 0.1; done; printf '\\033[3J'\n";
+                    desk.act(serde_json::json!({"act":"submit","id":14,"text":text}))?;
+                    while desk.until("receipt")?["state"] != "written" {}
+                } else if word.contains("clear") {
+                    fs::write(l.d.join("clear"), b"")?;
+                } else if word.contains("again") {
+                    print(15, 1, 100)?;
+                    // As many rows as before each time, but others.
+                    let others = |word: &str, from: u32| {
+                        format!(
+                            "until [ -e {word} ]; do sleep 0.1; done; printf '\\033[H\\033[2J\\033[3J'; i={from}; \
+                             while [ $i -lt {} ]; do echo row $i; i=$((i+1)); done; printf {word}",
+                            from + 100
+                        )
+                    };
+                    let text = format!(
+                        "until [ -e less ]; do sleep 0.1; done; printf '\\033[?1049h'; \
+                         until [ -e shell ]; do sleep 0.1; done; printf '\\033[?1049l'; {}; {}; {}\n",
+                        others("mark", 201),
+                        others("other", 401),
+                        others("last", 601)
+                    );
+                    desk.act(serde_json::json!({"act":"submit","id":16,"text":text}))?;
+                    while desk.until("receipt")?["state"] != "written" {}
+                    desk.act(serde_json::json!({"act":"release"}))?;
+                } else if word.contains("program") {
+                    fs::write(l.d.join("less"), b"")?;
+                } else if word.contains("shell") {
+                    fs::write(l.d.join("shell"), b"")?;
+                } else if word.contains("mark") {
+                    fs::write(l.d.join("mark"), b"")?;
+                } else if word.contains("other") {
+                    fs::write(l.d.join("other"), b"")?;
+                } else if word.contains("last") {
+                    fs::write(l.d.join("last"), b"")?;
+                }
+            }
+            println!("{}", said().trim());
+            Ok(())
+        })();
+        if check.is_err() {
+            within(Command::new("xcrun").args(["simctl", "terminate", phone, "app.kajo.phone"]));
+            let _ = launch.kill();
+        }
+        let _ = launch.wait();
+        check
+    }
+
     /// Exercise WatchController, not the self-test presenter. No echo and no
     /// program output between grants: only a role change can repaint the cursor.
     #[cfg(target_os = "macos")]
@@ -5394,7 +6860,7 @@ mod ssh_route {
         assert_eq!(desk.until("role")?["role"], "observer");
         desk.act(serde_json::json!({"act":"control"}))?;
         assert_eq!(desk.until("role")?["role"], "controller");
-        let text = "stty -echo; printf '\\033[2J\\033[3;4H\\033[?25h'; echo ok > quiet; read line; printf '\\033[?25l'; sleep 60\n";
+        let text = "stty -echo; printf '\\033[2J\\033[3;4H\\033[?25h'; echo ok > quiet; IFS= read -r line; printf '%s\\n' \"$line\" > ran; stty size > size; printf '\\033[?25l'; sleep 60\n";
         desk.act(serde_json::json!({"act":"submit","id":11,"text":text}))?;
         assert_eq!(desk.until("receipt")?["state"], "written");
         l.file("quiet")?;
@@ -5402,27 +6868,10 @@ mod ssh_route {
         assert_eq!(before["cursor_visible"], true);
         let proxy = Proxy::to(ssh.port)?;
         let log = l.d.join("watch.log");
-        let mut launch = Command::new("xcrun")
-            .args([
-                "simctl",
-                "launch",
-                "--console",
-                "--terminate-running-process",
-                phone,
-                "app.kajo.phone",
-                "--watch-probe",
-                &id,
-            ])
-            .arg(format!("127.0.0.1:{}", proxy.port))
-            .args([&ssh.user, &ssh.key_file, &ssh.host_key])
-            .arg(relay_command(l))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(fs::File::create(&log)?)
-            .spawn()?;
+        let mut launch = probe(phone, "--watch-probe", &id, l, ssh, proxy.port, &log)?;
         let check = (|| -> R<()> {
+            let said = || fs::read_to_string(&log).unwrap_or_default();
             let mut phase = |name: &str| -> R<()> {
-                let said = || fs::read_to_string(&log).unwrap_or_default();
                 wait_up_to(name, Duration::from_secs(20), || {
                     said().contains(name) || matches!(launch.try_wait(), Ok(Some(_)))
                 })?;
@@ -5431,18 +6880,73 @@ mod ssh_route {
                 }
                 Ok(())
             };
+            let shape = || -> R<String> {
+                Ok(format!(
+                    "{} x {}",
+                    observed(l, &id, "cols")?,
+                    observed(l, &id, "rows")?
+                ))
+            };
+            let desks = shape()?;
             phase("watch: busy")?;
+            assert_eq!(
+                shape()?,
+                desks,
+                "a phone that only watched changed the shape"
+            );
             desk.act(serde_json::json!({"act":"release"}))?;
             if desk.until("role")?["role"] != "observer" {
                 return Err("desk did not release control".into());
             }
             fs::write(format!("{}.released", ssh.key_file), b"ok")?;
+            // With control the terminal takes the phone's shape, for whoever watches it.
+            phase("watch: shaped")?;
+            let phones = shape()?;
+            assert_ne!(phones, desks);
+            assert!(
+                said().contains(&format!("watch: shaped {phones}\n")),
+                "the host has {phones}: {}",
+                said()
+            );
+            fs::write(format!("{}.released.shaped", ssh.key_file), b"ok")?;
+            phase("watch: holding")?;
+            desk.act(serde_json::json!({"act":"control"}))?;
+            assert_eq!(desk.until("refused")?["reason"], "control-busy");
+            desk.act(serde_json::json!({"act":"take-over"}))?;
+            assert_eq!(desk.until("role")?["role"], "controller");
+            desk.act(serde_json::json!({"act":"resize","cols":251,"rows":58}))?;
+            phase("watch: wide")?;
+            desk.act(serde_json::json!({"act":"resize","cols":512,"rows":256}))?;
+            phase("watch: largest")?;
+            desk.act(serde_json::json!({"act":"resize","cols":80,"rows":24}))?;
+            phase("watch: took")?;
+            assert_eq!(desk.until("role")?["role"], "observer");
+            let before = desk.settled(200)?;
             phase("watch: cut")?;
             if desk.settled(100)?["sequence"] != before["sequence"] {
                 return Err("terminal output changed during the cursor probe".into());
             }
             proxy.cut_connections();
+            for reason in ["away", "moved"] {
+                phase(&format!("watch: silent {reason}"))?;
+                proxy.down.store(true, Ordering::SeqCst);
+                fs::write(format!("{}.released.{reason}", ssh.key_file), b"ok")?;
+                phase(&format!("watch: noticed {reason}"))?;
+                proxy.cut_connections();
+            }
             phase("watch: final")?;
+            // Of the four Tabs asked for, one was refused and one was given up. The other two
+            // may arrive: a key has no receipt, so one can still go with the connection.
+            let ran = l.file("ran")?;
+            let line = ran.trim_start_matches('\t');
+            assert!(
+                line == "two words\n" && ran.len() - line.len() <= 2,
+                "{ran:?}"
+            );
+            // The program in the terminal was told, and the shape outlived the control.
+            assert_eq!(shape()?, phones);
+            let (cols, rows) = phones.split_once(" x ").unwrap_or_default();
+            assert_eq!(l.file("size")?, format!("{rows} {cols}\n"));
             assert_eq!(desk.settled(100)?["cursor_visible"], false);
             l.cli(&["stop", &id])?;
             phase("watch: passed")?;
@@ -5450,7 +6954,7 @@ mod ssh_route {
                 matches!(launch.try_wait(), Ok(Some(_)))
             })?;
             println!(
-                "watch: busy, grant, release, loss, reattach, hidden cursor and final screen matched control and announcements"
+                "watch: busy, grant, taken over by the desk and back, release, loss, reattach, hidden cursor and final screen matched control and announcements"
             );
             Ok(())
         })();
@@ -5599,18 +7103,10 @@ mod ssh_route {
         Ok(())
     }
 
-    /// The view attached to `watched` over the system `ssh`, run by the viewer's
-    /// shell, through `port`. Its SSH configuration pins this lab's host key and
-    /// client key; the helper it starts on the host runs the lab's relay.
-    fn view_over_ssh(
-        l: &Lab,
-        s: &Sshd,
-        port: u16,
-        watched: &str,
-        viewer: &str,
-        v: &mut Peer,
-        policy: &str,
-    ) -> R<()> {
+    /// What the system `ssh` needs to reach this lab through `port` as `kajo-test`:
+    /// a configuration that pins the lab's host key and client key, and the helper to
+    /// start on the host, which runs the lab's relay.
+    fn ssh_files(l: &Lab, s: &Sshd, port: u16) -> R<(PathBuf, PathBuf)> {
         let d = l.d.join("ssh");
         let known = d.join("known_hosts");
         fs::write(&known, format!("[127.0.0.1]:{port} {}", s.host_key))?;
@@ -5635,6 +7131,210 @@ mod ssh_route {
         )?;
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o755))?;
+        Ok((config, helper))
+    }
+
+    #[test]
+    fn a_list_over_ssh_says_why_the_host_gave_none() -> R<()> {
+        let l = lab("lw")?;
+        let id = l.cli(&["create", "far", l.d.to_str().unwrap()])?;
+        let _cleanup = Cleanup(&l, &id);
+        let s = sshd(&l)?;
+        let (config, helper) = ssh_files(&l, &s, s.port)?;
+        keygen(&l.d.join("ssh/stranger"))?;
+        let good = fs::read_to_string(&config)?;
+        let (port, key) = (format!("Port {}", s.port), s.key_file.clone());
+        let ssh = |file: &str| l.d.join("ssh").join(file).display().to_string();
+        // Nobody listens on the first; the second takes connections and says nothing.
+        let closed = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+        let silent = TcpListener::bind("127.0.0.1:0")?;
+        let silent_port = format!("Port {}", silent.local_addr()?.port());
+        fs::write(ssh("nobody"), "")?;
+        let other = fs::read_to_string(ssh("client.pub"))?;
+        fs::write(ssh("changed"), format!("[127.0.0.1]:{} {other}", s.port))?;
+        let known = ssh("known_hosts");
+        let helper = helper.display().to_string();
+        let cases = [
+            ("good", good.clone(), helper.clone(), ""),
+            (
+                "closed",
+                good.replace(&port, &format!("Port {closed}")),
+                helper.clone(),
+                "no connection to kajo-test: ssh: connect to host 127.0.0.1",
+            ),
+            (
+                "silent",
+                good.replace(&port, &silent_port),
+                helper.clone(),
+                "timed out",
+            ),
+            (
+                "unknown key",
+                good.replace(&known, &ssh("nobody")),
+                helper.clone(),
+                "host key is known for",
+            ),
+            (
+                "changed key",
+                good.replace(&known, &ssh("changed")),
+                helper.clone(),
+                "has changed",
+            ),
+            (
+                "refused",
+                good.replace(&key, &ssh("stranger")),
+                helper.clone(),
+                "Permission denied",
+            ),
+            (
+                "no helper",
+                good.clone(),
+                ssh("missing-helper"),
+                "kajo-test cannot run Kajo's helper",
+            ),
+        ];
+        thread::scope(|scope| -> R<()> {
+            let runs: Vec<_> = cases
+                .iter()
+                .enumerate()
+                .map(|(i, (name, config, helper, why))| {
+                    let (l, file) = (&l, ssh(&format!("config-{i}")));
+                    let run = scope.spawn(move || {
+                        fs::write(&file, config).map_err(|e| e.to_string())?;
+                        l.cmd()
+                            .env("KAJO_SSH_CONFIG", &file)
+                            .env("KAJO_REMOTE_HOST_BIN", helper)
+                            .args(["--ssh", "kajo-test", "list"])
+                            .output()
+                            .map_err(|e| e.to_string())
+                    });
+                    (name, why, run)
+                })
+                .collect();
+            for (name, why, run) in runs {
+                let o = run.join().map_err(|_| "a run panicked")??;
+                let said = String::from_utf8_lossy(&o.stderr).trim().to_owned();
+                if why.is_empty() {
+                    assert!(o.status.success(), "{name}: {said}");
+                    assert!(String::from_utf8_lossy(&o.stdout).contains(&id), "{name}");
+                } else {
+                    assert_eq!(o.status.code(), Some(1), "{name}: {said}");
+                    assert!(o.stdout.is_empty(), "{name} printed a list");
+                    assert!(said.contains(why), "{name}: {said}");
+                    assert_eq!(said.lines().count(), 1, "{name}: {said}");
+                    println!("{name}: {said}");
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_helper_that_stalls_in_its_answer_is_given_up_on() -> R<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let l = lab("lz")?;
+        let s = sshd(&l)?;
+        let (config, _) = ssh_files(&l, &s, s.port)?;
+        let path = l.d.join("ssh/stalls");
+        // Fewer bytes than the head of an answer.
+        fs::write(&path, "#!/bin/sh\nprintf Kajo; exec sleep 60\n")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        let asked = Instant::now();
+        let o = l
+            .cmd()
+            .env("KAJO_SSH_CONFIG", &config)
+            .env("KAJO_REMOTE_HOST_BIN", &path)
+            .args(["--ssh", "kajo-test", "list"])
+            .output()?;
+        let said = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(
+            asked.elapsed() < Duration::from_secs(40),
+            "it waited: {said}"
+        );
+        assert_eq!(o.status.code(), Some(1), "{said}");
+        assert!(said.contains("kajo-test gave no answer in 20 s"), "{said}");
+        Ok(())
+    }
+
+    #[test]
+    fn what_a_host_answers_is_kept_or_refused_whatever_its_connection_does_next() -> R<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let l = lab("la")?;
+        let s = sshd(&l)?;
+        let (config, helper) = ssh_files(&l, &s, s.port)?;
+        let run = |name: &str, script: &str, args: &[&str]| -> R<std::process::Output> {
+            let path = l.d.join("ssh").join(name);
+            fs::write(&path, format!("#!/bin/sh\n{script}\n"))?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+            Ok(l.cmd()
+                .env("KAJO_SSH_CONFIG", &config)
+                .env("KAJO_REMOTE_HOST_BIN", &path)
+                .args(["--ssh", "kajo-test"])
+                .args(args)
+                .output()?)
+        };
+        // The terminal was made, then the connection ended badly: its handle is shown,
+        // or nobody could find it again.
+        let real = helper.display();
+        let dir = l.d.display().to_string();
+        let made = run(
+            "cut-late",
+            &format!("'{real}' \"$@\"; exit 3"),
+            &["create", "kept", &dir],
+        )?;
+        let id = String::from_utf8(made.stdout)?.trim().to_owned();
+        let _cleanup = Cleanup(&l, &id);
+        let said = String::from_utf8_lossy(&made.stderr).into_owned();
+        assert_eq!(made.status.code(), Some(1), "{said}");
+        assert!(said.contains("ended without confirmation"), "{said}");
+        assert!(l.cli(&["inspect", &id])?.contains("\"state\":\"running\""));
+        // The answer came, and the connection stays: the answer is not kept back.
+        let asked = Instant::now();
+        let stays = run(
+            "stays",
+            &format!("'{real}' \"$@\"; exec sleep 30"),
+            &["list"],
+        )?;
+        assert!(
+            asked.elapsed() < Duration::from_secs(15),
+            "the list was kept back"
+        );
+        assert!(String::from_utf8_lossy(&stays.stdout).contains(&id));
+        assert_eq!(stays.status.code(), Some(1));
+        // Something else answers, and stays.
+        let asked = Instant::now();
+        let other = run(
+            "not-kajo",
+            "echo 'Welcome to this machine, please read the notice'; exec sleep 30",
+            &["list"],
+        )?;
+        let said = String::from_utf8_lossy(&other.stderr).into_owned();
+        assert!(
+            asked.elapsed() < Duration::from_secs(15),
+            "it waited for {said}"
+        );
+        assert_eq!(other.status.code(), Some(1), "{said}");
+        assert!(other.stdout.is_empty());
+        println!("a made terminal was kept; something else: {}", said.trim());
+        assert!(
+            said.contains("kajo-test did not answer as Kajo does"),
+            "{said}"
+        );
+        Ok(())
+    }
+
+    /// The view attached to `watched` over the system `ssh`, run by the viewer's
+    /// shell, through `port`.
+    fn view_over_ssh(
+        l: &Lab,
+        s: &Sshd,
+        port: u16,
+        watched: &str,
+        viewer: &str,
+        v: &mut Peer,
+        policy: &str,
+    ) -> R<()> {
+        let (config, helper) = ssh_files(l, s, port)?;
         hold(v)?;
         v.send(
             5,
@@ -6004,7 +7704,7 @@ mod ssh_route {
 
 #[test]
 fn a_direct_shell_fills_a_grid_larger_than_an_attached_one_may_ask_for() -> R<()> {
-    use kajo_client_core::wire::{HOSTED_LIMIT, LOCAL_LIMIT};
+    use kajo_client_core::wire::LOCAL_LIMIT;
     let l = lab("largegrid")?;
     let mut d = local_shell(&l)?;
     d.resize(300, 100)?;
@@ -6040,14 +7740,110 @@ fn a_direct_shell_fills_a_grid_larger_than_an_attached_one_may_ask_for() -> R<()
     assert!(d.resize(80, LOCAL_LIMIT[1] + 1).is_err());
     assert_eq!(&d.snapshot()?.meta[..2], &LOCAL_LIMIT);
 
-    // The protocol's limit has not moved: a host still refuses more.
+    // A host takes no more than that either.
     let id = l.cli(&["create", "hosted", l.d.to_str().unwrap()])?;
     let _cleanup = Cleanup(&l, &id);
     let mut p = l.attach(&id, "control")?;
-    for (cols, rows) in [(HOSTED_LIMIT[0] + 1, 24), (80, HOSTED_LIMIT[1] + 1)] {
+    for (cols, rows) in [(LOCAL_LIMIT[0] + 1, 24), (80, LOCAL_LIMIT[1] + 1)] {
         p.send(6, &[cols.to_le_bytes(), rows.to_le_bytes()].concat())?;
         let why = String::from_utf8(p.until(0)?)?;
         assert!(why.contains("size outside limits"), "{why}");
     }
+    Ok(())
+}
+/// A terminal outlives the Kajo that started it, and an owner from before large grids
+/// refuses to be told of them.
+#[test]
+fn a_viewer_that_draws_large_grids_opens_a_terminal_of_an_older_kajo() -> R<()> {
+    use kajo_client_core::{protocol::Req, wire::LARGE};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let l = lab("pho")?;
+    let id = l.cli(&["create", "older", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let socket = (fs::read_dir(l.d.join("store"))?.flatten())
+        .map(|entry| entry.path().join("socket"))
+        .find(|path| path.exists())
+        .ok_or("no owner")?;
+    let real = socket.with_file_name("real");
+    fs::rename(&socket, &real)?;
+    let listener = UnixListener::bind(&socket)?;
+    let behind = real.clone();
+    thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let owner = behind.clone();
+            thread::spawn(move || -> std::io::Result<()> {
+                let mut client: UnixStream = client;
+                let ask = Req::read(&mut client)?;
+                if ask.op == 4 && ask.data.len() != 4 {
+                    let no = b"invalid attach frame count";
+                    client.write_all(&kajo_client_core::protocol::frame(0, 0, no))?;
+                    return Ok(());
+                }
+                let mut owner = UnixStream::connect(owner)?;
+                ask.write(&mut owner)?;
+                std::io::copy(&mut owner, &mut client)?;
+                Ok(())
+            });
+        }
+    });
+    let mut pane = l.relayed(&id, "control", "rpc", LARGE)?;
+    pane.until(12)?;
+    assert_eq!(pane.until(10)?, b"controller");
+    pane.send(5, b"echo yes > typed\r")?;
+    assert_eq!(l.file("typed")?.trim(), "yes");
+    drop(pane);
+    // For the clean-up, which asks the owner itself.
+    fs::rename(real, socket)?;
+    Ok(())
+}
+#[test]
+fn a_large_terminal_is_for_viewers_that_draw_it() -> R<()> {
+    use kajo_client_core::wire::{HOSTED_LIMIT, LARGE, LOCAL_LIMIT, View};
+    let l = lab("phb")?;
+    let id = l.cli(&["create", "large", l.d.to_str().unwrap()])?;
+    let _cleanup = Cleanup(&l, &id);
+    let size = |[cols, rows]: [u16; 2]| [cols.to_le_bytes(), rows.to_le_bytes()].concat();
+    // One that says nothing, as every Kajo before this one, and one that draws all.
+    let mut old = l.relayed(&id, "observe", "rpc", 0)?;
+    let mut desk = l.relayed(&id, "control", "rpc", LARGE)?;
+    old.until(10)?;
+    desk.until(10)?;
+    let shows = |pane: &mut Peer, size: [u16; 2]| -> R<()> {
+        let mut view = View::default();
+        while view.meta[..2] != size {
+            match pane.get()? {
+                // A view starts whole at each new size, and this one starts late.
+                (12, rows) => drop(view.apply(&rows)),
+                (0, why) => return Err(String::from_utf8(why)?.into()),
+                _ => (),
+            }
+        }
+        Ok(())
+    };
+    desk.send(6, &size(HOSTED_LIMIT))?;
+    shows(&mut old, HOSTED_LIMIT)?;
+    shows(&mut desk, HOSTED_LIMIT)?;
+    for wide in [
+        [HOSTED_LIMIT[0] + 1, 24],
+        [80, HOSTED_LIMIT[1] + 1],
+        LOCAL_LIMIT,
+    ] {
+        // Who watches does not decide the size, and learns why it cannot go on watching.
+        desk.send(6, &size(wide))?;
+        shows(&mut desk, wide)?;
+        let why = shows(&mut old, wide).unwrap_err().to_string();
+        assert!(why.contains("update Kajo on this device"), "{why}");
+        let mut late = l.relayed(&id, "observe", "rpc", 0)?;
+        let why = String::from_utf8(late.until(0)?)?;
+        assert!(why.contains("update Kajo on this device"), "{why}");
+        desk.send(6, &size([80, 24]))?;
+        shows(&mut desk, [80, 24])?;
+        old = l.relayed(&id, "observe", "rpc", 0)?;
+        old.until(10)?;
+    }
+    // What a program is told is the same number.
+    desk.send(6, &size([300, 90]))?;
+    desk.send(5, b"stty size > told\r")?;
+    assert_eq!(l.file("told")?.trim(), "90 300");
     Ok(())
 }

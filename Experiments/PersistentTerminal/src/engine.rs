@@ -19,7 +19,7 @@ pub struct Config {
 }
 
 /// The shape of a cursor.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Shape {
     #[default]
     Block,
@@ -69,6 +69,8 @@ struct Replies {
     omitted: u64,
     /// The bell rang since it was last read.
     rang: bool,
+    /// Whether the view has a dark ground, once it is known.
+    dark: Option<bool>,
 }
 
 // All four frees accept null, so the same path unwinds partial construction.
@@ -99,6 +101,39 @@ impl Drop for Tracked {
     fn drop(&mut self) {
         // This is fine after the terminal is gone too.
         unsafe { ghostty_tracked_grid_ref_free(self.0) }
+    }
+}
+
+/// One more view of a terminal, beside the live one that everybody shares. It has its own
+/// place and search.
+pub struct Aside {
+    search: H,
+    chosen: Option<Chosen>,
+    needle: String,
+    /// The first row in view, or None at the running screen.
+    top: Option<Tracked>,
+}
+impl Aside {
+    /// It was above the running screen when last read, or is again once a full-screen program
+    /// is gone.
+    pub fn away(&self) -> bool {
+        self.top.is_some()
+    }
+}
+impl Default for Aside {
+    fn default() -> Self {
+        Self {
+            search: null_mut(),
+            chosen: None,
+            needle: String::new(),
+            top: None,
+        }
+    }
+}
+impl Drop for Aside {
+    fn drop(&mut self) {
+        // This is fine after the terminal is gone too.
+        unsafe { ghostty_search_free(self.search) }
     }
 }
 
@@ -205,6 +240,23 @@ unsafe extern "C" fn bell(_: H, user: H) {
     }
 }
 
+unsafe extern "C" fn scheme(_: H, user: H, told: *mut i32) -> bool {
+    if user.is_null() || told.is_null() {
+        return false;
+    }
+    let Some(dark) = unsafe { &*user.cast::<RefCell<Replies>>() }.borrow().dark else {
+        return false;
+    };
+    unsafe {
+        *told = if dark {
+            COLOR_SCHEME_DARK
+        } else {
+            COLOR_SCHEME_LIGHT
+        }
+    };
+    true
+}
+
 fn check(code: i32) -> Result<()> {
     match code {
         0 => Ok(()),
@@ -246,6 +298,7 @@ impl Engine {
                 limit: c.reply_bytes,
                 omitted: 0,
                 rang: false,
+                dark: None,
             })),
         };
         unsafe {
@@ -261,6 +314,17 @@ impl Engine {
                 h,
                 TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
                 val(&c.scrollback_bytes),
+            ))?;
+            // The library counts each part of a joined emoji, a skin tone or a flag by
+            // itself. As one character, like the Ghostty app and programs that draw a screen.
+            let joined = Mode {
+                mode: 2027,
+                value: true,
+            };
+            check(ghostty_terminal_set(
+                h,
+                TERMINAL_OPT_MODE_DEFAULT,
+                val(&joined),
             ))?;
             check(ghostty_terminal_set(
                 h,
@@ -300,6 +364,13 @@ impl Engine {
                 check(ghostty_terminal_set(
                     h,
                     TERMINAL_OPT_BELL,
+                    callback as *const c_void,
+                ))?;
+                // And GhosttyTerminalColorSchemeFn.
+                let callback: unsafe extern "C" fn(H, H, *mut i32) -> bool = scheme;
+                check(ghostty_terminal_set(
+                    h,
+                    TERMINAL_OPT_COLOR_SCHEME,
                     callback as *const c_void,
                 ))?;
             }
@@ -369,6 +440,11 @@ impl Engine {
     pub fn consume_replies(&mut self, written: usize) {
         self.replies.borrow_mut().buf.drain(..written);
     }
+    /// The program took only the start of something that was no reply. The rest goes the same
+    /// way, before anything else.
+    pub fn owe(&mut self, rest: &[u8]) {
+        self.replies.borrow_mut().buf.extend_from_slice(rest);
+    }
     pub fn abandon_replies(&mut self) {
         let mut r = self.replies.borrow_mut();
         if !r.buf.is_empty() {
@@ -427,6 +503,24 @@ impl Engine {
     }
     pub fn paste(&self) -> Result<bool> {
         self.mode(2004)
+    }
+    /// Whether the program is in the middle of a frame that it wants shown only as a whole.
+    pub fn held(&self) -> Result<bool> {
+        self.mode(2026)
+    }
+    /// Ends that frame for a program that does not.
+    pub fn let_go(&mut self) -> Result<()> {
+        let shown = Mode {
+            mode: 2026,
+            value: false,
+        };
+        unsafe {
+            check(ghostty_terminal_set(
+                self.term,
+                TERMINAL_OPT_MODE,
+                val(&shown),
+            ))
+        }
     }
     /// Whether the wheel sends arrow keys to a full-screen program.
     pub fn alternate_scroll(&self) -> Result<bool> {
@@ -535,6 +629,40 @@ impl Engine {
         self.mode(1004)
     }
 
+    /// The view's text, ground and cursor, for a program that asks. One that wants to know
+    /// hears it when a light view turns dark or the other way round. Cells do not change:
+    /// they still say when they have no colour of their own.
+    pub fn show_in(&mut self, colors: [[u8; 3]; 3]) -> Result<()> {
+        let keys = [
+            TERMINAL_OPT_COLOR_FOREGROUND,
+            TERMINAL_OPT_COLOR_BACKGROUND,
+            TERMINAL_OPT_COLOR_CURSOR,
+        ];
+        for (key, color) in keys.into_iter().zip(&colors) {
+            check(unsafe { ghostty_terminal_set(self.term, key, val(color)) })?;
+        }
+        // About how bright the ground is to the eye.
+        let [r, g, b] = colors[1].map(u32::from);
+        let dark = 2 * r + 5 * g + b < 8 * 128;
+        let changed = self.replies.borrow_mut().dark.replace(dark) != Some(dark);
+        if changed && self.mode(2031)? {
+            let report: &[u8] = if dark {
+                b"\x1b[?997;1n"
+            } else {
+                b"\x1b[?997;2n"
+            };
+            unsafe {
+                response(
+                    self.term,
+                    Rc::as_ptr(&self.replies).cast_mut().cast(),
+                    report.as_ptr(),
+                    report.len(),
+                )
+            };
+        }
+        Ok(())
+    }
+
     /// Keep at least this many rows above the screen, instead of a number of
     /// bytes. Zero keeps none.
     pub fn keep_rows(&mut self, rows: usize) -> Result<()> {
@@ -577,6 +705,50 @@ impl Engine {
             value: [rows as isize, 0],
         };
         unsafe { check(ghostty_terminal_scroll_viewport(self.term, to)) }
+    }
+
+    /// Read the terminal through another view. The live one stays at the running screen, and
+    /// still knows which of its rows changed.
+    pub fn aside<T>(
+        &mut self,
+        view: &mut Aside,
+        read: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        // The engine marks a changed row once, for whoever reads first. The live view takes its
+        // marks now, and its state keeps them until it is drawn. This view cannot know what
+        // others took, so it starts from an empty state every time.
+        unsafe { check(ghostty_render_state_update(self.state, self.term))? };
+        let state = allocate(|out| unsafe { ghostty_render_state_new(null(), out) })?;
+        // A full-screen program has nothing above it. The place is for when it is gone.
+        let alternate = self.screen()?.alternate;
+        let live = std::mem::replace(&mut self.state, state);
+        self.trade(view);
+        let result = (|| {
+            if !alternate && let Some(top) = &view.top {
+                // The oldest row there is, if its own is no longer kept.
+                let row = self.tracked(top)?.map_or(0, |(row, _)| row);
+                self.scroll(-(self.scrolled()?.1.saturating_sub(row) as i32))?;
+            }
+            let result = read(self)?;
+            if !alternate {
+                let (up, most) = self.scrolled()?;
+                view.top = match up {
+                    0 => None,
+                    up => Some(self.track((most - up, 0))?),
+                };
+            }
+            Ok(result)
+        })();
+        let back = (self.scrolled()).and_then(|(up, _)| self.scroll(up as i32));
+        self.trade(view);
+        unsafe { ghostty_render_state_free(std::mem::replace(&mut self.state, live)) };
+        back.and(result)
+    }
+
+    fn trade(&mut self, view: &mut Aside) {
+        std::mem::swap(&mut self.search, &mut view.search);
+        std::mem::swap(&mut self.chosen, &mut view.chosen);
+        std::mem::swap(&mut self.needle, &mut view.needle);
     }
 
     /// How many rows the view is above the running screen, and how many it
@@ -962,7 +1134,13 @@ impl Engine {
             },
         })
     }
-    /// Whether the cursor is to blink, as of the last `rows`. It does until a program asks
+    /// The cursor that the program asks for now, and whether it blinks. The rows that changed
+    /// are still to be drawn.
+    pub fn cursor(&mut self) -> Result<(Option<Shape>, bool)> {
+        unsafe { check(ghostty_render_state_update(self.state, self.term))? };
+        Ok((self.cursor_shape()?, self.cursor_blinks()?))
+    }
+    /// Whether the cursor is to blink, as of the last `look`. It does until a program asks
     /// for a steady one.
     pub fn cursor_blinks(&self) -> Result<bool> {
         let mut blinks = false;
@@ -975,7 +1153,7 @@ impl Engine {
         }
         Ok(blinks)
     }
-    /// The cursor a program asked for, as of the last `rows`.
+    /// The cursor a program asked for, as of the last `look`.
     pub fn cursor_shape(&self) -> Result<Option<Shape>> {
         let mut style = 0i32;
         // The pinned header specifies GhosttyCursorStyle (a C enum).
@@ -997,10 +1175,24 @@ impl Engine {
         &mut self,
         all: bool,
         row_capacity: usize,
+        append: impl FnMut(&mut Vec<u8>, Cell<'_>),
+    ) -> Result<Vec<(u16, Vec<u8>)>> {
+        self.look()?;
+        self.seen_rows(all, row_capacity, append)
+    }
+    /// Keeps the screen as it is now for `seen_rows`, whatever comes after it.
+    pub fn look(&mut self) -> Result<()> {
+        unsafe { check(ghostty_render_state_update(self.state, self.term)) }
+    }
+    /// The rows of the last `look`: all of them, or those that changed since this was
+    /// last called.
+    pub fn seen_rows(
+        &mut self,
+        all: bool,
+        row_capacity: usize,
         mut append: impl FnMut(&mut Vec<u8>, Cell<'_>),
     ) -> Result<Vec<(u16, Vec<u8>)>> {
         unsafe {
-            check(ghostty_render_state_update(self.state, self.term))?;
             check(ghostty_render_state_get(
                 self.state,
                 RENDER_STATE_DATA_ROW_ITERATOR,
@@ -1309,6 +1501,10 @@ mod abi {
         TERMINAL_OPT_USERDATA = 1;
         TERMINAL_OPT_WRITE_PTY = 2;
         TERMINAL_OPT_BELL = 3;
+        TERMINAL_OPT_COLOR_SCHEME = 8;
+        TERMINAL_OPT_COLOR_FOREGROUND = 12;
+        TERMINAL_OPT_COLOR_BACKGROUND = 13;
+        TERMINAL_OPT_COLOR_CURSOR = 14;
         TERMINAL_OPT_COLOR_PALETTE = 15;
         TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT = 16;
         TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE = 17;
@@ -1319,6 +1515,8 @@ mod abi {
         TERMINAL_OPT_SCROLLBACK_MAX_BYTES = 28;
         TERMINAL_OPT_SCROLLBACK_MAX_LINES = 29;
         TERMINAL_OPT_CONTINUATION_MAX_BYTES = 32;
+        TERMINAL_OPT_MODE = 35;
+        TERMINAL_OPT_MODE_DEFAULT = 34;
         TERMINAL_DATA_COLS = 1;
         TERMINAL_DATA_ROWS = 2;
         TERMINAL_DATA_CURSOR_X = 3;
@@ -1339,6 +1537,8 @@ mod abi {
         RENDER_STATE_DATA_ROW_ITERATOR = 4;
         RENDER_STATE_DATA_CURSOR_VISUAL_STYLE = 10;
         RENDER_STATE_DATA_CURSOR_BLINKING = 12;
+        COLOR_SCHEME_LIGHT = 0;
+        COLOR_SCHEME_DARK = 1;
         CURSOR_STYLE_BAR = 0;
         CURSOR_STYLE_BLOCK = 1;
         CURSOR_STYLE_UNDERLINE = 2;
@@ -1423,6 +1623,7 @@ mod abi {
         layout!([u8; 3], GhosttyColorRgb);
         layout!(u64, GhosttyCell);
         layout!(i32, GhosttyCellWide);
+        layout!(i32, GhosttyColorScheme);
         layout!(i32, GhosttyCursorStyle);
         layout!(i32, GhosttyTerminalScreen);
         layout!(i32, GhosttyResult);
@@ -1433,7 +1634,7 @@ mod abi {
             "_Static_assert(offsetof(GhosttyPointCoordinate, y) == {}, \"coordinate.y\");\n",
             offset_of!(Coordinate, y)
         );
-        c += "void reply(GhosttyTerminal, void *, const uint8_t *, size_t);\nGhosttyTerminalWritePtyFn callback = reply;\nvoid ring(GhosttyTerminal, void *);\nGhosttyTerminalBellFn bell = ring;\n";
+        c += "void reply(GhosttyTerminal, void *, const uint8_t *, size_t);\nGhosttyTerminalWritePtyFn callback = reply;\nvoid ring(GhosttyTerminal, void *);\nGhosttyTerminalBellFn bell = ring;\nbool scheme(GhosttyTerminal, void *, GhosttyColorScheme *);\nGhosttyTerminalColorSchemeFn colors = scheme;\n";
         let mut cc = Command::new("cc")
             .args(["-std=c11", "-Werror", "-fsyntax-only", "-x", "c", "-I"])
             .arg(std::env::var_os("KAJO_VT_HEADERS").expect("set KAJO_VT_HEADERS"))
