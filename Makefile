@@ -192,7 +192,9 @@ phone-app: $(if $(filter simulator,$(PHONE_FOR)),phone-logic-test)
 	cp Experiments/PersistentTerminal/phone-app/fonts/Geist-Variable.ttf \
 		Experiments/PersistentTerminal/phone-app/fonts/GeistMono-Variable.ttf \
 		Experiments/PersistentTerminal/phone-app/fonts/OFL.txt $(PHONE_APP).new/
-	cp assets/branding/kajo-512.png $(PHONE_APP).new/
+	sips -z 512 512 assets/branding/kajo-master.png --out $(PHONE_APP).new/kajo-512.png >/dev/null
+	sips -z 120 120 assets/branding/kajo-square-1024.png --out $(PHONE_APP).new/AppIcon60x60@2x.png >/dev/null
+	sips -z 180 180 assets/branding/kajo-square-1024.png --out $(PHONE_APP).new/AppIcon60x60@3x.png >/dev/null
 	@out=$$(nm -u $(PHONE_APP).new/KajoPhone); rc=$$?; \
 	  test $$rc = 0 -a -n "$$out" || { echo "phone app: could not read its imports" >&2; exit 1; }; \
 	  hits=$$(printf '%s\n' "$$out" | grep -E '$(CLIENT_APP_REFUSED)'); grc=$$?; \
