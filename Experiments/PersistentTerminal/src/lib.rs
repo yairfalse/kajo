@@ -1049,7 +1049,10 @@ impl Owner {
         let rows = u16::from_le_bytes(r.data[2..].try_into().unwrap());
         self.readers.before_resize(&self.exec.term);
         let resized = self.exec.resize(c, rows, wire::HOSTED_LIMIT);
-        self.readers.resized(&self.exec.term);
+        // One that is refused leaves everything where it was.
+        if resized.is_ok() {
+            self.readers.resized(&self.exec.term);
+        }
         if let Err(e) = resized {
             if !self.exec.retired {
                 return Err(e);
