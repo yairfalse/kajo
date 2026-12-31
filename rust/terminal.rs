@@ -557,13 +557,17 @@ impl Deck {
         self.start(window, open, status, tool.launch_args(context, task)?, None)
     }
 
-    fn shell_args(&self) -> Result<Vec<String>> {
+    /// The program of a new shell, as the settings say.
+    pub fn shell(&self) -> Result<String> {
         let settings = self.preferences.borrow();
-        let shell = match &settings.shell {
-            Some(shell) if settings.validate_shell().is_ok() => shell.clone(),
-            _ => login_shell()?,
-        };
-        Ok(vec![shell, "-i".into()])
+        match &settings.shell {
+            Some(shell) if settings.validate_shell().is_ok() => Ok(shell.clone()),
+            _ => login_shell(),
+        }
+    }
+
+    fn shell_args(&self) -> Result<Vec<String>> {
+        Ok(vec![self.shell()?, "-i".into()])
     }
 
     /// A new shell beside the active one: its live directory, its checkout

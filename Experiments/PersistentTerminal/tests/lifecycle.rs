@@ -220,6 +220,48 @@ fn a_desk_pane_takes_a_terminal_back_without_the_keys_it_had_on_the_way() -> R<(
     Ok(())
 }
 
+#[test]
+fn a_lasting_shell_has_the_environment_of_whoever_asked_for_it() -> R<()> {
+    let l = lab("env")?;
+    let made = (l.cmd())
+        .envs([("SSH_AUTH_SOCK", "/run/agent"), ("MINE", "a b")])
+        .envs([("KAJO_PANE_TOKEN", "other"), ("KAJO_ATTENTION_TOKEN", "o")])
+        .envs([("SSH_CONNECTION", "1 2 3 4"), ("TMUX", "/tmp/t,1,0")])
+        .envs([("KITTY_WINDOW_ID", "3"), ("WEZTERM_PANE", "4")])
+        .envs([("WEZTERM_UNIX_SOCKET", "/tmp/w")])
+        .envs([("TERM", "dumb"), ("TERM_PROGRAM", "Other"), ("PWD", "/")])
+        .args(["create", "env", l.d.to_str().unwrap()])
+        .output()?;
+    assert!(made.status.success(), "{made:?}");
+    let id = String::from_utf8(made.stdout)?.trim().to_owned();
+    let _cleanup = Cleanup(&l, &id);
+    let mut desk = l.attach(&id, "control")?;
+    desk.send(5, b"env > seen; echo yes > done\r")?;
+    l.file("done")?;
+    let seen = l.file("seen")?;
+    let of = |name: &str| {
+        (seen.lines().filter_map(|line| line.split_once('=')))
+            .find_map(|(key, value)| (key == name).then_some(value))
+    };
+    assert_eq!(of("SSH_AUTH_SOCK"), Some("/run/agent"));
+    assert_eq!(of("MINE"), Some("a b"));
+    assert_eq!(of("TERM"), Some("xterm-256color"));
+    assert_eq!(of("TERM_PROGRAM"), Some("Kajo"));
+    assert_eq!(of("PWD"), fs::canonicalize(&l.d)?.to_str());
+    for gone in [
+        "KAJO_PANE_TOKEN",
+        "KAJO_ATTENTION_TOKEN",
+        "SSH_CONNECTION",
+        "TMUX",
+        "KITTY_WINDOW_ID",
+        "WEZTERM_PANE",
+        "WEZTERM_UNIX_SOCKET",
+    ] {
+        assert_eq!(of(gone), None, "{gone}");
+    }
+    Ok(())
+}
+
 /// What stands before the rows in an answer to a reader.
 #[cfg(target_os = "linux")]
 fn look(pane: &mut Peer, act: serde_json::Value) -> R<serde_json::Value> {
@@ -1431,7 +1473,11 @@ fn direct_and_lasting_shell_metrics() -> R<()> {
             .env_clear()
             .env("HOME", &l.d)
             .env("SHELL", "/bin/sh")
+            .env("KAJO_HOST_HOME", l.d.join("store"))
+            .env("PWD", &l.d)
             .env("TERM", "xterm-256color")
+            .env("COLORTERM", "truecolor")
+            .env("TERM_PROGRAM", "Kajo")
             .env("PATH", "/usr/bin:/bin")
             .env("LANG", "C.UTF-8");
         let mut d = kajo_host::Direct::spawn(cmd)?;
@@ -4486,7 +4532,7 @@ fn a_desk_client_whose_control_lapsed_gets_a_refused_receipt_after_a_phone_takes
 #[test]
 fn a_device_takes_control_only_when_asked_to_and_the_other_can_then_only_watch() -> R<()> {
     use kajo_client_core::protocol::{ACK, ACQUIRE, ERR, RELEASE, RENEW, TAKE_OVER};
-    let l = lab("rt")?;
+    let l = lab("rtc")?;
     let id = l.cli(&["create", "over", l.d.to_str().unwrap()])?;
     let _cleanup = Cleanup(&l, &id);
     let ready = |policy| -> R<Peer> {

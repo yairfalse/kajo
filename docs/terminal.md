@@ -414,8 +414,12 @@ another window or device has control. A bell from before the tab was opened does
 On Linux a new tab starts in the
 folder where its shell is then, and Git Graph and saved workspaces find it there. Return keeps
 it under the workspace it started in, as it does with any tab.
-Its shell starts with a clean environment, so `kajo attention` and
-`kajo review` do not work in it. A saved workspace reopens it as a shell of the usual kind.
+
+Its shell is the one from Terminal Settings, with the environment that Kajo has when the tab
+is made, so the SSH agent, the display and the session bus work in it as in any other tab. It
+keeps that environment for as long as it runs: after a new login its SSH agent can be gone. What
+SSH and the better known terminals say of themselves is left out, and so are the tokens of a tab:
+`kajo attention` and `kajo review` do not work in it. A saved workspace reopens it as a shell of the usual kind.
 
 A program in it gets the mouse, the wheel and whole keys such as Shift+Return as it asks for
 them, from whoever has control. In a tab that only watches, the mouse selects and scrolls and
