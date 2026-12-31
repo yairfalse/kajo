@@ -1290,6 +1290,27 @@ impl Direct {
         reading.mark(term, mark)
     }
 
+    /// The web address that a cell of a view leads to, and the cells in that view that do.
+    pub fn link(&mut self, view: u32, at: (usize, usize)) -> Result<Option<super::Link>> {
+        let (reading, term) = self.read();
+        let Some((cell, top)) = reading.surface.marks.cell(term, view, at)? else {
+            return Ok(None);
+        };
+        let Some(mut link) = super::links::at(term, cell)? else {
+            return Ok(None);
+        };
+        let screen = term.screen()?;
+        // With part of a row above the view there is part of another one below.
+        let rows = usize::from(screen.rows) + usize::from(reading.surface.below.is_some());
+        let last = (rows - 1, usize::from(screen.cols) - 1);
+        let [from, to] = link.at;
+        link.at = [
+            (from.0.checked_sub(top)).map_or((0, 0), |y| (y, from.1)),
+            (to.0 - top, to.1).min(last),
+        ];
+        Ok(Some(link))
+    }
+
     /// The selected text, with what is not in view.
     pub fn marked_text(&mut self) -> Result<Option<String>> {
         let (reading, term) = self.read();

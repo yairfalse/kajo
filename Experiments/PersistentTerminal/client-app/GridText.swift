@@ -47,7 +47,7 @@ struct GridText {
         text = value
     }
 
-    struct Place { let row, column: Int }
+    struct Place: Equatable { let row, column: Int }
 
     /// The text of a cell. Outside the grid, of the nearest one.
     func cell(_ at: Place) -> NSRange {
