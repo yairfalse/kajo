@@ -42,6 +42,7 @@ The file is optional. To make one by hand, start with:
 | `colors` | Optional overrides for the selected preset. See below. |
 | `scrollback_lines` | 0–100,000 lines; defaults to 10,000. Explicit limits travel with the file. |
 | `shell` | An absolute path to an executable, or `null` to use `SHELL` and the platform fallback. Applies to new shells only. |
+| `lasting_unset` | Linux: names of variables that a new lasting shell does not get, such as `["MY_SOCKET"]`, at most 64. They come on top of the ones that Kajo always leaves out. `HOME`, `SHELL`, `PATH`, `PWD`, `TERM`, `COLORTERM`, `TERM_PROGRAM` and names that begin with `KAJO_` cannot be left out. Omitted by default; a Kajo from before this setting refuses a file that has it. |
 
 Omitted terminal fields use these defaults. Kajo reads on startup and when
 you reload in Terminal Settings; it does not continuously watch the file.
@@ -92,8 +93,8 @@ preferences atomically, rather than merging individual settings, and
 refuses to overwrite an invalid local file. Close Kajo before applying to
 avoid a concurrent save, or reload Terminal Settings afterward.
 
-Export sets `shell` to `null`. Import rejects any other shell value and
-keeps the destination's existing shell setting. Set a different shell on
+Export sets `shell` to `null` and leaves out `lasting_unset`. Import rejects
+a file that sets either and keeps the destination's own values. Set them on
 the destination through Terminal Settings. The transfer does not include
 shortcuts, plugins, workspace state, context, shell environment, tokens or
 terminal history. Fonts must be installed separately.
