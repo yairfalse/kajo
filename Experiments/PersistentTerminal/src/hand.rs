@@ -166,8 +166,10 @@ mod tests {
     #[test]
     fn moving_the_mouse_over_a_program_that_does_not_read_costs_nothing() -> Result<()> {
         let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", "stty raw -echo; echo ready; sleep 2; exec cat"]);
+        cmd.args(["-c", "stty raw -echo; echo ready; exec cat"]);
         let mut exec = Execution::spawn(cmd)?;
+        let program = exec.child.id() as libc::pid_t;
+        let signal = |signal| assert_eq!(unsafe { libc::kill(program, signal) }, 0);
         let mut said = Vec::new();
         let mut listen = |exec: &mut Execution, done: &dyn Fn(&[u8]) -> bool| {
             let until = Instant::now() + Duration::from_secs(10);
@@ -181,6 +183,7 @@ mod tests {
             }
         };
         listen(&mut exec, &|said| said.ends_with(b"ready\n"));
+        signal(libc::SIGSTOP);
         exec.term.feed(b"\x1b[?1003h\x1b[?1006h\x1b[>5u");
         // More than any terminal keeps, in pieces of different lengths.
         let mut longest = Duration::ZERO;
@@ -193,6 +196,7 @@ mod tests {
         // A key may not get lost like that.
         assert!(exec.hand(&shift_return(1, None)).is_err());
         // It reads again, and may hear nothing before what is left of the last movement.
+        signal(libc::SIGCONT);
         listen(&mut exec, &|said| said.len() > "ready\n".len());
         exec.hand(&mouse(35, 7))?;
         let until = Instant::now() + Duration::from_secs(5);
