@@ -140,6 +140,8 @@ const BLOCK: usize = 8192;
 const REAPED: &[u8] = b"stopped; direct child reaped";
 const UNAVAILABLE: &[u8] = b"host unavailable, terminal outcome unknown";
 const STOPPED: &[u8] = b"terminal stopped";
+/// An owner that an older Kajo started says this too.
+pub(crate) const UNSUPPORTED: &str = "unsupported operation";
 const BUSY: &[u8] = b"owner busy; nothing was done; retry";
 
 // Take at most the backlog that could have been present when Stop arrived.
@@ -521,6 +523,9 @@ impl Owner {
         if std::mem::take(&mut self.unseen) && k == END {
             self.event(VT, b"");
         }
+        if k == END {
+            self.teller.end();
+        }
         self.seq += 1;
         let b = if k == END {
             Some(Arc::new(frame(k, self.seq, p)))
@@ -896,7 +901,7 @@ impl Owner {
                     ),
                 )
             }
-            _ => return Err(bad("unsupported operation")),
+            _ => return Err(bad(UNSUPPORTED)),
         }
         Ok(Action::Continue)
     }
