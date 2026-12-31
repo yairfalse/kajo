@@ -1,6 +1,7 @@
 //! Single-threaded PTY and Ghostty state. No registry, lease, socket or renderer.
 use super::{
-    Engine, PTY_WRITE, REPLY_FAILED, REPLY_PENDING, RETRY_MIN, TOO_LONG, bad, engine, io, terminal,
+    Engine, Hand, PTY_WRITE, REPLY_FAILED, REPLY_PENDING, RETRY_MIN, TOO_LONG, bad, engine, io,
+    terminal,
 };
 use crate::wire::{LOCAL_LIMIT, RowSet};
 use std::{
@@ -157,6 +158,67 @@ impl Execution {
         };
 
         Ok(bytes)
+    }
+
+    /// What a key sends to a program that asked for the Kitty keyboard protocol, or
+    /// `None` if the program in front did not.
+    pub(super) fn press_bytes(&self, key: &super::Key) -> Result<Option<Vec<u8>>> {
+        if self.term.keyboard()? == 0 {
+            return Ok(None);
+        }
+        self.term.key(key).map(Some)
+    }
+
+    /// What a pointer event sends to a program that follows the mouse, in
+    /// xterm's button codes. Nothing if the program did not ask for this
+    /// kind: a queued event may outlive the program or its grid.
+    pub(super) fn pointer_bytes(&self, button: u8, up: bool, x: u16, y: u16) -> Result<Vec<u8>> {
+        let screen = self.term.screen()?;
+        let needed = match button & !28 {
+            35 => 3,
+            32..=34 => 2,
+            _ => 1,
+        };
+        if screen.tracking < needed || x > screen.cols || y > screen.rows {
+            return Ok(Vec::new());
+        }
+        self.mouse_bytes(button, up.into(), x, y)
+    }
+
+    /// The arrow keys that stand for `rows` turned on the wheel, up when
+    /// negative, in a full-screen program that does not follow the mouse. A program may have
+    /// begun to since the wheel was turned.
+    pub(super) fn wheel_bytes(&self, rows: i32) -> Result<Vec<u8>> {
+        let key = self.wheel_key(rows < 0)?.unwrap_or_default();
+        Ok(key.repeat(rows.unsigned_abs().min(60) as usize))
+    }
+
+    /// Say to the program what a pane's keys and mouse did. What only passes is dropped if the
+    /// program does not read. Anything else was typed, and fails as that does.
+    pub(super) fn hand(&mut self, hand: &Hand) -> Result<()> {
+        let bytes = hand.bytes(self)?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if !hand.passes() {
+            return self.input(&bytes);
+        }
+        if !matches!(self.input_ready(), Ok(true)) {
+            return Ok(());
+        }
+        // Movement alone must not fill a line that the program reads as a whole.
+        let keys = io::line_keys(&self.master);
+        if (keys.as_ref()).is_some_and(|keys| !self.line.takes(&bytes, keys)) {
+            return Ok(());
+        }
+        // What is wrong with the terminal, whoever types next hears.
+        let (done, _) = io::write_counted(&self.master, &bytes, Duration::ZERO);
+        self.line.wrote(&bytes[..done], keys.as_ref());
+        if done > 0 {
+            // Half of it would garble what comes after it.
+            self.term.owe(&bytes[done..]);
+        }
+        Ok(())
     }
 
     /// A pointer event of a viewer. Only here is it known what the program wants at the
@@ -1166,11 +1228,7 @@ impl Direct {
     /// What a key sends to a program that asked for the Kitty keyboard protocol, or
     /// `None` if the program in front did not.
     pub fn press_bytes(&mut self, key: &super::Key) -> Result<Option<Vec<u8>>> {
-        let term = &self.idle()?.term;
-        if term.keyboard()? == 0 {
-            return Ok(None);
-        }
-        term.key(key).map(Some)
+        self.idle()?.press_bytes(key)
     }
 
     /// A cursor key (A/B/C/D/H/F).
@@ -1183,28 +1241,14 @@ impl Direct {
     pub fn mouse(&mut self, button: u8, release: bool, x: u16, y: u16) -> Result<()> {
         self.idle()?.mouse(button, release.into(), x, y)
     }
-    /// What a pointer event sends to a program that follows the mouse, in
-    /// xterm's button codes. Nothing if the program did not ask for this
-    /// kind: a queued event may outlive the program or its grid.
+    /// What a pointer event sends to the program, in xterm's button codes. Often nothing.
     pub fn pointer_bytes(&mut self, button: u8, up: bool, x: u16, y: u16) -> Result<Vec<u8>> {
         let e = self.inner.as_ref().unwrap();
-        let screen = e.term.screen()?;
-        let needed = match button & !28 {
-            35 => 3,
-            32..=34 => 2,
-            _ => 1,
-        };
-        if screen.tracking < needed || x > screen.cols || y > screen.rows {
-            return Ok(Vec::new());
-        }
-        e.mouse_bytes(button, up.into(), x, y)
+        e.pointer_bytes(button, up, x, y)
     }
-    /// The arrow keys that stand for `rows` turned on the wheel, up when
-    /// negative, in a full-screen program that does not follow the mouse.
+    /// What turning the wheel sends to a program that does not follow the mouse.
     pub fn wheel_bytes(&mut self, rows: i32) -> Result<Vec<u8>> {
-        let e = self.inner.as_ref().unwrap();
-        let key = e.wheel_key(rows < 0)?.unwrap_or_default();
-        Ok(key.repeat(rows.unsigned_abs().min(60) as usize))
+        self.inner.as_ref().unwrap().wheel_bytes(rows)
     }
     /// Tell programs that ask what the view's text, ground and cursor look like.
     pub fn show_in(&mut self, colors: [[u8; 3]; 3]) -> Result<()> {

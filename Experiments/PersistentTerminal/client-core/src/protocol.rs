@@ -122,6 +122,9 @@ pub const LOOK: u8 = 26;
 /// Tells what a program says to its tab apart from the screen, now and whenever it changes (op,
 /// and the kind of each frame). As local as `LOOK`.
 pub const SIGNS: u8 = 27;
+/// A whole key, the mouse or the wheel, for the owner to say to the program as that asked. As
+/// local as `LOOK`, and only to an owner whose signs say that it takes them.
+pub const HAND: u8 = 28;
 /// From a viewer: it has every update up to this sequence. From the relay: it listens to
 /// that, and lets only so much be on the way unseen.
 pub const SEEN: u8 = 29;

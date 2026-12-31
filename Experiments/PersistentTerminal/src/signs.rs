@@ -23,6 +23,9 @@ pub(crate) struct Signs {
     pub bells: u32,
     pub shape: Option<Shape>,
     pub steady: bool,
+    /// This owner takes whole keys and the mouse (`HAND`).
+    #[serde(default)]
+    pub hand: bool,
 }
 
 /// The owner's side.
@@ -78,6 +81,7 @@ impl Teller {
             bells: self.now.bells.wrapping_add(term.take_bell().into()),
             shape,
             steady: !blinks,
+            hand: true,
         })
     }
 }
@@ -92,7 +96,7 @@ pub(crate) struct Heeded {
 }
 
 impl Heeded {
-    /// True if the cursor is to look different.
+    /// True if the cursor is to look different, or the mouse can go to the program from now on.
     pub fn hear(&mut self, b: &[u8]) -> bool {
         let Ok(said) = serde_json::from_slice::<Signs>(b) else {
             return false;
@@ -103,8 +107,8 @@ impl Heeded {
         if was.as_ref().map_or("", |was| &was.title) != said.title {
             self.title = Some(said.title.clone());
         }
-        let cursor = |signs: &Signs| (signs.shape, signs.steady);
-        let changed = cursor(&was.unwrap_or_default()) != cursor(&said);
+        let seen = |signs: &Signs| (signs.shape, signs.steady, signs.hand);
+        let changed = seen(&was.unwrap_or_default()) != seen(&said);
         self.now = Some(said);
         changed
     }
@@ -112,6 +116,11 @@ impl Heeded {
     /// The cursor's shape, and whether it blinks.
     pub fn cursor(&self) -> (Option<Shape>, bool) {
         (self.now.as_ref()).map_or((None, true), |now| (now.shape, !now.steady))
+    }
+
+    /// Whether the owner takes whole keys and the mouse.
+    pub fn hand(&self) -> bool {
+        self.now.as_ref().is_some_and(|now| now.hand)
     }
 
     /// The title, if it changed since the last call.
@@ -181,6 +190,7 @@ mod tests {
         assert_eq!(ear.heeded.take_title(), None);
         assert!(!ear.heeded.take_bell());
         assert_eq!(ear.heeded.cursor(), (Some(Shape::Bar), true));
+        assert!(ear.heeded.hand());
         // Only text.
         say(&mut teller, &mut term, "some words\r\n");
         assert_eq!(ear.listen(), (0, false));
@@ -286,5 +296,12 @@ mod tests {
         }
         assert_eq!(heeded.take_title(), None);
         assert!(!heeded.take_bell());
+        // It says nothing of keys and the mouse, so it gets none.
+        let older = br#"{"title":"","bells":0,"shape":null,"steady":true}"#;
+        assert!(heeded.hear(older));
+        assert!(!heeded.hand());
+        let newer = br#"{"title":"","bells":0,"shape":null,"steady":true,"hand":true}"#;
+        assert!(heeded.hear(newer) && heeded.hand());
+        assert!(!heeded.hear(newer));
     }
 }

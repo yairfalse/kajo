@@ -120,6 +120,20 @@ and are no part of the order of screens. As with `LOOK`, this is between parts o
 one computer: the relay for other computers does not ask, and an owner from before this refuses.
 Then the tab keeps its folder's name, and no bell marks it.
 
+### Whole keys and the mouse
+
+What a key or a click sends depends on what the program asked for, and only the owner knows
+that at the moment it arrives. So a desktop pane that has control says what happened (`HAND`,
+op 28): JSON with a key and what it is to a program that does not ask for whole keys, a pointer
+event in xterm's button codes, or rows turned on the wheel. Letters go as text while the last
+screen says that the program asks for no whole keys. The owner makes the bytes, often none, and checks the lease as it does for `INPUT`. Movement and the wheel are dropped while the
+program does not read or the relay is behind: they never cost the control of a terminal. If a
+program took part of one, the owner sends the rest before anything else. A key or a click fails
+as typing does.
+
+The owner's signs say whether it takes these (`hand`). An owner that does not say so gets a
+key as `INPUT` or `KEY`, and nothing of the mouse. The relay for other computers refuses them; a phone has `KEY` and `MOUSE`.
+
 ### Native history pages (#97)
 
 The owner owns retention, the sequence and the VT row wrap flags. A relay

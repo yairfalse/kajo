@@ -16,6 +16,9 @@ mod marks;
 pub use look::Heard;
 mod signs;
 pub use marks::Marked;
+mod hand;
+use hand::Hand;
+pub use hand::Plain;
 mod registry;
 use engine::Engine;
 use io::{bad, hex};
@@ -814,6 +817,16 @@ impl Owner {
             try_send(tx, frame(RECEIPT, self.seq, &receipt.encode()));
             return Ok(Action::Continue);
         }
+        // The end takes control from everybody, also while a pointer moves or before Return goes
+        // up. That typed nothing, so there is nothing to refuse.
+        if r.op == HAND
+            && r.inc == self.inc
+            && (self.exec.eof || self.stop_outcome.is_some())
+            && serde_json::from_slice(&r.data).is_ok_and(|hand: Hand| !hand.typed())
+        {
+            try_send(tx, frame(ACK, self.seq, b"ended"));
+            return Ok(Action::Continue);
+        }
         let now = self.authorize(&r)?;
         self.exec.reap()?;
         if (self.exec.status.is_some() || self.exec.eof)
@@ -839,7 +852,7 @@ impl Owner {
         }
         if matches!(
             r.op,
-            INPUT | SIZE | INTERRUPT | RELEASE | RENEW | KEY | MOUSE
+            INPUT | SIZE | INTERRUPT | RELEASE | RENEW | KEY | MOUSE | HAND
         ) && !self.lease.as_ref().is_some_and(|x| io::same(&x.0, &r.key))
         {
             return Err(bad(
@@ -888,6 +901,17 @@ impl Owner {
                 let x = u16::from_le_bytes([x0, x1]);
                 let y = u16::from_le_bytes([y0, y1]);
                 self.exec.mouse(button, end, x, y)?;
+                try_send(tx, frame(ACK, self.seq, b"written"))
+            }
+            HAND => {
+                let hand: Hand = serde_json::from_slice(&r.data)?;
+                let ended = self.exec.status.is_some() || self.exec.eof;
+                if ended && hand.typed() {
+                    return Err(bad("child ended"));
+                }
+                if !ended {
+                    self.exec.hand(&hand)?;
+                }
                 try_send(tx, frame(ACK, self.seq, b"written"))
             }
             KEY => {

@@ -1,5 +1,5 @@
 use crate::{
-    Rpc, bad,
+    Hand, Rpc, bad,
     flow::{Flow, Update},
     io, lease,
     look::{Act, Looking},
@@ -122,8 +122,12 @@ impl Hosted {
         }
         let link = self.link.as_mut().unwrap();
         let writer = link.w.as_mut().ok_or_else(|| bad("relay input closed"))?;
-        if send(writer, op, 0, bytes).is_err() {
-            // A nonblocking write may have sent just a frame prefix. Never
+        let mut frame = Vec::with_capacity(17 + bytes.len());
+        send(&mut frame, op, 0, bytes)?;
+        // Not without an end: the relay may be waiting for this pane to read.
+        let (done, error) = io::write_counted(&mut *writer, &frame, RELAY_WRITE);
+        if error.is_some() || done < frame.len() {
+            // The write may have sent just a frame prefix. Never
             // append RELEASE (or any other frame) to that unfinished payload.
             drop(link.w.take());
             #[cfg(target_os = "linux")]
@@ -253,7 +257,10 @@ pub struct PaneFrame {
     pub place: (usize, usize),
     /// The match a search stands on, if it is in view.
     pub found: Option<crate::Found>,
-    /// The cursor a program asked for. Hosts do not pass it on yet.
+    /// The mouse can go to the program from here. Not while another device has control, nor
+    /// if a host from before that owns it.
+    pub hand: bool,
+    /// The cursor a program asked for.
     pub shape: Option<crate::Shape>,
     /// That cursor, or the viewer's own, is to blink.
     pub blinks: bool,
@@ -274,6 +281,12 @@ pub struct PaneFrame {
     pub refusal: Option<String>,
 }
 
+/// How long a frame may wait for a relay that is behind to read more. One that keeps reading,
+/// however slowly, gets some more of these, as [`crate::io::write_counted`] does.
+const RELAY_WRITE: Duration = Duration::from_millis(250);
+/// The same for a request about the view. It types nothing, so it can be given up sooner.
+const LOOK_WRITE: Duration = Duration::from_millis(50);
+
 impl Hosted {
     pub fn controls(&self) -> bool {
         self.core.controls()
@@ -285,6 +298,69 @@ impl Hosted {
 
     pub fn cursor_key(&mut self, key: u8) -> Result<()> {
         self.send(KEY, &[key])
+    }
+
+    fn hands(&self) -> bool {
+        self.controls() && self.signs.hand()
+    }
+
+    /// Whether the host takes whole keys, and makes of each what the program wants by then.
+    pub fn whole_keys(&self) -> bool {
+        self.hands()
+    }
+
+    /// The parts of the Kitty keyboard protocol that the program asked for, as of the screen
+    /// here. 0 if its host takes no whole keys.
+    pub fn keyboard(&self) -> u8 {
+        if self.hands() {
+            self.core.replica.grid().meta[7] as u8
+        } else {
+            0
+        }
+    }
+
+    /// A whole key, and what it is to a program that no longer asks for those.
+    pub fn press(&mut self, key: &crate::Key, otherwise: Option<crate::Plain>) -> Result<()> {
+        self.hand(&Hand::press(key, otherwise))
+    }
+
+    /// A pointer event, in xterm's button codes.
+    pub fn pointer(&mut self, button: u8, up: bool, x: u16, y: u16) -> Result<()> {
+        self.hand(&Hand::Mouse { button, up, x, y })
+    }
+
+    /// Rows turned on the wheel in a full-screen program, up when negative.
+    pub fn wheel(&mut self, rows: i32) -> Result<()> {
+        self.hand(&Hand::Wheel(rows))
+    }
+
+    fn hand(&mut self, hand: &Hand) -> Result<()> {
+        if self.controls() && !self.signs.hand() {
+            // An owner that never said it takes these gets what it knows.
+            return match hand {
+                Hand::Press { otherwise, .. } => match otherwise {
+                    Some(crate::Plain::Key(key)) => self.cursor_key(*key),
+                    Some(crate::Plain::Text(text)) => self.text(text),
+                    None => Ok(()),
+                },
+                _ => Ok(()),
+            };
+        }
+        if hand.passes() && self.behind().is_none_or(|bytes| bytes > 1024) {
+            return Ok(());
+        }
+        self.send(HAND, &serde_json::to_vec(hand)?)
+    }
+
+    /// How many bytes the relay has still to read. A full pipe costs the control of the
+    /// terminal. Moving the mouse may not do that, nor take the room that a paste needs.
+    fn behind(&self) -> Option<usize> {
+        use std::os::fd::AsRawFd;
+        let writer = self.link.as_ref()?.w.as_ref()?;
+        let mut bytes: libc::c_int = 0;
+        // SAFETY: the descriptor stays borrowed, and the kernel writes one integer.
+        let asked = unsafe { libc::ioctl(writer.as_raw_fd(), libc::FIONREAD, &mut bytes) };
+        (asked == 0).then_some(bytes as usize)
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
@@ -316,6 +392,7 @@ impl Hosted {
             view,
             marks: self.look.marks,
             read_only: !self.controls(),
+            hand: self.hands(),
             notice,
             unsure: std::mem::take(&mut self.unsure),
             refusal: self.refusal.take(),
@@ -341,9 +418,10 @@ impl Hosted {
         };
         let bytes = frame(LOOK, 0, &ask);
         let link = self.link.as_mut().unwrap();
-        let written = link.w.as_mut().map_or(0, |writer| {
-            io::write_counted(writer, &bytes, Duration::from_millis(50)).0
-        });
+        let written = link
+            .w
+            .as_mut()
+            .map_or(0, |writer| io::write_counted(writer, &bytes, LOOK_WRITE).0);
         if written < bytes.len() {
             // It types nothing, so a full pipe alone is no reason to end the attachment. After
             // a part of a frame nothing else can follow.
@@ -693,7 +771,12 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
                         || (fenced && !over && op != FEATURES && op != LOOK)
                         || (pane && out.lock().map_err(|_| bad("output closed"))?.ended)
                     {
-                        if pane && !warned_unsent && matches!(op, INPUT | KEY | MOUSE) {
+                        let typed = match op {
+                            INPUT | KEY | MOUSE => true,
+                            HAND => !serde_json::from_slice(&b).is_ok_and(|h: Hand| !h.typed()),
+                            _ => false,
+                        };
+                        if pane && !warned_unsent && typed {
                             emit(&out, ERR, 0, UNSENT)?;
                             warned_unsent = true;
                         }
@@ -823,12 +906,15 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
                             // Typing could overtake the submission on its way and,
                             // with Enter, run the line before the submitted text
                             // arrives: refuse it until the receipt, without queueing.
-                            INPUT | KEY | MOUSE if outstanding => {
+                            HAND if !pane => {
+                                return Err(bad("operation denied for attachment"));
+                            }
+                            INPUT | KEY | MOUSE | HAND if outstanding => {
                                 return Err(bad(
                                     "a submission is outstanding; nothing was typed; wait for its receipt",
                                 ));
                             }
-                            INPUT | KEY | SIZE | MOUSE => {
+                            INPUT | KEY | SIZE | MOUSE | HAND => {
                                 query(
                                     op,
                                     token.ok_or_else(|| bad("read-only: take control first"))?,
@@ -3766,34 +3852,129 @@ mod final_frames {
         assert_eq!(r.frame(g, ROWS, seq, &first), Event::Screen);
         (r, g)
     }
+    #[cfg(target_os = "linux")]
+    fn hosted(link: Option<Link>) -> (Hosted, impl FnMut(u8, u64, Vec<u8>)) {
+        let (core, generation) = live_at(7);
+        let (mut notify, wake) = UnixStream::pair().unwrap();
+        wake.set_nonblocking(true).unwrap();
+        let (tx, rx) = mpsc::sync_channel(8);
+        let pane = Hosted {
+            link,
+            wake,
+            rx,
+            core,
+            generation,
+            renew: Instant::now(),
+            notice: None,
+            unsure: false,
+            joined: false,
+            taking: false,
+            refusal: None,
+            page: None,
+            look: Looking::default(),
+            signs: Default::default(),
+        };
+        let push = move |kind, seq, bytes| {
+            tx.send((generation, Ok((kind, seq, bytes)))).unwrap();
+            notify.write_all(&[1]).unwrap();
+        };
+        (pane, push)
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn moving_the_mouse_leaves_room_for_keys_when_the_relay_is_behind() {
+        use std::os::fd::AsRawFd;
+        let mut relay = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let w = relay.stdin.take();
+        let fd = w.as_ref().unwrap().as_raw_fd();
+        let size = unsafe {
+            assert_ne!(libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK), -1);
+            libc::fcntl(fd, libc::F_GETPIPE_SZ)
+        };
+        let (mut pane, mut push) = hosted(Some(Link { child: relay, w }));
+        push(ACK, 0, b"controller".to_vec());
+        let frame = pane.read_frame().unwrap().unwrap();
+        assert!(!frame.hand && !frame.read_only, "the owner did not say it");
+        let key = crate::Key {
+            code: 36,
+            mods: 1,
+            consumed: 0,
+            text: "",
+            plain: 13,
+            action: 1,
+        };
+        // It gets what it knows: nothing of a click, and Return as text.
+        pane.pointer(0, false, 1, 1).unwrap();
+        pane.press(&key, None).unwrap();
+        assert_eq!(pane.behind(), Some(0));
+        pane.press(&key, Some(crate::Plain::Text(b"\r".to_vec())))
+            .unwrap();
+        assert_eq!(pane.behind(), Some(17 + 1));
+        let signs = br#"{"title":"","bells":0,"shape":null,"steady":true,"hand":true}"#;
+        push(SIGNS, 0, signs.to_vec());
+        assert!(pane.read_frame().unwrap().unwrap().hand);
+        for n in 0..5000 {
+            pane.pointer(35, false, 1 + n % 80, 1).unwrap();
+            pane.wheel(1).unwrap();
+        }
+        // The longest paste, and what is typed after it. Somebody who has very many pipes
+        // gets small ones, which hold half of that.
+        let longest = 8192 - b"paste:".len();
+        pane.paste(&vec![b'a'; longest.min(size as usize - 4096)])
+            .unwrap();
+        for _ in 0..8 {
+            pane.press(&key, None).unwrap();
+        }
+        assert!(pane.controls() && pane.notice.is_none());
+        pane.link.as_mut().unwrap().child.kill().unwrap();
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_paste_waits_for_a_relay_that_is_behind_and_not_forever() {
+        use std::os::fd::AsRawFd;
+        for (relay, reads) in [
+            ("sleep .1; exec cat > /dev/null", true),
+            ("sleep 30", false),
+        ] {
+            let mut relay = Command::new("/bin/sh")
+                .args(["-c", relay])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut w = relay.stdin.take();
+            let fd = w.as_ref().unwrap().as_raw_fd();
+            // As small as Linux makes them for somebody who has very many. No pipe is smaller
+            // than a page, which can be much more. Then only so much of it is free.
+            let size = unsafe {
+                assert_ne!(libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK), -1);
+                libc::fcntl(fd, libc::F_SETPIPE_SZ, 8192)
+            };
+            let taken = vec![0; usize::try_from(size).unwrap() - 8192];
+            w.as_mut().unwrap().write_all(&taken).unwrap();
+            let (mut pane, mut push) = hosted(Some(Link { child: relay, w }));
+            push(ACK, 0, b"controller".to_vec());
+            let signs = br#"{"title":"","bells":0,"shape":null,"steady":true,"hand":true}"#;
+            push(SIGNS, 0, signs.to_vec());
+            pane.read_frame().unwrap();
+            for n in 0..100 {
+                pane.pointer(35, false, 1 + n % 80, 1).unwrap();
+            }
+            let start = Instant::now();
+            pane.paste(&[b'a'; 8192 - b"paste:".len()]).unwrap();
+            assert_eq!(pane.controls(), reads);
+            assert!(start.elapsed() < Duration::from_secs(2));
+            pane.link.as_mut().unwrap().child.kill().unwrap();
+        }
+    }
     #[test]
     #[cfg(target_os = "linux")]
     fn hosted_pane_requires_a_grant_for_live_rows_and_a_contiguous_end_for_final_rows() {
         for end in [None, Some(9), Some(10), Some(513)] {
-            let (core, generation) = live_at(7);
-            let (mut notify, wake) = UnixStream::pair().unwrap();
-            wake.set_nonblocking(true).unwrap();
-            let (tx, rx) = mpsc::sync_channel(8);
-            let mut pane = Hosted {
-                link: None,
-                wake,
-                rx,
-                core,
-                generation,
-                renew: Instant::now(),
-                notice: None,
-                unsure: false,
-                joined: false,
-                taking: false,
-                refusal: None,
-                page: None,
-                look: Looking::default(),
-                signs: Default::default(),
-            };
-            let mut push = |kind, seq, bytes| {
-                tx.send((generation, Ok((kind, seq, bytes)))).unwrap();
-                notify.write_all(&[1]).unwrap();
-            };
+            let (mut pane, mut push) = hosted(None);
             let final_rows = wire::delta([1, 1, 0, 0, 0, 0, 0, 0, 0, 0], &[(0, row(b'B'))]);
             push(ROWS, 8, final_rows);
             assert!(pane.read_frame().unwrap().is_none());
@@ -3874,7 +4055,8 @@ mod final_frames {
                 let lost = pane.read_frame().unwrap().unwrap();
                 assert!(lost.read_only);
                 assert_eq!(lost.notice.as_deref(), Some("input delivery unknown"));
-                drop(notify);
+                drop(push);
+                io::wait_for_last_close(&pane.wake);
                 assert!(pane.read_frame().is_err(), "EOF is not END");
             }
         }
