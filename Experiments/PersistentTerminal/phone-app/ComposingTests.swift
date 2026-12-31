@@ -2541,7 +2541,7 @@ enum PhoneLogicTests {
             }
             let question = work.ask(lab)
             check(work.hosts[1].age(clock) == "asked 12:00" && !work.hosts[1].stale, "asking hides what was just said")
-            check(work.answer(["error": "the host did not answer in time"], to: question, at: later) == nil, "remembered an error")
+            check(work.answer(["error": "the host did not answer in time"], to: question, at: later).isEmpty, "remembered an error")
             let (near, far) = (work.hosts[0], work.hosts[1])
             check(far.seen?.rows.map(\.handle) == ["l:1:1"] && far.stale, "\(far)")
             check(far.age(clock) == "last seen 12:00" && far.note == "the host did not answer in time", "\(far)")
@@ -2577,9 +2577,9 @@ enum PhoneLogicTests {
         test("an answer to an older question changes nothing") {
             var work = working()
             let (first, second) = (work.ask(home), work.ask(home))
-            check(work.answer(list([terminal("h:2:2", "new")]), to: second, at: later) != nil, "the newest was dropped")
-            check(work.answer(list([terminal("h:1:1", "old")]), to: first, at: later) == nil, "an old answer was taken")
-            check(work.answer(["error": "late"], to: first, at: later) == nil && !work.hosts[0].stale, "a late error")
+            check(!work.answer(list([terminal("h:2:2", "new")]), to: second, at: later).isEmpty, "the newest was dropped")
+            check(work.answer(list([terminal("h:1:1", "old")]), to: first, at: later).isEmpty, "an old answer was taken")
+            check(work.answer(["error": "late"], to: first, at: later).isEmpty && !work.hosts[0].stale, "a late error")
             check(work.hosts[0].seen?.rows.map(\.name) == ["new"], "\(work.hosts[0])")
         }
 
@@ -2590,7 +2590,7 @@ enum PhoneLogicTests {
             var other = home
             other.hostKey = "k9"
             work.know([other, lab], remembered: { _ in nil })
-            check(work.answer(list([terminal("h:1:1", "a")]), to: question, at: noon) == nil, "an answer from the old key")
+            check(work.answer(list([terminal("h:1:1", "a")]), to: question, at: noon).isEmpty, "an answer from the old key")
             check(work.hosts[0].seen == nil, "\(work.hosts[0])")
         }
 
@@ -2679,7 +2679,7 @@ enum PhoneLogicTests {
             work.know([], remembered: { _ in nil })
             work.know([home, lab], remembered: { _ in nil })
             _ = work.ask(home)
-            check(work.answer(list([terminal("h:1:1", "old")]), to: old, at: later) == nil, "an old answer was taken")
+            check(work.answer(list([terminal("h:1:1", "old")]), to: old, at: later).isEmpty, "an old answer was taken")
         }
 
         test("a machine cannot take the place of another's terminal by naming its handle") {
@@ -2804,8 +2804,50 @@ enum PhoneLogicTests {
             check(kept.map(\.machine) == [home] && kept[0].seen.gone == 1, "\(kept)")
             check(lines(work.hosts[0]) == ["b [h:2:2]"], "\(lines(work.hosts[0]))")
             let answer = work.answer(reply, to: late, at: later)
-            check(answer?.seen.gone == 1 && work.isGone("h:1:1", on: home), "a late list brought it back")
+            check(answer.first?.seen.gone == 1 && work.isGone("h:1:1", on: home), "a late list brought it back")
             check(work.round.stops.map { "\($0.on) \($0.handle)" } == ["home h:2:2", "lab h:1:1", "lab h:2:2"], "\(work.round.stops)")
+        }
+
+        test("what one address says is gone, is gone under every address of that machine") {
+            // The same key, so the same machine; `lab` has another.
+            let twin = Machine(address: "twin:22", user: home.user, hostKey: home.hostKey)
+            let old = Seen(rows: [Listed(handle: "h:1:1", name: "a", state: "running")], whole: true, at: noon,
+                           windows: [Doing(intent: "Fix", program: "claude", since: noon, key: "1", handle: "h:1:1")])
+            var gone = terminal("h:1:1", "a", "unknown")
+            gone["lost"] = true
+            var work = Work()
+            work.know([home, twin, lab], remembered: { _ in old })
+            // Asked for before, answered after.
+            let late = work.ask(twin)
+            let kept = work.answer(list([gone]), to: work.ask(home), at: noon)
+            check(kept.map(\.machine) == [home, twin] && kept.allSatisfy { $0.seen.gone == 1 }, "\(kept)")
+            check([home, twin, lab].map { work.isGone("h:1:1", on: $0) } == [true, true, false], "not the machine's")
+            _ = work.answer(list([terminal("h:1:1", "a")]), to: late, at: later)
+            check(work.round.stops.isEmpty && lines(work.hosts[1]).isEmpty, "\(work.round.stops), \(lines(work.hosts[1]))")
+            // After a restart, also where only one of them remembers it.
+            for one in kept {
+                var again = Work()
+                again.know([home, twin, lab], remembered: { $0 == one.machine ? one.seen : old })
+                check([home, twin, lab].map { again.isGone("h:1:1", on: $0) } == [true, true, false], "forgotten at a restart")
+                check(again.hosts.map { $0.seen!.gone } == [1, 1, 0] && lines(again.hosts[0]).isEmpty, "\(again.hosts)")
+            }
+        }
+
+        test("a terminal that is gone stays gone when a later list leaves it out") {
+            var gone = terminal("h:1:1", "a", "unknown")
+            gone["lost"] = true
+            for partial in [true, false] {
+                var work = working()
+                _ = work.answer(list([gone]), to: work.ask(home), at: noon)
+                let kept = work.answer(list([terminal("h:2:2", "b")], partial: partial), to: work.ask(home), at: later)
+                check(work.isGone("h:1:1", on: home) && !work.isGone("h:2:2", on: home), "a list without it brought it back")
+                // Out of reach, only what was said counts, and it is remembered.
+                _ = work.answer(["error": "x"], to: work.ask(home), at: later)
+                let again = working(remembered: { $0 == home ? kept.first?.seen : nil })
+                for old in [work, again] {
+                    check(old.isGone("h:1:1", on: home) && !old.isGone("h:2:2", on: home), "forgotten out of reach")
+                }
+            }
         }
 
         test("two pieces of work in one terminal are both shown, and both open it") {

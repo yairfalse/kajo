@@ -103,6 +103,9 @@ struct Seen: Codable, Equatable {
     /// there, and only that window can show it. `nil` where the machine did not say what is
     /// open.
     var windows: [Doing]?
+    /// Every terminal that this machine ever said is gone, also those that a later list
+    /// leaves out. `Work` keeps it, and an answer never says all of it.
+    var lost: Set<String>?
 
     /// Whether something runs in this terminal. Where the machine says what is open, that
     /// takes work in it.
@@ -119,10 +122,13 @@ struct Seen: Codable, Equatable {
     /// One line of the page: a terminal, or work in a window.
     enum Item: Equatable { case terminal(Listed), window(Doing) }
 
-    /// This terminal is gone, and so is the way to all work in it.
-    mutating func lose(_ handle: String) {
-        for at in rows.indices where rows[at].handle == handle { rows[at].state = "gone" }
-        windows?.removeAll { $0.handle == handle }
+    /// These terminals are gone, and so is the way to all work in them. The rows are in
+    /// order after this.
+    mutating func lose(_ handles: Set<String>) {
+        lost = handles.isEmpty ? nil : handles
+        for at in rows.indices where handles.contains(rows[at].handle) { rows[at].state = "gone" }
+        windows?.removeAll { $0.handle.map(handles.contains) == true }
+        rows.sort(by: Listed.before)
     }
 
     /// How many are gone. They are no work, and the machine's own page names them.
@@ -219,8 +225,9 @@ struct Work {
     /// Addresses whose saved keys disagree. They are not asked, and not left out either.
     private(set) var unsettled: [String] = []
     private var questions = 0
-    /// Terminals whose machine said that they are gone when one was opened: its key and their
-    /// handles. A list that was asked for before that can still have them.
+    /// The terminals that a machine, known by its key, ever said are gone: in a list, or when
+    /// one was opened. Gone is final, so this only grows. Nothing else knows it: every list is
+    /// read with this, whichever address it came from and whenever it was asked for.
     private var lost: [String: Set<String>] = [:]
 
     /// The saved machines, with what is remembered of each. A machine that was already
@@ -230,7 +237,26 @@ struct Work {
         hosts = machines.map { machine in
             hosts.first { $0.machine == machine } ?? Host(machine: machine, seen: remembered(machine))
         }
+        for host in hosts { if let seen = host.seen { learn(from: seen, of: host.machine.hostKey) } }
     }
+
+    private mutating func learn(from seen: Seen, of key: String) {
+        lose(Set(seen.rows.filter(\.isGone).map(\.handle)).union(seen.lost ?? []), of: key)
+    }
+
+    private mutating func lose(_ handles: Set<String>, of key: String) {
+        let all = lost[key, default: []].union(handles)
+        lost[key] = all
+        for at in hosts.indices where hosts[at].machine.hostKey == key { hosts[at].seen?.lose(all) }
+    }
+
+    /// What to remember of a machine, under each of its addresses.
+    private func known(of key: String) -> [(machine: Machine, seen: Seen)] {
+        hosts.filter { $0.machine.hostKey == key }.compactMap { host in host.seen.map { (host.machine, $0) } }
+    }
+
+    /// The terminals of this machine that are gone, for a page that has a list of its own.
+    func gone(on machine: Machine) -> Set<String> { lost[machine.hostKey] ?? [] }
 
     /// A new question to this machine. Its number goes with the answer.
     mutating func ask(_ machine: Machine) -> Int {
@@ -241,39 +267,38 @@ struct Work {
 
     /// Takes the answer to `question`. An answer to an older question, or from a machine
     /// that was forgotten meanwhile, is dropped. Returns what to remember, if anything.
-    mutating func answer(_ reply: [String: Any], to question: Int, at now: Date) -> (machine: Machine, seen: Seen)? {
-        guard let at = hosts.firstIndex(where: { $0.asked == question }) else { return nil }
+    mutating func answer(_ reply: [String: Any], to question: Int, at now: Date) -> [(machine: Machine, seen: Seen)] {
+        guard let at = hosts.firstIndex(where: { $0.asked == question }) else { return [] }
         hosts[at].asked = nil
         let read = Listing.read(reply)
         hosts[at].said = read.note
         hosts[at].current = read.listed
         // No list is not an empty list: what was seen last stays, as that.
-        guard read.listed else { return nil }
-        var seen = Seen(
-            rows: read.rows.sorted(by: Listed.before), whole: read.whole, at: now,
+        guard read.listed else { return [] }
+        let seen = Seen(
+            rows: read.rows, whole: read.whole, at: now,
             windows: read.windows?.sorted { a, b in
                 let (one, other) = (a.since ?? .distantPast, b.since ?? .distantPast)
                 return one == other ? a.key < b.key : one > other
             })
-        lost[hosts[at].machine.hostKey]?.forEach { seen.lose($0) }
+        let key = hosts[at].machine.hostKey
         hosts[at].seen = seen
-        return (hosts[at].machine, seen)
+        learn(from: seen, of: key)
+        return known(of: key)
     }
 
     /// Whoever opened this terminal was told that it is gone. Returns what to remember.
     mutating func lose(_ stop: Stop) -> [(machine: Machine, seen: Seen)] {
-        lost[stop.machine.hostKey, default: []].insert(stop.handle)
-        return hosts.indices.filter { hosts[$0].machine.hostKey == stop.machine.hostKey }.compactMap { at in
-            hosts[at].seen?.lose(stop.handle)
-            return hosts[at].seen.map { (hosts[at].machine, $0) }
-        }
+        lose([stop.handle], of: stop.machine.hostKey)
+        return known(of: stop.machine.hostKey)
     }
 
     /// Whether its own machine has said that this one is gone, which stays so, or has just
     /// given all of its terminals, and this one is not among them.
     func isGone(_ handle: String, on machine: Machine) -> Bool {
+        if gone(on: machine).contains(handle) { return true }
         guard let host = hosts.first(where: { $0.machine == machine }), let seen = host.seen else { return false }
-        return seen.rows.first { $0.handle == handle }?.isGone ?? (host.current && seen.whole)
+        return host.current && seen.whole && !seen.rows.contains { $0.handle == handle }
     }
 
     /// What a machine is called: its address, and the login too where another one is saved

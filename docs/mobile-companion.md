@@ -120,8 +120,9 @@ hub: the phone puts the lists together itself.
 
 - A machine that does not answer keeps its last list, in grey, with the time it
   was last seen and the reason. Its terminals show no state, because nobody can
-  say. Only its own machine says that a terminal is gone: by name, and then that stays, or
-  by a new and whole list without it.
+  say. Only its own machine says that a terminal is gone: by name, and then that stays, for
+  every address of that machine and whatever list comes later, or by a new and whole list
+  without it.
 - The last lists (names, folders and projects of terminals, and of work its
   purpose, program, folder and start; never contents or a program's arguments) stay in the app's settings beside the list of machines, not in the
   Keychain. Forgetting a machine removes its list, and a machine that comes back
