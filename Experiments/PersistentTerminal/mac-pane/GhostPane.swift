@@ -50,6 +50,7 @@ final class HistoryReader: NSObject {
     private var sequence: UInt64 = 0
     private(set) var start = 0
     private var end = 0
+    private var after = 0
     private var total = 0
     private var needle = ""
     private var scanning = false
@@ -118,7 +119,7 @@ final class HistoryReader: NSObject {
     @objc private func search() { refresh(query.stringValue) }
     @objc private func reload() { refresh(query.stringValue) }
     @objc func previous() { browse(start) }
-    @objc private func next() { browse(min(total, end + 32)) }
+    @objc private func next() { browse(after) }
 
     private func browse(_ before: Int) {
         guard valid, !busy, before > 0 else { return }
@@ -169,7 +170,8 @@ final class HistoryReader: NSObject {
         valid = false
         guard page["status"] as? String == "ready",
               let cut = page["sequence"] as? NSNumber, let first = page["start"] as? Int,
-              let count = page["total"] as? Int, let rows = page["lines"] as? [String],
+              let count = page["total"] as? Int, let next = page["newer"] as? Int,
+              let rows = page["lines"] as? [String],
               let wraps = page["wraps"] as? [Bool], rows.count == wraps.count else {
             switch page["status"] as? String {
             case "empty": report("No retained rows.")
@@ -181,6 +183,7 @@ final class HistoryReader: NSObject {
         sequence = cut.uint64Value
         start = first
         end = first + rows.count
+        after = next
         total = count
         valid = true
         var output = ""
