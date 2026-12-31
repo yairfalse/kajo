@@ -1858,7 +1858,7 @@ fn secret() -> &'static str {
 }
 #[cfg(feature = "ssh")]
 fn sshd(name: &str) -> Sshd {
-    use std::{fs, net::TcpListener, net::TcpStream, process::Command, process::Stdio};
+    use std::{fs, process::Command};
     let dir = std::env::temp_dir().join(format!("kajo-binding-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir(&dir).unwrap();
@@ -1879,11 +1879,21 @@ fn sshd(name: &str) -> Sshd {
         format!("{}\n", line["public_key"].as_str().unwrap()),
     )
     .unwrap();
-    let port = TcpListener::bind("[::1]:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // The port is free only until another test takes it. Then try another one.
+    let (port, child) = (0..5)
+        .find_map(|_| listening(&dir))
+        .expect("no port for sshd");
+    Sshd { dir, port, child }
+}
+
+/// sshd on a free port, once it says that it listens there. That something answers is not
+/// enough: another test can have the port for a moment. None if it was taken.
+#[cfg(feature = "ssh")]
+fn listening(dir: &std::path::Path) -> Option<(u16, std::process::Child)> {
+    use std::{fs, net::TcpListener, process::Command, process::Stdio};
+    let free = TcpListener::bind("[::1]:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
     let log = fs::File::create(dir.join("sshd.log")).unwrap();
     let mut child = Command::new("/usr/sbin/sshd")
         .args(["-D", "-e", "-f", "/dev/null", "-p", &port.to_string()])
@@ -1915,14 +1925,21 @@ fn sshd(name: &str) -> Sshd {
         .spawn()
         .unwrap();
     let up = std::time::Instant::now();
-    while TcpStream::connect(("::1", port)).is_err() {
-        assert!(
-            child.try_wait().unwrap().is_none() && up.elapsed() < Duration::from_secs(5),
-            "sshd did not start"
-        );
+    loop {
+        let ended = child.try_wait().unwrap().is_some();
+        let said = fs::read_to_string(dir.join("sshd.log")).unwrap_or_default();
+        if !ended && said.contains(&format!("Server listening on ::1 port {port}.")) {
+            return Some((port, child));
+        }
+        if ended && said.contains("Address already in use") {
+            return None;
+        }
+        if ended || up.elapsed() > Duration::from_secs(5) {
+            let _ = child.kill();
+            panic!("sshd did not start: {said}");
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
-    Sshd { dir, port, child }
 }
 
 /// A relay that reads the 25-byte list request and answers `kind` with `body`.
