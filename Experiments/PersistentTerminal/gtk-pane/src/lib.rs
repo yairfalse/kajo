@@ -834,6 +834,20 @@ impl Tap {
     }
 }
 
+/// An input method uses Enter too, for what it offers. That one was not pressed for control.
+fn forget_composed(im: &gtk::IMMulticontext, forget: &Rc<dyn Fn()>) {
+    let composed = forget.clone();
+    im.connect_commit(move |_, _| composed());
+    let (composed, composing) = (forget.clone(), Cell::new(false));
+    im.connect_preedit_changed(move |im| {
+        // Some say it for every key, also when there is nothing.
+        let now = !im.preedit_string().0.is_empty();
+        if composing.replace(now) || now {
+            composed();
+        }
+    });
+}
+
 /// Enter by itself. With a modifier it is a program's own key.
 fn takes_over(key: gdk::Key, state: gdk::ModifierType) -> bool {
     use gdk::ModifierType as M;
@@ -901,6 +915,12 @@ impl Viewer {
         if self.grid.replace(next) != next {
             self.offer(Input::Resize(next.0, next.1));
         }
+    }
+
+    /// The clipboard answered a paste. True if input has to stop for that. A paste from before
+    /// control was lost is over, and stops nothing that was typed since.
+    fn pasted(&self, text: Option<Vec<u8>>) -> bool {
+        !self.update(|queue| queue.finish_paste(text)) && self.input.lock().unwrap().paused
     }
 
     /// Take control from another device, with the size of this pane.
@@ -4701,9 +4721,9 @@ fn what_was_typed_before_control_was_lost_is_never_sent_after_it_comes_back() {
     // The clipboard answers for the paste that is gone: not into a newer one.
     assert!(!viewer.offer(Input::Paste(Vec::new())));
     viewer.input.lock().unwrap().paused = false;
-    assert!(!viewer.update(|q| q.finish_paste(Some(b"old".to_vec()))));
+    assert!(!viewer.pasted(Some(b"old".to_vec())));
     assert!(viewer.offer(Input::Paste(Vec::new())));
-    assert!(viewer.update(|q| q.finish_paste(Some(b"new".to_vec()))));
+    assert!(!viewer.pasted(Some(b"new".to_vec())));
     let mut inbox = viewer.input.lock().unwrap();
     let first = inbox.pop(&mut worker).unwrap();
     assert!(matches!(first, Some(Input::Resize(90, 30))));
@@ -4713,6 +4733,25 @@ fn what_was_typed_before_control_was_lost_is_never_sent_after_it_comes_back() {
     assert!(inbox.check_detached().is_ok());
     drop(inbox);
     idle(&mut worker);
+}
+
+#[test]
+fn an_enter_that_an_input_method_used_does_not_count_for_control() {
+    gtk::test_synced(|| {
+        const ENTER: u32 = 36;
+        let (tap, im) = (Rc::new(Tap::default()), gtk::IMMulticontext::new());
+        let begun = tap.clone();
+        forget_composed(&im, &(Rc::new(move || _ = begun.forget()) as Rc<dyn Fn()>));
+        tap.press(ENTER, true);
+        im.emit_by_name::<()>("commit", &[&"界"]);
+        assert_eq!(tap.release(ENTER), Tapped::Nothing);
+        // It has nothing to do with these two.
+        for tapped in [Tapped::Once, Tapped::Takes] {
+            tap.press(ENTER, true);
+            im.emit_by_name::<()>("preedit-changed", &[]);
+            assert_eq!(tap.release(ENTER), tapped);
+        }
+    });
 }
 
 #[test]
@@ -4856,9 +4895,7 @@ fn paste(clipboard: gdk::Clipboard, sender: &Rc<Viewer>, banner: &gtk::Button) {
     glib::spawn_future_local(async move {
         let text = glib::future_with_timeout(Duration::from_secs(3), read).await;
         let text = text.ok().flatten();
-        if !sender.update(|queue| queue.finish_paste(text))
-            && sender.input.lock().unwrap().access == Access::Writable
-        {
+        if sender.pasted(text) {
             banner.set_visible(true);
             gdk::Display::default().unwrap().beep();
         }
@@ -6720,6 +6757,13 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
         }
     });
     let tap = Rc::new(Tap::default());
+    let (begun, viewer, tell) = (tap.clone(), tx.clone(), notify.clone());
+    let forget: Rc<dyn Fn()> = Rc::new(move || {
+        if begun.forget() && viewer.watches() {
+            tell(Event::ReadOnly);
+        }
+    });
+    forget_composed(&im, &forget);
     let sender = tx.clone();
     let tell = notify.clone();
     let screen = visible.clone();
@@ -6822,12 +6866,9 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
     });
     let sender = tx.clone();
     let focus = gtk::EventControllerFocus::new();
-    let tell = notify.clone();
     focus.connect_leave(move |_| {
         sender.let_go();
-        if tap.forget() && sender.watches() {
-            tell(Event::ReadOnly);
-        }
+        forget();
     });
     area.add_controller(focus);
     let finished = Cell::new(false);

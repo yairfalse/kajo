@@ -817,6 +817,16 @@ impl Owner {
             try_send(tx, frame(RECEIPT, self.seq, &receipt.encode()));
             return Ok(Action::Continue);
         }
+        // The end takes control from everybody, also while a pointer moves. That typed nothing,
+        // so there is nothing to refuse.
+        if r.op == HAND
+            && r.inc == self.inc
+            && (self.exec.eof || self.stop_outcome.is_some())
+            && serde_json::from_slice(&r.data).is_ok_and(|hand: Hand| hand.passes())
+        {
+            try_send(tx, frame(ACK, self.seq, b"ended"));
+            return Ok(Action::Continue);
+        }
         let now = self.authorize(&r)?;
         self.exec.reap()?;
         if (self.exec.status.is_some() || self.exec.eof)
@@ -871,7 +881,12 @@ impl Owner {
             }
             FEATURES => try_send(tx, frame(ACK, self.seq, RECEIPT_V1)),
             PAGE => self.page(&r, tx)?,
-            SIGNS => self.teller.begin(&mut self.exec.term, tx, alive)?,
+            SIGNS => {
+                self.teller.begin(&mut self.exec.term, tx, alive)?;
+                if self.exec.eof {
+                    self.teller.end();
+                }
+            }
             LOOK => {
                 self.looks.push((r.data, tx.clone()));
                 if self.held.is_none() {
@@ -1058,7 +1073,10 @@ impl Owner {
         let rows = u16::from_le_bytes(r.data[2..].try_into().unwrap());
         self.readers.before_resize(&self.exec.term);
         let resized = self.exec.resize(c, rows, wire::HOSTED_LIMIT);
-        self.readers.resized(&self.exec.term);
+        // One that is refused leaves everything where it was.
+        if resized.is_ok() {
+            self.readers.resized(&self.exec.term);
+        }
         if let Err(e) = resized {
             if !self.exec.retired {
                 return Err(e);
