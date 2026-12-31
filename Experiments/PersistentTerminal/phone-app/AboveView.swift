@@ -4,7 +4,7 @@ import UIKit
 /// edge, as if the screen went on there, and is only as large as what can be seen of it.
 final class AboveView: UIView {
     private var painter: Painter
-    private let font: CTFont
+    private var font: CTFont
     private var shown = Screen()
     /// One cell of the screen below. The painter's own can be a little larger or smaller.
     private var cell = CGSize.zero
@@ -22,6 +22,12 @@ final class AboveView: UIView {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    func use(_ font: CTFont) {
+        self.font = font
+        painter = Painter(font: font, scale: painter.scale, theme: painter.theme)
+        setNeedsDisplay()
+    }
 
     /// `cell` and `scale` are those of the screen below.
     func show(_ rows: [[Run]?], columns: Int, cell: CGSize, scale: CGFloat) {

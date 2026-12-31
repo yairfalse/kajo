@@ -31,8 +31,15 @@ enum Look {
     static let well = UIColor(cgColor: RGB(0x11, 0x10, 0x0F).cg)
     /// Space between a screen's edge and its words.
     static let margin: CGFloat = 20
-    /// The terminal's own font: never scaled, so a host's columns keep their width.
-    static let terminal = face("GeistMono-Regular", 14, .regular, else: .monospacedSystemFont(ofSize: 14, weight: .regular))
+    /// The terminal's own font, in the size that the person set for it.
+    static func terminal(_ size: TypeSize) -> UIFont {
+        face("GeistMono-Regular", size.points, .regular, else: .monospacedSystemFont(ofSize: size.points, weight: .regular))
+    }
+
+    /// That size until it was set: it follows the person's text size as other words do.
+    static var usualType: CGFloat {
+        min(18, UIFontMetrics(forTextStyle: .body).scaledValue(for: 12))
+    }
 
     /// One of the app's two faces at a weight; the system's, should the face be missing.
     private static func face(_ name: String, _ size: CGFloat, _ weight: UIFont.Weight, else other: UIFont) -> UIFont {

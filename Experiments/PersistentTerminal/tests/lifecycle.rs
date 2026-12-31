@@ -6916,6 +6916,8 @@ printf '\033[?1006l\033[?1000l\033[?1049l'; exec cat <&3 > left"#;
             assert_eq!(desk.until("role")?["role"], "controller");
             desk.act(serde_json::json!({"act":"resize","cols":251,"rows":58}))?;
             phase("watch: wide")?;
+            desk.act(serde_json::json!({"act":"resize","cols":512,"rows":256}))?;
+            phase("watch: largest")?;
             desk.act(serde_json::json!({"act":"resize","cols":80,"rows":24}))?;
             phase("watch: took")?;
             assert_eq!(desk.until("role")?["role"], "observer");
