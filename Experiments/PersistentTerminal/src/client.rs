@@ -585,6 +585,16 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
             let _ = tx.send(if done { Msg::ViewEnded } else { Msg::Lost });
         });
     }
+    // Also of a shell that has ended: its last title belongs to its last screen.
+    if pane {
+        let (dir, out) = (dir.to_owned(), out.clone());
+        thread::spawn(move || {
+            let _ = relay_signs(&dir, inc, &out);
+            drop(hears);
+        });
+    } else {
+        drop(hears);
+    }
     // Once the owner has seen its PTY end, this view gets an end too (right behind the
     // first screen, or the one sent to every viewer) unless the owner dropped the view.
     // Wait for that outcome before acknowledging the attachment: a client then knows a
@@ -596,7 +606,6 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
         _ => Err(bad("host unavailable, terminal outcome unknown")),
     };
     if ended()? {
-        drop(hears);
         return final_view();
     }
     let mut refused = None;
@@ -610,10 +619,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
             }
             // EOF can win between INSPECT and ACQUIRE. Do not lose the
             // final rows or turn a live owner's refusal into an attachment.
-            Err(_) if ended()? => {
-                drop(hears);
-                return final_view();
-            }
+            Err(_) if ended()? => return final_view(),
             Err(e) => return Err(e),
         }
     } else {
@@ -646,15 +652,6 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
     let mut fenced = refused.is_some();
     let mut warned_unsent = false;
     let mut look = None;
-    if pane {
-        let (dir, out) = (dir.to_owned(), out.clone());
-        thread::spawn(move || {
-            let _ = relay_signs(&dir, inc, &out);
-            drop(hears);
-        });
-    } else {
-        drop(hears);
-    }
 
     let result = (|| {
         if token.is_some() {
