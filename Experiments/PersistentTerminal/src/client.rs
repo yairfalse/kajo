@@ -304,8 +304,13 @@ impl Hosted {
         self.controls() && self.signs.hand()
     }
 
-    /// The parts of the Kitty keyboard protocol that the program asked for. 0 if its host
-    /// takes no whole keys.
+    /// Whether the host takes whole keys, and makes of each what the program wants by then.
+    pub fn whole_keys(&self) -> bool {
+        self.hands()
+    }
+
+    /// The parts of the Kitty keyboard protocol that the program asked for, as of the screen
+    /// here. 0 if its host takes no whole keys.
     pub fn keyboard(&self) -> u8 {
         if self.hands() {
             self.core.replica.grid().meta[7] as u8
@@ -446,7 +451,8 @@ impl Hosted {
     /// Something was typed: back to the running screen, whatever was looked for.
     pub fn home(&mut self) {
         if self.look.away() {
-            self.look(Act::Home);
+            let full = self.core.replica.grid().meta[4] != 0;
+            self.look(Act::Home(full));
         }
     }
 
@@ -622,6 +628,9 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
     if query(CAPS, [0; 32], vec![])?.as_slice() != PROFILE {
         return Err(bad("incompatible owner profile"));
     }
+    // Before the screen, so that a bell which this does not count yet rang in the open tab.
+    let mut signs = if pane { ask_signs(dir, inc).ok() } else { None };
+    let stands = (signs.as_mut()).and_then(|owner| super::protocol::read(owner).ok());
     let mut view = UnixStream::connect(dir.join("socket"))?;
     io::peer(&view)?;
     Req {
@@ -645,6 +654,11 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
     }));
     emit(&out, CAPS, seq, PROFILE)?;
     emit(&out, k, seq, &p)?;
+    match stands {
+        Some((SIGNS, _, said)) => emit(&out, SIGNS, 0, &said)?,
+        // It is busy, and gets asked again. One that an older Kajo started refuses again.
+        _ => signs = None,
+    }
     enum Msg {
         Command(u8, u64, Vec<u8>),
         ViewEnded,
@@ -670,7 +684,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
     if pane {
         let (dir, out) = (dir.to_owned(), out.clone());
         thread::spawn(move || {
-            let _ = relay_signs(&dir, inc, &out);
+            let _ = relay_signs(signs, &dir, inc, &out);
             drop(hears);
         });
     } else {
@@ -982,22 +996,35 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
     }
     result
 }
+/// Asks an owner what the program tells its tab: how it stands, and then each change.
+fn ask_signs(dir: &Path, inc: [u8; 16]) -> Result<UnixStream> {
+    let mut owner = UnixStream::connect(dir.join("socket"))?;
+    io::peer(&owner)?;
+    let ask = Req {
+        op: SIGNS,
+        key: [0; 32],
+        inc,
+        data: vec![],
+    };
+    // One with too many calls says so and hangs up, perhaps before it was asked.
+    let _ = ask.write(&mut owner);
+    Ok(owner)
+}
 /// How soon an owner is asked again for what the program tells its tab.
 const ASK_AGAIN: Duration = Duration::from_millis(100);
 /// Passes on what the program tells its tab, for as long as both ends are there. An owner that
 /// an older Kajo started refuses to say, and then the tab shows what it did before.
-fn relay_signs(dir: &Path, inc: [u8; 16], out: &Mutex<RelayOutput<impl Write>>) -> Result<()> {
+fn relay_signs(
+    mut asked: Option<UnixStream>,
+    dir: &Path,
+    inc: [u8; 16],
+    out: &Mutex<RelayOutput<impl Write>>,
+) -> Result<()> {
     loop {
-        let mut owner = UnixStream::connect(dir.join("socket"))?;
-        io::peer(&owner)?;
-        let ask = Req {
-            op: SIGNS,
-            key: [0; 32],
-            inc,
-            data: vec![],
+        let mut owner = match asked.take() {
+            Some(owner) => owner,
+            None => ask_signs(dir, inc)?,
         };
-        // One with too many calls says so and hangs up, perhaps before it was asked.
-        let _ = ask.write(&mut owner);
         while let Ok((kind, _, b)) = super::protocol::read(&mut owner) {
             match kind {
                 SIGNS => emit(out, SIGNS, 0, &b)?,
@@ -4738,37 +4765,34 @@ mod relay_status {
         std::fs::create_dir(&dir)?;
         let asked = std::os::unix::net::UnixListener::bind(dir.join("socket"))?;
         asked.set_nonblocking(true)?;
-        let out = quiet();
-        thread::scope(|scope| {
-            let relay = scope.spawn(|| relay_signs(&dir, [1; 16], &out));
-            for answers in [
-                vec![(ERR, crate::BUSY)],
-                // It hangs up without a word.
-                vec![],
-                vec![(SIGNS, b"{}".as_slice()), (END, b"")],
-                // One that an older Kajo started.
-                vec![(ERR, crate::UNSUPPORTED.as_bytes())],
-            ] {
-                let mut owner = loop {
-                    match asked.accept() {
-                        Ok((owner, _)) => break owner,
-                        Err(_) => assert!(!relay.is_finished(), "it does not ask again"),
+        for (last, told) in [
+            (vec![(SIGNS, b"{}".as_slice()), (END, b"")], vec![SIGNS]),
+            // One that an older Kajo started.
+            (vec![(ERR, crate::UNSUPPORTED.as_bytes())], vec![]),
+        ] {
+            let out = quiet();
+            thread::scope(|scope| {
+                let relay = scope.spawn(|| relay_signs(None, &dir, [1; 16], &out));
+                // It is busy, then it hangs up without a word.
+                for answers in [vec![(ERR, crate::BUSY)], vec![], last] {
+                    let mut owner = loop {
+                        match asked.accept() {
+                            Ok((owner, _)) => break owner,
+                            Err(_) => assert!(!relay.is_finished(), "it does not ask again"),
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    };
+                    owner.set_nonblocking(false)?;
+                    Req::read(&mut owner)?;
+                    for (kind, said) in answers {
+                        owner.write_all(&crate::frame(kind, 0, said))?;
                     }
-                    thread::sleep(Duration::from_millis(5));
-                };
-                owner.set_nonblocking(false)?;
-                Req::read(&mut owner)?;
-                for (kind, said) in &answers {
-                    owner.write_all(&crate::frame(*kind, 0, said))?;
                 }
-                if answers.len() == 2 {
-                    break;
-                }
-            }
-            relay.join().unwrap()
-        })?;
+                relay.join().unwrap()
+            })?;
+            assert_eq!(sent(&out), told);
+        }
         std::fs::remove_dir_all(&dir)?;
-        assert_eq!(sent(&out), [SIGNS]);
         Ok(())
     }
 

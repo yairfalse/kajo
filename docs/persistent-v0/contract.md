@@ -101,8 +101,8 @@ means that the viewer is at the running screen, with nothing selected or searche
 forgotten it then. Live frames go on as before, and a changed screen makes a reading pane ask
 again.
 
-One answer searches for 6 ms at most, so that a long search does not hold up the shell; the pane
-asks again until it ends. An owner keeps eight readers, and the one it heard of least recently
+One answer starts no further step of a search after 6 ms, so that a long one does not hold up the
+shell for long; the pane asks again until it ends. An owner keeps eight readers, and the one it heard of least recently
 gives way. An owner from before this refuses the operation. The relay then sends an empty answer,
 and the pane shows the running screen only, as before.
 
@@ -112,7 +112,10 @@ Titles, the bell and the cursor's shape are not on the screen. A desktop pane's 
 owner for them on a connection of their own (`SIGNS`, op and frame kind 27), and the owner
 answers with how they stand and then again whenever one changes: JSON with the title, a
 count that goes up when the bell rang, and the cursor's shape and whether it is steady. The
-count lets a pane that missed something see that the bell rang. These frames have sequence zero
+count lets a pane that missed something see that the bell rang. The relay asks before it reads
+the first screen, and says how they stand before it says that the pane is attached, so any bell
+after that marks the tab. If the owner is too busy to answer at once, the relay asks again, and
+what rang until then counts as before. These frames have sequence zero
 and are no part of the order of screens. As with `LOOK`, this is between parts of one build on
 one computer: the relay for other computers does not ask, and an owner from before this refuses.
 Then the tab keeps its folder's name, and no bell marks it.
@@ -122,8 +125,8 @@ Then the tab keeps its folder's name, and no bell marks it.
 What a key or a click sends depends on what the program asked for, and only the owner knows
 that at the moment it arrives. So a desktop pane that has control says what happened (`HAND`,
 op 28): JSON with a key and what it is to a program that does not ask for whole keys, a pointer
-event in xterm's button codes, or rows turned on the wheel. The owner makes the bytes, often
-none, and checks the lease as it does for `INPUT`. Movement and the wheel are dropped while the
+event in xterm's button codes, or rows turned on the wheel. Letters go as text while the last
+screen says that the program asks for no whole keys. The owner makes the bytes, often none, and checks the lease as it does for `INPUT`. Movement and the wheel are dropped while the
 program does not read or the relay is behind: they never cost the control of a terminal. If a
 program took part of one, the owner sends the rest before anything else. A key or a click fails
 as typing does.
