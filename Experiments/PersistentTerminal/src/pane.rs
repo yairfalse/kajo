@@ -47,6 +47,9 @@ enum Action {
     /// Change the selection. Frames carry the number from then on, so that the viewer
     /// knows whether they show the change.
     Mark(u32, Marking),
+    /// Tell which web address a cell leads to: the number of the question, the view's number,
+    /// and the row and column.
+    Link(u32, u32, usize, usize),
     History(Option<(u64, u32)>),
 }
 
@@ -319,6 +322,8 @@ impl Source {
                 }
                 return Ok(true);
             }
+            // Its answer is there already, and the next frame has it.
+            Action::Link(..) => return Ok(true),
             Action::Key(k) => match self {
                 Self::Local(d) => {
                     let bytes = d.desktop().key_bytes(k.as_bytes())?;
@@ -692,6 +697,8 @@ struct Pane {
     /// The number of the last search, and of the last change to the selection.
     asked: u32,
     marks: u32,
+    /// The answer to a question for a link, until a frame takes it along.
+    linked: Option<(u32, Option<crate::Link>)>,
     /// The shell ended, and the viewer knows. Its text stays until the pane closes.
     over: bool,
 }
@@ -726,6 +733,11 @@ impl Pane {
             tells = matches!(marking, Marking::Text);
         }
         let source = self.source.as_mut().map_err(|e| bad(&e.to_string()))?;
+        if let (Some(Action::Link(number, view, row, column)), Source::Local(d)) =
+            (&action, &mut *source)
+        {
+            self.linked = Some((*number, d.link(*view, (*row, *column))?));
+        }
         let mut local_page = None;
         let mut drain = Drain::Full;
         let dirty = if let Some(Action::History(older)) = action {
@@ -1015,6 +1027,15 @@ impl Pane {
             // With the number of the request, as it can come with a later view.
             event["marked_text"] = json!((self.marks, text));
         }
+        if let Some((number, link)) = self.linked.take() {
+            event["link"] = match link {
+                Some(link) => {
+                    let [(top, left), (bottom, right)] = link.at;
+                    json!([number, link.target, link.site, top, left, bottom, right])
+                }
+                None => json!([number]),
+            };
+        }
         if let Some(page) = page {
             event["history"] = page;
         }
@@ -1077,6 +1098,7 @@ unsafe extern "C" fn kajo_pane_open(raw: *const c_char) -> *mut Pane {
         history_sequence: 0,
         asked: 0,
         marks: 0,
+        linked: None,
         over: false,
     }))
 }
@@ -1142,6 +1164,7 @@ mod tests {
             history_sequence: 0,
             asked: 0,
             marks: 0,
+            linked: None,
             over: false,
         }
     }

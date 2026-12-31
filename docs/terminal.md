@@ -36,6 +36,7 @@ A dash means it is missing.
 | Find | Yes | Yes | Yes | Yes | Yes |
 | Scroll bar | Yes | Yes, but not in a hosted shell | — | Yes | Yes |
 | After the shell ends: scroll, search, select, copy | Yes | Yes, but a hosted shell keeps only its last screen | Yes | Yes | Only its last screen |
+| Open a web address | — | Yes, but not in a hosted shell | — | Yes | — |
 | Mouse in programs | Yes | Yes | Yes | Yes | Yes |
 | Option or Alt as Meta | Yes | Yes, except where Option types an ASCII character | Yes | Yes | Yes |
 | Font, theme, text zoom | Yes | Yes | Yes | Yes | Yes |
@@ -211,6 +212,24 @@ the clipboard and accessibility. An execution worker owns each direct
 engine; a hosted pane consumes a validated replica. Input wakes a blocking
 worker, not a per-frame timer. The worker bounds queued input and hands
 off one frame at a time; it never schedules a scroll's worth of redraws.
+
+**Links.** Hold Command on a Mac, or Control on Linux, with the pointer on a web address in
+a direct shell. The address is underlined, and a corner of the pane tells where it leads. A
+click opens it in the browser. This works for an address in the text, also one that wraps or
+is partly out of view, and for text that a program made a link (OSC 8). Output can be written
+to deceive, so the corner always tells the real address, and a click opens only the one it
+told: not another that came there since. Nothing opens without the click. Only `http` and
+`https` addresses count, and only if the site can be read off them. So there is no link if
+
+- the site's name is not in ASCII, or a character that is neither ASCII, a space nor a drawn
+  line follows right after it, as in `https://a.example。b`;
+- the site is a number in another form than usual, such as `0177.0.0.1` for `127.0.0.1`;
+- a user name comes before the site;
+- `…` cuts the address short, or it runs into text with a link of its own.
+
+If the pane is too narrow for the address, the corner leaves out the beginning of a long site
+name, not its end, which says whose site it is. While it is held over a link, the click is
+Kajo's, also in a program that follows the mouse.
 
 **Scrollback.** Scroll up in a direct shell, or press Shift with Page Up, Page
 Down, Home or End. The view moves by parts of a row and holds still under new

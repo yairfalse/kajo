@@ -378,13 +378,13 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     /// A key ends the momentum of a flick, which would scroll away again.
     private var ignoresMomentum = false
     /// How far the rows are drawn above their places, in whole pixels to keep the letters sharp.
-    private var shift: CGFloat {
+    var shift: CGFloat {
         ((cut?.screen.part ?? 0) * painter.cell.height * painter.scale).rounded() / painter.scale
     }
     /// Points that the text was made larger here than in the settings.
     private var zoomed: CGFloat = 0
     private var font = InstrumentStyle.defaultFont()
-    private var palette = CorePalette.fallback
+    private(set) var palette = CorePalette.fallback
     private(set) var painter: Painter!
     private var painted: Screen?
     private var selectionRange = NSRange(location: NSNotFound, length: 0)
@@ -405,6 +405,17 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     private(set) var searches = 0
     /// Hears where a search stands, such as "3 of 120".
     var onFound: ((String) -> Void)?
+    /// The web address under the pointer while Command is held, as the engine told it.
+    private(set) var link: PaneLink?
+    /// The cell of the last question for one, in which view, and its number.
+    private var looking: (view: Int, at: GridText.Place)?
+    private var looks = 0
+    private var pointed = NSPoint.zero
+    /// The button went down on this address.
+    private var opening: String?
+    let hint = LinkHint()
+    /// A click on an address.
+    var onLink: ((String) -> Void)?
     private var selected: NSRange {
         if let match = findMatch { return grid.range(of: match) }
         return selectionRange
@@ -420,7 +431,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     /// there, whatever is selected by then.
     private var copying: (board: NSPasteboard, number: Int)?
     /// The number of the view on screen. The engine knows by it what a place in it means.
-    private var view = 0
+    private(set) var view = 0
     /// The button is down, and the engine knows where.
     private var pressed = false
     /// Where the pointer is if it moved since, and what scrolls while it is held above or
@@ -469,6 +480,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         cover.paint = { [weak self] in self?.paintCover($0) }
         addSubview(cover)
         guard attach == nil else { return }
+        addSubview(hint)
         bar.scrollerStyle = .overlay
         placeBar()
         bar.autoresizingMask = []
@@ -560,6 +572,15 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         if marking, event["mark"] as? Int == marks { showMarked(event) }
         // Under a pointer that is held still there is other text now.
         if seen != view, dragging != nil { extend() }
+        if let looking {
+            if looking.view != view { showLink(nil) }
+            else if let told = event["link"] as? [Any], told.first as? Int == looks { showLink(PaneLink(told)) }
+            // A view that moves by less than a row keeps its number, and its rows are drawn anew.
+            if changed || looking.view != view {
+                self.looking = nil
+                look(.command, at: pointed)
+            }
+        }
         let at = event["place"] as? [Int] ?? []
         let wasUp = place.up
         place = at.count == 2 ? (at[0], at[1]) : (0, 0)
@@ -708,6 +729,15 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         for rect in findMatch?.rects ?? grid.rects(selected) { rect.applying(scale).fill() }
     }
 
+    private func paintLink() {
+        guard let link, let columns = cut?.screen.columns else { return }
+        NSColor(rgb: palette.foreground).setFill()
+        let (width, height) = (painter.cell.width, painter.cell.height)
+        for row in link.rects(columns) {
+            NSRect(x: row.minX * width, y: row.maxY * height - shift - 1, width: row.width * width, height: 1).fill()
+        }
+    }
+
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         rebuild()
@@ -716,6 +746,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         updateFocus(false)
         (pressed, dragging) = (false, nil)
+        lookAway()
         pull()
         NSObject.cancelPreviousPerformRequests(withTarget: self)
         bar.isHidden = true
@@ -805,6 +836,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         painted = screen
         let prepared = traceReply == nil ? 0 : DispatchTime.now().uptimeNanoseconds
         paintSelection()
+        paintLink()
         if !marked.isEmpty {
             (marked as NSString).draw(at: cursor.origin, withAttributes: [
                 .font: font, .foregroundColor: NSColor(rgb: palette.foreground),
@@ -866,6 +898,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     private var typing: Bool { window?.isKeyWindow == true && window?.firstResponder === self }
 
     @objc private func windowFocusChanged(_ note: Notification) {
+        if window?.isKeyWindow != true { lookAway() }
         updateFocus(typing)
     }
 
@@ -1085,7 +1118,7 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         case 19, 29: .resizeUpDown
         default: .iBeam
         }
-        addCursorRect(visibleRect, cursor: pointer)
+        addCursorRect(visibleRect, cursor: link == nil ? pointer : .pointingHand)
     }
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -1104,8 +1137,40 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
             + (event.modifierFlags.contains(.option) ? 8 : 0)
         return send("mouse", [code, up, x, y] as [Any])
     }
-    override func mouseExited(with event: NSEvent) { if !bar.isHidden { hideBarSoon() } }
+    /// With Command held, ask what the text under the pointer leads to.
+    private func look(_ flags: NSEvent.ModifierFlags, at point: NSPoint) {
+        guard flags.contains(.command), attach == nil, let screen = cut?.screen, bounds.contains(point),
+              point.x < CGFloat(screen.columns) * painter.cell.width, bar.isHidden || !bar.frame.contains(point)
+        else { return lookAway() }
+        let at = place(point)
+        pointed = point
+        if let looking, looking == (view, at) { return }
+        if link?.covers(at) != true { showLink(nil) }
+        looking = (view, at)
+        looks += 1
+        _ = ask("link", [looks, view, at.row, at.column])
+    }
+    private func lookAway() {
+        looking = nil
+        showLink(nil)
+    }
+    private func showLink(_ next: PaneLink?) {
+        guard next != link else { return }
+        link = next
+        if let next { hint.show(next, palette, in: bounds, awayFrom: pointed) } else { hint.isHidden = true }
+        needsDisplay = true
+        window?.invalidateCursorRects(for: self)
+    }
+    override func flagsChanged(with event: NSEvent) {
+        if let window { look(event.modifierFlags, at: convert(window.mouseLocationOutsideOfEventStream, from: nil)) }
+        super.flagsChanged(with: event)
+    }
+    override func mouseExited(with event: NSEvent) {
+        lookAway()
+        if !bar.isHidden { hideBarSoon() }
+    }
     override func mouseMoved(with event: NSEvent) {
+        look(event.modifierFlags, at: convert(event.locationInWindow, from: nil))
         if hasBar, bar.frame.contains(convert(event.locationInWindow, from: nil)) {
             if bar.isHidden { showBar() } else { hideBarSoon() }
         } else if !bar.isHidden, !hiding {
@@ -1194,6 +1259,11 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
     override func mouseDown(with event: NSEvent) {
         clicked?()
         window?.makeFirstResponder(self)
+        if event.modifierFlags.contains(.command), let link, link.covers(place(convert(event.locationInWindow, from: nil))) {
+            // A double click opens it once.
+            opening = event.clickCount == 1 ? link.target : nil
+            return
+        }
         // Shift chooses selection at mouse-down, never mid-gesture.
         reportLeft = !event.modifierFlags.contains(.shift) && pointer(event, button: 0)
         guard !reportLeft else { anchor = nil; return }
@@ -1298,6 +1368,12 @@ final class GhostPane: NSView, NSTextInputClient, NSUserInterfaceValidations {
         pull()
     }
     override func mouseUp(with event: NSEvent) {
+        if let target = opening {
+            opening = nil
+            // Only what the hint told all along, and only if the pointer did not leave it.
+            if let link, link.target == target, link.covers(place(convert(event.locationInWindow, from: nil))) { onLink?(target) }
+            return
+        }
         anchor = nil
         dragging = nil
         pull()
