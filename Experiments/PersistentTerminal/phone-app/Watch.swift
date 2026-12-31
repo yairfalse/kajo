@@ -2119,10 +2119,14 @@ extension WatchController {
                 throw Failure(why: "\(text) was not painted")
             }
             var (ink, other) = (0, 0)
-            for at in stride(from: 0, to: image.height * image.bytesPerRow, by: 4)
-            where data[at..<(at + 4)] != data.prefix(4) {
-                // Red has no more blue or green than the dark ground under it.
-                if data[at] > data[0] + 2 || data[at + 1] > data[1] + 2 { other += 1 } else { ink += 1 }
+            // Pixel by pixel: a row can be longer in memory than the picture is wide.
+            for y in 0..<image.height {
+                for x in 0..<image.width {
+                    let at = y * image.bytesPerRow + x * 4
+                    if data[at..<(at + 4)] == data.prefix(4) { continue }
+                    // Red has no more blue or green than the dark ground under it.
+                    if data[at] > data[0] + 2 || data[at + 1] > data[1] + 2 { other += 1 } else { ink += 1 }
+                }
             }
             guard ink + other > 20, (other > 0) == picture else {
                 throw Failure(why: "\(text) is painted with \(ink) pixels of its colour and \(other) of others")
