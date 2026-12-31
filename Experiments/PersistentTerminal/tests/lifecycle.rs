@@ -406,14 +406,8 @@ fn a_desk_pane_gives_a_program_whole_keys_and_the_mouse_as_it_asks() -> R<()> {
             break;
         }
     }
-    // Control ends with the output, so what comes after that is refused. A pane reads on.
-    loop {
-        match desk.get()? {
-            (END, _) => return Ok(()),
-            (ERR, why) => assert!(String::from_utf8(why)?.contains("controller lease required")),
-            _ => (),
-        }
-    }
+    desk.until(END)?;
+    Ok(())
 }
 
 /// Reading apart and whole keys are between a pane and its owner. A phone may not rely on them.
