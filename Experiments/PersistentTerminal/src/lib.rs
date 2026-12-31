@@ -879,7 +879,11 @@ impl Owner {
             }
             FEATURES => try_send(tx, frame(ACK, self.seq, RECEIPT_V1)),
             PAGE => self.page(&r, tx)?,
-            SIGNS => self.teller.begin(&mut self.exec.term, tx, alive)?,
+            SIGNS => {
+                // The shell can have ended since the last look, just now for this call.
+                self.tell_shell()?;
+                self.teller.begin(&mut self.exec.term, tx, alive)?
+            }
             LOOK => {
                 let answer = self
                     .readers
