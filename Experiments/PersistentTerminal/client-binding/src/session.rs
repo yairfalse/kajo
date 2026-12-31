@@ -391,6 +391,7 @@ impl Session {
             Some("key") => match intent["key"].as_str() {
                 Some("interrupt") => self.send(INPUT, &[3]),
                 Some("tab") => self.send(INPUT, b"\t"),
+                Some("backtab") => self.send(INPUT, b"\x1b[Z"),
                 Some("escape") => self.send(INPUT, &[27]),
                 Some("backspace") => self.send(INPUT, &[127]),
                 Some("up") => self.send(KEY, b"A"),
@@ -398,7 +399,7 @@ impl Session {
                 Some("right") => self.send(KEY, b"C"),
                 Some("left") => self.send(KEY, b"D"),
                 _ => Err(
-                    "unknown key: use interrupt, tab, escape, backspace, up, down, left or right"
+                    "unknown key: use interrupt, tab, backtab, escape, backspace, up, down, left or right"
                         .into(),
                 ),
             },

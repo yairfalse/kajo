@@ -38,7 +38,7 @@ enum Look {
 
     /// That size until it was set: it follows the person's text size as other words do.
     static var usualType: CGFloat {
-        min(18, UIFontMetrics(forTextStyle: .body).scaledValue(for: 12))
+        min(20, UIFontMetrics(forTextStyle: .body).scaledValue(for: 16))
     }
 
     /// One of the app's two faces at a weight; the system's, should the face be missing.
@@ -67,7 +67,7 @@ enum Look {
             maximumPointSize: size * 1.5)
     }
 
-    static func label(_ text: String, font: UIFont = sans(17), color: UIColor = Look.text) -> UILabel {
+    static func label(_ text: String, font: UIFont = sans(18), color: UIColor = Look.text) -> UILabel {
         let label = UILabel()
         label.text = text
         label.font = font
@@ -79,7 +79,7 @@ enum Look {
     /// A small label in capitals, spaced out: the site's eyebrow.
     static func caps(_ text: String, color: UIColor = Look.text) -> NSAttributedString {
         NSAttributedString(
-            string: text.uppercased(), attributes: [.font: mono(11), .kern: 0.8, .foregroundColor: color])
+            string: text.uppercased(), attributes: [.font: mono(13), .kern: 0.6, .foregroundColor: color])
     }
 
     /// A heading: heavy and tight.
@@ -178,7 +178,7 @@ final class Note: UIView {
     /// `anywhere` breaks a line at any character, for what a machine wrote: a key, a
     /// fingerprint, a terminal's row.
     init(
-        _ text: String = "", edge: UIColor? = nil, font: UIFont = Look.mono(12), color: UIColor = Look.quiet,
+        _ text: String = "", edge: UIColor? = nil, font: UIFont = Look.mono(14), color: UIColor = Look.quiet,
         anywhere: Bool = false
     ) {
         super.init(frame: .zero)
@@ -249,7 +249,7 @@ final class Press: UIControl {
             height = 52
             backgroundColor = Look.sun
             layer.cornerRadius = 2
-            let arrow = Look.label("→", font: Look.mono(15, .semibold), color: Look.onSun)
+            let arrow = Look.label("→", font: Look.mono(17, .semibold), color: Look.onSun)
             arrow.translatesAutoresizingMaskIntoConstraints = false
             arrow.isAccessibilityElement = false
             addSubview(arrow)
@@ -295,12 +295,12 @@ final class Press: UIControl {
         accessibilityLabel = said ?? text
         label.text = text
         switch kind {
-        case .sun: (label.font, label.textColor) = (Look.mono(15, .semibold), Look.onSun)
+        case .sun: (label.font, label.textColor) = (Look.mono(17, .semibold), Look.onSun)
         case .go: label.text = nil
-        case .outline: (label.font, label.textColor) = (Look.mono(14, .medium), Look.text)
-        case .key: (label.font, label.textColor) = (Look.mono(16), Look.text)
-        case .link: (label.font, label.textColor) = (Look.mono(13), Look.quiet)
-        case .back: (label.font, label.textColor) = (Look.mono(24), Look.text)
+        case .outline: (label.font, label.textColor) = (Look.mono(16, .medium), Look.text)
+        case .key: (label.font, label.textColor) = (Look.mono(17), Look.text)
+        case .link: (label.font, label.textColor) = (Look.mono(15), Look.quiet)
+        case .back: (label.font, label.textColor) = (Look.mono(26), Look.text)
         }
     }
 
@@ -340,11 +340,11 @@ final class Press: UIControl {
 final class Head: UIControl {
     init(_ name: String, right: String, attention: Bool) {
         super.init(frame: .zero)
-        let title = Look.label(name, font: Look.mono(14, .semibold))
+        let title = Look.label(name, font: Look.mono(17, .semibold))
         title.lineBreakMode = .byCharWrapping
         let age = UILabel()
         age.attributedText = Look.caps(right, color: Look.quiet)
-        let way = Look.label("→", font: Look.mono(14), color: Look.quiet)
+        let way = Look.label("→", font: Look.mono(17), color: Look.quiet)
         for part in [age, way] {
             part.setContentCompressionResistancePriority(.required, for: .horizontal)
             part.setContentHuggingPriority(.required, for: .horizontal)
@@ -390,10 +390,10 @@ final class Row: UIControl {
     /// `lines` is for a title that is a sentence: it wraps between words and is cut after so many.
     init(_ name: String, under: String, state: String = "→", machine: Bool = false, mark: Mark = .none, lines: Int = 0) {
         super.init(frame: .zero)
-        let title = Look.label(name, font: machine ? Look.mono(16, .medium) : Look.sans(18, .medium))
+        let title = Look.label(name, font: machine ? Look.mono(18, .medium) : Look.sans(20, .medium))
         title.lineBreakMode = lines > 0 ? .byTruncatingTail : .byCharWrapping
         title.numberOfLines = lines
-        let detail = Look.label(under, font: Look.mono(12), color: Look.quiet)
+        let detail = Look.label(under, font: Look.mono(14), color: Look.quiet)
         detail.lineBreakMode = lines > 0 ? .byWordWrapping : .byCharWrapping
         let words = UIStackView(arrangedSubviews: [title, detail])
         words.axis = .vertical
@@ -451,7 +451,7 @@ final class Row: UIControl {
 final class StatusLine: UIView {
     let back = Press("‹", .back)
     private let top: Bool
-    private var size: CGFloat { top ? 12 : 11 }
+    private var size: CGFloat { top ? 14 : 13 }
     private let plate = UIView()
     private let mode = UILabel()
     private let block = Look.block()
@@ -530,7 +530,7 @@ final class StatusLine: UIView {
     func set(_ mode: String, firstOf choices: [String], attention: Bool = false, strong: String = "", typing: Bool = false) {
         self.mode.attributedText = NSAttributedString(
             string: mode.uppercased(),
-            attributes: [.font: Look.mono(11, top ? .regular : .semibold, for: traits), .kern: 0.5,
+            attributes: [.font: Look.mono(13, top ? .regular : .semibold, for: traits), .kern: 0.5,
                          .foregroundColor: top ? Look.quiet : Look.ground])
         (self.choices, self.strong) = (choices, strong)
         // The block and its colour say it to the eye.
@@ -822,7 +822,7 @@ final class Plate: UIView {
         let (name, line) = (UILabel(), UILabel())
         let caps = { (text: String) in
             NSAttributedString(
-                string: text.uppercased(), attributes: [.font: Look.mono(10), .kern: 0.8, .foregroundColor: Look.paper])
+                string: text.uppercased(), attributes: [.font: Look.mono(12), .kern: 0.6, .foregroundColor: Look.paper])
         }
         name.attributedText = caps("Kajo")
         line.attributedText = caps("The Speaking Machine")
