@@ -868,7 +868,12 @@ impl Owner {
             }
             FEATURES => try_send(tx, frame(ACK, self.seq, RECEIPT_V1)),
             PAGE => self.page(&r, tx)?,
-            SIGNS => self.teller.begin(&mut self.exec.term, tx, alive)?,
+            SIGNS => {
+                self.teller.begin(&mut self.exec.term, tx, alive)?;
+                if self.exec.eof {
+                    self.teller.end();
+                }
+            }
             LOOK => {
                 self.looks.push((r.data, tx.clone()));
                 if self.held.is_none() {

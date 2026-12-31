@@ -205,6 +205,31 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_that_asks_after_the_end_hears_how_it_ended_and_that_this_is_all() -> Result<()> {
+        let exec = crate::Execution::spawn(std::process::Command::new("/bin/cat"))?;
+        let mut owner = crate::new_owner(exec, [1; 16], [2; 32]);
+        owner.absorb(crate::E::Bytes(b"\x1b]2;done\x07".to_vec()))?;
+        owner.absorb(crate::E::Eof)?;
+        let (queue, heard) = mpsc::sync_channel(4);
+        let (signal, _wake) = UnixStream::pair()?;
+        let signal = Arc::new(signal);
+        let ask = crate::Req {
+            op: SIGNS,
+            inc: [1; 16],
+            key: [0; 32],
+            data: vec![],
+        };
+        let alive = Arc::new(AtomicBool::new(true));
+        owner.call(ask, &Tx { queue, signal }, alive, None)?;
+        let said = heard.try_iter().collect::<Vec<_>>();
+        let kinds = said.iter().map(|frame| frame[4]).collect::<Vec<_>>();
+        assert_eq!(kinds, [SIGNS, END]);
+        let first = serde_json::from_slice::<Signs>(&said[0][17..])?;
+        assert_eq!(first.title, "done");
+        Ok(())
+    }
+
+    #[test]
     fn a_tab_that_does_not_read_is_let_go_and_misses_no_bell() -> Result<()> {
         let (mut term, mut teller) = (terminal()?, Teller::default());
         let mut slow = Ear::new(&mut teller, &mut term, 1)?;
