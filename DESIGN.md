@@ -132,6 +132,10 @@ window with them. **Neutral Dark** keeps the same roles without the warmth.
   social-source.html`.
 - `assets/branding/diagrams/`: diagrams of running behaviour; update them
   if the depicted contracts change.
+- `assets/branding/salomoniko/`: the tribute picture of 0.3.0, after the film
+  *Salomonico* (1972). It uses the colours above, and its word is drawn, not set
+  in a font. It is a figure of plain shapes, not a likeness of the actor. It is not a
+  logo: do not use it as an icon.
 - `assets/branding/screenshots/`: real app captures. Keep the workflow,
   platform, and disposable data source in the accompanying captions.
 

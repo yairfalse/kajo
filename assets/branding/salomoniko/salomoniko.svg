@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-labelledby="title description">
+  <title id="title">Salomoniko</title>
+  <desc id="description">A port worker made of plain shapes walks along a quay before a yellow sun, with a running terminal on his shoulder. Behind him stands an empty desktop screen, ahead of him an empty phone. Below: the word salomoniko, and the sea.</desc>
+  <path fill="#F2E8D5" d="M0 0h1280v640H0z"/>
+  <circle cx="640" cy="222" r="208" fill="#F4C300"/>
+
+  <!-- the two places: both screens are empty, the terminal is on its way -->
+  <g fill="none" stroke="#171717" stroke-width="10">
+    <path d="M95 262h210v122H95zM200 384v46M150 425h100"/>
+    <path d="M1090 292h78v138h-78z"/>
+  </g>
+  <path fill="#171717" d="M1118 408h22v6h-22z"/>
+
+  <!-- the worker -->
+  <path fill="#17469E" d="M608 296h70l66 134h-48l-54-96-40 96h-50z"/>
+  <path fill="#171717" d="M694 416h70v14h-70zM546 416h70v14h-70z"/>
+  <path fill="#E83B18" d="M596 180h92l-10 122h-70z"/>
+  <circle cx="676" cy="140" r="38" fill="#F2E8D5"/>
+  <path fill="#171717" d="M636 134a40 40 0 0 1 80 0h26v10H636z"/>
+  <circle cx="696" cy="150" r="4.5" fill="#171717"/>
+  <path fill="#F2E8D5" d="M708 142l20 16h-20z"/>
+  <path fill="#171717" d="M688 172a19 15 0 0 1 38 0z"/>
+
+  <!-- the load -->
+  <g transform="rotate(-7 536 112)">
+    <path fill="#171717" d="M436 46h200v132H436z"/>
+    <path fill="none" stroke="#F2E8D5" stroke-width="14" d="M464 78l30 30-30 30"/>
+    <path fill="#E83B18" d="M514 116h22v28h-22z"/>
+  </g>
+  <path fill="none" stroke="#171717" stroke-width="22" stroke-linejoin="bevel" d="M622 206l-66 40-54-72"/>
+
+  <!-- quay and sea -->
+  <path fill="#171717" d="M58 430h1164v12H58z"/>
+  <path fill="#17469E" d="M836 442h386v140H836z"/>
+  <g fill="#F2E8D5">
+    <path d="M856 482a22 22 0 0 0 44 0zM916 482a22 22 0 0 0 44 0zM976 482a22 22 0 0 0 44 0zM1036 482a22 22 0 0 0 44 0zM1096 482a22 22 0 0 0 44 0zM1156 482a22 22 0 0 0 44 0z"/>
+    <path d="M886 530a22 22 0 0 0 44 0zM946 530a22 22 0 0 0 44 0zM1006 530a22 22 0 0 0 44 0zM1066 530a22 22 0 0 0 44 0zM1126 530a22 22 0 0 0 44 0z"/>
+  </g>
+
+  <!-- salomoniko, drawn with one line width, circles and straight lines -->
+  <circle cx="736" cy="548" r="26" fill="#F4C300"/>
+  <g fill="none" stroke="#171717" stroke-width="16">
+    <path d="M114 522H83a13 13 0 0 0 0 26h18a13 13 0 0 1 0 26H66"/>
+    <circle cx="166" cy="548" r="26"/><path d="M192 514v68"/>
+    <path d="M222 474v108"/>
+    <circle cx="278" cy="548" r="26"/>
+    <path d="M334 514v68M334 542a20 20 0 0 1 40 0v40M374 542a20 20 0 0 1 40 0v40"/>
+    <circle cx="470" cy="548" r="26"/>
+    <path d="M526 514v68M526 544a22 22 0 0 1 44 0v38"/>
+    <path d="M600 514v68"/>
+    <path d="M630 474v108M634 558l44-44M652 540l32 42"/>
+    <circle cx="736" cy="548" r="26"/>
+  </g>
+  <circle cx="600" cy="488" r="11" fill="#E83B18"/>
+
+  <g font-family="'Geist Mono','IBM Plex Mono',Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="15" fill="#171717">
+    <text x="58" y="66">KAJO 0.3.0</text>
+    <text x="1222" y="66" text-anchor="end">AFTER THE FILM, 1972</text>
+    <text x="1222" y="608" text-anchor="end">TEL AVIV PORT</text>
+  </g>
+</svg>
