@@ -4192,6 +4192,16 @@ mod final_frames {
             frame.refusal.is_some() && pane.watching(),
             "gave up on the terminal"
         );
+        // The way to the relay breaks under a key. How much of it arrived, nobody can say.
+        pane.take_over().unwrap();
+        push(ACK, b"controller");
+        assert!(!pane.read_frame().unwrap().unwrap().unsure);
+        let relay = &mut pane.link.as_mut().unwrap().child;
+        relay.kill().unwrap();
+        relay.wait().unwrap();
+        pane.text(b"x").unwrap();
+        let frame = pane.read_frame().unwrap().unwrap();
+        assert!(frame.unsure && frame.read_only && frame.notice.is_some());
     }
 
     #[test]
