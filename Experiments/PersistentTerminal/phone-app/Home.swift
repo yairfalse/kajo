@@ -19,6 +19,7 @@ final class HomeController: Page {
     #if targetEnvironment(simulator)
     /// How many answers came, also late ones.
     private var taken = 0
+    private var askedQuietly: [Machine] = []
     #endif
     /// Asks again while the page is in sight.
     private var clock: Timer?
@@ -123,6 +124,9 @@ final class HomeController: Page {
 
     private func ask(_ machine: Machine, quietly: Bool = false) {
         let (route, question) = (self.route, work.ask(machine, quietly: quietly))
+        #if targetEnvironment(simulator)
+        if quietly { askedQuietly.append(machine) }
+        #endif
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let reply: [String: Any]
             do {
@@ -553,8 +557,7 @@ extension HomeController {
     /// out of reach. What a finger is on stays until it lets go.
     private func checkClock(_ wait: (String, () -> Bool) async throws -> Void) async throws {
         let finger = Held()
-        // The questions to each of them: a third one says that two had their answers.
-        var questions = [[Int]](repeating: [], count: work.hosts.count)
+        askedQuietly = []
         list.addArrangedSubview(finger)
         every = 0.3
         runClock()
@@ -565,10 +568,8 @@ extension HomeController {
         var said = Set<String>()
         try await wait("answers nobody asked for") {
             said.formUnion(work.hosts.map { $0.age(Look.time) } + work.summary.words)
-            for (at, host) in work.hosts.enumerated() {
-                if let asked = host.asked, questions[at].last != asked { questions[at].append(asked) }
-            }
-            return questions.allSatisfy { $0.count > 2 }
+            // A third question to each says that two had their answers.
+            return work.hosts.allSatisfy { host in askedQuietly.filter { $0 == host.machine }.count > 2 }
         }
         guard !said.contains(where: { $0.contains("asking") }) else { throw Failure(why: "asked by itself, and said so: \(said)") }
         guard finger.superview === list, waits else { throw Failure(why: "drawn anew under a finger") }
