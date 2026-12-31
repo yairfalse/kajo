@@ -100,7 +100,8 @@ in the same terminal.
   the phone app says that it may have been sent. It never sends it again by itself.
 - **Your machines, your SSH.** There is no server between them and no account.
 
-An ordinary tab is still an ordinary shell and needs none of this. What you can use:
+An ordinary tab is still an ordinary shell and needs none of this. Until 0.3.0 is
+released, what follows needs a build from source; the downloads are 0.2.1.
 
 | Where | Today |
 | --- | --- |
