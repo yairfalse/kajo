@@ -247,7 +247,7 @@ fn a_lasting_shell_has_the_environment_of_whoever_asked_for_it() -> R<()> {
     assert_eq!(of("MINE"), Some("a b"));
     assert_eq!(of("TERM"), Some("xterm-256color"));
     assert_eq!(of("TERM_PROGRAM"), Some("Kajo"));
-    assert_ne!(of("PWD"), Some("/"));
+    assert_eq!(of("PWD"), fs::canonicalize(&l.d)?.to_str());
     for gone in [
         "KAJO_PANE_TOKEN",
         "KAJO_ATTENTION_TOKEN",
@@ -802,7 +802,7 @@ fn a_terminal_keeps_as_many_lines_as_it_was_told_when_it_began() -> R<()> {
     assert_eq!(kept("none", &["--lines", "0"], 9000)?.0, 0);
     // Viewers count lines in 16 bits, so there is an end to it, before that count is full.
     let (most, _) = kept("most", &["--lines", "4000000000"], 70_000)?;
-    assert!((60_000..65_535).contains(&most), "{most}");
+    assert!((60_000..61_000).contains(&most), "{most}");
     let here = l.d.to_str().unwrap();
     for wrong in [
         &["wrong", here, "--lines", ""][..],

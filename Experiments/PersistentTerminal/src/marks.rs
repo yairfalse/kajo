@@ -119,6 +119,12 @@ impl Marks {
         self.on.is_some()
     }
 
+    /// The last number of a view. Another reader goes on from there, so that none stands for
+    /// two views.
+    pub fn number(&mut self) -> &mut u32 {
+        &mut self.number
+    }
+
     /// A view that somebody else showed, by its first row now. Its number here.
     pub fn adopt(&mut self, term: &Engine, first: Cell) -> Result<u32> {
         self.turn(term)?;

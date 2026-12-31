@@ -126,6 +126,9 @@ pub(crate) struct Readers {
     /// From which frame on, on which screen, and its first row. A viewer points at what it
     /// saw, and output may have moved that since.
     tops: VecDeque<(u64, bool, Tracked)>,
+    /// The highest number of a view so far. A reader that comes back to the running screen is
+    /// forgotten, but what its viewer sent before can still be on its way.
+    number: u32,
 }
 
 impl Readers {
@@ -171,15 +174,20 @@ impl Readers {
         if act == Act::Leave {
             return Ok(Vec::new());
         }
-        let mut reader = known.unwrap_or_else(|| Reader {
-            name: *name,
-            ..Reader::default()
+        let mut reader = known.unwrap_or_else(|| {
+            let mut reader = Reader {
+                name: *name,
+                ..Reader::default()
+            };
+            *reader.reading.number() = self.number;
+            reader
         });
         let act = act.with(&mut reader.begun)?;
         let (away, tops) = (reader.aside.away(), &self.tops);
         let (rests, answer) = term.aside(&mut reader.aside, |term| {
             act.perform(term, &mut reader.reading, tops, away, patience)
         })?;
+        self.number = self.number.max(*reader.reading.number());
         if !rests || !reader.begun.is_empty() {
             if self.list.len() == Self::MOST {
                 self.list.remove(0);
@@ -1208,6 +1216,81 @@ mod tests {
         host.term.feed(b"\x1b[?1049l");
         host.draw(false);
         assert_eq!(pressed(&mut host, &mut desk, full), None);
+    }
+
+    #[test]
+    fn a_press_on_a_view_from_before_the_way_back_means_no_later_one() {
+        let mut host = Host::new();
+        let lines = |n| format!("line {n:03}\r\n");
+        (host.term).feed((0..200).map(lines).collect::<String>().as_bytes());
+        host.draw(false);
+        let mut desk = Desk::new(1, &mut host);
+        let up = |desk: &mut Desk, host: &mut Host, by| {
+            desk.look
+                .ask(Act::Scroll(by * i32::from(crate::execution::ROW)));
+            desk.settle(host);
+            desk.look.view(host.frame)
+        };
+        let before = up(&mut desk, &mut host, -20);
+        desk.look.ask(Act::Home);
+        desk.settle(&mut host);
+        let now = up(&mut desk, &mut host, -90);
+        assert_eq!(pressed(&mut host, &mut desk, before), None);
+        // The fourth of 24 rows, 90 above the one with the cursor.
+        assert_eq!(
+            pressed(&mut host, &mut desk, now).as_deref(),
+            Some("line 090")
+        );
+    }
+
+    #[test]
+    fn a_refused_size_leaves_every_view_where_it_was() -> Result<()> {
+        use crate::{B, Req, Tx, mpsc, protocol::LOOK};
+        use std::{os::unix::net::UnixStream, sync::atomic::AtomicBool};
+        let exec = crate::Execution::spawn(std::process::Command::new("/bin/cat"))?;
+        let mut owner = crate::new_owner(exec, [1; 16], [2; 32]);
+        let (queue, answers) = mpsc::sync_channel(8);
+        let (signal, _peer) = UnixStream::pair()?;
+        let signal = Arc::new(signal);
+        let tx = Tx { queue, signal };
+        let request = |op, data: Vec<u8>| Req {
+            op,
+            inc: [1; 16],
+            key: [0; 32],
+            data,
+        };
+        let alive = || Arc::new(AtomicBool::new(true));
+        owner.call(
+            request(B, u32::MAX.to_le_bytes().to_vec()),
+            &tx,
+            alive(),
+            None,
+        )?;
+        owner.absorb(crate::E::Bytes(b"some words".to_vec()))?;
+        let frame = owner.seq;
+        // It has too few columns.
+        let few = [[5u16, 24].map(u16::to_le_bytes).concat(), vec![]].concat();
+        assert!(owner.resize_terminal(&request(0, few), &tx).is_err());
+        let seen = Seen::Live(frame);
+        for act in [
+            Act::From {
+                seen,
+                at: [(0, 0); 2],
+                text: None,
+            },
+            Act::To {
+                seen,
+                at: [(0, 3); 2],
+            },
+            Act::Copy,
+        ] {
+            let ask = [&[7; NAME][..], &serde_json::to_vec(&act)?].concat();
+            owner.call(request(LOOK, ask), &tx, alive(), None)?;
+        }
+        let last = answers.try_iter().last().unwrap();
+        let (_, _, answer) = crate::protocol::read(&mut &last[..])?;
+        assert_eq!(decode(&answer)?.0.copied.as_deref(), Some("some"));
+        Ok(())
     }
 
     #[test]

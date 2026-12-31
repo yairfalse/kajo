@@ -411,7 +411,8 @@ A lasting tab has the name of the folder it started in until a program sets a ti
 bell marks it, like any other tab. Its cursor looks as the program asks. All three also while
 another window or device has control. A bell from before the tab was opened does not count.
 On Linux a new tab starts in the
-folder where its shell is then, and Return, Git Graph and saved workspaces find it there.
+folder where its shell is then, and Git Graph and saved workspaces find it there. Return keeps
+it under the workspace it started in, as it does with any tab.
 
 Its shell is the one from Terminal Settings, with the environment that Kajo has when the tab
 is made, so the SSH agent, the display and the session bus work in it as in any other tab. It
