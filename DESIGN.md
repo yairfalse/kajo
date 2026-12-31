@@ -133,7 +133,8 @@ window with them. **Neutral Dark** keeps the same roles without the warmth.
 - `assets/branding/kajo-icon.svg`, `kajo-icon-plain.svg` and `kajo-icon-small.svg`:
   the app icon. `kajo-{64,128,256,512,1024}.png` are made from the first, `kajo-48.png`
   from the second and `kajo-{16,32}.png` from the third. `kajo.icns`, the macOS bundle
-  asset, has the second at 32 px and the first above. Linux installs the supported
+  asset, has the second at 32 px and the first above. `kajo-icon-square.png` is the first
+  without its margin and its round corners, which the iPhone cuts itself. Linux installs the supported
   hicolor sizes under the application ID. There is no Windows target.
 - `assets/branding/github/`: the 2:1 card that opens the README and is
   the repository's social preview. It carries its own background and uses
