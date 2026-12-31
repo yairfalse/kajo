@@ -103,6 +103,8 @@ struct Seen: Codable, Equatable {
     /// there, and only that window can show it. `nil` where the machine did not say what is
     /// open.
     var windows: [Doing]?
+    /// What the machine calls itself, where it said so.
+    var called: String?
 
     /// Whether something runs in this terminal. Where the machine says what is open, that
     /// takes work in it.
@@ -122,10 +124,12 @@ struct Seen: Codable, Equatable {
     /// How many are gone. They are no work, and the machine's own page names them.
     var gone: Int { rows.filter(\.isGone).count }
 
-    /// Everything open there: the work first, the newest on top, then the other terminals.
-    /// The terminals among them keep the order of `rows`.
+    /// Everything open there. What can be opened comes first: the work, the newest on top,
+    /// then the other terminals, which keep the order of `rows`. What only its own window
+    /// there can show comes last.
     var items: [Item] {
-        var (items, windows) = ([Item](), windows ?? [])
+        let elsewhere = (windows ?? []).filter { $0.handle == nil }
+        var (items, windows) = ([Item](), (windows ?? []).filter { $0.handle != nil })
         for row in rows where !row.isGone {
             // Asked with "<": ">=" of two dates brings in code that can load a library, which
             // this app may not have (docs/platform-boundary.md).
@@ -135,7 +139,7 @@ struct Seen: Codable, Equatable {
             }
             items.append(.terminal(row))
         }
-        return items + windows.map(Item.window)
+        return items + (windows + elsewhere).map(Item.window)
     }
 }
 
@@ -197,15 +201,21 @@ struct Work {
         }
         /// The question that is out, if one is. Only its answer counts.
         fileprivate(set) var asked: Int?
+        /// The page asked by itself. It shows what it showed until the answer is there.
+        fileprivate var quietly = false
+        /// Whether to say that a question is out.
+        var asking: Bool { asked != nil && !quietly }
+        /// It did not answer the last time.
+        var silent: Bool { stale && !asking }
 
         /// Its terminals are what they were, not what they are.
         var stale: Bool { !current }
 
         /// How old the list is, or what is happening, in a few words.
         func age(_ time: (Date) -> String) -> String {
-            guard let seen else { return asked != nil ? "asking" : "not reached" }
+            guard let seen else { return asking ? "asking" : "not reached" }
             if current { return "asked \(time(seen.at))" }
-            return "\(asked != nil ? "asking · " : "")last seen \(time(seen.at))"
+            return "\(asking ? "asking · " : "")last seen \(time(seen.at))"
         }
     }
 
@@ -223,10 +233,13 @@ struct Work {
         }
     }
 
-    /// A new question to this machine. Its number goes with the answer.
-    mutating func ask(_ machine: Machine) -> Int {
+    /// A new question to this machine, from the page itself where `quietly`. Its number goes
+    /// with the answer.
+    mutating func ask(_ machine: Machine, quietly: Bool = false) -> Int {
         questions += 1
-        if let at = hosts.firstIndex(where: { $0.machine == machine }) { hosts[at].asked = questions }
+        if let at = hosts.firstIndex(where: { $0.machine == machine }) {
+            (hosts[at].asked, hosts[at].quietly) = (questions, quietly)
+        }
         return questions
     }
 
@@ -245,7 +258,8 @@ struct Work {
             windows: read.windows?.sorted { a, b in
                 let (one, other) = (a.since ?? .distantPast, b.since ?? .distantPast)
                 return one == other ? a.key < b.key : one > other
-            })
+            },
+            called: read.called)
         hosts[at].seen = seen
         return (hosts[at].machine, seen)
     }
@@ -257,11 +271,18 @@ struct Work {
         return seen.rows.first { $0.handle == handle }?.isGone ?? (host.current && seen.whole)
     }
 
-    /// What a machine is called: its address, and the login too where another one is saved
-    /// for the same address.
+    /// What a machine is called: what it calls itself, or its address where it did not say, or
+    /// where another one on this page is called that. The login goes before it where another
+    /// one is saved for the same address.
     func name(of machine: Machine) -> String {
         let shared = hosts.contains { $0.machine.address == machine.address && $0.machine.user != machine.user }
-        return (shared ? Listing.plain(machine.user, most: 260) + "@" : "") + Listing.machine(machine.address)
+        let address = Listing.machine(machine.address)
+        let own = hosts.first { $0.machine == machine }?.seen?.called ?? ""
+        let taken = own.isEmpty || hosts.contains { other in
+            other.machine.address != machine.address
+                && [other.seen?.called ?? "", Listing.machine(other.machine.address)].contains { $0.lowercased() == own.lowercased() }
+        }
+        return (shared ? Listing.plain(machine.user, most: 260) + "@" : "") + (taken ? address : own)
     }
 
     /// The terminals of every machine that answered, in the order of the page. A machine
@@ -288,7 +309,7 @@ struct Work {
     var summary: (words: [String], attention: Bool) {
         func many(_ count: Int, _ what: String) -> String { "\(count) \(what)\(count == 1 ? "" : "s")" }
         guard machines > 0 else { return (["no machines yet"], false) }
-        let silent = hosts.filter { $0.stale && $0.asked == nil }
+        let silent = hosts.filter(\.silent)
         let keys = unsettled.isEmpty ? [] : ["\(many(unsettled.count, "key")) to check"]
         if !silent.isEmpty {
             // One is named where there is room for its name. More are counted as they stand on
@@ -299,7 +320,7 @@ struct Work {
         if !keys.isEmpty { return (keys, true) }
         let (at, running) = (many(machines, "machine"), running)
         if count.whole { return (["\(running == 0 ? "nothing is" : "\(running)") running on \(at)"], false) }
-        if hosts.contains(where: { $0.asked != nil }) { return (["asking \(many(machines, "machine"))"], false) }
+        if hosts.contains(where: \.asking) { return (["asking \(many(machines, "machine"))"], false) }
         return (["\(running) running, not the whole list"], false)
     }
 

@@ -17,7 +17,7 @@ final class TerminalsController: Page {
     private let storageWarning = Note("", edge: Look.signal)
     private var currentRequest: UUID?
     private let again = Press("Ask again", .outline)
-    private let forget = Press("Forget this machine", .outline)
+    private let forget = Press("Forget machine", .outline)
     private let sure = Note("", edge: Look.signal, color: Look.text)
     private let yes = Press("Yes, forget it", .outline)
     private var asked: Date?
@@ -123,7 +123,7 @@ final class TerminalsController: Page {
             + "to come back you add it and compare its key again."
         sure.isHidden = !on
         yes.isHidden = !on
-        forget.text = on ? "Keep it" : "Forget this machine"
+        forget.text = on ? "Keep it" : "Forget machine"
     }
 
     @objc private func forgetForGood() {

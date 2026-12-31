@@ -890,11 +890,12 @@ enum Listing {
     /// where it gave a list at all.
     /// `windows` is the work that none of the rows shows, or `nil` where the machine did not
     /// say what is open.
+    /// `called` is what the machine calls itself.
     static func read(_ reply: [String: Any])
-        -> (rows: [Listed], note: String, whole: Bool, listed: Bool, windows: [Doing]?) {
-        if let why = reply["error"] { return ([], plain("\(why)", most: 300), false, false, nil) }
+        -> (rows: [Listed], note: String, whole: Bool, listed: Bool, windows: [Doing]?, called: String?) {
+        if let why = reply["error"] { return ([], plain("\(why)", most: 300), false, false, nil, nil) }
         guard let list = reply["list"] as? [String: Any], let listed = list["terminals"] as? [Any] else {
-            return ([], "The machine's answer was not a list of terminals.", false, false, nil)
+            return ([], "The machine's answer was not a list of terminals.", false, false, nil, nil)
         }
         let told = list["work"] is [Any]
         let open = list["work"] as? [Any] ?? []
@@ -952,6 +953,7 @@ enum Listing {
         if listed.isEmpty, windows.isEmpty, notes.isEmpty {
             notes.append(told ? "Nothing is open on this machine." : "This machine has no terminals.")
         }
-        return (rows, notes.joined(separator: "\n"), whole, true, told ? windows : nil)
+        let called = (list["machine"] as? String).map { plain($0, most: 40) }
+        return (rows, notes.joined(separator: "\n"), whole, true, told ? windows : nil, called)
     }
 }

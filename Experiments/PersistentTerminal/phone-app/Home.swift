@@ -20,6 +20,11 @@ final class HomeController: Page {
     /// How many answers came, also late ones.
     private var taken = 0
     #endif
+    /// Asks again while the page is in sight.
+    private var clock: Timer?
+    private var every: TimeInterval = 15
+    /// An answer waits to be drawn until no finger is on the page.
+    private var waits = false
     private let art = Plate()
     private let list = UIStackView()
     private var storageError: String?
@@ -62,6 +67,31 @@ final class HomeController: Page {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         askAll()
+        runClock()
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        clock?.invalidate()
+        clock = nil
+    }
+
+    private func runClock() {
+        clock?.invalidate()
+        // A closed app gets no ticks, and `cameBack` asks when it is open again.
+        clock = Timer.scheduledTimer(withTimeInterval: every, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+    }
+
+    /// The page is drawn anew with each answer, and VoiceOver would lose its place in it:
+    /// there, "Ask again" stays the way.
+    private func tick() {
+        guard view.window != nil, storageError == nil, !UIAccessibility.isVoiceOverRunning,
+              UIApplication.shared.applicationState == .active
+        else { return }
+        // One that still has a question has not answered it, and a second would not help.
+        for host in work.hosts where host.asked == nil { ask(host.machine, quietly: true) }
     }
 
     /// Back in front, the page asks again; under another screen it waits to be seen.
@@ -82,21 +112,23 @@ final class HomeController: Page {
             work.know([], remembered: { _ in nil })
             storageError = machineStoreMessage(error)
         }
-        for host in work.hosts {
-            let (machine, route, question) = (host.machine, self.route, work.ask(host.machine))
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                let reply: [String: Any]
-                do {
-                    reply = askSSH(["ask": "terminals", "ssh": try route(machine)])
-                } catch {
-                    reply = ["error": (error as? Failure)?.why ?? "\(error)"]
-                }
-                DispatchQueue.main.async { [weak self] in
-                    self?.take(reply, to: question)
-                }
+        for host in work.hosts { ask(host.machine) }
+        fill()
+    }
+
+    private func ask(_ machine: Machine, quietly: Bool = false) {
+        let (route, question) = (self.route, work.ask(machine, quietly: quietly))
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let reply: [String: Any]
+            do {
+                reply = askSSH(["ask": "terminals", "ssh": try route(machine)])
+            } catch {
+                reply = ["error": (error as? Failure)?.why ?? "\(error)"]
+            }
+            DispatchQueue.main.async { [weak self] in
+                self?.take(reply, to: question)
             }
         }
-        fill()
     }
 
     private func take(_ reply: [String: Any], to question: Int) {
@@ -104,11 +136,26 @@ final class HomeController: Page {
             // Only a copy, to show when the machine is out of reach.
             try? store.keepSeen(answer.seen, of: answer.machine)
         }
-        fill()
+        fillWhenFree()
         (navigationController?.topViewController as? WatchController)?.roundChanged()
         #if targetEnvironment(simulator)
         taken += 1
         #endif
+    }
+
+    /// A finger that is down keeps what is under it: drawn anew, its tap would be lost.
+    private func fillWhenFree() {
+        guard scroll.isTracking || touched(in: list) else { return fill() }
+        guard !waits else { return }
+        waits = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            self?.waits = false
+            self?.fillWhenFree()
+        }
+    }
+
+    private func touched(in part: UIView) -> Bool {
+        (part as? UIControl)?.isTracking == true || part.subviews.contains(where: touched)
     }
 
     /// Draws the page again from what is known.
@@ -132,9 +179,14 @@ final class HomeController: Page {
             list.addArrangedSubview(Look.rule())
             let new = Press("Add a machine", none ? .sun : .outline)
             new.addTarget(self, action: #selector(addMachine), for: .touchUpInside)
-            let again = Press("Ask again", .outline)
-            again.addTarget(self, action: #selector(askAll), for: .touchUpInside)
-            list.addArrangedSubview(none ? new : Page.pair([new, again]))
+            // The page asks by itself. A person has a reason to where a machine is silent.
+            if work.hosts.contains(where: \.silent) || (UIAccessibility.isVoiceOverRunning && !none) {
+                let again = Press("Ask again", .outline)
+                again.addTarget(self, action: #selector(askAll), for: .touchUpInside)
+                list.addArrangedSubview(Page.pair([new, again]))
+            } else {
+                list.addArrangedSubview(new)
+            }
         }
         index.set("Kajo / Work", right: storageError != nil ? "storage unavailable"
             : "\(work.machines) machine\(work.machines == 1 ? "" : "s")")
@@ -164,7 +216,7 @@ final class HomeController: Page {
     /// One machine: its name, how old its list is, what it said, and its terminals.
     private func section(_ host: Work.Host, _ at: Int) {
         list.addArrangedSubview(Look.rule())
-        let silent = host.stale && host.asked == nil
+        let silent = host.silent
         let name = work.name(of: host.machine)
         let head = Head(name, right: host.age(Look.time), attention: silent)
         head.tag = at
@@ -175,18 +227,34 @@ final class HomeController: Page {
         }
         // An age is from when the machine said it: out of reach, nobody knows it to be longer.
         let now = host.seen?.at ?? Date()
-        for item in host.seen?.items ?? [] {
+        let items = host.seen?.items ?? []
+        let windows = items.filter { if case .window(let doing) = $0 { return doing.handle == nil } else { return false } }
+        func gone() {
+            guard let gone = host.seen?.gone, gone > 0 else { return }
+            list.addArrangedSubview(Note("\(gone) terminal\(gone == 1 ? " is" : "s are") gone. Tap \(name) to see \(gone == 1 ? "it" : "them")."))
+        }
+        for (at, item) in items.enumerated() {
+            if at == items.count - windows.count {
+                gone()
+                if let last = list.arrangedSubviews.last { list.setCustomSpacing(24, after: last) }
+                let line = Line()
+                line.set("In windows there", right: "\(windows.count)")
+                list.addArrangedSubview(line)
+            }
             let line: Row
             switch item {
             case .terminal(let terminal):
                 let title = terminal.doing?.title ?? terminal.name
-                let under = terminal.doing?.facts(for: host.machine.user, now: now) ?? terminal.place(for: host.machine.user)
+                // Under what runs in it stands its own name: two of one program are told apart.
+                let under = [terminal.doing == nil ? "" : terminal.name,
+                             terminal.doing?.facts(for: host.machine.user, now: now) ?? terminal.place(for: host.machine.user)]
+                    .filter { !$0.isEmpty }.joined(separator: " · ")
                 // Out of reach, a terminal has no state, only the time it was last seen. The
                 // lit cursor says that something runs; anything else is said in a word too.
                 let runs = host.seen?.runs(terminal) == true
                 let word = host.seen?.word(terminal) ?? terminal.word
                 line = Row(
-                    title, under: under, state: host.stale || runs ? "" : word,
+                    title, under: under, state: host.stale ? "" : runs ? "→" : word,
                     mark: host.stale ? .faint : runs ? .lit : .hollow, lines: terminal.doing == nil ? 0 : 3)
                 line.accessibilityLabel = [title, under, host.stale ? host.age(Look.time) : word].joined(separator: ", ")
                 line.addAction(UIAction { [weak self] _ in
@@ -195,7 +263,8 @@ final class HomeController: Page {
             case .window(let doing):
                 let under = doing.facts(for: host.machine.user, now: now)
                 let (inWindow, there) = (doing.handle == nil, doing.handle == nil ? "in a window there" : "running")
-                line = Row(doing.title, under: under, state: inWindow ? "window" : "", mark: host.stale ? .faint : .lit, lines: 3)
+                line = Row(doing.title, under: under, state: inWindow || host.stale ? "" : "→",
+                           mark: host.stale ? .faint : inWindow ? .quiet : .lit, lines: 3)
                 line.accessibilityLabel = [doing.title, under, host.stale ? host.age(Look.time) : there].joined(separator: ", ")
                 line.addAction(UIAction { [weak self] _ in
                     if let handle = doing.handle {
@@ -207,11 +276,7 @@ final class HomeController: Page {
             }
             list.addArrangedSubview(line)
         }
-        if let gone = host.seen?.gone, gone > 0 {
-            list.addArrangedSubview(Note(
-                "\(gone) terminal\(gone == 1 ? "" : "s") there can't be opened any more. "
-                    + "\(name) at the top of this list shows \(gone == 1 ? "it" : "them")."))
-        }
+        if windows.isEmpty { gone() }
     }
 
     private func open(_ stop: Stop) {
@@ -272,6 +337,8 @@ extension HomeController {
             }
             return route
         }
+        // Only the part of the check that is about it lets the page ask by itself.
+        page.every = 3600
         let navigation = Stack(rootViewController: page)
         navigation.setNavigationBarHidden(true, animated: false)
         Task { @MainActor in
@@ -338,6 +405,7 @@ extension HomeController {
         askAll()
         try await wait("both again") { work.hosts.allSatisfy { !$0.stale && $0.asked == nil } }
         tell("back")
+        try await checkClock(wait)
 
         // From the first to the last, on both machines, and no further.
         let rows = list.arrangedSubviews.compactMap { $0 as? Row }
@@ -397,6 +465,32 @@ extension HomeController {
         guard store.seen(machine) == newest, work.hosts[last.tag].seen == newest else {
             throw Failure(why: "an older answer took the place of a newer one")
         }
+    }
+
+    /// In sight, the page asks by itself and says nothing of it, also of a machine that is out
+    /// of reach. What a finger is on stays until it lets go.
+    private func checkClock(_ wait: (String, () -> Bool) async throws -> Void) async throws {
+        final class Held: UIControl { override var isTracking: Bool { true } }
+        let (finger, before) = (Held(), taken)
+        list.addArrangedSubview(finger)
+        every = 0.3
+        runClock()
+        defer {
+            every = 3600
+            runClock()
+        }
+        var said = Set<String>()
+        try await wait("answers nobody asked for") {
+            said.formUnion(work.hosts.map { $0.age(Look.time) } + work.summary.words)
+            return taken >= before + 2 * work.hosts.count
+        }
+        guard !said.contains(where: { $0.contains("asking") }) else { throw Failure(why: "asked by itself, and said so: \(said)") }
+        guard finger.superview === list, waits else { throw Failure(why: "drawn anew under a finger") }
+        finger.removeFromSuperview()
+        let drawn = list.arrangedSubviews.first
+        try await wait("the page to be drawn") { list.arrangedSubviews.first !== drawn }
+        clock?.invalidate()
+        try await wait("the last answers") { work.hosts.allSatisfy { $0.asked == nil } }
     }
 
     /// From the terminal that opens to the last one, by the same step a swipe takes.

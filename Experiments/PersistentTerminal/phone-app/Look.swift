@@ -386,9 +386,10 @@ final class Head: UIControl {
 
 /// A row to tap: a name, a mono line under it, and a state word at the right. A terminal
 /// has a cursor before its name: lit while it runs, an outline when it does not, and
-/// faint where nobody can say. The word says the same.
+/// faint where nobody can say. The word says the same. What runs where this phone cannot
+/// open it is quiet.
 final class Row: UIControl {
-    enum Mark { case none, lit, hollow, faint }
+    enum Mark { case none, lit, hollow, faint, quiet }
 
     /// `lines` is for a title that is a sentence: it wraps between words and is cut after so many.
     init(_ name: String, under: String, state: String = "→", machine: Bool = false, mark: Mark = .none, lines: Int = 0) {
@@ -408,12 +409,12 @@ final class Row: UIControl {
         word.isHidden = state.isEmpty
         let cursor = UIView()
         cursor.isHidden = mark == .none
-        cursor.backgroundColor = mark == .lit ? Look.sun : mark == .faint ? Look.faint : .clear
+        cursor.backgroundColor = mark == .lit ? Look.sun : mark == .quiet ? Look.quiet : mark == .faint ? Look.faint : .clear
         cursor.layer.borderWidth = mark == .hollow ? 1 : 0
         cursor.layer.borderColor = Look.quiet.resolvedColor(with: UITraitCollection(userInterfaceStyle: .dark)).cgColor
         cursor.widthAnchor.constraint(equalToConstant: 8).isActive = true
         cursor.heightAnchor.constraint(equalToConstant: 15).isActive = true
-        if mark == .faint { title.textColor = Look.quiet }
+        if mark == .faint || mark == .quiet { title.textColor = Look.quiet }
         let row = UIStackView(arrangedSubviews: [words, word])
         row.axis = .horizontal
         row.alignment = .firstBaseline
