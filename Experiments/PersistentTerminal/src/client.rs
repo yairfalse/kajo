@@ -366,7 +366,7 @@ impl Hosted {
             return Ok(None);
         }
         let live = self.core.replica.grid().meta;
-        let view = self.look.view(self.core.replica.sequence(), &live);
+        let view = self.look.view(self.core.replica.sequence());
         let (shape, blinks) = self.signs.cursor();
         let mut frame = PaneFrame {
             meta: live,
@@ -644,12 +644,14 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
         History(Vec<u8>),
     }
     let (tx, rx) = mpsc::sync_channel(8);
+    // Gone once there is nothing more to hear of what the program tells its tab.
+    let (hears, unheard) = mpsc::channel::<()>();
     // Read the view from now on, so the owner never waits on it.
     {
         let tx = tx.clone();
         let out = out.clone();
         thread::spawn(move || {
-            let done = relay_view(&mut view, &out);
+            let done = relay_view(&mut view, &out, &unheard);
             let _ = tx.send(if done { Msg::ViewEnded } else { Msg::Lost });
         });
     }
@@ -664,6 +666,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
         _ => Err(bad("host unavailable, terminal outcome unknown")),
     };
     if ended()? {
+        drop(hears);
         return final_view();
     }
     let mut refused = None;
@@ -677,7 +680,10 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
             }
             // EOF can win between INSPECT and ACQUIRE. Do not lose the
             // final rows or turn a live owner's refusal into an attachment.
-            Err(_) if ended()? => return final_view(),
+            Err(_) if ended()? => {
+                drop(hears);
+                return final_view();
+            }
             Err(e) => return Err(e),
         }
     } else {
@@ -712,7 +718,12 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
     let mut look = None;
     if pane {
         let (dir, out) = (dir.to_owned(), out.clone());
-        thread::spawn(move || relay_signs(&dir, inc, &out));
+        thread::spawn(move || {
+            let _ = relay_signs(&dir, inc, &out);
+            drop(hears);
+        });
+    } else {
+        drop(hears);
     }
 
     let result = (|| {
@@ -965,7 +976,7 @@ pub(super) fn bridge(dir: &Path, inc: [u8; 16], policy: &str, pane: bool) -> Res
 }
 /// Passes on what the program tells its tab, for as long as both ends are there. An owner that
 /// an older Kajo started refuses to say, and then the tab shows what it did before.
-fn relay_signs(dir: &Path, inc: [u8; 16], out: &Sink) -> Result<()> {
+fn relay_signs(dir: &Path, inc: [u8; 16], out: &Mutex<RelayOutput<impl Write>>) -> Result<()> {
     loop {
         let mut owner = UnixStream::connect(dir.join("socket"))?;
         io::peer(&owner)?;
@@ -977,12 +988,13 @@ fn relay_signs(dir: &Path, inc: [u8; 16], out: &Sink) -> Result<()> {
         }
         .write(&mut owner)?;
         while let Ok((kind, _, b)) = super::protocol::read(&mut owner) {
-            if kind != SIGNS {
-                return Ok(());
+            match kind {
+                SIGNS => emit(out, SIGNS, 0, &b)?,
+                ERR if b != crate::UNSUPPORTED.as_bytes() => break,
+                _ => return Ok(()),
             }
-            emit(out, SIGNS, 0, &b)?;
         }
-        // It could not keep up, or the terminal ended. Then there is no socket soon.
+        // It could not keep up, or is busy. If it is gone, there is no socket soon.
         thread::sleep(Duration::from_millis(500));
     }
 }
@@ -1133,7 +1145,11 @@ fn receipt_from(
     }
 }
 /// Passes the owner's view frames on until its end (true) or until the view breaks.
-fn relay_view(view: &mut UnixStream, out: &Sink) -> bool {
+fn relay_view(
+    view: &mut UnixStream,
+    out: &Mutex<RelayOutput<impl Write>>,
+    unheard: &mpsc::Receiver<()>,
+) -> bool {
     loop {
         match super::protocol::read(view) {
             // The owner says why a view ends (content it cannot project); pass that
@@ -1143,6 +1159,10 @@ fn relay_view(view: &mut UnixStream, out: &Sink) -> bool {
                 return false;
             }
             Ok((k, n, p)) if k == ROWS || k == END => {
+                // A pane stops reading at the end. What the program told its tab comes first.
+                if k == END {
+                    let _ = unheard.recv_timeout(Duration::from_millis(300));
+                }
                 if emit(out, k, n, &p).is_err() {
                     return false;
                 }
@@ -4630,6 +4650,85 @@ mod relay_status {
             crate::protocol::read(&mut reader).unwrap(),
             (RECEIPT, 6, b"receipt".to_vec())
         );
+    }
+
+    fn sent(out: &Mutex<RelayOutput<Vec<u8>>>) -> Vec<u8> {
+        let mut said = std::mem::take(&mut out.lock().unwrap().writer);
+        let mut kinds = vec![];
+        let mut rest = said.as_mut_slice() as &[u8];
+        while let Ok((kind, ..)) = crate::protocol::read(&mut rest) {
+            kinds.push(kind);
+        }
+        kinds
+    }
+    fn quiet() -> Mutex<RelayOutput<Vec<u8>>> {
+        Mutex::new(RelayOutput {
+            writer: Vec::new(),
+            ended: false,
+            flow: Flow::default(),
+        })
+    }
+
+    #[test]
+    fn what_the_program_told_its_tab_last_comes_before_the_end() -> Result<()> {
+        let out = quiet();
+        let (mut owner, mut view) = UnixStream::pair()?;
+        owner.write_all(&crate::frame(END, 7, b"PTY ended"))?;
+        let (hears, unheard) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(50));
+                emit(&out, SIGNS, 0, b"{}").unwrap();
+                drop(hears);
+            });
+            assert!(relay_view(&mut view, &out, &unheard));
+        });
+        assert_eq!(sent(&out), [SIGNS, END]);
+        // An owner that says no more does not keep a tab open.
+        let (_hears, unheard) = mpsc::channel();
+        owner.write_all(&crate::frame(END, 8, b"PTY ended"))?;
+        assert!(relay_view(&mut view, &out, &unheard));
+        assert_eq!(sent(&out), [END]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_busy_owner_is_asked_again_for_what_the_program_tells_its_tab() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("kajo-signs-{}", crate::hex(&io::random::<8>()?)));
+        std::fs::create_dir(&dir)?;
+        let asked = std::os::unix::net::UnixListener::bind(dir.join("socket"))?;
+        asked.set_nonblocking(true)?;
+        let out = quiet();
+        thread::scope(|scope| {
+            let relay = scope.spawn(|| relay_signs(&dir, [1; 16], &out));
+            for answers in [
+                vec![(ERR, crate::BUSY)],
+                vec![(SIGNS, b"{}".as_slice()), (END, b"")],
+                // One that an older Kajo started.
+                vec![(ERR, crate::UNSUPPORTED.as_bytes())],
+            ] {
+                let mut owner = loop {
+                    match asked.accept() {
+                        Ok((owner, _)) => break owner,
+                        Err(_) => assert!(!relay.is_finished(), "it does not ask again"),
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                };
+                owner.set_nonblocking(false)?;
+                Req::read(&mut owner)?;
+                for (kind, said) in &answers {
+                    owner.write_all(&crate::frame(*kind, 0, said))?;
+                }
+                if answers[0].0 != ERR {
+                    break;
+                }
+            }
+            relay.join().unwrap()
+        })?;
+        std::fs::remove_dir_all(&dir)?;
+        assert_eq!(sent(&out), [SIGNS]);
+        Ok(())
     }
 
     #[test]
