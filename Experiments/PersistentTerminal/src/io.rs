@@ -217,28 +217,78 @@ fn optional(dir: &Path, k: &str, limit: usize) -> io::Result<Option<String>> {
         Err(e) => Err(e),
     }
 }
+/// These speak of the terminal or the connection from which a shell was asked for, which may
+/// be gone long before it. A pane's tokens would let it answer for another tab, and other
+/// terminals take commands for the pane that is named here. Only names that are known.
+const ELSEWHERE: &[&str] = &[
+    "KAJO_ATTENTION_TOKEN",
+    "KAJO_PANE_TOKEN",
+    "SSH_CLIENT",
+    "SSH_CONNECTION",
+    "SSH_ORIGINAL_COMMAND",
+    "SSH_TTY",
+    "ALACRITTY_LOG",
+    "ALACRITTY_SOCKET",
+    "ALACRITTY_WINDOW_ID",
+    "GHOSTTY_BIN_DIR",
+    "GHOSTTY_RESOURCES_DIR",
+    "GHOSTTY_SHELL_FEATURES",
+    "GNOME_TERMINAL_SCREEN",
+    "GNOME_TERMINAL_SERVICE",
+    "ITERM_PROFILE",
+    "ITERM_SESSION_ID",
+    "LC_TERMINAL",
+    "LC_TERMINAL_VERSION",
+    "TERM_SESSION_ID",
+    "KITTY_LISTEN_ON",
+    "KITTY_PID",
+    "KITTY_PUBLIC_KEY",
+    "KITTY_WINDOW_ID",
+    "KONSOLE_DBUS_SERVICE",
+    "KONSOLE_DBUS_SESSION",
+    "KONSOLE_DBUS_WINDOW",
+    "KONSOLE_VERSION",
+    "TERMINATOR_DBUS_NAME",
+    "TERMINATOR_DBUS_PATH",
+    "TERMINATOR_UUID",
+    "TILIX_ID",
+    "WEZTERM_EXECUTABLE",
+    "WEZTERM_PANE",
+    "WEZTERM_UNIX_SOCKET",
+    "STY",
+    "TMUX",
+    "TMUX_PANE",
+    "WINDOW",
+    "ZELLIJ",
+    "ZELLIJ_PANE_ID",
+    "ZELLIJ_SESSION_NAME",
+    "TERM_PROGRAM_VERSION",
+    "VTE_VERSION",
+    "WINDOWID",
+];
+
+/// The shell of this terminal, with the environment of whoever asked for it, as in any other
+/// tab: without it Git finds no SSH agent, and nothing can open a window.
 pub fn shell(dir: &Path) -> io::Result<Command> {
     let cwd = PathBuf::from(optional(dir, "cwd", 4096)?.ok_or_else(|| bad("missing cwd"))?);
-    let home = std::env::var_os("HOME").ok_or_else(|| bad("no host home"))?;
+    std::env::var_os("HOME").ok_or_else(|| bad("no host home"))?;
     let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
     if !Path::new(&shell).is_absolute() || !cwd.is_absolute() {
         return Err(bad("expected absolute shell and cwd"));
     }
     let mut cmd = Command::new(&shell);
     cmd.arg("-i")
-        .env_clear()
-        .env("HOME", home)
         .env("SHELL", shell)
+        .env("PWD", &cwd)
         .env("TERM", "xterm-256color")
-        .env(
-            "PATH",
-            std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
-        )
+        .env("COLORTERM", "truecolor")
+        .env("TERM_PROGRAM", "Kajo")
         .current_dir(cwd);
-    for k in ["LANG", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME", "TZ"] {
-        if let Some(v) = std::env::var_os(k) {
-            cmd.env(k, v);
-        }
+    if std::env::var_os("PATH").is_none() {
+        cmd.env("PATH", "/usr/bin:/bin");
+    }
+    for name in ELSEWHERE {
+        cmd.env_remove(name);
     }
     if let Some(characters) = characters(|k| std::env::var_os(k), installed) {
         cmd.env("LC_CTYPE", characters);
@@ -1000,7 +1050,7 @@ mod stopping {
         // Observe both calls and the viewer on one queue to catch a spurious END.
         owner
             .views
-            .push((B, tx.clone(), u32::MAX, alive.clone(), None));
+            .push((B, tx.clone(), u32::MAX, alive.clone(), None, false));
         for (op, data) in [(SIZE, vec![90, 0, 28, 0]), (SUBMIT, b"12345678x".to_vec())] {
             let req = Req {
                 op,

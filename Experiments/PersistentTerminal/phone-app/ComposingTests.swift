@@ -579,6 +579,17 @@ enum PhoneLogicTests {
             check(above.start == 0 && above.end == 1, "\(above)")
         }
 
+        test("rows above a wide and low screen do not take all the memory") {
+            func pixels(_ size: CGSize) -> CGFloat { size.width * size.height * pow(Above.scale(3, for: size), 2) }
+            check(Above.scale(3, for: CGSize(width: 1344, height: 800)) == 3, "a usual one is painted as finely as its screen")
+            // 512 columns and as many rows as fit on a phone when all of them are in view.
+            for rows in [400, 1000] {
+                let size = CGSize(width: 512 * 8.4, height: CGFloat(rows) * 18)
+                check(pixels(size) <= 16_000_000 && pixels(size) > 4_000_000, "\(rows) rows: \(pixels(size))")
+            }
+            check(Above.scale(3, for: .zero) == 3, "no rows")
+        }
+
         test("rows above the screen are kept only while they are read") {
             var above = Above()
             above.saw(sequence: 5)
@@ -1072,6 +1083,28 @@ enum PhoneLogicTests {
                 }
             }
             check(ink == [1], "only the middle cell has ink")
+        }
+        test("a desktop's screen takes no more memory on a phone than a usual one") {
+            let fine = Painter(font: CTFontCreateWithName("Menlo" as CFString, 14, nil), scale: 3)
+            func pixels(_ painter: Painter, _ screen: Screen) -> CGFloat {
+                let size = painter.size(of: screen)
+                return size.width * size.height * painter.scale * painter.scale
+            }
+            let most: CGFloat = 16_000_000
+            var last = fine
+            for (columns, rows, scale) in [(80, 24, 3), (160, 60, 3), (251, 58, 2.5), (380, 100, 1.5), (512, 256, 1)] {
+                var screen = Screen()
+                (screen.columns, screen.rows) = (columns, rows)
+                let painter = fine.within(most, for: screen, last: last)
+                check(painter.scale == scale, "\(columns) x \(rows) at \(painter.scale), not \(scale)")
+                // A letter's box is whole pixels, so it can take a little more than its share.
+                check(pixels(painter, screen) < most * 1.2, "\(pixels(painter, screen)) pixels")
+                check(fine.within(most, for: screen, last: painter) === painter, "the same one again")
+                check(abs(painter.cell.height - fine.cell.height) <= 1, "about as large on the screen")
+                last = painter
+            }
+            let small = Screen(event: ["columns": 2, "rows": 1, "runs": [[0, "A"]]])
+            check(fine.within(most, for: small, last: last) === fine, "fine again when it is small again")
         }
         test("compact rows preserve one-cell graphemes and distinguish black from default") {
             let accent = "e\u{301}"
@@ -2268,6 +2301,50 @@ enum PhoneLogicTests {
                 check(true, "a failed write was reported")
             }
             check(storage.values[MachineStore.machinesKey] == nil, "failed write published data")
+        }
+
+        test("the type of a terminal has steps, and is remembered") {
+            check(TypeSize(12).points == 12 && TypeSize(12.6).points == 13 && TypeSize(15.4).points == 16, "nearest")
+            check(TypeSize(0).points == 8 && TypeSize(400).points == 20, "within the steps")
+            check(TypeSize(.nan).points == 12 && TypeSize(-.infinity).points == 12, "not a number")
+            check(TypeSize(14).stepped(1) == TypeSize(16) && TypeSize(9).stepped(-1) == TypeSize(8), "stepped")
+            check(TypeSize(20).stepped(1) == nil && TypeSize(8).stepped(-1) == nil, "past the last step")
+
+            let storage = MemoryMachineStorage()
+            let store = memoryMachineStore(storage, canonicalize: canonicalTestAddress)
+            check(store.typeSize(usual: 13) == TypeSize(13), "nothing was set")
+            try! store.keep(TypeSize(18))
+            check(store.typeSize(usual: 13) == TypeSize(18), "forgotten")
+            storage.values[MachineStore.typeKey] = Data("large".utf8)
+            check(store.typeSize(usual: 13) == TypeSize(13), "one that cannot be read")
+        }
+
+        test("two fingers reach every size, and the whole width where no size makes it fit") {
+            func left(_ points: CGFloat, _ whole: CGFloat?, _ fits: CGFloat? = nil) -> CGFloat? {
+                TypeSize.left(at: points, whole: whole, fitting: fits.map { TypeSize($0) })?.points
+            }
+            check(left(8, nil) == 8 && left(12.4, nil) == 12 && left(19.5, nil) == 20, "all columns are in view anyway")
+            // A little wider than the phone: some step makes every column fit.
+            check(left(8, 11.3, 11) == 8 && left(10.4, 11.3, 11) == 10 && left(11.3, 11.3, 11) == 11, "all columns fit")
+            check(left(11.6, 11.3, 11) == 12 && left(15.5, 11.3, 11) == 16, "not all of them")
+            // Whole pixels make a step a little narrower or wider than its points say.
+            check(left(7.82, 7.82, 8) == 8 && left(7.9, 7.82, 8) == 8, "the smallest step fits after all")
+            check(left(8.9, 8.9, 9) == 9 && left(8.4, 8.9, 9) == 8, "the largest step that fits")
+            check(left(11.02, 11.02, 10) == 10, "a step that is too wide after all")
+            // Much wider: the smallest step does not make it fit.
+            check(left(3, 3) == nil && left(5.4, 3) == nil && left(8.02, 8.02) == nil, "the whole width")
+            check(left(5.6, 3) == 8 && left(17.8, 3) == 18, "a step again")
+        }
+
+        test("only a screen of very many cells is painted smaller than was set") {
+            let large = TypeSize(20)
+            for (columns, rows) in [(160, 60), (251, 80), (512, 60), (20, 256)] {
+                check(large.within(columns: columns, rows: rows) == large, "\(columns) x \(rows)")
+            }
+            check(TypeSize(9).within(columns: 40, rows: 20) == TypeSize(9), "larger than was set")
+            let largest = large.within(columns: 512, rows: 256)
+            check(largest == TypeSize(12), "the largest screen there is: \(largest)")
+            check(TypeSize(10).within(columns: 512, rows: 256) == TypeSize(10), "smaller than was set")
         }
 
         test("unexpected defaults types are not missing records") {

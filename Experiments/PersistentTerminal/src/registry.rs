@@ -657,7 +657,7 @@ pub(super) fn send(w: &mut impl Write, k: u8, n: u64, b: &[u8]) -> Result<()> {
     w.flush()
 }
 fn endpoint(pane: bool) -> Result<()> {
-    let (k, _, b) = crate::protocol::read_max(&mut std::io::stdin().lock(), 8192)?;
+    let (k, said, b) = crate::protocol::read_max(&mut std::io::stdin().lock(), 8192)?;
     if k != CAPS {
         return Err(bad("expected v1 hello"));
     }
@@ -675,7 +675,13 @@ fn endpoint(pane: bool) -> Result<()> {
         if !matches!(policy.as_str(), "observe" | "control" | "interactive") {
             return Err(bad("invalid attachment policy"));
         }
-        return client::bridge(&d, i, policy, pane);
+        return client::bridge(
+            &d,
+            i,
+            policy,
+            pane,
+            said & kajo_client_core::wire::LARGE != 0,
+        );
     }
     let b = manage(&a, &root, &h)?;
     send(&mut std::io::stdout().lock(), ACK, 0, &b)

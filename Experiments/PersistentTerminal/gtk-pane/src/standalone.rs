@@ -64,7 +64,11 @@ fn run() -> Result<()> {
         kajo_gtk_pane::Look::default(),
         move |event| {
             let title = match event {
-                Event::Started(_) | Event::Title(_) | Event::Bell | Event::Exited(_) => return,
+                Event::Started(_)
+                | Event::Shell(_)
+                | Event::Title(_)
+                | Event::Bell
+                | Event::Exited(_) => return,
                 Event::Finished => return done.quit(),
                 Event::Detach => {
                     if let Some(window) = view.upgrade() {

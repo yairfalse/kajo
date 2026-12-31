@@ -88,6 +88,7 @@ struct MachineStore {
     static let machinesKey = "machines"
     static let lastTerminalKey = "last-terminal"
     static let seenKey = "seen-terminals"
+    static let typeKey = "terminal-type"
 
     private let read: (String) throws -> Data?
     private let store: (String, Data?) throws -> Void
@@ -128,6 +129,14 @@ struct MachineStore {
             canonicalize: canonicalize
         )
     }
+
+    /// The size of a terminal's type, or `usual` until the person set one. One that cannot be
+    /// read is nothing to stop for: it is set again with two fingers.
+    func typeSize(usual: CGFloat) -> TypeSize {
+        TypeSize((try? decode(CGFloat.self, key: Self.typeKey)) ?? usual)
+    }
+
+    func keep(_ size: TypeSize) throws { try write(size.points, key: Self.typeKey) }
 
     private func decode<T: Decodable>(_ type: T.Type, key: String) throws -> T? {
         guard let data = try read(key) else { return nil }

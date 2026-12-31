@@ -246,7 +246,8 @@ capability keep live Find and pass Shift–Page Up to the program.
 History is text, not a second terminal or a recording. The owner retains
 at least the number of lines in Terminal Settings, and at most one engine page more
 (48,000 cells: 600 rows of 80 columns). A host does the same for a
-lasting tab, and keeps up to 512 KiB for other shells unless `--lines` says how many.
+lasting tab, where a larger number than 60,000 counts as 60,000, and keeps up to 512 KiB for
+other shells unless `--lines` says how many.
 The current screen and evicted rows are not part of it.
 Reading keeps the displayed page and selection still as output arrives.
 If the next page would come from a different sequence, use Refresh to
@@ -264,9 +265,8 @@ owners lack wrap information, so attachments across that boundary are refused.
 Keep the matching older client for existing executions. Shift at mouse-down selects locally
 until release, even if Shift changes. Paste is terminal input (newlines may
 run commands), text only, at most 16 MiB in a direct shell and 8,186 UTF-8
-bytes in a hosted one, with a space for each control character. The current
-hosted profile caps the grid at 160 × 60; a direct shell may use up to
-512 × 256. The direct engine reports focus and
+bytes in a hosted one, with a space for each control character. A shell has at most
+512 columns and 256 rows; the Mac app asks a hosted one for no more than 160 × 60. The direct engine reports focus and
 provides OSC 22 shapes (unmapped shapes use a visible I-beam); the hosted
 profile does not carry pointer shape or focus reporting. A hosted pane
 has no local child PID or child directory. This slice does not provide
@@ -404,17 +404,30 @@ screen moves. That place waits behind a full-screen program, as in any tab. It k
 of lines that Terminal Settings had when it started, at most 60,000, and after its shell ends
 only the last screen. A shell that an older Kajo started shows its running screen only.
 
+A lasting tab is as large as its window, up to 512 × 256 like any other. In a shell that an
+older Kajo started it stays at 160 × 60. An older Kajo, on a phone or a computer, cannot show
+more than that, and says so when somebody makes the window larger: who watches does not decide
+the size. The phone app paints a very large screen a little more coarsely, to save memory.
+
 A lasting tab has the name of the folder it started in until a program sets a title, and a
 bell marks it, like any other tab. Its cursor looks as the program asks. All three also while
 another window or device has control. A bell from before the tab was opened does not count.
-It does not follow the shell's directory yet. Its shell starts with a clean environment, so `kajo attention` and
-`kajo review` do not work in it. A saved workspace reopens it as a shell of the usual kind.
+On Linux a new tab starts in the
+folder where its shell is then, and Git Graph and saved workspaces find it there. Return keeps
+it under the workspace it started in, as it does with any tab.
+
+Its shell is the one from Terminal Settings, with the environment that Kajo has when the tab
+is made, so the SSH agent, the display and the session bus work in it as in any other tab. It
+keeps that environment for as long as it runs: after a new login its SSH agent can be gone. What
+SSH and the better known terminals say of themselves is left out, and so are the tokens of a tab:
+`kajo attention` and `kajo review` do not work in it. A saved workspace reopens it as a shell of the usual kind.
 
 A program in it gets the mouse, the wheel and whole keys such as Shift+Return as it asks for
 them, from whoever has control. In a tab that only watches, the mouse selects and scrolls and
 the program hears nothing. A program that does not read for a while misses how the mouse moved
 and the wheel turned, and nothing else. In a shell that an older Kajo started the mouse stays
-with the tab, and Shift+Return is Return.
+with the tab, Shift+Return is Return, and a new tab from it starts in the folder that shell
+started in.
 
 `rust/lasting.rs` starts, lists and forgets lasting shells for either desktop.
 The macOS app does not use it yet.

@@ -33,8 +33,11 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     private let round: () -> Round
     private var here: Stop { Stop(machine: machine, on: on, handle: handle, name: called) }
     private let well = UIScrollView()
-    private let terminal = TerminalView(
-        frame: CGRect(x: 0, y: 0, width: 10, height: 10), font: Look.terminal as CTFont, scale: UIScreen.main.scale)
+    private let terminal: TerminalView
+    /// The size of its type: the one set on this phone, and the one in use. That is smaller
+    /// where a screen of so many cells would not fit in memory.
+    private var typeSize: TypeSize
+    private var typeUsed: TypeSize
     private var wellHeight: NSLayoutConstraint?
     /// The host's screen in points, as last painted.
     private var painted = CGSize.zero
@@ -44,9 +47,11 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     /// themselves: until then all columns show and the cursor's row is kept.
     private var wellRoom: CGFloat = 0
     private enum Zoom {
-        case fitted, whole, chosen(CGFloat)
+        case typed, whole
     }
-    private var zoom = Zoom.fitted
+    private var zoom = Zoom.typed
+    /// The scale at which every column is in view.
+    private var whole: CGFloat = 1
     private var follows = true
     private let stale = Note("", edge: Look.signal, color: Look.text)
     private let draftBox = UIView()
@@ -64,6 +69,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     private let enter = Press("Run", .go)
     private let mic = Press("mic", .key)
     private let copying = Press("copy", .key)
+    private let smaller = Press("A−", .key), larger = Press("A+", .key)
     /// The same as a finger over a program that scrolls by itself: among the keys while the
     /// person writes, beside the line otherwise.
     private let turnKeys = WatchController.turnPresses(), turnBeside = WatchController.turnPresses()
@@ -79,7 +85,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     /// that were read, and the ones in view.
     private var total = 0
     private var above = Above()
-    private lazy var aboveView = AboveView(like: terminal.model.painter, font: Look.terminal as CTFont)
+    private lazy var aboveView = AboveView(like: terminal.model.painter, font: Look.terminal(typeUsed) as CTFont)
     /// The person looks at rows above the screen, which more output does not move.
     private var reading: Bool = false {
         didSet { if reading != oldValue { above.reads(reading) } }
@@ -127,7 +133,13 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     ) {
         (machine, on, handle, called) = (stop.machine, stop.on, stop.handle, stop.name)
         (self.store, self.route, self.round) = (store, route, round)
+        typeSize = store.typeSize(usual: Look.usualType)
+        typeUsed = typeSize
+        terminal = TerminalView(
+            frame: CGRect(x: 0, y: 0, width: 10, height: 10), font: Look.terminal(typeSize) as CTFont,
+            scale: UIScreen.main.scale)
         super.init(nibName: nil, bundle: nil)
+        paint(in: typeSize)
     }
 
     required init?(coder: NSCoder) { nil }
@@ -224,7 +236,11 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             key.tag = at % 2 == 0 ? -1 : 1
             key.addTarget(self, action: #selector(pressTurn(_:)), for: .touchUpInside)
         }
-        let keys = Page.pair(keyButtons + turnKeys + [type, mic, copying], spacing: 0)
+        for (key, way) in [(smaller, -1), (larger, 1)] {
+            key.tag = way
+            key.addTarget(self, action: #selector(pressType(_:)), for: .touchUpInside)
+        }
+        let keys = Page.pair(keyButtons + turnKeys + [type, mic, copying, smaller, larger], spacing: 0)
         keys.translatesAutoresizingMaskIntoConstraints = false
         keyRow.showsHorizontalScrollIndicator = false
         keyRow.addSubview(keys)
@@ -236,7 +252,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
             keys.heightAnchor.constraint(equalTo: keyRow.heightAnchor),
             keys.widthAnchor.constraint(greaterThanOrEqualTo: keyRow.frameLayoutGuide.widthAnchor),
         ])
-        for key in keyButtons + turnKeys + turnBeside + [type, mic, copying] {
+        for key in keyButtons + turnKeys + turnBeside + [type, mic, copying, smaller, larger] {
             key.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
         }
         type.said = "Type the draft without Return"
@@ -253,6 +269,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         retry.addTarget(self, action: #selector(cameBack), for: .touchUpInside)
         takeOver.said = "Take control from the other device"
         takeOver.addTarget(self, action: #selector(takeItOver), for: .touchUpInside)
+        (smaller.said, larger.said) = ("Smaller text", "Larger text")
         copying.said = "Read and copy the text"
         copying.addTarget(self, action: #selector(openAllText), for: .touchUpInside)
         read.addTarget(self, action: #selector(openAllText), for: .touchUpInside)
@@ -313,7 +330,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         terminal.frame = CGRect(origin: .zero, size: size)
         well.contentSize = size
         painted = size
-        (wellWidth, zoom, follows) = (0, .fitted, true)
+        (wellWidth, zoom, follows) = (0, .typed, true)
         view.setNeedsLayout()
     }
 
@@ -336,15 +353,14 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         let room = max(writing ? 88 : 160, room(for: well))
         guard well.bounds.width > 0, well.bounds.width != wellWidth || abs(room - wellRoom) > 0.5 else { return }
         (wellWidth, wellRoom) = (well.bounds.width, room)
-        let whole = min(1, wellWidth / painted.width)
-        well.minimumZoomScale = whole
-        well.maximumZoomScale = 1
-        switch zoom {
-        case .fitted: well.zoomScale = fitted
-        case .whole: well.zoomScale = whole
-        case .chosen(let scale): well.zoomScale = max(whole, scale)
-        }
+        whole = min(1, wellWidth / painted.width)
+        // Two fingers reach every size, and the whole screen where it is wider than the phone.
+        well.minimumZoomScale = min(whole, TypeSize.steps.first! / typeUsed.points)
+        well.maximumZoomScale = TypeSize.steps.last! / typeUsed.points
+        well.zoomScale = zoom == .whole ? whole : 1
         settle()
+        // As many of the rows above as this room shows.
+        placeAbove()
     }
 
     /// A change of what the screen holds moves into place instead of jumping.
@@ -356,9 +372,57 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         ) { self.view.layoutIfNeeded() }
     }
 
-    /// All columns, as long as their type stays legible on a phone.
-    private var fitted: CGFloat {
-        max(well.minimumZoomScale, min(1, 7.5 / Look.terminal.pointSize))
+    /// The size of the type from now on, here and in every other terminal. The row and the
+    /// column at the top left stay there.
+    private func setType(_ size: TypeSize) {
+        typeSize = size
+        do { try store.keep(size) } catch { composing.say(machineStoreMessage(error)) }
+        retype()
+        UIAccessibility.post(notification: .announcement, argument: "\(Int(size.points)) points")
+    }
+
+    /// The column and the row at the top left, and how far into them. The margin around them has
+    /// one size for every type.
+    private var corner: CGPoint {
+        let (at, cell, margin) = (well.contentOffset, terminal.model.cell, TerminalView.margin)
+        return CGPoint(
+            x: (at.x / well.zoomScale - margin) / cell.width, y: (at.y / well.zoomScale - margin) / cell.height)
+    }
+
+    /// Every screen that comes is painted in this size, or in the largest it can have.
+    private func paint(in size: TypeSize) {
+        drawing.withLock {
+            terminal.model.use { Look.terminal(size.within(columns: $0, rows: $1)) as CTFont }
+        }
+    }
+
+    /// Shows in the size that was set, as far as this screen can have it.
+    private func retype() {
+        let used = grid.map { typeSize.within(columns: $0.columns, rows: $0.rows) } ?? typeSize
+        let corner = self.corner, stays = !follows
+        paint(in: typeSize)
+        if used != typeUsed {
+            typeUsed = used
+            aboveView.use(Look.terminal(used) as CTFont)
+        }
+        terminal.fit()
+        (wellWidth, zoom, follows) = (0, .typed, !stays)
+        view.setNeedsLayout()
+        view.layoutIfNeeded()
+        roomAbove()
+        if stays {
+            let (cell, margin) = (terminal.model.cell, TerminalView.margin)
+            let (x, y) = (corner.x * cell.width + margin, corner.y * cell.height + margin)
+            well.contentOffset = CGPoint(
+                x: min(max(0, x), max(0, well.contentSize.width - well.bounds.width)),
+                y: min(max(-well.contentInset.top, y), max(0, well.contentSize.height - well.bounds.height)))
+            lookedAbove()
+        }
+        refresh()
+    }
+
+    @objc private func pressType(_ key: UIControl) {
+        if let next = typeSize.stepped(key.tag) { setType(next) }
     }
 
     /// The keys above the command line, or beside it where the phone lies on its side.
@@ -476,23 +540,37 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
 
     func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
         guard scrollView === well else { return }
-        zoom = scale <= well.minimumZoomScale ? .whole : .chosen(scale)
-        settle()
+        guard let size = TypeSize.left(
+            at: scale * typeUsed.points, whole: whole < 1 ? whole * typeUsed.points : nil, fitting: fitting)
+        else {
+            zoom = .whole
+            well.zoomScale = whole
+            return settle()
+        }
+        // The size in use can be smaller than the one that was set: that stays set.
+        if size == typeUsed { retype() } else { setType(size) }
+    }
+
+    /// The largest type in which every column of this screen is in view.
+    private var fitting: TypeSize? {
+        guard let columns = grid?.columns else { return nil }
+        return TypeSize.steps.map(TypeSize.init).last { size in
+            let cell = Painter(font: Look.terminal(size) as CTFont, scale: terminal.model.painter.scale).cell
+            return CGFloat(columns) * cell.width + 2 * TerminalView.margin <= wellWidth
+        }
     }
 
     /// A double tap: the whole screen, or reading size again where it was tapped.
     @objc private func closer(_ tap: UITapGestureRecognizer) {
-        let whole = well.minimumZoomScale
         guard whole < 1 else { return }
         if well.zoomScale > whole {
             zoom = .whole
             well.setZoomScale(whole, animated: false)
             follows = true
         } else {
-            let (at, scale) = (tap.location(in: terminal), CGFloat(1))
-            zoom = .chosen(scale)
-            let size = CGSize(width: well.bounds.width / scale, height: well.bounds.height / scale)
-            well.zoom(to: CGRect(x: at.x - size.width / 2, y: at.y - size.height / 2, width: size.width, height: size.height), animated: false)
+            let (at, size) = (tap.location(in: terminal), well.bounds.size)
+            zoom = .typed
+            well.zoom(to: CGRect(origin: CGPoint(x: at.x - size.width / 2, y: at.y - size.height / 2), size: size), animated: false)
             follows = false
         }
         settle()
@@ -502,7 +580,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     /// A long press: the text of the screen as it is now, with the word under it selected.
     @objc private func held(_ press: UILongPressGestureRecognizer) {
         guard press.state == .began else { return }
-        let (at, cell) = (press.location(in: terminal), terminal.model.painter.cell)
+        let (at, cell) = (press.location(in: terminal), terminal.model.cell)
         openText(at: .init(row: Int(((at.y - TerminalView.margin) / cell.height).rounded(.down)),
                            column: Int(((at.x - TerminalView.margin) / cell.width).rounded(.down))))
     }
@@ -530,7 +608,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     private func touchedRunway() {
         revealingOutcome = false
         turning.touched()
-        let (at, cell) = (runway.panGestureRecognizer.location(in: terminal), terminal.model.painter.cell)
+        let (at, cell) = (runway.panGestureRecognizer.location(in: terminal), terminal.model.cell)
         guard cell.width > 0, cell.height > 0, at.x.isFinite, at.y.isFinite else { return }
         turnedAt = (max(1, Int((at.x - TerminalView.margin) / cell.width) + 1),
                     max(1, Int((at.y - TerminalView.margin) / cell.height) + 1))
@@ -538,7 +616,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
 
     private func turned(_ points: CGFloat) {
         guard scrolls else { return }
-        turning.turned(Double(points / max(1, terminal.model.painter.cell.height * well.zoomScale)))
+        turning.turned(Double(points / max(1, rowHeight)))
         turn()
     }
 
@@ -562,7 +640,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         composing.connected ? total : above.end == total ? above.rows.count : 0
     }
 
-    private var rowHeight: CGFloat { terminal.model.painter.cell.height * well.zoomScale }
+    private var rowHeight: CGFloat { terminal.model.cell.height * well.zoomScale }
 
     /// Gives the well room above the screen and shows what is in view there.
     private func roomAbove() {
@@ -576,7 +654,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     }
 
     private func placeAbove(moving: Bool = false) {
-        let cell = terminal.model.painter.cell
+        let cell = terminal.model.cell
         let top = (well.contentOffset.y / well.zoomScale - TerminalView.margin) / cell.height
         // Only where a person has gone: UIKit moves the well for a moment too, while its
         // room or its size changes.
@@ -588,7 +666,8 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         aboveView.frame = CGRect(
             x: TerminalView.margin, y: TerminalView.margin + CGFloat(first - total) * cell.height,
             width: CGFloat(grid.columns) * cell.width, height: CGFloat(last - first) * cell.height)
-        aboveView.show((first..<last).map(above.row), columns: grid.columns)
+        aboveView.show(
+            (first..<last).map(above.row), columns: grid.columns, cell: cell, scale: terminal.model.scale)
         if moving { above.moved() }
         guard composing.connected, above.asks(from: first, of: total) else { return }
         shared.readAbove(from: max(0, first - 48), anew: above.rows.isEmpty)
@@ -682,7 +761,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         let whole = above.over(drawing.withLock { terminal.model.screen }, pressed: place?.row, of: total)
         let pressed = place.flatMap { place in whole.row.map { GridText.Place(row: $0, column: place.column) } }
         return TextController(Reading(whole.screen, at: pressed),
-                              of: called, when: when, old: isOld ? oldness : nil)
+                              of: called, when: when, old: isOld ? oldness : nil, in: typeSize)
     }
 
     /// A screen from the session thread, on the main thread: its size and last lines.
@@ -694,6 +773,11 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         grid = (columns, rows)
         above.saw(sequence: sequence)
         sawAbove(count, sameWidth: sameWidth)
+        if typeSize.within(columns: columns, rows: rows) != typeUsed {
+            // It was painted in that already.
+            terminal.fit()
+            retype()
+        }
         if scrolls != self.scrolls {
             self.scrolls = scrolls
             runway.on = scrolls
@@ -787,6 +871,12 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        // Another terminal can have set it meanwhile.
+        let kept = store.typeSize(usual: Look.usualType)
+        if kept != typeSize {
+            typeSize = kept
+            retype()
+        }
         refresh()
     }
 
@@ -897,6 +987,7 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
         enter.isEnabled = composing.connected
         enter.said = empty ? "Press Return in the terminal" : "Run the draft"
         keyButtons.forEach { $0.isEnabled = composing.ready }
+        for key in [smaller, larger] { key.isEnabled = typeSize.stepped(key.tag) != nil }
         // Speaking only fills the draft, so it needs no connection and no control. Not
         // while something is on its way: its text is still in the draft.
         mic.isEnabled = dictation.isListening || (composing.sending == nil && [nil, .control].contains(composing.waiting))
@@ -1151,6 +1242,14 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
     }
 }
 
+/// The most pixels that were painted at once, seen on the painting thread.
+private final class Most: @unchecked Sendable {
+    private let lock = NSLock()
+    private var most: CGFloat = 0
+    var pixels: CGFloat { lock.withLock { most } }
+    func saw(_ pixels: CGFloat) { lock.withLock { most = max(most, pixels) } }
+}
+
 /// The draft's editor. The keyboard's Return runs the line, and on an empty draft Backspace
 /// is for the line in the terminal.
 private final class CommandLineView: UITextView {
@@ -1300,7 +1399,7 @@ extension WatchController {
         /// As UIKit tells it: a finger that comes down and goes this many rows.
         func drag(_ rows: CGFloat) {
             runway.scrollViewWillBeginDragging(runway)
-            runway.contentOffset.y += rows * terminal.model.painter.cell.height * well.zoomScale
+            runway.contentOffset.y += rows * rowHeight
             runway.scrollViewDidEndDragging(runway, willDecelerate: false)
         }
         let (down, sideways) = (CGPoint(x: 40, y: 300), CGPoint(x: 300, y: 40))
@@ -1355,6 +1454,67 @@ extension WatchController {
         try await Task.sleep(for: .milliseconds(300))
     }
 
+    /// While rows above the screen are read, `top` the first: the size of the type changes with
+    /// a key and with two fingers, the next terminal has it too, and the row that was the first
+    /// then, or when the fingers let go, stays that.
+    private func checkType(top: () -> Int?) throws {
+        let usual = typeSize
+        var row = corner.y
+        let first = (top() ?? 0) - Int(row.rounded(.down))
+        func expect(_ size: TypeSize?, _ what: String) throws {
+            view.layoutIfNeeded()
+            let cell = Painter(font: Look.terminal(typeUsed) as CTFont, scale: UIScreen.main.scale).cell
+            guard let size, typeSize == size, typeUsed == size, store.typeSize(usual: 1) == size,
+                  terminal.model.cell == cell, well.zoomScale == 1, abs(rowHeight - cell.height) < 0.01,
+                  painted.width == terminal.model.painted!.size.width + 2 * TerminalView.margin, reading,
+                  // A display has no finer place than one pixel.
+                  abs(corner.y - row) < 0.1, top() == first + Int(corner.y.rounded(.down))
+            else {
+                throw Failure(why: "\(what): \(typeSize), not \(size?.points ?? 0), at \(well.zoomScale), \(painted), "
+                    + "row \(corner.y), not \(row), as \(top() ?? 0) from \(first)")
+            }
+        }
+        pressType(larger)
+        try expect(usual.stepped(1), "A key for larger type")
+        pressType(smaller)
+        pressType(smaller)
+        try expect(usual.stepped(-1), "A key for smaller type")
+        // Two fingers let go between two steps.
+        well.zoomScale = 17.8 / typeUsed.points
+        row = corner.y
+        scrollViewDidEndZooming(well, with: terminal, atScale: well.zoomScale)
+        try expect(TypeSize(18), "Two fingers")
+        // As far as all columns are in view, and as far as they go. Where a step makes them fit,
+        // it is that one, and remembered. Else it is the whole width, and that is not.
+        let fits = fitting != nil
+        for far in [false, true] {
+            setType(TypeSize(18))
+            view.layoutIfNeeded()
+            guard whole < 1 else { throw Failure(why: "Not wider than the phone: \(painted.width)") }
+            well.zoomScale = far ? 0.01 : whole
+            // The fingers hold the first row, so that no row comes into view that is not here yet.
+            well.contentOffset.y = (row * terminal.model.cell.height + TerminalView.margin) * well.zoomScale
+            scrollViewDidEndZooming(well, with: terminal, atScale: well.zoomScale)
+            view.layoutIfNeeded()
+            guard painted.width * well.zoomScale < well.bounds.width + 1,
+                  fits ? well.zoomScale == 1 && typeSize.points < 18 && (!far || typeSize == TypeSize(8))
+                    : typeSize == TypeSize(18) && painted.width * well.zoomScale > well.bounds.width - 1,
+                  typeUsed == typeSize, store.typeSize(usual: 1) == typeSize
+            else {
+                throw Failure(why: "Not all columns: \(painted.width) at \(well.zoomScale) in \(well.bounds.width), "
+                    + "\(typeSize), a step fits: \(fits)")
+            }
+            // And no larger one makes them fit.
+            if fits, !far {
+                setType(typeSize.stepped(1)!)
+                view.layoutIfNeeded()
+                guard whole < 1 else { throw Failure(why: "\(typeSize) would have done") }
+            }
+        }
+        setType(usual)
+        try expect(usual, "The size from before")
+    }
+
     /// A shell that has printed `row 1` to `row 300`: they are read above the screen, stay
     /// where they are while it prints more, and typing goes back to the screen.
     private func checkAbove(answers: String) async throws {
@@ -1381,8 +1541,8 @@ extension WatchController {
         // after that one pass: nothing asks for another.
         fit(CGSize(width: 680, height: 452))
         view.layoutIfNeeded()
-        guard well.bounds.width > 0, wellWidth == well.bounds.width, well.zoomScale == fitted, fitted < 1 else {
-            throw Failure(why: "Not sized in the first pass: \(well.bounds.size) at \(well.zoomScale), not \(fitted)")
+        guard well.bounds.width > 0, wellWidth == well.bounds.width, self.whole == well.bounds.width / 680 else {
+            throw Failure(why: "Not sized in the first pass: \(well.bounds.size), whole at \(self.whole)")
         }
         func onScreen() -> Int? { drawing.withLock { terminal.model.rows }.first.flatMap(number) }
         try await wait("the shell's rows") { composing.connected && total > 200 }
@@ -1402,9 +1562,11 @@ extension WatchController {
         // Two keys at once are two pages, and the end of the first way is not the way back.
         for _ in 0..<2 { pressTurn(turnBeside[0]) }
         try await wait("two more pages") { goal == nil && whole() != nil }
-        guard let before = whole(), reading, !follows, abs(well.contentOffset.y - 3 * page) < 2 else {
+        guard whole() != nil, reading, !follows, abs(well.contentOffset.y - 3 * page) < 2 else {
             throw Failure(why: "Two more pages: at \(well.contentOffset.y) after \(page), \(aboveView.lines)")
         }
+        try checkType(top: { aboveView.lines.first.flatMap(number) })
+        guard let before = whole() else { throw Failure(why: "Not all rows: \(aboveView.lines)") }
         let (had, place) = (total, terminal.convert(aboveView.frame.origin, to: view))
         fputs("above: reading\n", stderr)
         try await wait("more output") { total >= had + 50 }
@@ -1663,13 +1825,16 @@ extension WatchController {
                 try await Task.sleep(for: .milliseconds(20))
             }
         }
-        let painter = terminal.model.painter
-        let area = Int(painter.cell.width * painter.scale * painter.cell.height * painter.scale)
+        // It has another size with other type.
+        func area() -> Int {
+            let painter = terminal.model.painter
+            return Int(painter.cell.width * painter.scale * painter.cell.height * painter.scale)
+        }
         // Inspect the view's layer after UIKit has had a chance to draw. A
         // correct model without an invalidation must not pass this check.
         func pixels() -> Int {
             let format = UIGraphicsImageRendererFormat()
-            format.scale = painter.scale
+            format.scale = terminal.model.painter.scale
             let view = UIGraphicsImageRenderer(bounds: terminal.bounds, format: format).image {
                 terminal.layer.render(in: $0.cgContext)
             }
@@ -1679,7 +1844,7 @@ extension WatchController {
             let expected = control ? "Live · You have control" : "Live · Read only"
             try await wait("cursor for \(expected), hidden=\(hidden)") {
                 let count = pixels()
-                return hidden ? count == 0 : (control ? count == area : count > 0 && count < area / 2)
+                return hidden ? count == 0 : (control ? count == area() : count > 0 && count < area() / 2)
             }
             let role = control ? "you have control" : "read only"
             guard !bar.isHidden, bar.accessibilityLabel?.lowercased().contains(role) == true,
@@ -1777,6 +1942,12 @@ extension WatchController {
         try await wait("grant") { composing.controller }
         try await wait("the phone's shape") { self.hasItsShape }
         try await check(true)
+        // Larger type leaves fewer columns, and the program gets those.
+        let columns = grid?.columns ?? 0
+        pressType(larger)
+        try await wait("fewer columns, which fit") {
+            self.hasItsShape && (self.grid?.columns ?? .max) < columns && self.well.zoomScale == 1 && self.whole == 1
+        }
         fputs("watch: shaped \(grid?.columns ?? 0) x \(grid?.rows ?? 0)\n", stderr)
         try await wait("the test to look") { FileManager.default.fileExists(atPath: released + ".shaped") }
         // The desk takes control while this phone has it, and a tap takes it back.
@@ -1784,6 +1955,42 @@ extension WatchController {
         guard !offered() else { throw Failure(why: "Taking over is offered to whom has control") }
         fputs("watch: holding\n", stderr)
         try await wait("the desk to take control") { !composing.controller }
+        // A desktop's window has more columns than any phone. All of them are here, and where
+        // the display is fine painted more coarsely, so that they do not take more memory.
+        try await wait("a wide screen") { self.grid ?? (0, 0) == (251, 58) }
+        view.layoutIfNeeded()
+        let (fine, coarse) = (terminal.model.painter.scale, terminal.model.scale)
+        let wide = terminal.bounds.width * coarse * terminal.bounds.height * coarse
+        guard coarse < fine || fine < 3, terminal.contentScaleFactor == coarse, wide < 20_000_000,
+              terminal.bounds.width > 240 * terminal.model.painter.cell.width, well.minimumZoomScale < well.zoomScale,
+              // A press on the last column and row means these.
+              abs(terminal.bounds.width - 2 * TerminalView.margin - 251 * terminal.model.cell.width) < 0.5,
+              abs(terminal.bounds.height - 2 * TerminalView.margin - 58 * terminal.model.cell.height) < 0.5
+        else {
+            throw Failure(why: "A wide screen: \(terminal.bounds) at \(terminal.contentScaleFactor), painted at \(coarse)")
+        }
+        // The largest screen there is, with the largest type: it never is painted in that, not
+        // even once, and what was set is kept.
+        let (set, model) = (typeSize, terminal.model)
+        setType(TypeSize(20))
+        let most = Most()
+        let told = model.changed
+        drawing.withLock {
+            model.changed = {
+                if let (size, scale) = model.painted { most.saw(size.width * scale * size.height * scale) }
+                told()
+            }
+        }
+        fputs("watch: wide\n", stderr)
+        try await wait("the largest screen") { self.grid ?? (0, 0) == (512, 256) && self.typeUsed == TypeSize(12) }
+        view.layoutIfNeeded()
+        drawing.withLock { model.changed = told }
+        guard typeSize == TypeSize(20), most.pixels > 10_000_000, most.pixels <= 16_000_000,
+              abs(terminal.bounds.width - 2 * TerminalView.margin - 512 * model.cell.width) < 0.5
+        else { throw Failure(why: "The largest screen: \(most.pixels) pixels at once, \(terminal.bounds), \(typeSize)") }
+        setType(set)
+        fputs("watch: largest\n", stderr)
+        try await wait("a usual screen") { self.grid ?? (0, 0) != (512, 256) && terminal.contentScaleFactor == fine }
         try await wait("what happened, and a way to go on") {
             composing.outcome.contains("Another device may have taken it") && offered()
         }

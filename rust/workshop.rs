@@ -695,8 +695,12 @@ impl Workshop {
     #[cfg(feature = "ghostty-pane")]
     fn new_lasting_shell(&self) {
         use kajo::lasting;
-        let open = match self.deck.here() {
-            Ok(open) => open,
+        let (open, program) = match self
+            .deck
+            .here()
+            .and_then(|open| Ok((open, self.deck.shell()?)))
+        {
+            Ok(found) => found,
             Err(error) => return self.status(&error.to_string()),
         };
         self.status("Starting a lasting shell…");
@@ -709,7 +713,7 @@ impl Workshop {
             let started = {
                 let name = name.clone();
                 gio::spawn_blocking(move || {
-                    lasting::create(&lasting::host()?, &name, &directory, lines)
+                    lasting::create(&lasting::host()?, &program, &name, &directory, lines)
                 })
                 .await
                 .unwrap_or_else(|_| Err(kajo::Error::new("Could not start the shell.")))

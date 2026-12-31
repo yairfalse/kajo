@@ -557,13 +557,17 @@ impl Deck {
         self.start(window, open, status, tool.launch_args(context, task)?, None)
     }
 
-    fn shell_args(&self) -> Result<Vec<String>> {
+    /// The program of a new shell, as the settings say.
+    pub fn shell(&self) -> Result<String> {
         let settings = self.preferences.borrow();
-        let shell = match &settings.shell {
-            Some(shell) if settings.validate_shell().is_ok() => shell.clone(),
-            _ => login_shell()?,
-        };
-        Ok(vec![shell, "-i".into()])
+        match &settings.shell {
+            Some(shell) if settings.validate_shell().is_ok() => Ok(shell.clone()),
+            _ => login_shell(),
+        }
+    }
+
+    fn shell_args(&self) -> Result<Vec<String>> {
+        Ok(vec![self.shell()?, "-i".into()])
     }
 
     /// A new shell beside the active one: its live directory, its checkout
@@ -1048,7 +1052,8 @@ impl Deck {
                     }
                 }
                 // Only `lasting_pane` gets these.
-                Event::Hosted
+                Event::Shell(_)
+                | Event::Hosted
                 | Event::ReadOnly
                 | Event::Again
                 | Event::Refused(_)
@@ -1119,6 +1124,8 @@ impl Deck {
                         model.pane(id).is_some_and(|pane| !pane.finished)
                     };
                     notice("");
+                    // Nobody says any more when it ends, and its number can then be another's.
+                    run.child_pid.set(None);
                     if live {
                         deck.model.borrow_mut().failed(id);
                         deck.render();
@@ -1133,6 +1140,10 @@ impl Deck {
                 }
                 Event::Title(title) => deck.titled(id, &title),
                 Event::Bell => deck.rang(id),
+                // For its directory. The host owns it, and nothing here ends it.
+                Event::Shell(pid) => {
+                    run.child_pid.set(pid.and_then(|pid| i32::try_from(pid).ok()));
+                }
                 Event::Started(_) | Event::Exited(_) => (),
             }
         })

@@ -15,6 +15,15 @@ struct Above {
     /// The last screen before the person began to read. Without it nobody reads.
     private var before: Int?
 
+    /// How finely to paint rows of this size in points: as the screen below them, but with no
+    /// more than 16 million pixels. A wide and low screen that is shown whole leaves room for
+    /// hundreds of rows above it, which are far smaller on the display than that.
+    static func scale(_ scale: CGFloat, for size: CGSize) -> CGFloat {
+        var fine = scale
+        while size.width * fine * size.height * fine > 16_000_000 { fine /= 2 }
+        return fine
+    }
+
     func row(_ number: Int) -> [Run]? {
         (start..<end).contains(number) ? rows[number - start] : nil
     }

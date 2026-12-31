@@ -4,7 +4,7 @@ use gtk::{gdk, glib, pango, prelude::*};
 use kajo_client_core::protocol::LOCAL_PASTE;
 use kajo_client_core::reader::in_word;
 use kajo_client_core::view::PaintedRow;
-use kajo_client_core::wire::{HOSTED_LIMIT, LOCAL_LIMIT};
+use kajo_client_core::wire::LOCAL_LIMIT;
 use kajo_host::{
     Direct, Heard, Hosted, KAJO_ANSI, Key as Pressed, Mark, PaneFrame as Frame, Plain, ROW,
 };
@@ -56,6 +56,9 @@ impl Source {
 pub enum Event {
     /// A local shell started, with its process ID.
     Started(u32),
+    /// The process ID of an attached shell on this computer, or none once it ended. Programs it
+    /// left behind can still draw.
+    Shell(Option<u32>),
     /// The program set this title, or cleared it.
     Title(String),
     /// The terminal bell rang, once or more.
@@ -101,7 +104,6 @@ pub struct Pane {
     area: gtk::DrawingArea,
     im: gtk::IMMulticontext,
     cell: Size,
-    limit: [u16; 2],
     visible: Rc<RefCell<Viewport>>,
     tx: Rc<Viewer>,
     closed: Rc<Cell<bool>>,
@@ -148,7 +150,7 @@ impl Pane {
         self.tx.preview.borrow_mut().take();
         let (width, height) = (self.area.width(), self.area.height());
         if width > 0 && height > 0 {
-            self.tx.fit((width, height), (w, h), self.limit);
+            self.tx.fit((width, height), (w, h));
         }
         self.area.queue_draw();
     }
@@ -389,6 +391,7 @@ impl Copies {
 #[derive(Default)]
 struct Report {
     started: Option<u32>,
+    shell: Option<Option<u32>>,
     title: Option<String>,
     bell: bool,
     exited: Option<Option<u8>>,
@@ -403,6 +406,7 @@ struct Report {
 impl Report {
     fn is_empty(&self) -> bool {
         self.started.is_none()
+            && self.shell.is_none()
             && self.title.is_none()
             && !self.bell
             && self.exited.is_none()
@@ -414,6 +418,7 @@ impl Report {
     fn events(self) -> impl Iterator<Item = Event> {
         [
             self.started.map(Event::Started),
+            self.shell.map(Event::Shell),
             self.title.map(Event::Title),
             self.bell.then_some(Event::Bell),
             self.exited.map(Event::Exited),
@@ -939,13 +944,13 @@ impl Viewer {
     }
 
     /// Tell the shell how many cells the pane has room for, if that changed.
-    fn fit(&self, (width, height): (i32, i32), (w, h): (f64, f64), limit: [u16; 2]) {
+    fn fit(&self, (width, height): (i32, i32), (w, h): (f64, f64)) {
         let count = |length: i32, cell: f64, least: f64, most: u16| {
             (f64::from(length) / cell).floor().clamp(least, most.into()) as u16
         };
         let next = (
-            count(width, w, 10., limit[0]),
-            count(height, h, 2., limit[1]),
+            count(width, w, 10., LOCAL_LIMIT[0]),
+            count(height, h, 2., LOCAL_LIMIT[1]),
         );
         if self.grid.replace(next) != next {
             self.offer(Input::Resize(next.0, next.1));
@@ -1190,6 +1195,9 @@ fn attached(host: &mut Hosted, rx: Inputs, latest: Latest, mut socket: UnixStrea
         let mut report = false;
         if let Some(title) = host.take_title() {
             report |= rx.lock().unwrap().tell(|r| r.title = Some(title));
+        }
+        if let Some(shell) = host.take_shell() {
+            report |= rx.lock().unwrap().tell(|r| r.shell = Some(shell));
         }
         if host.take_bell() {
             report |= rx.lock().unwrap().tell(|r| r.bell = true);
@@ -6808,10 +6816,9 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
     tx.offer(theme);
     let owner = std::thread::spawn(move || run(source, rx, output, socket));
     let sender = tx.clone();
-    let limit = if hosted { HOSTED_LIMIT } else { LOCAL_LIMIT };
     let size = cell.clone();
     area.connect_resize(move |_, width, height| {
-        sender.fit((width, height), size.get(), limit);
+        sender.fit((width, height), size.get());
     });
     let (keys, im) = clipboard_controls(&area, &visible, &tx, &resume, &cell);
     let blink = Blink::new(&area, &visible);
@@ -7080,7 +7087,6 @@ fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<
         area,
         im: context,
         cell,
-        limit,
         visible: screen,
         tx,
         closed,

@@ -225,6 +225,21 @@ mod tests {
     }
 
     #[test]
+    fn the_largest_screen_is_joined_too() {
+        let height = wire::LOCAL_LIMIT[1];
+        let (mut s, g) = viewer(height);
+        let mut flow = Flow::default();
+        flow.listen();
+        let first = fill(&mut flow, &mut s, g, height, 2);
+        let next = update(height, 0..height, b'z');
+        assert_eq!(offer(&mut flow, first + 1, &next), None);
+        let (k, n, p) = flow.seen(first - 1, Instant::now()).unwrap();
+        assert_eq!((k, n), (JOINED, first + 1));
+        assert_eq!(s.frame(g, k, n, &p), Event::Screen);
+        assert_eq!(text(&s), "z".repeat(height.into()));
+    }
+
+    #[test]
     fn a_new_size_replaces_what_waited() {
         let (mut s, g) = viewer(3);
         let mut flow = Flow::default();

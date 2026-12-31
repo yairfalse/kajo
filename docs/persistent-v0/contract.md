@@ -16,7 +16,7 @@ The handle is three 128-bit random identifiers in hexadecimal separated by colon
 
 | Operation | Semantics |
 |---|---|
-| create / new | Validate name, host-local directory, profile, limit and lines to keep; create a private record; launch a new owner and PTY. `new` additionally attaches. Shell runs on the host, not the originating device. |
+| create / new | Validate name, host-local directory, profile, limit and lines to keep; create a private record; launch a new owner and PTY. `new` additionally attaches. Shell runs on the host, not the originating device. It is the program that `SHELL` names, with the environment of the process that asked, less a pane's tokens and the variables by which SSH and the terminals and multiplexers known to Kajo name a connection or a pane (`ELSEWHERE` in `io.rs`). One that Kajo does not know stays. The environment is never written to the record. |
 | list / inspect | Enumerate that host only. Distinguish running, child-exited, stopped, unknown; live observations include PID, screen size, attachment/lease state and drop counters. A partial list carries warnings and CLI status 4. A list asks its owners side by side and waits 400 ms for each: one that does not answer is `unknown` and holds up no other terminal; `inspect` waits 3 s. An unreachable host is not an empty host: the CLI says in one line why it has no answer, from `ssh`'s own last words or because Kajo's helper cannot be started there, and gives up on a host that does not complete a connection within 10 s or an answer within 20 s. After the second, what was asked may still have been done. |
 | attach / detach | Check handle and capability profile, send a complete grid at one sequence, then deltas. Dropping the view only releases that connection, not execution. No automatic new incarnation. The relay sends its profile and the first grid, then asks the owner's state: if the PTY has ended, it passes on every frame up to the end before it acknowledges the attachment, and reports an error instead if the view is lost before that end; if the state cannot be read, it reports an error instead of acknowledging. For a live PTY it acknowledges at once, so a view the owner drops just then can still be acknowledged and then ends as lost. An `ERR` at sequence 0 is the relay's own (a refused or partly written command, or its failure) and does not end the view; the owner numbers view events from 1, and an `ERR` from it ends the view with its reason. |
 | seen / joined | For a viewer that can be far away. It sends `RENEW` with sequence 1, which an older relay takes for an ordinary renewal of control; one that knows it answers `SEEN`. From then on the viewer says `SEEN` with the sequence of the newest update it has, and the relay lets only so much be on the way beyond that: 16 KiB at least, up to 1 MiB while the answers come as fast as the fastest so far, less again once they take 60 ms longer. What does not fit is joined to one `JOINED` frame: the first sequence it covers (u64), then rows as in `ROWS`, the newest of each; the frame's own sequence is the last. A viewer refuses one that does not follow the update it has. One update can always go, and the last screen comes before the end whatever was seen. A viewer that does not ask gets every update at once, as before. |
@@ -133,6 +133,29 @@ as typing does.
 
 The owner's signs say whether it takes these (`hand`). An owner that does not say so gets a
 key as `INPUT` or `KEY`, and nothing of the mouse. The relay for other computers refuses them; a phone has `KEY` and `MOUSE`.
+
+### Where the shell is
+
+The signs also have the process ID of the shell (`shell`) while it runs, for a pane on the same
+computer. The desktop reads the shell's directory from the system with it, as it does for its
+own shells: never from what a program prints. It is null once the shell has ended, also
+while something it left behind holds the terminal open: the owner says so within ten seconds. A pane
+that lost its owner forgets it, because the system may give the number to another program. It
+grants nothing: only the owner signals the shell. The relay for other computers never asks for the
+signs, so the number stays on this one.
+
+### Grids larger than 160 × 60
+
+Every viewer draws 160 columns and 60 rows. One that draws up to 512 × 256 says so with 1 in the
+sequence field of the `CAPS` frame with which it attaches, which older relays ignore. The relay
+then asks the owner for the view with five bytes: the frame count (u32) and 1. An owner from
+before this answers `invalid attach frame count`, and is asked again with the four bytes it
+knows; it takes no larger grid.
+
+An owner refuses an attachment that did not say it while the grid is larger, and ends such a
+view, with the reason, when the grid becomes larger. It never limits the size for a viewer.
+A desktop pane asks for more than 160 × 60 only once the owner's signs say that it takes that
+(`large`).
 
 ### Native history pages (#97)
 
