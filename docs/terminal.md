@@ -309,7 +309,8 @@ This is the default build on arm64 and x86_64. Provision the pinned library,
 `.build/persistent-vt` or in a folder that `KAJO_VT_LIB_DIR` names. The qualified
 files come with each release from 0.3.0 on, as `libghostty-vt-linux-aarch64.tar.gz` and
 `libghostty-vt-linux-x86_64.tar.gz`; the build refuses any other, also one built from the
-same source. Without them, use `make KAJO_ENGINE=vte build`. With them, the normal commands
+same source. Without them, or while the [releases page](https://github.com/yairfalse/kajo/releases)
+still ends at 0.2.1, use `make KAJO_ENGINE=vte build`. With them, the normal commands
 build the app:
 
 ```sh
@@ -419,7 +420,8 @@ it under the workspace it started in, as it does with any tab.
 Its shell is the one from Terminal Settings, with the environment that Kajo has when the tab
 is made, so the SSH agent, the display and the session bus work in it as in any other tab. It
 keeps that environment for as long as it runs: after a new login its SSH agent can be gone. What
-SSH and the better known terminals say of themselves is left out, and so are the tokens of a tab:
+SSH and the better known terminals say of themselves is left out, and so are the variables that
+you name in Terminal Settings. The tokens of a tab are left out too:
 `kajo attention` and `kajo review` do not work in it. A saved workspace reopens it as a shell of the usual kind.
 
 A program in it gets the mouse, the wheel and whole keys such as Shift+Return as it asks for
@@ -770,7 +772,7 @@ timestamps and event counts in memory. It does not save key identities
 or terminal text.
 
 `make test-terminal` checks keyboard-driven splitting, resizing and focus on
-real PTYs. On Linux use `xvfb-run -a make test-terminal`; this covers X11, not
+real PTYs. On Linux it runs on an X11 display of its own; this covers X11, not
 Wayland, and verifies Unicode clipboard bytes and bracketed-paste framing.
 The Linux terminal probe and the macOS `make test-desktop` probe check Git and
 JSON focus. Publication preserves the operator's focus, and dismissing a

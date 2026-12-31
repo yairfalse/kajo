@@ -166,7 +166,7 @@ fn show_work(args: &[String]) -> Result<()> {
             match &it.open {
                 Ok(open) => open.lines(now).iter().for_each(|line| println!("  {line}")),
                 Err(error) => {
-                    println!("  Not known: {error}.");
+                    println!("  Not known: {}", error.sentence());
                     if let (Some(seen), Some(before)) = (it.last_seen(now), &it.before) {
                         println!("  When it was {seen}:");
                         let lines = before.open.lines(before.at);
@@ -357,7 +357,7 @@ fn manage_preferences(action: &str, args: &[String]) -> Result<()> {
             let preferences = PortablePreferences::read(Path::new(path))?;
             if rest.is_empty() {
                 preferences.write(io::stdout().lock())?;
-                eprintln!("Preview only. Repeat with --apply to replace terminal preferences; your local shell setting will be kept.");
+                eprintln!("Preview only. Repeat with --apply to replace terminal preferences; your local shell settings will be kept.");
             } else {
                 preferences.apply(&Locations::resolve()?.data)?;
                 println!("Imported terminal preferences. Reload Terminal Settings or restart Kajo to use them.");

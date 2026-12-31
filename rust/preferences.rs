@@ -5,6 +5,16 @@ use std::{ffi::CString, io::Write, path::Path};
 pub const FILE: &str = "preferences.json";
 const VERSION: u32 = 1;
 const MAX_BYTES: usize = 16 * 1024;
+/// What the host needs itself or gives every lasting shell.
+const NEEDED: [&str; 7] = [
+    "HOME",
+    "SHELL",
+    "PATH",
+    "PWD",
+    "TERM",
+    "COLORTERM",
+    "TERM_PROGRAM",
+];
 const DEFAULT_SCROLLBACK: u32 = 10_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -53,6 +63,10 @@ pub struct Preferences {
     pub colors: Option<Colors>,
     pub scrollback_lines: u32,
     pub shell: Option<String>,
+    /// Variables that a lasting shell does not get, beside those that `kajo-host` leaves out.
+    /// An older Kajo refuses a file with this field, so it is only there when it is used.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lasting_unset: Vec<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -81,13 +95,14 @@ impl File {
     }
 }
 
-/// A validated transfer with no source-machine shell command.
+/// A validated transfer with nothing about how the source machine starts a shell.
 pub struct PortablePreferences(File);
 
 impl PortablePreferences {
     pub fn from_local(data: &Path) -> Result<Self> {
         let mut terminal = Preferences::load(data)?;
         terminal.shell = None;
+        terminal.lasting_unset = Vec::new();
         Ok(Self(File::new(terminal)))
     }
 
@@ -98,6 +113,11 @@ impl PortablePreferences {
         if file.terminal.shell.is_some() {
             return Err(Error::new(
                 "Portable preferences cannot set a shell. Remove the shell field or set it to null.",
+            ));
+        }
+        if !file.terminal.lasting_unset.is_empty() {
+            return Err(Error::new(
+                "Portable preferences cannot name variables to leave out. Remove the lasting_unset field.",
             ));
         }
         Ok(Self(file))
@@ -112,8 +132,10 @@ impl PortablePreferences {
 
     pub fn apply(mut self, data: &Path) -> Result<()> {
         // Like a desktop save, refuse to overwrite an invalid local file.
-        // The local shell isn't being changed, even if it has disappeared.
-        self.0.terminal.shell = Preferences::load(data)?.shell;
+        // How shells start here isn't being changed, even if the shell has disappeared.
+        let local = Preferences::load(data)?;
+        self.0.terminal.shell = local.shell;
+        self.0.terminal.lasting_unset = local.lasting_unset;
         save_json(&data.join(FILE), &self.0)
     }
 }
@@ -129,6 +151,7 @@ impl Default for Preferences {
             colors: None,
             scrollback_lines: DEFAULT_SCROLLBACK,
             shell: None,
+            lasting_unset: Vec::new(),
         }
     }
 }
@@ -171,7 +194,40 @@ impl Preferences {
                 return Err(Error::new("Use an absolute path to a shell executable."));
             }
         }
+        if self.lasting_unset.len() > 64 {
+            return Err(Error::new(
+                "Leave out at most 64 variables of a lasting shell.",
+            ));
+        }
+        for name in &self.lasting_unset {
+            let valid = name.len() <= 128
+                && !name.starts_with(|first: char| first.is_ascii_digit())
+                && !name.is_empty()
+                && (name.bytes()).all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+            if !valid {
+                return Err(Error::new(
+                    "Enter names of variables, such as FOO_SOCKET, with spaces between them.",
+                ));
+            }
+            // Those with `KAJO_` say where the host keeps its shells.
+            if NEEDED.contains(&name.as_str()) || name.starts_with("KAJO_") {
+                return Err(Error::new(format!(
+                    "{name} cannot be left out of a lasting shell."
+                )));
+            }
+        }
         Ok(())
+    }
+
+    /// Names as a person types them, between spaces or commas.
+    pub fn names(text: &str) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for name in text.split([' ', ',', '\t', '\n']) {
+            if !name.is_empty() && !names.iter().any(|known| known == name) {
+                names.push(name.into());
+            }
+        }
+        names
     }
 
     /// The configured shell is a local command. Saving the file does not
@@ -244,10 +300,37 @@ mod tests {
     }
 
     #[test]
+    fn names_of_variables_are_read_as_typed_and_only_written_when_there_are_some() {
+        assert_eq!(
+            Preferences::names(" MY_SOCKET, OTHER\tMY_SOCKET,,_X9 "),
+            ["MY_SOCKET", "OTHER", "_X9"]
+        );
+        assert!(Preferences::names(" , ").is_empty());
+        let with = |names: &[&str]| Preferences {
+            lasting_unset: names.iter().map(|name| name.to_string()).collect(),
+            ..Preferences::default()
+        };
+        // An older Kajo refuses a field that it does not know.
+        let written = |preferences: &Preferences| serde_json::to_string(preferences).unwrap();
+        assert!(!written(&with(&[])).contains("lasting_unset"));
+        assert!(written(&with(&["A"])).contains(r#""lasting_unset":["A"]"#));
+        assert!(with(&["A", "_b", "C9"]).validate().is_ok());
+        let long = "A".repeat(129);
+        for wrong in ["", "A=1", "A-B", "9A", "\u{e4}", "A\0", &long] {
+            assert!(with(&[wrong]).validate().is_err(), "{wrong:?}");
+        }
+        // Without these the host would not start the shell, or would start it elsewhere.
+        for needed in ["HOME", "SHELL", "KAJO_HOST_HOME", "TERM", "PATH"] {
+            let error = with(&[needed]).validate().unwrap_err().to_string();
+            assert!(error.contains(needed), "{error}");
+        }
+        assert!(with(&["A"; 64]).validate().is_ok() && with(&["A"; 65]).validate().is_err());
+    }
+    #[test]
     fn portable_transfer_omits_source_shell_and_preserves_destination_shell() {
         let source = Fixture::new();
         let destination = Fixture::new();
-        let settings = br##"{"version":1,"terminal":{"font_size":18,"theme":"dark","colors":{"selection":"#4A5D78"},"scrollback_lines":2000,"shell":"/source/local-shell"}}"##;
+        let settings = br##"{"version":1,"terminal":{"font_size":18,"theme":"dark","colors":{"selection":"#4A5D78"},"scrollback_lines":2000,"shell":"/source/local-shell","lasting_unset":["SOURCE_ONLY"]}}"##;
         fs::write(source.0.join(FILE), settings).unwrap();
         let mut exported = Vec::new();
         PortablePreferences::from_local(&source.0)
@@ -255,13 +338,14 @@ mod tests {
             .write(&mut exported)
             .unwrap();
         assert_eq!(fs::read(source.0.join(FILE)).unwrap(), settings);
-        assert!(!String::from_utf8_lossy(&exported).contains("/source/local-shell"));
+        let text = String::from_utf8_lossy(&exported);
+        assert!(!text.contains("/source/local-shell") && !text.contains("lasting_unset"));
         let transfer = source.0.join("transfer.json");
         fs::write(&transfer, exported).unwrap();
         let local = destination.0.join(FILE);
         fs::write(
             &local,
-            br#"{"version":1,"terminal":{"theme":"light","font_family":"Monospace","shell":"/destination/missing-shell"}}"#,
+            br#"{"version":1,"terminal":{"theme":"light","font_family":"Monospace","shell":"/destination/missing-shell","lasting_unset":["HERE"]}}"#,
         )
         .unwrap();
 
@@ -272,6 +356,7 @@ mod tests {
 
         let mut expected = Preferences::load(&source.0).unwrap();
         expected.shell = Some("/destination/missing-shell".into());
+        expected.lasting_unset = vec!["HERE".into()];
         assert_eq!(Preferences::load(&destination.0).unwrap(), expected);
         assert_eq!(
             fs::metadata(local).unwrap().permissions().mode() & 0o777,
@@ -288,6 +373,7 @@ mod tests {
             r#"{"version":1,"terminal":{"font_size":90}}"#,
             r##"{"version":1,"terminal":{"colors":{"selection":"#xyz"}}}"##,
             r#"{"version":1,"terminal":{"shell":"/bin/sh"}}"#,
+            r#"{"version":1,"terminal":{"lasting_unset":["A"]}}"#,
             r#"{"version":1,"terminal":{"tokens":[]}}"#,
             r#"{"version":1,"terminal":{"theme":"light","theme":"dark"}}"#,
         ] {

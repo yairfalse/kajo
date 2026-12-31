@@ -83,18 +83,20 @@ pub fn name_for(directory: &str) -> String {
     name[..end].into()
 }
 
-/// Start `program`, a shell, and keep this many lines of its earlier output. Returns its
-/// handle. A failure can leave one running, so never retry; `list` shows what is there.
+/// Start `program`, a shell without the variables in `unset`, and keep this many lines of its
+/// earlier output. Returns its handle. A failure can leave one running, so never retry; `list`
+/// shows what is there.
 pub fn create(
     host: &Path,
     program: &str,
     name: &str,
     directory: &str,
     lines: u32,
+    unset: &[String],
 ) -> Result<String> {
     let lines = lines.to_string();
     let args = ["create", name, directory, "--lines", &lines];
-    let output = ask_with(host, &args, Some(program))?;
+    let output = ask_with(host, &args, Some(program), unset)?;
     let handle = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if !is_handle(&handle) {
         return Err(Error::new("kajo-host did not name the shell it started."));
@@ -167,15 +169,23 @@ fn is_handle(text: &str) -> bool {
 }
 
 fn ask(host: &Path, args: &[&str]) -> Result<ToolOutput> {
-    ask_with(host, args, None)
+    ask_with(host, args, None, &[])
 }
 
 /// A new shell gets the environment that the host gets here, so nothing is set for reading
 /// the answer, such as `NO_COLOR`. The host starts the program that `SHELL` names.
-fn ask_with(host: &Path, args: &[&str], program: Option<&str>) -> Result<ToolOutput> {
+fn ask_with(
+    host: &Path,
+    args: &[&str],
+    program: Option<&str>,
+    unset: &[String],
+) -> Result<ToolOutput> {
     let deadline = Instant::now() + Duration::from_secs(12);
     let mut command = Command::new(host);
     command.args(args).current_dir("/");
+    for name in unset {
+        command.env_remove(name);
+    }
     if let Some(program) = program {
         command.env("SHELL", program);
     }
@@ -278,7 +288,7 @@ mod tests {
     fn a_new_shell_needs_a_real_handle_and_is_started_once() {
         let tell = "echo \"$SHELL ${NO_COLOR-unset} ${GIT_NO_REPLACE_OBJECTS-unset}\" > \"$0.env\"";
         let fake = Fake::new("lasting-new", &format!("{tell}; echo '{}'", handle('1')));
-        let made = create(&fake.host(), "/opt/fish", "a b", "/", 500);
+        let made = create(&fake.host(), "/opt/fish", "a b", "/", 500, &[]);
         assert_eq!(made.unwrap(), handle('1'));
         // The shell gets what this process has, and nothing that is only for reading a tool.
         let ours = |name| std::env::var(name).unwrap_or_else(|_| "unset".into());
@@ -288,12 +298,28 @@ mod tests {
         assert_eq!(given, format!("/opt/fish {color} {git}\n"));
         assert_eq!(fake.log(), "create a b / --lines 500\n");
         let odd = Fake::new("lasting-odd", "echo started");
-        assert!(create(&odd.host(), "/bin/sh", "a", "/", 500).is_err());
+        assert!(create(&odd.host(), "/bin/sh", "a", "/", 500, &[]).is_err());
         let busy = Fake::new("lasting-busy", "echo 'catalogue full' >&2; exit 1");
-        let error = create(&busy.host(), "/bin/sh", "a", "/", 500);
+        let error = create(&busy.host(), "/bin/sh", "a", "/", 500, &[]);
         let error = error.unwrap_err().to_string();
         assert!(error.contains("catalogue full"), "{error}");
         assert_eq!(busy.log(), "create a / --lines 500\n");
+    }
+
+    #[test]
+    fn a_new_shell_does_not_get_the_variables_that_the_settings_leave_out() {
+        let tell =
+            "echo \"${CARGO_MANIFEST_DIR-unset} ${CARGO_PKG_NAME-unset} $SHELL\" > \"$0.env\"";
+        let fake = Fake::new("lasting-unset", &format!("{tell}; echo '{}'", handle('1')));
+        let given = |unset: &[String]| {
+            create(&fake.host(), "/bin/sh", "a", "/", 500, unset).unwrap();
+            std::fs::read_to_string(format!("{}.env", fake.host().display())).unwrap()
+        };
+        let name = env!("CARGO_PKG_NAME");
+        let here = env!("CARGO_MANIFEST_DIR");
+        assert_eq!(given(&[]).trim(), format!("{here} {name} /bin/sh"));
+        let unset = ["CARGO_MANIFEST_DIR".into(), "NOT_THERE".into()];
+        assert_eq!(given(&unset).trim(), format!("unset {name} /bin/sh"));
     }
 
     #[test]

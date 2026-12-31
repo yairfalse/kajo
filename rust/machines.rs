@@ -317,7 +317,7 @@ fn view(answers: &[Answer], now: u64) -> View {
                 let seen = answer.last_seen(now);
                 let seen = seen.unwrap_or_else(|| "never seen".into());
                 let marks = vec![mark(&seen, Tone::Warn)];
-                rows.push(row("Not reached".into(), format!("{error}."), marks));
+                rows.push(row("Not reached".into(), error.sentence(), marks));
                 lacking.push(format!("{name} did not answer."));
                 if let Some(before) = &answer.before {
                     let entries = before.open.entries(before.at).into_iter();
@@ -580,6 +580,14 @@ mod tests {
         let partial = page.partial.unwrap();
         assert_eq!(partial, "desk did not answer. new did not answer.");
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn a_reason_that_brings_its_full_stop_gets_no_second_one() {
+        for why in ["The tool timed out.", "The tool timed out"] {
+            let page = view(&[answer(Some("desk"), Err(Error::new(why)))], 9);
+            assert_eq!(page.rows[0].detail, "The tool timed out.");
+        }
     }
 
     #[test]

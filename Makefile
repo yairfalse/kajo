@@ -192,7 +192,9 @@ phone-app: $(if $(filter simulator,$(PHONE_FOR)),phone-logic-test)
 	cp Experiments/PersistentTerminal/phone-app/fonts/Geist-Variable.ttf \
 		Experiments/PersistentTerminal/phone-app/fonts/GeistMono-Variable.ttf \
 		Experiments/PersistentTerminal/phone-app/fonts/OFL.txt $(PHONE_APP).new/
-	cp assets/branding/kajo-512.png $(PHONE_APP).new/
+	sips -z 512 512 assets/branding/kajo-master.png --out $(PHONE_APP).new/kajo-512.png >/dev/null
+	sips -z 120 120 assets/branding/kajo-square-1024.png --out $(PHONE_APP).new/AppIcon60x60@2x.png >/dev/null
+	sips -z 180 180 assets/branding/kajo-square-1024.png --out $(PHONE_APP).new/AppIcon60x60@3x.png >/dev/null
 	@out=$$(nm -u $(PHONE_APP).new/KajoPhone); rc=$$?; \
 	  test $$rc = 0 -a -n "$$out" || { echo "phone app: could not read its imports" >&2; exit 1; }; \
 	  hits=$$(printf '%s\n' "$$out" | grep -E '$(CLIENT_APP_REFUSED)'); grc=$$?; \
@@ -377,8 +379,12 @@ test-core test:
 test-desktop: build
 	$(DESKTOP_TEST) --locked --release --features $(DESKTOP_FEATURE) --test desktop
 
+# The terminal probes send X11 keys and clicks, so they get a display of their own and stay
+# off the desktop, also under Wayland. TEST_DISPLAY= uses the display that is there.
+TEST_SCREEN ?= 1280x1024x24
+TEST_DISPLAY ?= env -u WAYLAND_DISPLAY xvfb-run -a -s "-screen 0 $(TEST_SCREEN)"
 test-terminal: build
-	$(DESKTOP_TEST) --locked --release --features $(DESKTOP_FEATURE) --bin kajo-desktop --test terminal
+	$(TEST_DISPLAY) env GDK_BACKEND=x11 $(DESKTOP_TEST) --locked --release --features $(DESKTOP_FEATURE) --bin kajo-desktop --test terminal
 
 GHOSTTY ?= ghostty
 .PHONY: compare-terminal probe-typing probe-views
