@@ -397,7 +397,7 @@ the other device has let go of it.
 
 A lasting tab scrolls, searches, selects and copies like any other, also while
 another window or device has control. Its place in the output is its own: nobody else's
-screen moves. It keeps 512 KiB, whatever the settings say, and after its shell ends only
+screen moves. That place waits behind a full-screen program, as in any tab. It keeps 512 KiB, whatever the settings say, and after its shell ends only
 the last screen. A shell that an older Kajo started shows its running screen only.
 
 A lasting tab keeps the name of the folder it started in. It does not follow
