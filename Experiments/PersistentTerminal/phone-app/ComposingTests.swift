@@ -66,7 +66,9 @@ final class Bench {
         let what = intent["act"] as? String ?? "?"
         acts.append(
             what == "submit" ? "submit \(String(reflecting: intent["text"] as? String ?? ""))"
-                : what == "key" ? "key \(intent["key"] ?? "?")" : what)
+                : what == "key" ? "key \(intent["key"] ?? "?")"
+                : what == "scroll" ? "scroll \(intent["rows"] ?? "?") at \(intent["column"] ?? "?"),\(intent["row"] ?? "?")"
+                : what)
     }
     func ask(_ intent: Composing.Intent, then next: Composing.Intent? = nil) {
         composing.ask(intent, then: next, id: 7, act: act)
@@ -443,6 +445,247 @@ enum PhoneLogicTests {
             left.composing.takeControl(act: left.act)
             left.composing.left(act: left.act)
             check(!left.composing.outcome.contains("Not sent"), left.composing.outcome)
+        }
+
+        func page(_ start: Int, _ lines: [String], fresh: Bool = false, newest: Bool = true, at sequence: Int = 1) -> [String: Any] {
+            ["status": "ready", "sequence": sequence, "start": start, "lines": lines, "wraps": lines.map { _ in false },
+             "fresh": fresh, "newest": newest]
+        }
+
+        test("rows above the screen join what is known, and only a fresh page replaces it") {
+            var above = Above()
+            above.reads(true)
+            above.take(page(4, ["e", "f"], fresh: true), columns: 9)
+            above.take(page(2, ["c", "d"]), columns: 9)
+            above.take(page(6, ["g"]), columns: 9)
+            check(above.start == 2 && above.rows.compactMap(\.first?.text) == ["c", "d", "e", "f", "g"], "\(above)")
+            check(above.row(1) == nil && above.row(7) == nil && above.row(6)?.first?.text == "g", "\(above)")
+            // An answer that came too late, or one with a gap, changes nothing.
+            above.take(["status": "expired"], columns: 9)
+            above.take(page(0, ["x"]), columns: 9)
+            above.take(page(9, ["x"]), columns: 9)
+            check(above.start == 2 && above.end == 7, "\(above)")
+            // The text page has them where nothing is missing before the screen.
+            var screen = Screen()
+            (screen.columns, screen.rows, screen.lines, screen.above) = (9, 1, [[Run(x: 0, text: "now")]], 7)
+            screen.sequence = 1
+            func text(_ row: Int?, of total: Int = 7) -> String {
+                let whole = above.over(screen, pressed: row, of: total)
+                let word = Reading(whole.screen, at: whole.row.map { .init(row: $0, column: 0) })
+                return word.text + "|" + (word.word.map { (word.text as NSString).substring(with: $0) } ?? "")
+            }
+            check(text(nil) == "c\nd\ne\nf\ng\nnow|" && text(0) == "c\nd\ne\nf\ng\nnow|now", text(0))
+            check(text(-4) == "c\nd\ne\nf\ng\nnow|d", text(-4))
+            // With a gap, a press takes the part it was in. Its row was counted on an older screen.
+            screen.above = 8
+            check(text(0) == "now|now" && text(-4) == "c\nd\ne\nf\ng|d" && text(-7) == "c\nd\ne\nf\ng|", text(-4))
+            check(text(-5, of: 8) == "c\nd\ne\nf\ng|d", text(-5, of: 8))
+            above.take(page(0, ["new"], fresh: true), columns: 9)
+            check(above.start == 0 && above.end == 1, "\(above)")
+        }
+
+        test("rows above the screen are kept only while they are read") {
+            var above = Above()
+            above.saw(sequence: 5)
+            above.take(page(0, ["a"], fresh: true, at: 5), columns: 9)
+            check(above.rows.isEmpty, "nobody reads")
+            above.reads(true)
+            above.take(page(0, ["a"], fresh: true, at: 4), columns: 9)
+            check(above.rows.isEmpty, "an answer from before the reading")
+            above.take(page(0, ["a"], at: 5), columns: 9)
+            check(above.rows.isEmpty, "an answer that goes on with rows of the reading before")
+            above.take(page(0, ["a"], fresh: true, at: 5), columns: 9)
+            check(above.row(0) != nil, "\(above)")
+            // More output does not take them away, but they are not put before its screen
+            // until they were found to fit.
+            above.saw(sequence: 6)
+            check(above.row(0) != nil, "\(above)")
+            func text(_ sequence: Int, pressed: Int? = nil) -> String {
+                var screen = Screen()
+                (screen.columns, screen.rows, screen.lines) = (9, 1, [[Run(x: 0, text: "now")]])
+                (screen.above, screen.sequence) = (1, sequence)
+                return Reading(above.over(screen, pressed: pressed, of: 1).screen).text
+            }
+            check(text(5) == "a\nnow" && text(6) == "now" && text(6, pressed: -1) == "a", text(6))
+            above.take(page(1, [], newest: false, at: 6), columns: 9)
+            check(text(6) == "now", "older rows say nothing about the newest")
+            above.take(page(1, [], at: 6), columns: 9)
+            check(text(6) == "a\nnow", "\(above)")
+            above.reads(false)
+            check(above.rows.isEmpty && text(6, pressed: -1) == "now", "\(above)")
+            above.take(page(0, ["a"], fresh: true, at: 7), columns: 9)
+            check(above.rows.isEmpty, "an answer after the reading")
+        }
+
+        test("the host is asked for rows that are missing or may have moved, and no others") {
+            var above = Above()
+            above.saw(sequence: 1)
+            above.reads(true)
+            check(above.asks(from: 60, of: 60) && !above.asks(from: 0, of: 0), "none known")
+            above.take(page(28, (28..<60).map { "\($0)" }, fresh: true), columns: 9)
+            above.moved()
+            check(!above.asks(from: 44, of: 60), "all there")
+            check(above.asks(from: 43, of: 60) && above.asks(from: 44, of: 61), "missing")
+            // Another screen costs nothing until the person goes on. Then older rows that are
+            // as they were do not settle it, only the newest do, also if another came since.
+            above.saw(sequence: 2)
+            check(!above.asks(from: 44, of: 60), "nobody went on")
+            above.moved()
+            check(above.asks(from: 44, of: 60), "moved")
+            above.take(page(0, (0..<28).map { "\($0)" }, newest: false, at: 2), columns: 9)
+            check(above.asks(from: 44, of: 60), "the older rows settled it")
+            above.saw(sequence: 3)
+            above.take(page(60, [], at: 2), columns: 9)
+            check(!above.asks(from: 0, of: 60), "asked without end")
+        }
+
+        test("a row of plain text takes the cells it took in the terminal") {
+            func at(_ line: String, columns: Int = 20, wraps: Bool = false) -> [String] {
+                Above.runs(line, wraps: wraps, columns: columns).map { "\($0.x) \($0.text) \($0.span ?? 0) \($0.flags >> 15)" }
+            }
+            check(at("ls -la") == ["0 ls -la 0 0"], "\(at("ls -la"))")
+            check(at("a日本b") == ["0 a 0 0", "1 日 2 0", "3 本 2 0", "5 b 0 0"], "\(at("a日本b"))")
+            check(at("ok ✅ e\u{301}x") == ["0 ok  0 0", "3 ✅ 2 0", "5   0 0", "6 e\u{301} 1 0", "7 x 0 0"],
+                  "\(at("ok ✅ e\u{301}x"))")
+            check(at("│ ✓ →") == ["0 │ ✓ → 0 0"], "\(at("│ ✓ →"))")
+            check(at("abc日", columns: 4) == ["0 abc 0 0"], "a row runs over the edge")
+            check(at("", wraps: true) == ["0   0 1"] && at("ab", wraps: true) == ["0 ab 0 1"], "a line that runs on is cut")
+        }
+
+        test("a finger's rows go as whole rows, in one send, and turning back takes them back") {
+            var turning = Turning()
+            turning.touched()
+            for _ in 0..<5 { turning.turned(-0.5) }
+            check(turning.owed == -2, "half rows: \(turning.owed)")
+            turning.turned(-0.5)
+            check(turning.owed == -3, "the parts were lost: \(turning.owed)")
+            turning.turned(5)
+            check(turning.owed == 2, "turned back: \(turning.owed)")
+            turning.turned(1e300)
+            turning.turned(.nan)
+            check(turning.owed == Turning.most, "more than one send takes: \(turning.owed)")
+            turning.turned(-1e300)
+            check(turning.owed == -Turning.most, "\(turning.owed)")
+            turning.touched()
+            check(turning.owed == 0, "a new touch goes on with the old rows")
+        }
+
+        test("a turn asks for control once for each touch and keeps its rows for the grant") {
+            let b = Bench.live()
+            var turning = Turning()
+            func turn(_ rows: Double, on bench: Bench) {
+                turning.turned(rows)
+                bench.composing.turn(&turning, column: 3, row: 4, act: bench.act)
+            }
+            turning.touched()
+            for _ in 0..<3 { turn(-1, on: b) }
+            check(b.acts == ["control"] && turning.owed == -3, "\(b.acts) \(turning.owed)")
+            check(b.composing.goesWell, b.composing.outcome)
+            b.granted()
+            turn(-1, on: b)
+            check(b.acts == ["control", "scroll -4 at 3,4"] && turning.owed == 0, "\(b.acts) \(turning.owed)")
+            check(b.composing.outcome.isEmpty, b.composing.outcome)
+            // The turn before is still on its way: the rows wait and go together.
+            b.refuses = "Previous action still pending."
+            turn(-2, on: b)
+            turn(-3, on: b)
+            check(turning.owed == -5 && b.composing.outcome.isEmpty, "\(turning.owed) \(b.composing.outcome)")
+            b.refuses = nil
+            turn(0, on: b)
+            check(b.acts.last == "scroll -5 at 3,4" && turning.owed == 0, "\(b.acts)")
+            // Nothing is typed into a line on its way, and then the rows go.
+            b.ask(.text("ls"))
+            turn(2, on: b)
+            check(b.acts.last == "submit \"ls\"" && turning.owed == 2, "\(b.acts)")
+            b.take(["event": "receipt", "state": "written", "written": 2])
+            turn(0, on: b)
+            check(b.acts.last == "scroll 2 at 3,4", "\(b.acts)")
+
+            // Somebody else has control: said once, and not asked again under the same finger.
+            let busy = Bench.live()
+            turning.touched()
+            turn(-1, on: busy)
+            busy.take(["event": "refused", "reason": "control-busy", "why": "held"])
+            check(busy.composing.outcome == "Another device has control. You can look, but not type.",
+                  busy.composing.outcome)
+            for _ in 0..<3 { turn(-1, on: busy) }
+            check(busy.acts == ["control"] && turning.owed == 0, "\(busy.acts) \(turning.owed)")
+            turning.touched()
+            turn(-1, on: busy)
+            check(busy.acts == ["control", "control"], "a new touch does not ask: \(busy.acts)")
+
+            // Left before the grant: control goes straight back and nothing turns.
+            let left = Bench.live()
+            turning.touched()
+            turn(-1, on: left)
+            left.composing.left(act: left.act)
+            left.granted()
+            turn(-1, on: left)
+            check(left.acts == ["control", "release"], "\(left.acts)")
+
+            // Not live: forgotten, not kept for the next connection.
+            let gone = Bench.live()
+            gone.granted()
+            gone.take(["event": "screen", "status": "last-seen"])
+            turning.touched()
+            turn(-1, on: gone)
+            check(gone.acts.isEmpty && turning.owed == 0, "\(gone.acts) \(turning.owed)")
+        }
+
+        test("a program that ends under the finger is said in plain words and keeps the connection") {
+            let b = Bench.live()
+            b.granted()
+            var turning = Turning()
+            turning.touched()
+            turning.turned(-1)
+            b.composing.turn(&turning, column: 1, row: 1, act: b.act)
+            // As the binding labels every refusal of a controller that is not about control.
+            b.take(["event": "refused", "why": "pointer outside enabled terminal", "reason": "previous-control"])
+            check(b.composing.outcome == "The program did not take the scroll." && b.composing.controller,
+                  b.composing.outcome)
+            // The refusal of anything else is told as the host has it.
+            b.ask(.key(name: "tab", said: "Tab"))
+            b.take(["event": "refused", "why": "child ended"])
+            check(b.composing.outcome.contains("child ended"), b.composing.outcome)
+
+            let closed = NSLock()
+            var closes = 0
+            let lane = ActionLane(write: { action in
+                if case .scroll = action { throw Failure(why: "this program does not scroll by itself") }
+            }, close: { closed.withLock { closes += 1 } })
+            try! lane.offer(.scroll(-1, column: 1, row: 1))
+            lane.drainForTest()
+            check(lane.takeFailure() == nil, "a turn that was not sent is reported")
+            check((try? lane.offer(.key("tab"))) != nil, "the connection was given up for a turn")
+            lane.drainForTest()
+            check(closed.withLock { closes } == 0, "the connection was closed")
+        }
+
+        test("turns do not pile up, and what is typed next follows them") {
+            let hold = DispatchSemaphore(value: 0), lock = NSLock()
+            var written: [String] = []
+            let lane = ActionLane(write: { action in
+                lock.withLock { written.append(action.request["act"] as? String ?? "?") }
+                if written.count == 1 { hold.wait() }
+            }, close: {})
+            try! lane.offer(.scroll(-1, column: 1, row: 1))
+            check((try? lane.offer(.scroll(-1, column: 1, row: 1))) == nil, "a turn overtook the one before")
+            check((try? lane.offer(.key("escape"))) != nil, "a key waits for a turn")
+            hold.signal()
+            lane.drainForTest()
+            check(lock.withLock { written.prefix(2) } == ["scroll", "key"], "\(written)")
+            let request = SessionAction.scroll(-3, column: 7, row: 9).request
+            check(request["rows"] as? Int == -3 && request["column"] as? Int == 7 && request["row"] as? Int == 9, "\(request)")
+            // Leaving in the middle of a turn gives control back on the same connection.
+            let calm = DispatchSemaphore(value: 0)
+            var shut = false
+            let leaving = ActionLane(write: { _ in calm.wait() }, close: { lock.withLock { shut = true } })
+            try! leaving.offer(.scroll(-1, column: 1, row: 1))
+            try! leaving.offer(.release)
+            calm.signal()
+            calm.signal()
+            leaving.drainForTest()
+            check(!lock.withLock { shut }, "leaving in the middle of a turn closed the connection")
         }
 
         test("what is pressed while the keyboard asks for control goes with the grant, once") {

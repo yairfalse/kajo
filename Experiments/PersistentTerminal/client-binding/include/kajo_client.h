@@ -70,9 +70,23 @@ char *kajo_client_ssh(const char *request);
 // Search is literal, case-sensitive, 1..512 UTF-8 bytes, no control characters.
 // Neither operation needs control. An unsupported request returns an error.
 //
+// {"act":"earlier","from":N,"anew":B} reads the rows above the running screen for an app
+// that shows them in place: from N on, counted from the oldest, of the screen's "above". Each
+// call asks for one page of at most 32 rows and answers {"ok":true} also where all of it is
+// known or a page is on its way, so call it again after each "earlier" and each screen
+// while rows of interest are missing. "anew" is for an app that holds no rows: keep them
+// only while a person reads, since later they can be others, even if as many are there. It
+// needs no control.
+//
 // {"act": "control"} | {"act": "release"} | {"act": "submit", "id": N, "text": "..."}
 // | {"act": "key", "key": "interrupt" | "tab" | "escape" | "backspace" | "up" | "down" | "left"
 // | "right"}.
+// | {"act": "scroll", "rows": N, "column": X, "row": Y}: turns the wheel for a program that
+// scrolls by itself (the screen's "scrolls"), 1..60 rows, negative for what came earlier.
+// The cell, counted from one, is where the finger is; without it, the middle. It is typing:
+// it needs control and has no receipt. Any other program is an error: use history. The host
+// makes it a wheel event or an arrow key, whichever the program wants when it arrives, and
+// refuses it once the program is gone.
 // | {"act": "resize", "cols": N, "rows": N}: the terminal takes this shape for everyone who
 // watches it, so it needs control, like typing. The next screens have the new size.
 // Answers {"ok": true} or {"error": "..."}; the outcome arrives later as an event.
@@ -99,8 +113,13 @@ char *kajo_client_act(uint64_t session, const char *intent);
 // include hits spanning soft wraps. A match can continue onto the same-cut
 // live grid; the returned lines never include it. Never join handles, sessions
 // or cuts. Restart from newest after expiry. Disconnect ends pending reads.
+//   {"event":"earlier", "status":"ready" | "expired" | "unavailable"}
+// Ready has "start", "lines" and "wraps" as above, each row once, "sequence",
+// "fresh": forget all rows told before, they have moved, and "newest": the rows fit to the
+// screen with this sequence, with none missing between. Expired: the terminal printed
+// meanwhile, ask again.
 //   {"event": "screen", "status": "live" | "ended" | "last-seen" | ..., "sequence", "text", "widths",
-//    "lines", "cursor", "cursor_visible", ...}
+//    "lines", "cursor", "cursor_visible", "scrolls", ...}
 //   {"event": "receipt", "state": "written" | "partly-written" | "refused" | "busy" |
 //    "duplicate" | "may-have-been-sent", "written", "of", "sequence", "repeat", "why"}
 //   {"event": "refused", "why", "reason"?: "control-busy" | "lease-lost" | "previous-control"}
@@ -115,6 +134,9 @@ char *kajo_client_act(uint64_t session, const char *intent);
 // (1 single, 2 double, 3 curly, 4 dotted, 5 dashed). Bit 15 at x=0 means the row
 // soft-wraps to the next row, not a paint style. "fg" and "bg" are "#rrggbb"
 // overrides; absent means the app's own colours. Cells that show nothing have no run.
+// "above": how many earlier rows the host keeps above the screen, none where it "scrolls".
+// "scrolls": the program scrolls by itself and the host keeps no rows of it, so what came
+// earlier is asked for with {"act": "scroll"}, not with {"act": "history"}.
 // The screen event is always the latest screen: intermediate ones are not queued, and
 // its order relative to other events is not promised. An app that leaves 256 other
 // events unread loses the session (disconnected) rather than losing events; a receipt

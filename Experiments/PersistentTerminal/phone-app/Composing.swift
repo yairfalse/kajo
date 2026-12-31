@@ -59,10 +59,12 @@ final class ActionLane: @unchecked Sendable {
             switch (prior, action) {
             case (_, .release), (.release, .control): break
             // A confirmed grant can beat the worker's return from write.
-            case (.control, .key), (.control, .submit), (.control, .resize):
+            case (.control, .key), (.control, .submit), (.control, .resize), (.control, .scroll):
                 guard control == nil else { throw Failure(why: "Waiting for control.") }
             // Nothing answers a size: what is typed next follows it in order.
-            case (.resize, .key), (.resize, .submit): break
+            case (.resize, .key), (.resize, .submit), (.resize, .scroll): break
+            // Nor a turn of the wheel. The next turn waits, so that turns do not pile up.
+            case (.scroll, .key), (.scroll, .submit), (.scroll, .resize), (.key, .scroll): break
             // So can a receipt, and Return or Tab follows it.
             case (.submit, .key), (.submit, .submit):
                 guard receipt == nil else { throw Failure(why: "Previous action still pending.") }
@@ -91,6 +93,9 @@ final class ActionLane: @unchecked Sendable {
             lock.withLock {
                 inFlight.removeFirst()
                 if inFlight.isEmpty { writing = nil }
+                // The program that scrolled can end under the finger: nothing was sent, and
+                // nothing is lost. A connection that is gone says so itself.
+                if case .scroll = action { return }
                 if case .failure(let error) = result, failure == nil {
                     let why = (error as? Failure)?.why ?? "The session did not accept the action."
                     // submit throws only before admission. Once admitted the
@@ -171,6 +176,35 @@ final class ActionLane: @unchecked Sendable {
     func drainForTest() { queue.sync {} }
 }
 
+/// How far a finger turned a program that scrolls by itself, in whole rows. They are owed
+/// until they are sent, so on a slow connection many go at once, a finger that turns back
+/// takes back its own, and nothing goes on moving long after it.
+struct Turning {
+    /// As many as one send takes (the binding's limit).
+    static let most = 60
+    /// Rows not sent yet, negative for what came earlier.
+    private(set) var owed = 0
+    private var part = 0.0
+    /// Control is asked for once for each touch, not again for each row after a refusal.
+    fileprivate var asks = false
+
+    /// A finger came down, or a key was pressed: what was owed before is not wanted now.
+    mutating func touched() {
+        self = Turning()
+        asks = true
+    }
+
+    mutating func turned(_ rows: Double) {
+        guard rows.isFinite else { return }
+        part += rows
+        let whole = part.rounded(.towardZero)
+        part -= whole
+        owed = min(Turning.most, max(-Turning.most, owed + Int(max(-1e6, min(1e6, whole)))))
+    }
+
+    fileprivate mutating func paid() { owed = 0 }
+}
+
 struct Composing {
     /// Something the person asked to send.
     enum Intent: Equatable {
@@ -218,6 +252,8 @@ struct Composing {
     private var next: Intent?
     /// Return was pressed again while a line was still on its way.
     private var held = false
+    /// The last thing sent only turned the wheel.
+    private var turnedLast = false
     /// The draft was changed within the text that was asked for: what it starts with now
     /// is not that text, even where it reads the same.
     private var replaced = false
@@ -348,6 +384,26 @@ struct Composing {
         }
     }
 
+    /// Sends what a finger turned. It is typing to the program, so it needs control, and a
+    /// touch asks for that as a tap does. The rows stay owed while the answer or the turn
+    /// before is on its way, and are forgotten where they cannot be sent. Never a warning:
+    /// the person sees whether the screen moves.
+    mutating func turn(_ turning: inout Turning, column: Int, row: Int, act: Act) {
+        guard turning.owed != 0 else { return }
+        guard controller else {
+            if waiting != nil || cancelledRequest { return }
+            guard turning.asks, free else { return turning.paid() }
+            turning.asks = false
+            takeControl(act: act)
+            if waiting == nil { turning.paid() }
+            return
+        }
+        // The host types nothing while a line is on its way.
+        guard free, (try? act(.scroll(turning.owed, column: column, row: row))) != nil else { return }
+        turning.paid()
+        turnedLast = true
+    }
+
     /// What waited for control will not be sent. Where that was nothing, nothing is said.
     private mutating func drop(_ why: String) {
         if waiting == .control { answered() } else if waiting != nil { message = why }
@@ -387,6 +443,7 @@ struct Composing {
 
     @discardableResult
     private mutating func send(_ intent: Intent, id: UInt64, act: Act) -> Bool {
+        turnedLast = false
         do {
             switch intent {
             case .key(let name, let said):
@@ -473,6 +530,11 @@ struct Composing {
             }
             if cancelledRequest {
                 cancelledRequest = false
+                break
+            }
+            // It has just ended, or wants no wheel, or its host is older than the phone.
+            if turnedLast, waiting == nil, event.reason == nil || event.reason == .previous {
+                say("The program did not take the scroll.")
                 break
             }
             let why = Listing.said(event.why, or: "no reason given")
@@ -576,7 +638,7 @@ struct Composing {
             case .foreground, .stop: again = .infinity
             }
             gaveUp = event.retry == .stop
-        case .none:
+        case .earlier, .none:
             break
         }
         return left
