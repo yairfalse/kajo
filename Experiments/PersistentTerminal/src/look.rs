@@ -46,8 +46,9 @@ pub(crate) enum Act {
     Scroll(i32),
     /// Parts of a `ROW` above the running screen.
     Place(i64),
-    /// To the running screen, whatever was looked for.
-    Home,
+    /// To the running screen, whatever was looked for, because something was typed. True if
+    /// that was in a program that fills the screen: it may have ended by now.
+    Home(bool),
     /// The text of the next request begins with this.
     Begin(String),
     Find(String, bool),
@@ -253,9 +254,11 @@ impl Act {
             Self::Place(up) => drop(reading.scroll_to(term, up)?),
             // To the screen of the program that runs. If that fills it, the shell's place waits
             // behind it, as it does in an ordinary tab: it is not where the person types.
-            Self::Home => {
+            Self::Home(full) => {
                 reading.stop_finding();
-                reading.scroll(term, i32::MAX)?;
+                if term.screen()?.alternate == full {
+                    reading.scroll(term, i32::MAX)?;
+                }
             }
             Self::Find(text, up) => reading.find(term, &text, up)?,
             Self::From { seen, at, text } => {
@@ -785,7 +788,7 @@ mod tests {
                             desk.reading.scroll(own, at * 90).unwrap();
                         }
                         7 => {
-                            desk.look.ask(Act::Home);
+                            desk.look.ask(Act::Home(own.screen().unwrap().alternate));
                             desk.reading.stop_finding();
                             desk.reading.scroll(own, i32::MAX).unwrap();
                         }
@@ -1235,7 +1238,7 @@ mod tests {
             desk.look.view(host.frame)
         };
         let before = up(&mut desk, &mut host, -20);
-        desk.look.ask(Act::Home);
+        desk.look.ask(Act::Home(false));
         desk.settle(&mut host);
         let now = up(&mut desk, &mut host, -90);
         assert_eq!(pressed(&mut host, &mut desk, before), None);
@@ -1263,13 +1266,17 @@ mod tests {
         desk.reading.scroll(&mut desk.own, up).unwrap();
         desk.compare(&mut host, "above the shell");
         both(&mut host, &mut desk, "\x1b[?1049h");
-        desk.look.ask(Act::Home);
+        desk.look.ask(Act::Home(true));
         desk.reading.scroll(&mut desk.own, i32::MAX).unwrap();
         desk.compare(&mut host, "typed in the program");
         both(&mut host, &mut desk, "\x1b[?1049l");
         assert_eq!(desk.look.sight.as_ref().unwrap().place.0, 20);
+        // The key that ended the program can get there first.
+        desk.look.ask(Act::Home(true));
+        desk.compare(&mut host, "typed in a program that has ended");
+        assert_eq!(desk.look.sight.as_ref().unwrap().place.0, 20);
         // Typing in the shell itself goes back.
-        desk.look.ask(Act::Home);
+        desk.look.ask(Act::Home(false));
         desk.reading.scroll(&mut desk.own, i32::MAX).unwrap();
         desk.compare(&mut host, "typed in the shell");
         assert!(desk.look.sight.is_none());
@@ -1360,7 +1367,7 @@ mod tests {
             answer(&mut look, Duration::ZERO);
             answer(&mut look, Duration::ZERO);
             if typed {
-                look.ask(Act::Home);
+                look.ask(Act::Home(false));
                 answer(&mut look, Duration::ZERO);
                 assert_eq!(asked(&mut look), None);
                 look.ask(Act::Stay);
