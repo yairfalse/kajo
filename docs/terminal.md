@@ -403,9 +403,10 @@ screen moves. It keeps the number of lines that Terminal Settings had when it st
 most 60,000, and after its shell ends only the last screen. A shell that an older Kajo started shows its running screen only.
 
 A lasting tab is as large as its window, up to 512 × 256 like any other. In a shell that an
-older Kajo started it stays at 160 × 60. A phone or a Kajo from before this cannot show
-more than that, and says so when somebody makes the window larger: who watches does not decide
-the size. The phone app paints a very large screen a little more coarsely, to save memory.
+older Kajo started it stays at 160 × 60. Only a Kajo from before this, also on
+a phone, cannot show more than that. It says so when somebody makes the window larger, as who
+watches does not decide the size. The phone app shows it all, and paints a very large screen a
+little more coarsely, to save memory.
 
 A lasting tab has the name of the folder it started in until a program sets a title, and a
 bell marks it, like any other tab. Its cursor looks as the program asks. All three also while

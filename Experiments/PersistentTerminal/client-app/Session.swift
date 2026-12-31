@@ -67,7 +67,7 @@ final class Session {
 /// (Screen.swift) paints each screen when it arrives, as an app would, into a canvas kept
 /// between screens; a view takes an image of it when it draws, on its own thread.
 final class ScreenModel {
-    /// Paints at the scale of the display, and says how large a cell is.
+    /// Paints at the scale of the display. A larger screen has cells of another size: see `cell`.
     let painter: Painter
     /// The most pixels of one screen. A larger one is painted more coarsely, so that a
     /// desktop's window does not take all the memory of a phone, which holds every screen
@@ -120,6 +120,12 @@ final class ScreenModel {
         return brush.scale
     }
 
+    /// One cell of the last painted screen, in points. A coarse one has other whole pixels.
+    var cell: CGSize {
+        lock.lock()
+        defer { lock.unlock() }
+        return brush.cell
+    }
 
     /// The size of the last painted screen, in points; nil before the first.
     var painted: CGSize? {
