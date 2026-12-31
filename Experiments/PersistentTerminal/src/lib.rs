@@ -452,6 +452,8 @@ struct Owner {
     ledger: Ledger,
     readers: look::Readers,
     teller: signs::Teller,
+    /// What readers asked in the middle of a frame, and whom to answer when it is whole.
+    looks: Vec<(Vec<u8>, Tx)>,
     /// Bytes written to the terminal for submissions, for `inspect`.
     submitted: u64,
 }
@@ -475,6 +477,7 @@ fn new_owner(exec: Execution, inc: [u8; 16], key: [u8; 32]) -> Owner {
         ledger: Ledger::new(Ledger::IDS),
         readers: look::Readers::default(),
         teller: signs::Teller::default(),
+        looks: vec![],
         submitted: 0,
     }
 }
@@ -510,7 +513,19 @@ impl Owner {
         }
         self.held = None;
         self.show_part();
+        self.answer_looks();
         Ok(())
+    }
+    /// Answers the readers with whole screens, as every viewer gets.
+    fn answer_looks(&mut self) {
+        for (ask, tx) in std::mem::take(&mut self.looks) {
+            let (kind, answer) = match self.readers.answer(&mut self.exec.term, &ask, look::SEARCH)
+            {
+                Ok(answer) => (ACK, answer),
+                Err(why) => (ERR, why.to_string().into_bytes()),
+            };
+            try_send(&tx, frame(kind, self.seq, &answer));
+        }
     }
     /// Shows a frame that is not finished as it is. It still has to end in time.
     fn show_part(&mut self) {
@@ -601,6 +616,8 @@ impl Owner {
                 // Retire the lease before publishing END, not on child exit.
                 self.lease = None;
                 self.event(END, b"PTY stream ended, not an observed exit code");
+                self.held = None;
+                self.answer_looks();
                 self.exec.reap()?;
             }
             E::Wake => self.exec.flush_replies(),
@@ -853,10 +870,10 @@ impl Owner {
             PAGE => self.page(&r, tx)?,
             SIGNS => self.teller.begin(&mut self.exec.term, tx, alive)?,
             LOOK => {
-                let answer = self
-                    .readers
-                    .answer(&mut self.exec.term, &r.data, look::SEARCH)?;
-                try_send(tx, frame(ACK, self.seq, &answer));
+                self.looks.push((r.data, tx.clone()));
+                if self.held.is_none() {
+                    self.answer_looks();
+                }
             }
             MOUSE => {
                 if r.data.len() != 6 {

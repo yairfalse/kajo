@@ -553,7 +553,8 @@ struct Composing {
                 if next == .control { answered() } else { send(next, id: id, act: act) }
             }
         case .refused:
-            if event.reason == .previous && (waiting != nil || cancelledRequest) { break }
+            // About what was typed under control that is gone by now.
+            if event.reason == .previous && (waiting != nil || cancelledRequest || elsewhere) { break }
             if event.reason == .lost {
                 // This reports the previous grant. A newer control request
                 // (even a cancelled one) still needs its own answer.
@@ -562,7 +563,7 @@ struct Composing {
                 elsewhere = true
                 sayRole()
                 if waiting == nil && !cancelledRequest && sending == nil {
-                    message = "You no longer have control. Another device may have taken it."
+                    say("You no longer have control. Another device may have taken it.")
                 }
                 break
             }

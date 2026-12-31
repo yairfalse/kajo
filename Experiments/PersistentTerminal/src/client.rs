@@ -297,7 +297,7 @@ impl Hosted {
             return Ok(None);
         }
         let live = self.core.replica.grid().meta;
-        let view = self.look.view(self.core.replica.sequence(), &live);
+        let view = self.look.view(self.core.replica.sequence());
         let (shape, blinks) = self.signs.cursor();
         let mut frame = PaneFrame {
             meta: live,
