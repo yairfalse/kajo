@@ -420,7 +420,8 @@ it under the workspace it started in, as it does with any tab.
 Its shell is the one from Terminal Settings, with the environment that Kajo has when the tab
 is made, so the SSH agent, the display and the session bus work in it as in any other tab. It
 keeps that environment for as long as it runs: after a new login its SSH agent can be gone. What
-SSH and the better known terminals say of themselves is left out, and so are the tokens of a tab:
+SSH and the better known terminals say of themselves is left out, and so are the variables that
+you name in Terminal Settings. The tokens of a tab are left out too:
 `kajo attention` and `kajo review` do not work in it. A saved workspace reopens it as a shell of the usual kind.
 
 A program in it gets the mouse, the wheel and whole keys such as Shift+Return as it asks for

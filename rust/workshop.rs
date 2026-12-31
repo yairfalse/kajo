@@ -709,11 +709,12 @@ impl Workshop {
             let directory = open.directory.clone();
             let name = lasting::name_for(&directory);
             // It keeps these from now on, also for other windows and devices.
-            let lines = bench.deck.preferences().scrollback_lines;
+            let settings = bench.deck.preferences();
             let started = {
                 let name = name.clone();
                 gio::spawn_blocking(move || {
-                    lasting::create(&lasting::host()?, &program, &name, &directory, lines)
+                    let (lines, unset) = (settings.scrollback_lines, &settings.lasting_unset);
+                    lasting::create(&lasting::host()?, &program, &name, &directory, lines, unset)
                 })
                 .await
                 .unwrap_or_else(|_| Err(kajo::Error::new("Could not start the shell.")))

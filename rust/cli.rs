@@ -357,7 +357,7 @@ fn manage_preferences(action: &str, args: &[String]) -> Result<()> {
             let preferences = PortablePreferences::read(Path::new(path))?;
             if rest.is_empty() {
                 preferences.write(io::stdout().lock())?;
-                eprintln!("Preview only. Repeat with --apply to replace terminal preferences; your local shell setting will be kept.");
+                eprintln!("Preview only. Repeat with --apply to replace terminal preferences; your local shell settings will be kept.");
             } else {
                 preferences.apply(&Locations::resolve()?.data)?;
                 println!("Imported terminal preferences. Reload Terminal Settings or restart Kajo to use them.");
