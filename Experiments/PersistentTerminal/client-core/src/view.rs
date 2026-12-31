@@ -160,9 +160,14 @@ impl Replica {
             return Err(Refused::Retired);
         }
         match kind {
-            ROWS => {
-                if self.seq.checked_add(1) != Some(seq) {
-                    return self.fail(format!("update gap: had {}, got {seq}", self.seq));
+            ROWS | JOINED => {
+                let (first, payload) = match payload.split_first_chunk() {
+                    _ if kind == ROWS => (seq, payload),
+                    Some((first, rows)) => (u64::from_le_bytes(*first), rows),
+                    None => return self.fail("invalid update: no first sequence".into()),
+                };
+                if self.seq.checked_add(1) != Some(first) || seq < first {
+                    return self.fail(format!("update gap: had {}, got {first}", self.seq));
                 }
                 // `apply` validates the whole update before it changes the grid.
                 let changed = match self.grid.apply_tracked(payload) {

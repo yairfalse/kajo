@@ -235,12 +235,71 @@ pub fn shell(dir: &Path) -> io::Result<Command> {
             std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
         )
         .current_dir(cwd);
-    for k in ["LANG", "LC_CTYPE", "USER", "LOGNAME", "TZ"] {
+    for k in ["LANG", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME", "TZ"] {
         if let Some(v) = std::env::var_os(k) {
             cmd.env(k, v);
         }
     }
+    if let Some(characters) = characters(|k| std::env::var_os(k), installed) {
+        cmd.env("LC_CTYPE", characters);
+    }
     Ok(cmd)
+}
+
+/// What `LC_CTYPE` a shell gets when nothing says which characters a terminal has, as in an
+/// app started from the Dock or a login over SSH. Without it "ü" is two characters to a
+/// shell, and it misplaces the cursor. Dates, sorting and messages stay as they are.
+/// `Sources/MacTerminals.swift` has the same rule for tabs of the Mac app.
+fn characters(
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    installed: impl Fn(&std::ffi::CStr) -> bool,
+) -> Option<&'static str> {
+    // An empty one counts as none, as for the system.
+    let said = |k| var(k).is_some_and(|v| !v.is_empty());
+    if ["LC_ALL", "LC_CTYPE", "LANG"].into_iter().any(said) {
+        return None;
+    }
+    // The first is of no country and on most machines, also those reached from here by an
+    // `ssh` that passes it on. A name that is not installed makes programs complain.
+    [c"C.UTF-8", c"en_US.UTF-8"]
+        .into_iter()
+        .find(|name| installed(name))
+        .and_then(|name| name.to_str().ok())
+}
+
+fn installed(locale: &std::ffi::CStr) -> bool {
+    let found =
+        unsafe { libc::newlocale(libc::LC_CTYPE_MASK, locale.as_ptr(), std::ptr::null_mut()) };
+    if found.is_null() {
+        return false;
+    }
+    unsafe { libc::freelocale(found) };
+    true
+}
+
+#[test]
+fn a_shell_is_told_of_utf_8_only_when_nothing_else_says_which_characters() {
+    let all = |_: &std::ffi::CStr| true;
+    let given = |set: &'static [(&str, &str)]| {
+        move |k: &str| {
+            set.iter()
+                .find(|(name, _)| *name == k)
+                .map(|(_, v)| v.into())
+        }
+    };
+    assert_eq!(characters(given(&[]), all), Some("C.UTF-8"));
+    assert_eq!(characters(given(&[("LANG", "")]), all), Some("C.UTF-8"));
+    for said in [
+        &[("LANG", "de_DE.UTF-8")] as &'static [_],
+        &[("LC_CTYPE", "C")],
+        &[("LC_ALL", "C"), ("LANG", "")],
+    ] {
+        assert_eq!(characters(given(said), all), None, "{said:?}");
+    }
+    let old = |name: &std::ffi::CStr| name == c"en_US.UTF-8";
+    assert_eq!(characters(given(&[]), old), Some("en_US.UTF-8"));
+    assert_eq!(characters(given(&[]), |_| false), None);
+    assert!(installed(c"C") && !installed(c"no_SUCH.UTF-8"));
 }
 
 /// macOS can refuse a new PTY when another program opens one at the same moment: a few
@@ -551,53 +610,280 @@ pub fn peer_closed(s: &UnixStream) -> bool {
                 io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
             ))
 }
-/// Writes as much of `b` as a terminal or a pipe accepts within `patience`, and says how much
-/// that was. The count is exact: these bytes entered the driver. Any error
-/// comes with the count before it.
+/// How many times its patience a write takes at most.
+const SLOWEST: u32 = 8;
+/// Writes as much of `b` as a terminal or a pipe accepts, and says how much that was. It waits
+/// `patience` for the program to read more, and `SLOWEST` times that in all: a shell can
+/// need a while for a long line, but the caller waits too. The count is exact: these bytes
+/// entered the driver. Any error comes with the count before it.
 pub fn write_counted(
     mut f: impl Write + std::os::fd::AsFd,
     b: &[u8],
     patience: std::time::Duration,
 ) -> (usize, Option<io::Error>) {
-    let deadline = std::time::Instant::now() + patience;
+    let fd = f.as_fd().as_raw_fd();
+    let room = |left: std::time::Duration| {
+        let mut p = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        unsafe { libc::poll(&mut p, 1, left.as_micros().div_ceil(1000) as i32) };
+    };
+    count_written(|b| f.write(b), room, b, patience)
+}
+fn count_written(
+    mut write: impl FnMut(&[u8]) -> io::Result<usize>,
+    room: impl Fn(std::time::Duration),
+    b: &[u8],
+    patience: std::time::Duration,
+) -> (usize, Option<io::Error>) {
+    let start = std::time::Instant::now();
+    let mut read = start;
     let mut done = 0;
     while done < b.len() {
-        match f.write(&b[done..]) {
+        let full = match write(&b[done..]) {
             Ok(0) => break,
-            Ok(n) => done += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                let left = deadline.saturating_duration_since(std::time::Instant::now());
-                if left.is_zero() {
-                    break;
-                }
-                let mut p = libc::pollfd {
-                    fd: f.as_fd().as_raw_fd(),
-                    events: libc::POLLOUT,
-                    revents: 0,
-                };
-                unsafe { libc::poll(&mut p, 1, left.as_millis() as i32) };
+            Ok(n) => {
+                done += n;
+                read = std::time::Instant::now();
+                false
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => false,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => true,
             Err(e) => return (done, Some(e)),
+        };
+        let left = patience
+            .saturating_sub(read.elapsed())
+            .min((patience * SLOWEST).saturating_sub(start.elapsed()));
+        if left.is_zero() {
+            break;
+        }
+        if full {
+            room(left);
         }
     }
     (done, None)
 }
-/// Writes all of `b` to a non-blocking terminal, waiting up to `patience` in total for
-/// the program to read. The error says how much went in: the caller must not resend.
-pub fn write_within(f: &File, b: &[u8], patience: std::time::Duration) -> io::Result<()> {
-    match write_counted(f, b, patience) {
-        (done, None) if done == b.len() => Ok(()),
-        (done, None) => Err(bad(&format!(
-            "the program is not reading: {done} of {} bytes reached the terminal; do not retry",
-            b.len()
+/// The longest line, with its end, that reaches a program that reads whole lines. The
+/// system drops what is over without an error: on macOS most often the whole line, on
+/// Linux the end of a command that then runs without it.
+pub const LINE: usize = if cfg!(target_os = "macos") {
+    1024
+} else {
+    4096
+};
+
+/// What keys do to the line that a terminal collects.
+pub struct LineKeys {
+    /// They finish the line or take it back.
+    ends: Vec<u8>,
+    /// They take back a character, and a word.
+    erase: Option<u8>,
+    erase_word: Option<u8>,
+    /// The key after it is a character like others.
+    quote: Option<u8>,
+    /// A character can have several bytes.
+    utf8: bool,
+}
+
+/// These keys while the program in front reads whole lines, as a shell does while it starts.
+/// None when it reads keys.
+pub fn line_keys(master: &File) -> Option<LineKeys> {
+    /// What the system stores for a key that is switched off.
+    const OFF: u8 = if cfg!(target_os = "macos") { 0xff } else { 0 };
+    // SAFETY: the descriptor is open, and the call only fills the structure.
+    let mode = unsafe {
+        let mut mode: libc::termios = std::mem::zeroed();
+        (libc::tcgetattr(master.as_raw_fd(), &mut mode) == 0).then_some(mode)?
+    };
+    let (input, local) = (mode.c_iflag, mode.c_lflag);
+    if local & libc::ICANON == 0 {
+        return None;
+    }
+    let key = |key: usize| Some(mode.c_cc[key]).filter(|&key| key != OFF);
+    let more = |it: usize| key(it).filter(|_| local & libc::IEXTEN != 0);
+    let mut ends = Vec::new();
+    if input & libc::INLCR == 0 {
+        ends.push(b'\n');
+    }
+    if input & libc::ICRNL != 0 && input & libc::IGNCR == 0 {
+        ends.push(b'\r');
+    }
+    ends.extend(
+        [libc::VEOF, libc::VEOL, libc::VKILL]
+            .map(key)
+            .iter()
+            .flatten(),
+    );
+    ends.extend(more(libc::VEOL2));
+    if local & libc::ISIG != 0 && local & libc::NOFLSH == 0 {
+        ends.extend(
+            [libc::VINTR, libc::VQUIT, libc::VSUSP]
+                .map(key)
+                .iter()
+                .flatten(),
+        );
+    }
+    Some(LineKeys {
+        ends,
+        erase: key(libc::VERASE),
+        erase_word: more(libc::VWERASE),
+        quote: more(libc::VLNEXT),
+        utf8: input & libc::IUTF8 != 0,
+    })
+}
+
+/// The unfinished line that a terminal holds for a program that reads whole lines.
+#[derive(Clone, Default)]
+pub struct Line {
+    bytes: Vec<u8>,
+    quoted: bool,
+    /// The terminal has dropped a part of it.
+    pub cut: bool,
+}
+
+impl Line {
+    /// Whether the terminal takes all of `text` behind it.
+    pub fn takes(&self, text: &[u8], keys: &LineKeys) -> bool {
+        let mut line = self.clone();
+        text.iter().all(|&key| line.key(key, keys))
+    }
+
+    /// `text` was written, with the keys as they were then. A program that reads keys
+    /// takes everything at once.
+    pub fn wrote(&mut self, text: &[u8], keys: Option<&LineKeys>) {
+        match keys {
+            None => *self = Self::default(),
+            Some(keys) => text.iter().for_each(|&key| {
+                self.key(key, keys);
+            }),
+        }
+    }
+
+    /// False if the terminal drops it.
+    fn key(&mut self, key: u8, keys: &LineKeys) -> bool {
+        let is = |it: Option<u8>| it == Some(key);
+        if std::mem::take(&mut self.quoted) {
+            return self.put(key);
+        }
+        if keys.ends.contains(&key) {
+            *self = Self::default();
+        } else if is(keys.quote) {
+            self.quoted = true;
+        } else if is(keys.erase) {
+            self.back(keys.utf8);
+        } else if is(keys.erase_word) {
+            self.back_a_word(keys.utf8);
+        } else {
+            return self.put(key);
+        }
+        true
+    }
+
+    fn put(&mut self, byte: u8) -> bool {
+        let room = self.bytes.len() + 1 < LINE;
+        if room {
+            self.bytes.push(byte);
+        }
+        self.cut |= !room;
+        room
+    }
+
+    /// Where its last character begins.
+    fn last(&self, utf8: bool) -> Option<usize> {
+        let begins = |it: &u8| !utf8 || it & 0xc0 != 0x80;
+        self.bytes.iter().rposition(begins)
+    }
+
+    fn back(&mut self, utf8: bool) {
+        self.bytes.truncate(self.last(utf8).unwrap_or(0));
+    }
+
+    /// macOS goes back to a space. Linux goes back over everything to the last letters and
+    /// numbers, and to where they begin; it knows them by their first byte, as in Latin-1.
+    fn back_a_word(&mut self, utf8: bool) {
+        let mac = cfg!(target_os = "macos");
+        let of_a_word = |it: u8| match it {
+            _ if mac => !b" \t".contains(&it),
+            0xd7 | 0xf7 => false,
+            _ => it.is_ascii_alphanumeric() || it == b'_' || it >= 0xc0,
+        };
+        let mut word = false;
+        while let Some(last) = self.last(utf8) {
+            let inside = of_a_word(self.bytes[last]);
+            if word && !inside {
+                break;
+            }
+            word |= inside;
+            self.bytes.truncate(last);
+        }
+    }
+}
+
+#[test]
+fn the_line_that_is_counted_is_the_one_that_the_system_gives_to_the_program() -> io::Result<()> {
+    let folder = std::env::temp_dir().join(format!("kajo-line-{}", hex(&random::<8>()?)));
+    std::fs::create_dir(&folder)?;
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        "stty -echo iutf8 erase '^?' werase '^W' lnext '^V' kill '^U'; echo > on; exec cat > got",
+    ]);
+    let (mut child, master) = in_pty({
+        cmd.current_dir(&folder);
+        cmd
+    })?;
+    let send = |text: &[u8]| {
+        let (done, error) = write_counted(&master, text, std::time::Duration::from_secs(5));
+        all_written(done, text.len(), error)
+    };
+    let start = std::time::Instant::now();
+    while !folder.join("on").exists() && start.elapsed().as_secs() < 5 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let keys = [
+        "a", "bc", "ü", "ש", ".", " ", "\x7f", "\x7f", "\x17", "\x16\x15", "\x16\x7f", "\x15",
+    ];
+    let (mut line, mut wanted, mut number) = (Line::default(), Vec::new(), 7u32);
+    for _ in 0..300 {
+        for _ in 0..30 {
+            number = number.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            let key = keys[(number >> 16) as usize % keys.len()].as_bytes();
+            let known = line_keys(&master).expect("it reads whole lines");
+            send(key)?;
+            line.wrote(key, Some(&known));
+        }
+        wanted.extend(&line.bytes);
+        wanted.push(b'\n');
+        send(b"\n")?;
+        line.wrote(b"\n", line_keys(&master).as_ref());
+        assert!(line.bytes.is_empty());
+    }
+    send(b"\x04")?;
+    child.wait()?;
+    let got = std::fs::read(folder.join("got"))?;
+    std::fs::remove_dir_all(&folder)?;
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    for (at, (got, wanted)) in std::iter::zip(text(&got).lines(), text(&wanted).lines()).enumerate()
+    {
+        assert_eq!(got, wanted, "line {at}");
+    }
+    assert_eq!(got.len(), wanted.len());
+    Ok(())
+}
+
+/// What to tell the caller after `write_counted` took `done` of `all` bytes. The error says
+/// how much went in: the caller must not resend.
+pub fn all_written(done: usize, all: usize, error: Option<io::Error>) -> io::Result<()> {
+    match error {
+        None if done == all => Ok(()),
+        None => Err(bad(&format!(
+            "the program is not reading: {done} of {all} bytes reached the terminal; do not retry"
         ))),
-        (done, Some(e)) => Err(io::Error::new(
+        Some(e) => Err(io::Error::new(
             e.kind(),
-            format!(
-                "{done} of {} bytes reached the terminal, then: {e}; do not retry",
-                b.len()
-            ),
+            format!("{done} of {all} bytes reached the terminal, then: {e}; do not retry"),
         )),
     }
 }
@@ -920,20 +1206,96 @@ mod writes {
             r.read_to_end(&mut got).unwrap();
             got.len()
         });
-        write_within(&w, &data, std::time::Duration::from_secs(5)).unwrap();
+        let (done, error) = write_counted(&w, &data, std::time::Duration::from_secs(5));
+        all_written(done, data.len(), error).unwrap();
         drop(w);
         assert_eq!(reader.join().unwrap(), data.len());
+    }
+    /// Writes 1 MiB for `patience` to someone who takes 128 KiB every 40 ms, `times` times.
+    fn slowly(patience: u64, times: usize) -> (usize, std::time::Duration) {
+        let (mut r, w) = pipe();
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let reader = std::thread::spawn(move || {
+            let mut some = vec![0; 128 << 10];
+            for _ in 0..times {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                if r.read_exact(&mut some).is_err() {
+                    break;
+                }
+            }
+            let _ = ended.recv();
+        });
+        let start = std::time::Instant::now();
+        let patience = std::time::Duration::from_millis(patience);
+        let (done, error) = write_counted(&w, &vec![7; 1 << 20], patience);
+        let took = start.elapsed();
+        assert!(error.is_none(), "{error:?}");
+        drop((w, end));
+        reader.join().unwrap();
+        (done, took)
+    }
+    #[test]
+    fn a_write_waits_for_a_slow_reader_but_not_for_ever() {
+        // Longer than its patience, as something is read all the time.
+        let (done, took) = slowly(150, 9);
+        assert_eq!(done, 1 << 20);
+        assert!(took > std::time::Duration::from_millis(200), "{took:?}");
+        // One that stops reading is given up soon after.
+        let (done, took) = slowly(150, 3);
+        assert!(done > 256 << 10 && done < 1 << 20, "{done}");
+        assert!(took < std::time::Duration::from_millis(900), "{took:?}");
+    }
+    #[test]
+    fn a_write_ends_even_if_the_reader_always_takes_a_little() {
+        let (r, w) = pipe();
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let reader = std::thread::spawn(move || {
+            let mut r = r;
+            let mut little = [0; 8 << 10];
+            while ended.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                let _ = r.read(&mut little);
+            }
+        });
+        let start = std::time::Instant::now();
+        let patience = std::time::Duration::from_millis(40);
+        let (done, _) = write_counted(&w, &vec![7; 16 << 20], patience);
+        let took = start.elapsed();
+        drop((end, w));
+        reader.join().unwrap();
+        assert!(done < 16 << 20);
+        assert!(took >= patience * (SLOWEST - 1), "{took:?}");
+        assert!(took < patience * (SLOWEST + 8), "{took:?}");
+    }
+    #[test]
+    fn a_write_ends_even_if_the_terminal_is_never_full() {
+        let patience = std::time::Duration::from_millis(5);
+        let slow = |answer: fn() -> io::Result<usize>| {
+            let start = std::time::Instant::now();
+            let write = |_: &[u8]| {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                answer()
+            };
+            let (done, error) = count_written(write, |_| (), &[7; 1000], patience);
+            assert!(error.is_none(), "{error:?}");
+            (done, start.elapsed())
+        };
+        // A byte at a time.
+        let (done, took) = slow(|| Ok(1));
+        assert!(done > 0 && done < 1000, "{done}");
+        assert!(took >= patience * SLOWEST, "{took:?}");
+        // Interrupted every time.
+        assert_eq!(slow(|| Err(io::ErrorKind::Interrupted.into())).0, 0);
     }
     #[test]
     fn a_write_nobody_reads_reports_how_much_went_in() {
         let (_r, w) = pipe();
-        let e = write_within(
+        let (done, error) = write_counted(
             &w,
             &vec![7u8; 1 << 20],
             std::time::Duration::from_millis(30),
-        )
-        .unwrap_err()
-        .to_string();
+        );
+        let e = all_written(done, 1 << 20, error).unwrap_err().to_string();
         // "…: N of 1048576 bytes reached the terminal…": some went in, not all.
         let n: usize = e
             .split(": ")

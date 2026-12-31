@@ -1,15 +1,7 @@
-import AppKit
+import CoreGraphics
+import Foundation
 
-extension Theme {
-    /// The colours a pane draws in, from the theme in the settings.
-    init(_ palette: CorePalette, shape: CursorShape) {
-        self.init(ground: RGB(packed: Int(palette.background))!, text: RGB(packed: Int(palette.foreground))!,
-                  cursor: RGB(packed: Int(palette.cursor))!, ansi: palette.ansi.compactMap { RGB(packed: Int($0)) },
-                  shape: shape)
-    }
-}
-
-/// AppKit indexes UTF-16, a terminal indexes cells. Both halves of a wide
+/// AppKit and UIKit index UTF-16, a terminal indexes cells. Both halves of a wide
 /// grapheme select the whole unit, including its combining scalars.
 struct GridText {
     let text: String
@@ -121,7 +113,7 @@ struct GridText {
         let rows: ClosedRange<Int>
         let offset: Int
         let length: Int
-        let rects: [NSRect]
+        let rects: [CGRect]
 
         func survives(from prior: Screen?, to next: Screen) -> Bool {
             guard let prior, prior.columns == next.columns, prior.rows == next.rows else { return false }
@@ -163,11 +155,11 @@ struct GridText {
         match.map { range(of: $0) == text && $0.rects == rects(text) } ?? (text.length == 0)
     }
 
-    func rects(_ selected: NSRange) -> [NSRect] {
+    func rects(_ selected: NSRange) -> [CGRect] {
         cells.enumerated().compactMap { y, row in
             let hit: (NSRange) -> Bool = { NSIntersectionRange(selected, $0).length > 0 }
             guard let start = row.firstIndex(where: hit), let end = row.lastIndex(where: hit) else { return nil }
-            return NSRect(x: start, y: y, width: end - start + 1, height: 1)
+            return CGRect(x: start, y: y, width: end - start + 1, height: 1)
         }
     }
 }
