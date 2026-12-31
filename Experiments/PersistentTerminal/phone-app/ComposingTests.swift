@@ -2320,14 +2320,18 @@ enum PhoneLogicTests {
         }
 
         test("two fingers reach every size, and the whole width where no size makes it fit") {
-            func left(_ points: CGFloat, _ whole: CGFloat?) -> CGFloat? { TypeSize.left(at: points, whole: whole)?.points }
+            func left(_ points: CGFloat, _ whole: CGFloat?, _ fits: CGFloat? = nil) -> CGFloat? {
+                TypeSize.left(at: points, whole: whole, fitting: fits.map { TypeSize($0) })?.points
+            }
             check(left(8, nil) == 8 && left(12.4, nil) == 12 && left(19.5, nil) == 20, "all columns are in view anyway")
             // A little wider than the phone: some step makes every column fit.
-            check(left(8, 11) == 8 && left(10.9, 11) == 10 && left(11, 11) == 11, "all columns fit: a step, not above it")
-            check(left(11.6, 11) == 12 && left(15.5, 11) == 16, "not all of them")
-            check(left(8, 8) == 8 && left(7.99, 8) == 8, "just the smallest step")
+            check(left(8, 11.3, 11) == 8 && left(10.9, 11.3, 11) == 10 && left(11.3, 11.3, 11) == 11, "all columns fit")
+            check(left(11.6, 11.3, 11) == 12 && left(15.5, 11.3, 11) == 16, "not all of them")
+            // Whole pixels make a step a little narrower or wider than its points say.
+            check(left(7.82, 7.82, 8) == 8 && left(7.9, 7.82, 8) == 8, "the smallest step fits after all")
+            check(left(11.02, 11.02, 10) == 10, "a step that is too wide after all")
             // Much wider: the smallest step does not make it fit.
-            check(left(3, 3) == nil && left(5.4, 3) == nil, "the whole width")
+            check(left(3, 3) == nil && left(5.4, 3) == nil && left(8.02, 8.02) == nil, "the whole width")
             check(left(5.6, 3) == 8 && left(17.8, 3) == 18, "a step again")
         }
 

@@ -540,21 +540,24 @@ final class WatchController: Page, UITextViewDelegate, NSTextStorageDelegate, UI
 
     func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
         guard scrollView === well else { return }
-        let all = whole < 1 && scale <= whole
         guard let size = TypeSize.left(
-            at: scale * typeUsed.points, whole: whole < 1 ? whole * typeUsed.points : nil)
-        else { return showWhole() }
+            at: scale * typeUsed.points, whole: whole < 1 ? whole * typeUsed.points : nil, fitting: fitting)
+        else {
+            zoom = .whole
+            well.zoomScale = whole
+            return settle()
+        }
         // The size in use can be smaller than the one that was set: that stays set.
         if size == typeUsed { retype() } else { setType(size) }
-        // A cell has whole pixels, so its columns can be a little wider than its points say.
-        guard all, whole < 1 else { return }
-        if let next = typeSize.stepped(-1) { setType(next) } else { showWhole() }
     }
 
-    private func showWhole() {
-        zoom = .whole
-        well.zoomScale = whole
-        settle()
+    /// The largest type in which every column of this screen is in view.
+    private var fitting: TypeSize? {
+        guard let columns = grid?.columns else { return nil }
+        return TypeSize.steps.map(TypeSize.init).last { size in
+            let cell = Painter(font: Look.terminal(size) as CTFont, scale: terminal.model.painter.scale).cell
+            return CGFloat(columns) * cell.width + 2 * TerminalView.margin <= wellWidth
+        }
     }
 
     /// A double tap: the whole screen, or reading size again where it was tapped.
@@ -1483,7 +1486,7 @@ extension WatchController {
         try expect(TypeSize(18), "Two fingers")
         // As far as all columns are in view, and as far as they go. Where a step makes them fit,
         // it is that one, and remembered. Else it is the whole width, and that is not.
-        let fits = whole * typeUsed.points >= TypeSize.steps[0]
+        let fits = fitting != nil
         for far in [false, true] {
             setType(TypeSize(18))
             view.layoutIfNeeded()
@@ -1500,6 +1503,12 @@ extension WatchController {
             else {
                 throw Failure(why: "Not all columns: \(painted.width) at \(well.zoomScale) in \(well.bounds.width), "
                     + "\(typeSize), a step fits: \(fits)")
+            }
+            // And no larger one makes them fit.
+            if fits, !far {
+                setType(typeSize.stepped(1)!)
+                view.layoutIfNeeded()
+                guard whole < 1 else { throw Failure(why: "\(typeSize) would have done") }
             }
         }
         setType(usual)

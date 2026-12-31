@@ -18,15 +18,19 @@ struct TypeSize: Equatable {
         return Self.steps.indices.contains(at) ? TypeSize(Self.steps[at]) : nil
     }
 
-    /// What two fingers mean that let go at so many points, where at `whole` points every
-    /// column of a wider screen is in view. A step at which they are, if there is one, and it
-    /// is remembered like any other. Nil for the whole width of a screen that no step makes fit.
-    static func left(at points: CGFloat, whole: CGFloat?) -> TypeSize? {
-        let least = steps[0]
+    /// What two fingers mean that let go at so many points. A screen that is wider than the
+    /// phone is all in view at `whole` points, and `fitting` is the largest step at which its
+    /// columns fit, as they are painted: a cell has whole pixels, so that is not always the
+    /// step below `whole`. Such a step is remembered like any other. Nil for the whole width
+    /// of a screen that no step makes fit.
+    static func left(at points: CGFloat, whole: CGFloat?, fitting: TypeSize?) -> TypeSize? {
         guard let whole else { return TypeSize(points) }
+        if points <= whole + 0.01 {
+            return fitting.map { fits in TypeSize(steps.last { $0 <= min(points, fits.points) } ?? steps[0]) }
+        }
         // No step is between the smallest and the whole of it.
-        if whole < least { return points - whole < least - points ? nil : TypeSize(points) }
-        return points > whole ? TypeSize(points) : TypeSize(steps.last { $0 <= points } ?? least)
+        if fitting == nil, points - whole < steps[0] - points { return nil }
+        return TypeSize(points)
     }
 
     /// This one, or the largest that a screen of so many cells can have. All of it is painted,
