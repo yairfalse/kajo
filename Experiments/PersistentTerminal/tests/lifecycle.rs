@@ -276,11 +276,23 @@ fn look(pane: &mut Peer, act: serde_json::Value) -> R<serde_json::Value> {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_desk_pane_hears_the_title_the_bell_and_the_cursor() -> R<()> {
-    use kajo_client_core::protocol::{END, ERR, INPUT, SIGNS};
+    use kajo_client_core::protocol::{ACK, END, INPUT, SIGNS};
     let l = lab("pfh")?;
     let id = l.cli(&["create", "signs", l.d.to_str().unwrap()])?;
     let _cleanup = Cleanup(&l, &id);
     let mut desk = l.relay(&id, "control", "pane-rpc")?;
+    // A bell counts from when the tab is open. So it knows what rang before, by then.
+    let mut early = l.relay(&id, "control", "pane-rpc")?;
+    let mut told = false;
+    loop {
+        match early.get()?.0 {
+            SIGNS => told = true,
+            ACK => break,
+            _ => (),
+        }
+    }
+    assert!(told, "open, and a bell now would seem to be an old one");
+    drop(early);
     // Beside the screens, and beside the notice that somebody else has control.
     let hear = |desk: &mut Peer| -> R<serde_json::Value> {
         loop {

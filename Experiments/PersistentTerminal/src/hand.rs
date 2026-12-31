@@ -132,6 +132,9 @@ mod tests {
         // As Claude Code asks, and as it leaves.
         assert_eq!(sent("\x1b[>5u", enter()), "\x1b[13;2u");
         assert_eq!(sent("\x1b[<u", enter()), "\r");
+        // Not shown yet, because the program is still drawing.
+        assert_eq!(sent("\x1b[?2026h\x1b[>5u", enter()), "\x1b[13;2u");
+        assert_eq!(sent("\x1b[<u\x1b[?2026l", enter()), "\r");
         assert_eq!(sent("", shift_return(0, None)), "");
         let up = || shift_return(1, Some(Plain::Key(b'A')));
         assert_eq!(sent("", up()), "\x1b[A");
