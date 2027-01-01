@@ -78,11 +78,10 @@ The rest is in the palette, and in [all shortcuts](docs/shortcuts.md).
 
 ## Salomoniko: one terminal, several screens
 
-![A large terminal prompt points into a round portrait of the actor Reuven Bar-Yotam, printed in dots, one half yellow and one half red. Beside it, a yellow half circle on blue and a red cursor.](assets/branding/salomoniko/salomoniko.png)
+![A large terminal prompt points into a circle, one half yellow and one half red. Beside it, a yellow half circle on blue and a red cursor.](assets/branding/salomoniko/salomoniko.svg)
 
 *A tribute to* Salomonico *(1972), Alfred Steinhardt's film about a worker in the
-port of Tel Aviv, played by Reuven Bar-Yotam. The shapes are Bauhaus, like the city.
-Photo: Fritz Cohen, 1970, National Photo Collection of Israel, [public domain](https://commons.wikimedia.org/wiki/File:Reuven_Bar_Yotam,_1970.jpg).*
+port of Tel Aviv, played by Reuven Bar-Yotam. The shapes are Bauhaus, like the city.*
 
 Salomoniko is the idea behind Kajo 0.3.0: the work stays up while you change
 screens. A window is only a view. Close it, sit down somewhere else, and carry on
