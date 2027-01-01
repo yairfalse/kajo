@@ -45,7 +45,8 @@ registered worktrees, opens **Terminal Settings**, and shows **Return**
 for the active workspace. [Return](return.md) uses the original workspace
 even when the shell changes directories.
 
-**Rename Tab** is in the command palette. A name covers both panes and
+**Rename Tab** is in the command palette. You can also double-click a tab (Linux) or
+right-click it. A name covers both panes and
 overrides shell titles while the tab is open. Save it blank to restore
 the automatic title.
 Use **Move Tab Left** or **Move Tab Right** to reorder tabs without

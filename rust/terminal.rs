@@ -262,6 +262,18 @@ impl Deck {
                 });
             }
         });
+        // The name of a single tab is in the title bar.
+        let only = deck.downgrade();
+        offer_rename(
+            &deck.heading,
+            Rc::new(move || {
+                if let Some(deck) = only.upgrade() {
+                    if let Some(window) = deck.widget.root().and_downcast::<gtk::Window>() {
+                        deck.rename_tab(&window);
+                    }
+                }
+            }),
+        );
         // A tab dragged to a new place takes that place in the model too.
         deck.widget.connect_page_reordered({
             let deck = deck.downgrade();
@@ -750,6 +762,7 @@ impl Deck {
             fit_tab_label(&name);
             name.set_visible(false);
             bind_tab_title(&name, &label);
+            self.name_on_the_tab(&tabs, &page);
             tabs.append(&name);
             tabs.append(&row);
             let index = self.widget.append_page(&page, Some(&tabs));
@@ -1332,6 +1345,33 @@ impl Deck {
         self.id_of(&self.active()?)
     }
 
+    /// A double click on a tab asks for its name, and a right click offers to.
+    fn name_on_the_tab(&self, tab: &gtk::Box, page: &gtk::Paned) {
+        let (deck, page) = (self.downgrade(), page.downgrade());
+        let rename: Rc<dyn Fn()> = Rc::new(move || {
+            let (Some(deck), Some(page)) = (deck.upgrade(), page.upgrade()) else {
+                return;
+            };
+            let id = deck.page_owner(page.upcast_ref());
+            let window = page.root().and_downcast::<gtk::Window>();
+            if let (Some(id), Some(window)) = (id, window) {
+                deck.rename_tab_of(&window, id);
+            }
+        });
+        let double = gtk::GestureClick::new();
+        double.set_button(1);
+        double.connect_released({
+            let rename = rename.clone();
+            move |_, presses, _, _| {
+                if presses == 2 {
+                    rename();
+                }
+            }
+        });
+        tab.add_controller(double);
+        offer_rename(tab, rename);
+    }
+
     /// Tell the model which pane GTK has focused, before asking it a
     /// question that depends on focus.
     fn sync_focus(&self) {
@@ -1341,10 +1381,14 @@ impl Deck {
     }
 
     #[allow(deprecated)]
-    pub fn rename_tab(&self, window: &gtk::ApplicationWindow) {
-        let Some(id) = self.active_id() else {
-            return;
-        };
+    pub fn rename_tab(&self, window: &gtk::Window) {
+        if let Some(id) = self.active_id() {
+            self.rename_tab_of(window, id);
+        }
+    }
+
+    #[allow(deprecated)]
+    fn rename_tab_of(&self, window: &gtk::Window, id: PaneId) {
         let current = self
             .model
             .borrow()
@@ -1861,18 +1905,53 @@ fn pane_orientation(stacked: bool) -> gtk::Orientation {
     }
 }
 
+/// A right click on a tab's name offers to change it.
+fn offer_rename(widget: &impl IsA<gtk::Widget>, rename: Rc<dyn Fn()>) {
+    let right = gtk::GestureClick::new();
+    right.set_button(3);
+    right.connect_pressed(move |gesture, _, x, y| {
+        let Some(widget) = gesture.widget() else {
+            return;
+        };
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+        let action = gio::SimpleAction::new("rename", None);
+        let rename = rename.clone();
+        action.connect_activate(move |_, _| rename());
+        let actions = gio::SimpleActionGroup::new();
+        actions.add_action(&action);
+        let items = gio::Menu::new();
+        items.append(Some("_Rename Tab…"), Some("tab.rename"));
+        let menu = gtk::PopoverMenu::from_model(Some(&items));
+        menu.insert_action_group("tab", Some(&actions));
+        menu.set_has_arrow(false);
+        menu.set_halign(gtk::Align::Start);
+        menu.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        menu.set_parent(&widget);
+        // Its choice runs after this, and needs it to be there.
+        menu.connect_closed(|menu| {
+            let menu = menu.clone();
+            glib::idle_add_local_once(move || menu.unparent());
+        });
+        menu.popup();
+    });
+    widget.add_controller(right);
+}
+
 /// GTK gives notebook tabs their minimum width, which for an ellipsized
 /// label is a lone "…". Ask for the title's own width, up to a limit.
 fn fit_tab_label(label: &gtk::Label) {
     const LIMIT: usize = 28;
     label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
     label.set_max_width_chars(LIMIT as i32);
+    // Counting letters is not enough: "home" is wider than four usual ones.
     let fit = |label: &gtk::Label| {
-        let chars = label.text().chars().count().clamp(1, LIMIT);
-        label.set_width_chars(chars as i32);
+        let wide = |text: &str| label.create_pango_layout(Some(text)).pixel_size().0;
+        label.set_width_request(wide(&label.text()).min(wide(&"n".repeat(LIMIT))));
     };
     fit(label);
     label.connect_label_notify(fit);
+    // Only now its font is known.
+    label.connect_map(fit);
 }
 
 fn bind_tab_title(name: &gtk::Label, automatic: &gtk::Label) {
@@ -2276,6 +2355,100 @@ mod tests {
             assert!((before..=seconds_now().unwrap()).contains(&launched_at));
             assert!(shells.iter().all(|shell| shell.launcher.get().is_none()));
             drop(panes);
+            window.close();
+        });
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn a_tab_is_named_by_a_double_click_or_a_right_click_on_it() {
+        gtk::test_synced(|| {
+            let heading = gtk::Label::new(None);
+            let deck = Deck::new(&heading, Preferences::default());
+            let all = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            all.append(&heading);
+            all.append(&deck.widget);
+            let window = gtk::ApplicationWindow::builder()
+                .child(&all)
+                .default_width(700)
+                .default_height(300)
+                .build();
+            window.present();
+            let context = glib::MainContext::default();
+            let wait = |what: &str, done: &dyn Fn() -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !done() {
+                    assert!(Instant::now() < deadline, "Timed out: {what}");
+                    context.iteration(false);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            let status = gtk::Label::new(None);
+            deck.open_initial(&window, &status).unwrap();
+            let click = |on: &gtk::Widget, button: u32, signal: &str, presses: i32| {
+                let gestures = on.observe_controllers();
+                let gesture = (0..gestures.n_items())
+                    .filter_map(|i| gestures.item(i).and_downcast::<gtk::GestureClick>())
+                    .find(|gesture| gesture.button() == button)
+                    .expect("no such click");
+                gesture.emit_by_name::<()>(signal, &[&presses, &1f64, &1f64]);
+            };
+            let dialog = || {
+                gtk::Window::list_toplevels()
+                    .into_iter()
+                    .filter_map(|top| top.downcast::<gtk::Dialog>().ok())
+                    .find(|dialog| dialog.is_visible())
+            };
+            let answer = |name: &str| {
+                wait("the question for a name", &|| dialog().is_some());
+                let dialog = dialog().unwrap();
+                let field = dialog.content_area().first_child();
+                field.and_downcast::<gtk::Entry>().unwrap().set_text(name);
+                dialog.response(gtk::ResponseType::Accept);
+                wait("the end of the question", &|| !dialog.is_visible());
+            };
+            let choose = |on: &gtk::Widget| {
+                click(on, 3, "pressed", 1);
+                let menu = on.last_child().and_downcast::<gtk::PopoverMenu>().unwrap();
+                menu.activate_action("tab.rename", None).unwrap();
+                menu.popdown();
+            };
+            let titles = || -> Vec<String> {
+                let view = deck.model.borrow().view();
+                view.tabs.into_iter().map(|tab| tab.title).collect()
+            };
+
+            // One tab has no strip. Its name is in the title bar.
+            choose(heading.upcast_ref());
+            answer("Only");
+            assert_eq!(titles(), ["Only"]);
+
+            deck.open_here(&window, &status).unwrap();
+            let tab = |at: u32| {
+                let page = deck.widget.nth_page(Some(at)).unwrap();
+                deck.widget.tab_label(&page).unwrap()
+            };
+            // One click only goes there, and two name that tab, also if another is shown.
+            click(&tab(0), 1, "released", 1);
+            let until = Instant::now() + Duration::from_millis(100);
+            wait("a moment", &|| Instant::now() > until);
+            assert!(dialog().is_none());
+            click(&tab(0), 1, "released", 2);
+            answer("First");
+            choose(&tab(1));
+            answer("Second");
+            assert_eq!(titles(), ["First", "Second"]);
+            // A short name with wide letters is there in full.
+            click(&tab(0), 1, "released", 2);
+            answer("mmmm");
+            let name = tab(0).first_child().and_downcast::<gtk::Label>().unwrap();
+            wait("the whole name", &|| {
+                name.text() == "mmmm" && name.width() > 0 && !name.layout().is_ellipsized()
+            });
+            // A blank name gives the shell's title back.
+            click(&tab(0), 1, "released", 2);
+            answer("");
+            assert_ne!(titles()[0], "First");
             window.close();
         });
     }
