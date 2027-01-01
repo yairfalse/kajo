@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-labelledby="title">
+  <title id="title">Salomoniko</title>
+  <path fill="#171717" d="M0 0h1280v640H0z"/>
+  <path fill="#F4C300" d="M720 10a310 310 0 0 0 0 620z"/>
+  <path fill="#E83B18" d="M720 10a310 310 0 0 1 0 620z"/>
+  <path fill="#17469E" d="M1040 0h240v320h-240z"/>
+  <path fill="#F4C300" d="M1040 320a120 120 0 0 1 240 0z"/>
+  <path fill="#E83B18" d="M1115 390h90v180h-90z"/>
+  <path fill="#F2E8D5" d="M80 0h140l320 320-320 320H80l320-320z"/>
+</svg>

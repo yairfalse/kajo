@@ -17,19 +17,14 @@ review.
 
 ## The app icon
 
-The icon is half a face and two shapes: the prompt over a photograph printed in dots
-on Sun, beside a Machine circle that rests a little on a Signal square. It has three
-drawings. [`kajo-icon.svg`](assets/branding/kajo-icon.svg) is the icon, with the outline
-Apple uses. Below 64 px the photograph would blur, so
-[`kajo-icon-plain.svg`](assets/branding/kajo-icon-plain.svg) has only the shapes, and
-[`kajo-icon-small.svg`](assets/branding/kajo-icon-small.svg) puts their edges on whole
-pixels for 16 and 32 px on Linux. Change the drawings, not the PNG files made from
-them. The master above stays Kajo's picture, on the social card.
+The icon is plain shapes: the prompt on Sun, beside a Machine circle that rests a little
+on a Signal square. It has two drawings.
+[`kajo-icon.svg`](assets/branding/kajo-icon.svg) has the outline Apple uses.
+[`kajo-icon-small.svg`](assets/branding/kajo-icon-small.svg) is for 16 and 32 px on
+Linux: it fills the square and its edges lie on whole pixels. Change the drawings, not
+the PNG files made from them. The master above stays Kajo's picture, on the social card.
 
-The photograph is of the actor Reuven Bar-Yotam, by Fritz Cohen, 1970, from the National
-Photo Collection of Israel. [Wikimedia
-Commons](https://commons.wikimedia.org/wiki/File:Reuven_Bar_Yotam,_1970.jpg) lists it as
-public domain.
+Kajo does not use a real person's face, in the icon or in any other picture.
 
 The identity should survive without the logo. Use asymmetrical composition
 on a strict left-aligned grid, solid planes, purposeful spacing, and one
@@ -131,10 +126,10 @@ window with them. **Neutral Dark** keeps the same roles without the warmth.
 
 - `assets/branding/kajo-master.png`: immutable source artwork, on the social card and on
   the start page of the iPhone app.
-- `assets/branding/kajo-icon.svg`, `kajo-icon-plain.svg` and `kajo-icon-small.svg`:
-  the app icon. `kajo-{64,128,256,512,1024}.png` are made from the first, `kajo-48.png`
-  from the second and `kajo-{16,32}.png` from the third. `kajo.icns`, the macOS bundle
-  asset, has the second at 32 px and the first above. `kajo-square-1024.png` is the first
+- `assets/branding/kajo-icon.svg` and `kajo-icon-small.svg`: the app icon.
+  `kajo-{16,32}.png` are made from the small one and
+  `kajo-{48,64,128,256,512,1024}.png` from the other. `kajo.icns`, the macOS bundle
+  asset, holds the larger drawing in every size. `kajo-square-1024.png` is that drawing
   without its margin and corners, opaque, for the iPhone, which rounds it itself. Linux
   installs the supported
   hicolor sizes under the application ID. There is no Windows target.
@@ -154,9 +149,7 @@ window with them. **Neutral Dark** keeps the same roles without the warmth.
 - `assets/branding/diagrams/`: diagrams of running behaviour; update them
   if the depicted contracts change.
 - `assets/branding/salomoniko/`: the tribute picture of 0.3.0, after the film
-  *Salomonico* (1972): a prompt, a portrait in dots and a cursor, in the colours above.
-  The portrait is a photograph of the actor Reuven Bar-Yotam by Fritz Cohen, 1970, which
-  Wikimedia Commons lists as public domain; name the photographer where it is shown.
+  *Salomonico* (1972): a prompt, a circle and a cursor, in the colours above.
   It is not a logo: do not use it as an icon.
 - `assets/branding/screenshots/`: real app captures. Keep the workflow,
   platform, and disposable data source in the accompanying captions.
