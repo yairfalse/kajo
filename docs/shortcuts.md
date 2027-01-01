@@ -19,7 +19,7 @@ platform.
 | Next / previous match | **⌘G** / **⌘⇧G** | **Ctrl+Shift+G** / **Ctrl+Alt+Shift+G** |
 | Increase / decrease text size | **⌘+** or **⌘=** / **⌘−** | **Ctrl++** or **Ctrl+=** / **Ctrl+−** |
 | Reset text size | **⌘0** | **Ctrl+0** |
-| Copy / paste in the terminal | **⌘C** / **⌘V** | **Ctrl+Shift+C** / **Ctrl+Shift+V** |
+| Copy / paste in the terminal | **⌘C** / **⌘V** | **Ctrl+Shift+C** / **Ctrl+Shift+V**, or a right click |
 | Open a file preview | **⌘P** | **Ctrl+Shift+P** |
 | Open Terminal Settings | **⌘,** | — |
 | Inspect the selected commit | **⌘⇧I** | **Ctrl+Shift+I** |

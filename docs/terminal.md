@@ -606,7 +606,8 @@ wraps.
 Drag across visible cells to highlight text and copy it to the Linux
 primary selection. Middle-click pastes that selection. **Ctrl+Shift+C**
 copies the highlight to the regular clipboard; **Ctrl+Shift+V** pastes
-from it. Plain Ctrl+C still goes to the terminal. Copy works on a
+from it. A right click opens a menu with both; in a program that follows the
+mouse, hold Shift. Plain Ctrl+C still goes to the terminal. Copy works on a
 read-only or ended hosted pane, but paste requires a writable shell.
 
 Hold the button above or below the pane to scroll and select more than one screen. The selection stays with its text when the view
