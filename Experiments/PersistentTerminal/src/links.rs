@@ -24,8 +24,10 @@ const CUT: char = '\u{2026}';
 /// The longest address there is, as browsers have it.
 const LONGEST: usize = 2048;
 
-/// What the cell leads to: the address a program gave it (OSC 8), or one in the text.
-pub(crate) fn at(term: &Engine, (row, column): (usize, usize)) -> Result<Option<Link>> {
+/// A line of the output, with the row of each character, and the place in it of one cell.
+type Line = (Vec<(usize, Glyph)>, usize);
+
+fn line(term: &Engine, (row, column): (usize, usize)) -> Result<Option<Line>> {
     let screen = term.screen()?;
     let end = term.scrolled()?.1 + usize::from(screen.rows);
     if row >= end {
@@ -53,25 +55,49 @@ pub(crate) fn at(term: &Engine, (row, column): (usize, usize)) -> Result<Option<
     let line: Vec<(usize, Glyph)> = (line.into_iter())
         .flat_map(|(y, glyphs)| glyphs.into_iter().map(move |glyph| (y, glyph)))
         .collect();
-    let Some(hit) = (line.iter())
-        .position(|(y, g)| *y == row && (g.column..g.column + g.width).contains(&column))
-    else {
+    let hit = (line.iter())
+        .position(|(y, g)| *y == row && (g.column..g.column + g.width).contains(&column));
+    Ok(hit.map(|hit| (line, hit)))
+}
+
+/// From the first cell of a part of the line to the last.
+fn cells(line: &[(usize, Glyph)], range: &RangeInclusive<usize>) -> [(usize, usize); 2] {
+    let (from, to) = (&line[*range.start()], &line[*range.end()]);
+    [
+        (from.0, from.1.column),
+        (to.0, to.1.column + to.1.width - 1),
+    ]
+}
+
+/// The characters of a line, each with its glyph's place.
+fn letters(line: &[(usize, Glyph)]) -> Vec<(char, usize)> {
+    let mut text = Vec::with_capacity(line.len());
+    for (i, (_, glyph)) in line.iter().enumerate() {
+        // Text with a link of its own leads elsewhere: an address ends there, cut short.
+        let own = glyph.link.as_ref().map(|_| CUT);
+        text.extend((glyph.text.chars()).map(|c| (own.unwrap_or(c), i)));
+    }
+    text
+}
+
+/// The part of a line around a place that a program gave the same address.
+fn linked(line: &[(usize, Glyph)], hit: usize) -> RangeInclusive<usize> {
+    let same = |(_, glyph): &&(usize, Glyph)| glyph.link == line[hit].1.link;
+    let before = line[..hit].iter().rev().take_while(same).count();
+    let after = line[hit..].iter().take_while(same).count();
+    hit - before..=hit + after - 1
+}
+
+/// What the cell leads to: the address a program gave it (OSC 8), or one in the text.
+pub(crate) fn at(term: &Engine, cell: (usize, usize)) -> Result<Option<Link>> {
+    let Some((line, hit)) = line(term, cell)? else {
         return Ok(None);
     };
     let (mut target, range) = if let Some(uri) = &line[hit].1.link {
         // Text that a program gave an address is never read as another one.
-        let same = |(_, glyph): &&(usize, Glyph)| glyph.link.as_ref() == Some(uri);
-        let before = line[..hit].iter().rev().take_while(same).count();
-        let after = line[hit..].iter().take_while(same).count();
-        (uri.clone(), hit - before..=hit + after - 1)
+        (uri.clone(), linked(&line, hit))
     } else {
-        let mut text = Vec::with_capacity(line.len());
-        for (i, (_, glyph)) in line.iter().enumerate() {
-            // Text with a link of its own leads elsewhere: an address ends there, cut short.
-            let own = glyph.link.as_ref().map(|_| CUT);
-            text.extend((glyph.text.chars()).map(|c| (own.unwrap_or(c), i)));
-        }
-        let Some(found) = in_text(&text, hit) else {
+        let Some(found) = in_text(&letters(&line), hit) else {
             return Ok(None);
         };
         found
@@ -82,15 +108,53 @@ pub(crate) fn at(term: &Engine, (row, column): (usize, usize)) -> Result<Option<
     // A desktop may look for what opens `https` by exactly this name.
     let scheme = target.find(':').unwrap_or_default();
     target[..scheme].make_ascii_lowercase();
-    let (from, to) = (&line[*range.start()], &line[*range.end()]);
     Ok(Some(Link {
         target,
         site,
-        at: [
-            (from.0, from.1.column),
-            (to.0, to.1.column + to.1.width - 1),
-        ],
+        at: cells(&line, &range),
     }))
+}
+
+/// The word in a cell that is no web address: the name of a file, maybe, or a commit. What it
+/// is, its owner has to find out. Text that a program made a link (OSC 8) gives a `file:`
+/// address, or nothing.
+pub(crate) fn word(term: &Engine, cell: (usize, usize)) -> Result<Option<Link>> {
+    let Some((line, hit)) = line(term, cell)? else {
+        return Ok(None);
+    };
+    let found = match &line[hit].1.link {
+        Some(uri) => (uri.starts_with("file:") && uri.len() <= LONGEST)
+            .then(|| (uri.clone(), linked(&line, hit))),
+        None => word_in(&letters(&line), hit),
+    };
+    Ok(found.map(|(target, range)| Link {
+        site: target.len(),
+        at: cells(&line, &range),
+        target,
+    }))
+}
+
+fn word_in(text: &[(char, usize)], hit: usize) -> Option<(String, RangeInclusive<usize>)> {
+    let at = text.iter().position(|(_, i)| *i == hit)?;
+    let before = text[..at]
+        .iter()
+        .rev()
+        .take_while(|(c, _)| plain(*c))
+        .count();
+    let after = text[at..].iter().take_while(|(c, _)| plain(*c)).count();
+    let (start, end) = (at - before, at + after);
+    // Nobody knows the rest of a name that was cut.
+    let cut = |i: Option<&(char, usize)>| i.is_some_and(|(c, _)| *c == CUT);
+    if after == 0 || cut(text.get(end)) || start > 0 && cut(text.get(start - 1)) {
+        return None;
+    }
+    let part = &text[start..end];
+    let opens = part.iter().take_while(|(c, _)| "([".contains(*c)).count();
+    let part = part.get(opens..).filter(|part| !part.is_empty())?;
+    let part = &part[..trimmed(part)];
+    let range = part[0].1..=part[part.len() - 1].1;
+    (range.contains(&hit) && part.len() <= LONGEST)
+        .then(|| (part.iter().map(|(c, _)| c).collect(), range))
 }
 
 /// The address in a line that covers a glyph. Each character comes with its glyph's place.
@@ -235,6 +299,43 @@ mod tests {
     fn target(output: &str) -> Option<String> {
         // The first character of the last word.
         link(output, (0, output.rfind(' ').map_or(0, |i| i + 1))).map(|link| link.0)
+    }
+
+    fn word(output: &str, at: (usize, usize)) -> Option<(String, [(usize, usize); 2])> {
+        let (mut d, view) = shows(output).unwrap();
+        (d.word(view, at).unwrap()).map(|word| (word.target, word.at))
+    }
+
+    #[test]
+    fn a_word_is_whole_and_without_the_marks_around_it() {
+        let found = |text: &str, from, to| Some((text.to_owned(), [(0, from), (0, to)]));
+        assert_eq!(
+            word("in src/a.rs:3:5: x", (0, 6)),
+            found("src/a.rs:3:5", 3, 14)
+        );
+        assert_eq!(word("(src/a.rs), x", (0, 4)), found("src/a.rs", 1, 8));
+        assert_eq!(word("see \"a.rs\"", (0, 6)), found("a.rs", 5, 8));
+        assert_eq!(word("a b", (0, 1)), None);
+        // It goes on in the next row.
+        let long = "aaaaaaaaaa/bbbbbbbbbb/c.rs";
+        assert_eq!(word(long, (1, 2)), Some((long.into(), [(0, 0), (1, 5)])));
+        // A name that was cut is none.
+        assert_eq!(word("src/lo\u{2026} x", (0, 1)), None);
+        assert_eq!(word("\u{2026}/a.rs x", (0, 3)), None);
+    }
+
+    #[test]
+    fn text_with_an_address_of_its_own_is_a_word_only_for_a_file() {
+        let own = |uri: &str| format!("\x1b]8;;{uri}\x1b\\a.rs\x1b]8;;\x1b\\");
+        let file = "file:///tmp/b.rs";
+        assert_eq!(
+            word(&own(file), (0, 1)),
+            Some((file.into(), [(0, 0), (0, 3)]))
+        );
+        assert_eq!(word(&own("https://a.example"), (0, 1)), None);
+        assert_eq!(word(&own("vscode://file/a.rs"), (0, 1)), None);
+        // And it stays no web address, which is all that the Mac asks for.
+        assert_eq!(link(&own(file), (0, 1)), None);
     }
 
     #[test]

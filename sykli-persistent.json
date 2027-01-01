@@ -113,6 +113,7 @@
         "rust/machines.rs",
         "rust/navigation.rs",
         "rust/palette.rs",
+        "rust/places.rs",
         "rust/paths.rs",
         "rust/plugin.rs",
         "rust/plugin_host.rs",
