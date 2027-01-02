@@ -7,6 +7,8 @@ use crate::agents::{launch_agent, local_tool, show_sessions};
 use crate::events::{self, Event, EventSender};
 use crate::hints::{bottom_line, intro_wanted, palette_label, KeyHints};
 use crate::palette;
+#[cfg(feature = "ghostty-pane")]
+use crate::places::{self, Place};
 use crate::plugin_host::PluginHost;
 use crate::return_pane;
 use crate::terminal::Deck;
@@ -277,6 +279,8 @@ pub(crate) fn open(
         }
     });
     bench.record_exits();
+    #[cfg(feature = "ghostty-pane")]
+    bench.open_places();
     bench.wire_panel();
     events::serve_publications(server, path, data.clone(), sender);
     chrome.return_button.connect_clicked({
@@ -360,6 +364,49 @@ impl Workshop {
 
     fn status(&self, text: &str) {
         self.panel.status.set_text(&safe(text));
+    }
+
+    /// Show what was clicked on in the output. Nothing that it names is run.
+    #[cfg(feature = "ghostty-pane")]
+    fn open_places(&self) {
+        let (status, bench) = (self.panel.status.downgrade(), Rc::downgrade(&self.0));
+        self.deck.on_pane_open(move |pane, place| {
+            let Some(bench) = bench.upgrade().map(Workshop) else {
+                return;
+            };
+            let status = status.clone();
+            glib::spawn_future_local(async move {
+                let window = bench.window();
+                let outside =
+                    |path: &Path| gtk::FileLauncher::new(Some(&gio::File::for_path(path)));
+                let failed = match place {
+                    Place::Commit { id, directory } => {
+                        let request = Request::new(Selection::Commit, id, Some(directory));
+                        let result = gio::spawn_blocking(move || inspect(&request)).await;
+                        bench.show_result(result, Some(pane));
+                        None
+                    }
+                    Place::Folder(path) => {
+                        outside(&path).launch_future(window.as_ref()).await.err()
+                    }
+                    Place::File(path, at) => {
+                        let file = path.clone();
+                        let view = gio::spawn_blocking(move || places::preview(&file, at)).await;
+                        if matches!(view, Ok(Ok(_))) {
+                            bench.show_result(view, Some(pane));
+                            None
+                        } else {
+                            // A picture, or too long to read here: show where it is.
+                            let folder = outside(&path);
+                            (folder.open_containing_folder_future(window.as_ref()).await).err()
+                        }
+                    }
+                };
+                if let (Some(error), Some(status)) = (failed, status.upgrade()) {
+                    status.set_text(&format!("Could not open it: {error}"));
+                }
+            });
+        });
     }
 
     /// Save each natural terminal exit in Return, a few at a time.
@@ -831,7 +878,7 @@ impl Workshop {
 
     fn rename_tab(&self) {
         if let Some(window) = self.window() {
-            self.deck.rename_tab(&window);
+            self.deck.rename_tab(window.upcast_ref());
         }
     }
 

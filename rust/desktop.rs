@@ -19,6 +19,8 @@ mod events;
 mod hints;
 #[cfg(target_os = "linux")]
 mod palette;
+#[cfg(all(target_os = "linux", feature = "ghostty-pane"))]
+mod places;
 #[cfg(target_os = "linux")]
 mod plugin_host;
 #[cfg(target_os = "linux")]

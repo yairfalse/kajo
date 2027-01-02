@@ -105,7 +105,39 @@ impl Inspector {
             self.stack.set_visible_child_name("tree");
         } else {
             self.stack.set_visible_child_name("text");
+            self.show_line(&view.title);
         }
+    }
+
+    /// Bring the line that a title names, as in `main.rs:12`, into view. An excerpt marks it.
+    fn show_line(&self, title: &str) {
+        let buffer = self.text.buffer();
+        let (start, end) = buffer.bounds();
+        let text = buffer.text(&start, &end, true);
+        let line = (title
+            .rsplit(':')
+            .map_while(|part| part.parse::<usize>().ok()))
+        .find_map(|line| {
+            text.lines()
+                .position(|t| t.starts_with(&format!("> {line:>5}  ")))
+        });
+        let place = line.and_then(|line| buffer.iter_at_line(line as i32));
+        let place = place.unwrap_or(start);
+        let mark = (buffer.mark("shown"))
+            .unwrap_or_else(|| buffer.create_mark(Some("shown"), &place, true));
+        buffer.move_mark(&mark, &place);
+        // The panel may be hidden still. Its height, and those of the lines, are known only
+        // after it has been laid out, so the first frames do this again.
+        let frames = std::cell::Cell::new(0);
+        self.text.add_tick_callback(move |text, _| {
+            text.scroll_to_mark(&mark, 0.0, true, 0.0, 0.3);
+            frames.set(frames.get() + 1);
+            if frames.get() < 3 {
+                gtk::glib::ControlFlow::Continue
+            } else {
+                gtk::glib::ControlFlow::Break
+            }
+        });
     }
 
     #[allow(deprecated)]
@@ -282,5 +314,42 @@ fn long_names_leave_room_for_the_terminal_beside_the_inspector() {
             panel.layout.width()
         );
         assert_eq!(panel.repo.active_id().as_deref(), Some(path.as_str()));
+    });
+}
+
+#[test]
+fn a_file_at_a_line_shows_that_line_and_the_next_result_starts_at_its_top() {
+    gtk::test_synced(|| {
+        let layout = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let inspector = Inspector::new(&layout);
+        let window = gtk::Window::builder().child(&layout).build();
+        window.set_default_size(320, 160);
+        window.present();
+        let lines = (13..38).map(|n| {
+            let mark = if n == 25 { '>' } else { ' ' };
+            format!("{mark} {n:>5}  text")
+        });
+        let text = lines.collect::<Vec<_>>().join("\n");
+        for (title, line) in [("/a.rs:25", 12), ("/a.rs", 0), ("/a.rs:25:3", 12)] {
+            inspector.present(&ViewData {
+                title: title.into(),
+                text: text.clone(),
+                tree: None,
+            });
+            let seen = || {
+                let view = &inspector.text;
+                let place = view.buffer().iter_at_line(line).unwrap();
+                let (at, shown) = (view.iter_location(&place), view.visible_rect());
+                at.height() > 0
+                    && at.y() >= shown.y()
+                    && at.y() + at.height() <= shown.y() + shown.height()
+            };
+            let start = std::time::Instant::now();
+            while !seen() {
+                assert!(start.elapsed().as_secs() < 5, "{title}");
+                gtk::glib::MainContext::default().iteration(false);
+            }
+        }
+        window.destroy();
     });
 }

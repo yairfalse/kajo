@@ -231,6 +231,16 @@ If the pane is too narrow for the address, the corner leaves out the beginning o
 name, not its end, which says whose site it is. While it is held over a link, the click is
 Kajo's, also in a program that follows the mouse.
 
+On Linux the same click opens a file, a folder or a commit that the output names, in a direct
+shell with Ghostty's engine. Kajo looks for it from the folder that the shell is in. A name can
+have a line after it, as in `src/main.rs:12:5`, and `~/`, Git's `a/` and `b/`, and `file:` links
+of this computer work too. A commit is 7 to 64 hexadecimal digits that the repository there has.
+Only what exists is underlined, and the corner tells its full path, with symbolic links followed,
+or the commit and its repository. Text and commits open beside the terminal, a folder opens
+in the file manager, and any other file is shown there in its folder. No file is run, or opened
+by another program. Nothing is looked up while `ssh`, a container tool or another program that
+shows a different computer is in front: a name there is not a file here.
+
 **Scrollback.** Scroll up in a direct shell, or press Shift with Page Up, Page
 Down, Home or End. The view moves by parts of a row and holds still under new
 output; a key that reaches the program goes back to the running screen. A

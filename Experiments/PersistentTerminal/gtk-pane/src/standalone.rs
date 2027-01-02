@@ -69,6 +69,7 @@ fn run() -> Result<()> {
                 | Event::Title(_)
                 | Event::Bell
                 | Event::Exited(_)
+                | Event::Word(_)
                 | Event::Open(_) => return,
                 Event::Finished => return done.quit(),
                 Event::Detach => {
