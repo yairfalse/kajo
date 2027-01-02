@@ -10,8 +10,8 @@ Each release has:
 | File | For |
 | --- | --- |
 | `kajo-VERSION-macos-arm64.tar.gz` | macOS 14 or later on Apple silicon: `Kajo.app` with Ghostty's engine, the `kajo` command line and the bundled `kajo-git`, `kajo-workflow` and `kajo-host` |
-| `kajo_VERSION_ubuntu-24.04_arm64.deb` | Ubuntu 24.04 on arm64 |
-| `kajo-VERSION-linux-aarch64.tar.gz` | Other Linux on arm64, with GTK 4 and VTE GTK 4 (0.76 or later) installed. Ghostty's engine is inside; VTE is the other kind of pane |
+| `kajo_VERSION_ubuntu-24.04_arm64.deb`, `…_amd64.deb` | Ubuntu 24.04 on arm64, and on x86_64 (Intel and AMD) |
+| `kajo-VERSION-linux-aarch64.tar.gz`, `…-x86_64.tar.gz` | Other Linux on arm64 and on x86_64, with GTK 4 and VTE GTK 4 (0.76 or later) installed. Ghostty's engine is inside; VTE is the other kind of pane |
 | `kajo-VERSION.tar.gz` | The source, with every crate it needs: with the engine below, Linux builds need no network (macOS still fetches SwiftTerm) |
 | `libghostty-vt-linux-ARCH.tar.gz` | Ghostty's engine as Kajo uses it, to [build from source](terminal.md#ghostty-desktop-on-linux) on that Linux. You do not need it to run Kajo |
 | `SHA256SUMS` | The checksum of each |
@@ -44,15 +44,16 @@ com.apple.quarantine Kajo.app kajo kajo-git kajo-workflow kajo-host` where you
 extracted it, then move `Kajo.app` to `~/Applications` and the four
 commands together to a directory on your `PATH`.
 
-**Ubuntu 24.04 (arm64):** download the `.deb`. From your downloads folder,
-run `sudo apt install ./kajo_VERSION_ubuntu-24.04_arm64.deb`, replacing
+**Ubuntu 24.04:** download the `.deb` for your processor: `amd64` for Intel and AMD, or
+`arm64`. From your downloads folder,
+run `sudo apt install ./kajo_VERSION_ubuntu-24.04_amd64.deb`, replacing
 `VERSION` with the version in the downloaded filename.
 
 **Other Linux:** extract the Linux archive under `~/.local` and keep
 `~/.local/bin` on the desktop session's `PATH` for the menu entry.
 
-Fedora and Ubuntu package repositories (`dnf copr enable`, a PPA) and
-packages for x86_64 come later; `packaging/` holds what they build from.
+Fedora and Ubuntu package repositories (`dnf copr enable`, a PPA) come
+later; `packaging/` holds what they build from.
 
 **First launch:** open **Kajo** from your app launcher, or run `kajo open`.
 In Kajo, click **Commands** to find splits, themes, and native views. Try

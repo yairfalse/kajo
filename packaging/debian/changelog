@@ -5,8 +5,14 @@ kajo (0.3.0-1~noble1) noble; urgency=medium
   * Mark a tab when its terminal bell rings while another is showing.
   * Open the command palette with far fewer questions to the X server.
   * Show the end of piped build output with kajo view log.
+  * Lasting shells keep running when Kajo closes; open them again from the palette.
+  * Open a web address, file, folder or commit with Ctrl and a click.
+  * Copy and paste with a right click.
+  * Name a tab with a double click or a right click on it.
+  * Show on one page what runs on this machine and on others.
+  * A new icon.
 
- -- Yair Etziony <154441282+yairfalse@users.noreply.github.com>  Mon, 28 Dec 2026 20:23:00 +0000
+ -- Yair Etziony <154441282+yairfalse@users.noreply.github.com>  Sat, 02 Jan 2027 00:30:00 +0000
 
 kajo (0.2.1-1~noble1) noble; urgency=medium
 

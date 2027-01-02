@@ -100,8 +100,7 @@ in the same terminal.
   the phone app says that it may have been sent. It never sends it again by itself.
 - **Your machines, your SSH.** There is no server between them and no account.
 
-An ordinary tab is still an ordinary shell and needs none of this. Until 0.3.0 is
-released, what follows needs a build from source; the downloads are 0.2.1.
+An ordinary tab is still an ordinary shell and needs none of this.
 
 | Where | Today |
 | --- | --- |
@@ -135,7 +134,7 @@ If you install apps elsewhere with `--appdir`, use that folder instead of
 Security when macOS asks. Never choose **Move to Trash**: it deletes the
 command.
 
-On Ubuntu 24.04 (arm64), install the `.deb` from the
+On Ubuntu 24.04, install the `.deb` from the
 [latest release](https://github.com/yairfalse/kajo/releases/latest); other
 Linux systems can use its archive. [Install and remove Kajo](docs/install.md)
 lists every download.
@@ -164,8 +163,7 @@ app beside it.
 Git is required for worktree registration and commit inspection. Path metadata
 and JSON inspection do not require it.
 
-Fedora and Ubuntu package repositories, and packages for x86_64, come
-later.
+Fedora and Ubuntu package repositories come later.
 
 ## Instruments & plugins
 
@@ -351,8 +349,8 @@ it also needs the pinned [libghostty-vt archive](docs/terminal.md#ghostty-deskto
 `libgtk-4-dev` and `libvte-2.91-gtk4-dev` on Ubuntu 24.04;
 `gtk4-devel` and `vte291-gtk4-devel` on Fedora. It also needs the pinned
 [libghostty-vt library](docs/terminal.md#ghostty-desktop-on-linux), which each release
-has from 0.3.0 on. Until 0.3.0 is on the [releases page](https://github.com/yairfalse/kajo/releases),
-and without the library, use `make KAJO_ENGINE=vte build`.
+on the [releases page](https://github.com/yairfalse/kajo/releases) has from 0.3.0 on.
+Without the library, use `make KAJO_ENGINE=vte build`.
 
 ```sh
 make build        # Native app and CLI under .build/

@@ -52,7 +52,7 @@ A dash means it is missing.
 | Screen reader | SwiftTerm's | Text and ranges, by probe only | VTE's | Text, words, lines, caret, selection and what changed, by a test only | Not tested |
 | Agent panes | Yes | Yes | Yes | Yes | — |
 | Shift+Return and other keys that programs can ask for | Yes | Yes, but not in a hosted shell | Not checked | Yes, but not Ctrl with a digit | As in a Ghostty tab |
-| In a package | Yes | Yes | Yes | Only in an archive made with `KAJO_ENGINE=ghostty` | The same |
+| In a package | Yes | Yes | Yes | Yes | Yes |
 
 Kajo turned Ghostty's images off. A direct Ghostty pane supports the
 [Kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) for a
@@ -338,8 +338,7 @@ This is the default build on arm64 and x86_64. Provision the pinned library,
 `.build/persistent-vt` or in a folder that `KAJO_VT_LIB_DIR` names. The qualified
 files come with each release from 0.3.0 on, as `libghostty-vt-linux-aarch64.tar.gz` and
 `libghostty-vt-linux-x86_64.tar.gz`; the build refuses any other, also one built from the
-same source. Without them, or while the [releases page](https://github.com/yairfalse/kajo/releases)
-still ends at 0.2.1, use `make KAJO_ENGINE=vte build`. With them, the normal commands
+same source. Without them, use `make KAJO_ENGINE=vte build`. With them, the normal commands
 build the app:
 
 ```sh

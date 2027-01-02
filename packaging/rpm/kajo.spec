@@ -66,11 +66,17 @@ make install KAJO_ENGINE=ghostty KAJO_VT_LIB_DIR=%{_builddir}/kajo-%{version}/en
 %{_datadir}/doc/kajo/
 
 %changelog
-* Mon Dec 28 2026 Yair Etziony <154441282+yairfalse@users.noreply.github.com> - 0.3.0-1
+* Sat Jan 02 2027 Yair Etziony <154441282+yairfalse@users.noreply.github.com> - 0.3.0-1
 - Terminals use Ghostty's engine, libghostty-vt, which the package contains.
 - Shortcuts and Ctrl keys work on keyboard layouts without Latin letters.
 - Mark a tab when its terminal bell rings while another is showing.
 - Show the end of piped build output with kajo view log.
+- Lasting shells keep running when Kajo closes; open them again from the palette.
+- Open a web address, file, folder or commit with Ctrl and a click.
+- Copy and paste with a right click.
+- Name a tab with a double click or a right click on it.
+- Show on one page what runs on this machine and on others.
+- A new icon.
 
 * Tue Dec 22 2026 Yair Etziony <154441282+yairfalse@users.noreply.github.com> - 0.2.1-1
 - Refuse agent-marked shared desktop launches and keep focus after closing a split.
