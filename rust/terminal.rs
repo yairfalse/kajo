@@ -2667,6 +2667,7 @@ mod tests {
             let field = gtk::Entry::new();
             panes.set_child(Some(&deck.widget));
             crate::ui::offer_new_shell(&panes, &deck.widget);
+            let find = crate::terminal_find::FindBar::install(&panes, &deck.widget);
             sides.append(&panes);
             sides.append(&field);
             let window = gtk::ApplicationWindow::builder().child(&sides).build();
@@ -2745,6 +2746,32 @@ mod tests {
                 wait("the split to close", &|| gone(split));
                 wait("the other half to take the keyboard", &|| typing_in(stays));
                 assert_eq!(deck.widget.n_pages(), 1, "{engine}");
+
+                // Find goes on in the one half when the other goes.
+                let other = start("other", "exit 0", deck.page_of(stays));
+                settle();
+                let searched = deck.terminal_of(stays).unwrap();
+                assert!(deck.activate(&searched));
+                settle();
+                find.open(&searched, deck.searcher(&searched));
+                let typing = keys();
+                assert!(find.is_open() && !typing_in(stays), "{engine}");
+                end("other");
+                wait("the other half to close", &|| gone(other));
+                settle();
+                assert!(find.is_open() && keys() == typing, "{engine}");
+                deck.focus();
+
+                // It closes with the pane it searches, and the next one takes the keyboard.
+                let own = start("own", "exit 0", None);
+                settle();
+                let searched = deck.terminal_of(own).unwrap();
+                find.open(&searched, deck.searcher(&searched));
+                assert!(find.is_open() && !typing_in(own), "{engine}");
+                end("own");
+                wait("the searched tab to close", &|| gone(own));
+                wait("the next one to take the keyboard", &|| typing_in(stays));
+                assert!(!find.is_open(), "{engine}");
 
                 // What a signal ended stays to be read.
                 let killed = start("killed", "kill -9 $$", None);
