@@ -83,7 +83,10 @@ pub enum Event {
     Ended,
     /// The user asked to leave an attached shell.
     Detach,
-    /// The user clicked on this web address in the output, with Ctrl held.
+    /// Ctrl is held over this word, which is no web address. `Pane::leads` says what it is.
+    Word(String),
+    /// The user clicked on this web address in the output, with Ctrl held, or on a word that
+    /// `Pane::leads` gave this name.
     Open(String),
     /// The program is gone. Its last output is drawn, unless the window draws nothing.
     /// Sent once, for a local shell after `Exited`; close the pane for the result. A local
@@ -103,7 +106,15 @@ struct Listeners {
     linked: Listener<Linked>,
 }
 
-type Linked = (u32, Option<kajo_host::Link>);
+type Linked = (u32, Lead);
+
+/// What is under the pointer.
+enum Lead {
+    Nothing,
+    Web(kajo_host::Link),
+    /// The owner knows what it is, if it is anything.
+    Word(kajo_host::Link),
+}
 
 /// One terminal, with its worker thread. Dropping it stops the worker without
 /// waiting. Never drop it inside its own event callback.
@@ -129,6 +140,13 @@ impl Pane {
     /// colors gets those of `look`.
     pub fn open(source: Source, look: Look, notify: impl Fn(Event) + 'static) -> Result<Self> {
         open(source, look, notify)
+    }
+
+    /// What a word from `Event::Word` leads to, in the words that the corner of the pane tells
+    /// before a click, or that it leads nowhere. A click gives these words back.
+    /// `false` if it came too late, and another word or none is under the pointer.
+    pub fn leads(&self, word: &str, told: Option<String>) -> bool {
+        (self._links.as_ref()).is_some_and(|links| links.answer(word, told))
     }
 
     pub fn widget(&self) -> &gtk::Widget {
@@ -1452,7 +1470,10 @@ fn serve(mut direct: Direct, rx: Inputs, latest: Latest, mut socket: UnixStream)
             interactive = true;
         }
         if let Some(Input::Link(number, view, at)) = next {
-            let link = direct.link(view, at)?;
+            let link = match direct.link(view, at)? {
+                Some(link) => Lead::Web(link),
+                None => direct.word(view, at)?.map_or(Lead::Nothing, Lead::Word),
+            };
             report |= (rx.lock().unwrap()).tell(|r| r.linked = Some((number, link)));
         }
         // Without a selection the clipboard keeps what it has.
@@ -4343,9 +4364,13 @@ fn check_links() {
     cmd.args(["-c", script]);
     let events = Rc::new(RefCell::new(Vec::new()));
     let heard = events.clone();
+    let words = Rc::new(RefCell::new(Vec::new()));
+    let asked = words.clone();
     let pane = Pane::open(Source::Shell(cmd), Look::default(), move |event| {
-        if let Event::Open(target) = event {
-            heard.borrow_mut().push(target);
+        match event {
+            Event::Open(target) => heard.borrow_mut().push(target),
+            Event::Word(word) => asked.borrow_mut().push(word),
+            _ => (),
         }
     })
     .unwrap();
@@ -4434,6 +4459,30 @@ fn check_links() {
     pointer("click 1");
     pump("not opened", &|| events.borrow().last().unwrap() == second);
     assert_eq!(events.borrow().len(), 3);
+
+    // A word that is no address is a link only once the owner says where it leads, and it is
+    // asked once. An answer about another word is too late.
+    to(1);
+    pump("not asked", &|| *words.borrow() == ["see"]);
+    to(2);
+    turn(Duration::from_millis(200), &|| false);
+    assert_eq!((words.borrow().len(), link()), (1, None));
+    assert!(!pane.leads("other", Some("/other".into())));
+    assert_eq!(told(), None);
+    assert!(pane.leads("see", Some("/home/see.txt".into())));
+    assert_eq!(told().as_deref(), Some("/home/see.txt"));
+    assert_eq!(link().unwrap().at, [(0, 0), (0, 2)]);
+    pointer("click 1");
+    pump("no file opened", &|| events.borrow().last().unwrap() == "/home/see.txt");
+    events.borrow_mut().pop();
+    pointer("keyup ctrl");
+    pump("the file stays", &|| link().is_none());
+    assert!(!pane.leads("see", Some("/home/see.txt".into())));
+    assert_eq!(link(), None);
+    pointer("keydown ctrl");
+    pump("not asked again", &|| words.borrow().len() == 2);
+    assert!(pane.leads("see", None));
+    assert_eq!(link(), None);
 
     // Let go elsewhere, or after the text changed, and nothing opens.
     pointer("mousedown 1");

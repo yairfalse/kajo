@@ -1,6 +1,6 @@
-//! The web address under the pointer while Ctrl is held: its text is underlined, a corner of
-//! the pane tells where it leads, and a click opens that.
-use crate::{Event, Hit, Input, Size, Viewer, Viewport};
+//! The web address under the pointer while Ctrl is held, or a word that the pane's owner knows:
+//! its text is underlined, a corner of the pane tells where it leads, and a click opens that.
+use crate::{Event, Hit, Input, Lead, Size, Viewer, Viewport};
 use gtk::{gdk, glib, pango, prelude::*};
 use kajo_host::Link;
 use std::{
@@ -20,6 +20,8 @@ pub(crate) struct Links {
     /// The view and the cell of the last question, and its number.
     asked: Cell<Option<(u32, Hit)>>,
     count: Cell<u32>,
+    /// The word last asked about while the key is down, and the owner's answer once it is there.
+    word: RefCell<Option<(kajo_host::Link, Option<Option<String>>)>>,
     /// The pointer is on the pane.
     inside: Cell<bool>,
     /// The button went down on this address.
@@ -58,6 +60,7 @@ impl Links {
             tell,
             asked: Cell::default(),
             count: Cell::default(),
+            word: RefCell::default(),
             inside: Cell::default(),
             opening: RefCell::default(),
             pressed: RefCell::default(),
@@ -108,6 +111,9 @@ impl Links {
         let hit = self.view.borrow().covered(at, self.size.get());
         let Some(hit) = hit.filter(|_| held) else {
             self.asked.set(None);
+            if !held {
+                self.word.take();
+            }
             return self.show(None);
         };
         let number = self.view.borrow().frame.view;
@@ -153,13 +159,55 @@ impl Links {
 
     /// The engine's answer. One to an earlier question, or for a view that is gone, says
     /// nothing any more.
-    pub(crate) fn hear(&self, (number, link): (u32, Option<Link>)) {
+    pub(crate) fn hear(&self, (number, lead): (u32, Lead)) {
         let current = (self.asked.get())
             .is_some_and(|(view, _)| view == self.view.borrow().frame.view)
             && number == self.count.get();
-        if current {
-            self.show(link);
+        if !current {
+            return;
         }
+        let word = match lead {
+            Lead::Nothing => {
+                self.word.take();
+                return self.show(None);
+            }
+            Lead::Web(link) => {
+                self.word.take();
+                return self.show(Some(link));
+            }
+            Lead::Word(word) => word,
+        };
+        // Output under a pointer that is held still asks again and again. The owner is asked
+        // once for a word, as it may have to look for a file.
+        let known = (self.word.take()).filter(|(last, _)| last.target == word.target);
+        let text = known.is_none().then(|| word.target.clone());
+        let answer = known.and_then(|(_, answer)| answer);
+        self.word.replace(Some((word, answer)));
+        self.show_word();
+        if let Some(text) = text {
+            (self.tell)(Event::Word(text));
+        }
+    }
+
+    /// What the owner says about a word. It can come late, when another one is asked about.
+    pub(crate) fn answer(&self, text: &str, told: Option<String>) -> bool {
+        match &mut *self.word.borrow_mut() {
+            Some((word, answer)) if word.target == text => *answer = Some(told),
+            _ => return false,
+        }
+        if self.asked.get().is_some() {
+            self.show_word();
+        }
+        true
+    }
+
+    fn show_word(&self) {
+        let link = self.word.borrow().as_ref().and_then(|(word, answer)| {
+            let target = answer.clone()??;
+            let (site, at) = (target.len(), word.at);
+            Some(Link { target, site, at })
+        });
+        self.show(link);
     }
 
     pub(crate) fn show(&self, link: Option<Link>) {

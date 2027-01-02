@@ -1292,11 +1292,26 @@ impl Direct {
 
     /// The web address that a cell of a view leads to, and the cells in that view that do.
     pub fn link(&mut self, view: u32, at: (usize, usize)) -> Result<Option<super::Link>> {
+        self.lead(view, at, super::links::at)
+    }
+
+    /// The word in a cell of a view that is no web address, and the cells in that view that
+    /// show it. It can be the name of a file.
+    pub fn word(&mut self, view: u32, at: (usize, usize)) -> Result<Option<super::Link>> {
+        self.lead(view, at, super::links::word)
+    }
+
+    fn lead(
+        &mut self,
+        view: u32,
+        at: (usize, usize),
+        find: fn(&Engine, (usize, usize)) -> Result<Option<super::Link>>,
+    ) -> Result<Option<super::Link>> {
         let (reading, term) = self.read();
         let Some((cell, top)) = reading.surface.marks.cell(term, view, at)? else {
             return Ok(None);
         };
-        let Some(mut link) = super::links::at(term, cell)? else {
+        let Some(mut link) = find(term, cell)? else {
             return Ok(None);
         };
         let screen = term.screen()?;
