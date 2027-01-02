@@ -878,7 +878,7 @@ impl Workshop {
 
     fn rename_tab(&self) {
         if let Some(window) = self.window() {
-            self.deck.rename_tab(&window);
+            self.deck.rename_tab(window.upcast_ref());
         }
     }
 
