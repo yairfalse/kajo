@@ -163,8 +163,7 @@ app beside it.
 Git is required for worktree registration and commit inspection. Path metadata
 and JSON inspection do not require it.
 
-Fedora and Ubuntu package repositories, and packages for x86_64, come
-later.
+Fedora and Ubuntu package repositories come later.
 
 ## Instruments & plugins
 
