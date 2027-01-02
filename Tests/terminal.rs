@@ -416,14 +416,19 @@ preexec() {{ print -r -- "$1" > "$KAJO_TERMINAL_TEST_STATE/command"; }}
     keys(&["windowfocus", "--sync", &window]);
     send("cd ..");
     cwd(home);
+    // Leaving the repository takes nothing away; Projects is one key further.
+    thread::sleep(Duration::from_millis(850));
+    assert_eq!(visible_window(&commit(&repo_head)).as_ref(), Some(&graph));
+    keys(&["windowfocus", "--sync", &graph]);
+    keys(&["key", "alt+p"]);
     assert_eq!(
-        wait_for("Projects replaces the open graph outside Git", || {
+        wait_for("Projects opens beside the kept graph outside Git", || {
             visible_window("^Kajo Workbench — Projects$")
         }),
         graph
     );
     keys(&["windowfocus", "--sync", &graph]);
-    keys(&["key", "ctrl+f"]);
+    // The search field has the keyboard already.
     keys(&["type", "--", "linked"]);
     thread::sleep(Duration::from_millis(550));
     keys(&["key", "shift+Return"]);
@@ -493,18 +498,26 @@ preexec() {{ print -r -- "$1" > "$KAJO_TERMINAL_TEST_STATE/command"; }}
     cwd(&stationary);
     keys(&["key", "ctrl+shift+k"]);
     send("Git Graph");
-    let projects = wait_for("Projects before creating a checkout", || {
-        visible_window("^Kajo Workbench — Projects$")
+    let last = wait_for("the last graph comes back outside Git", || {
+        visible_window("^Kajo Workbench — Git: History$")
     });
     git(&stationary, &["init", "-q", "-b", "main"]);
+    git(&stationary, &["commit", "--allow-empty", "-qm", "New"]);
+    let new_head = git(&stationary, &["rev-parse", "HEAD"]);
+    // The shell's directory is asked again every few seconds.
+    thread::sleep(Duration::from_secs(4));
+    keys(&["windowfocus", "--sync", &last]);
+    keys(&["key", "Return"]);
     assert_eq!(
         wait_for("Git Graph recovers without a directory change", || {
-            visible_window("^Kajo Workbench — Git: History$")
+            visible_window(&commit(&new_head))
         }),
-        projects
+        last
     );
     cwd(&stationary);
-    println!("PASS Projects noticed git init without a shell directory change");
+    println!(
+        "PASS Git Graph kept the last graph and noticed git init without a shell directory change"
+    );
 }
 
 #[test]

@@ -25,6 +25,8 @@ pub struct OpenGraph {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scope {
     Following,
+    /// The shell is in no repository: what it, or the person, showed last stays.
+    Last,
     Projects,
     Selected,
     Pinned,
@@ -539,18 +541,29 @@ impl Pane {
             return;
         };
         let scope = graph.scope.get();
-        graph.context.set_text(match scope {
-            Scope::Following => "Following shell",
-            Scope::Projects if active_directory(&graph.source.deck).is_none() => {
-                "Shell directory unavailable. Choose a repository."
+        let project = (self.worktree.borrow().as_deref())
+            .and_then(|root| Path::new(root).file_name())
+            .map(|name| plain(&name.to_string_lossy()));
+        let of = |words: &str| {
+            (project.as_ref()).map_or_else(|| words.into(), |name| format!("{name} · {words}"))
+        };
+        graph.context.set_text(
+            match scope {
+                Scope::Following => of("Following shell"),
+                Scope::Last => of("Shown last. Your shell is in no repository."),
+                Scope::Projects if active_directory(&graph.source.deck).is_none() => {
+                    "Shell directory unavailable. Choose a repository.".into()
+                }
+                Scope::Projects => "Choose a repository. Your shell stays where it is.".into(),
+                Scope::Selected => of("From Projects"),
+                Scope::Pinned => of("Pinned repository"),
             }
-            Scope::Projects => "Choose a repository. Your shell stays where it is.",
-            Scope::Selected => "From Projects",
-            Scope::Pinned => "Pinned repository",
-        });
-        graph.follow.set_visible(scope != Scope::Following);
+            .as_str(),
+        );
+        (graph.follow).set_visible(!matches!(scope, Scope::Following | Scope::Last));
         graph.pin.set_visible(
-            matches!(scope, Scope::Following | Scope::Selected) && self.worktree.borrow().is_some(),
+            matches!(scope, Scope::Following | Scope::Last | Scope::Selected)
+                && self.worktree.borrow().is_some(),
         );
         graph.scroll.set_visible(scope == Scope::Projects);
         graph.search.set_visible(scope == Scope::Projects);
@@ -580,6 +593,8 @@ impl Pane {
         while let Some(child) = graph.projects.first_child() {
             graph.projects.remove(&child);
         }
+        // Typing finds a repository at once, and Enter opens it.
+        graph.search.grab_focus();
         self.message.set_text("Finding repositories…");
         let request = graph.projects_request.get().wrapping_add(1);
         graph.projects_request.set(request);
@@ -653,59 +668,40 @@ impl Pane {
         let query = graph.search.text().trim().to_lowercase();
         let mut found = false;
         for item in &projects.repositories {
-            let repo = &item.repository;
-            if !matches_project(repo, &query) {
+            let copies: Vec<_> = (item.copies.iter())
+                .filter(|copy| matches_project(&copy.repository, &query))
+                .collect();
+            let all = matches_project(&item.repository, &query)
+                || item.project.to_lowercase().contains(&query);
+            if !all && copies.is_empty() {
                 continue;
             }
             found = true;
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-            row.set_margin_top(5);
-            row.set_margin_bottom(5);
-            let labels = gtk::Box::new(gtk::Orientation::Vertical, 4);
-            labels.set_hexpand(true);
-            let open = gtk::Button::with_label(&plain(&repo.name));
-            open.set_halign(gtk::Align::Start);
-            open.add_css_class("flat");
-            open.set_tooltip_text(Some("Show Git Graph"));
-            let path = repo.root.clone();
-            open.connect_clicked(with_pane(self, move |pane| {
-                pane.pick_repository(path.clone(), false)
-            }));
-            labels.append(&open);
-            let detail = gtk::Label::builder()
-                .label(plain(&format!(
-                    "{} · {}",
-                    repo.branch.as_deref().unwrap_or("No branch"),
-                    repo.root
-                )))
-                .xalign(0.0)
-                .ellipsize(gtk::pango::EllipsizeMode::Middle)
-                .tooltip_text(plain(&repo.root))
-                .build();
-            detail.add_css_class("dim-label");
-            labels.append(&detail);
-            let marks = match (item.attention, item.live_agent) {
-                (true, true) => "Needs attention · Live agent",
-                (true, false) => "Needs attention",
-                (false, true) => "Live agent",
-                (false, false) => "",
-            };
-            if !marks.is_empty() {
-                labels.append(&gtk::Label::builder().label(marks).xalign(0.0).build());
+            if all {
+                graph
+                    .projects
+                    .append(&self.project_row(item, &item.project));
             }
-            row.append(&labels);
-            let review = gtk::Button::with_label("Review");
-            review.set_valign(gtk::Align::Center);
-            review.update_property(&[gtk::accessible::Property::Label(&format!(
-                "Review {}",
-                plain(&repo.name)
-            ))]);
-            let path = repo.root.clone();
-            review.connect_clicked(with_pane(self, move |pane| {
-                pane.pick_repository(path.clone(), true)
-            }));
-            row.append(&review);
-            graph.projects.append(&row);
+            if all && !copies.is_empty() {
+                // Git Graph shows the branches of all of them anyway.
+                let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                list.set_margin_start(18);
+                for copy in &copies {
+                    list.append(&self.project_row(copy, &copy.repository.name));
+                }
+                let more = gtk::Expander::builder()
+                    .label(match copies.len() {
+                        1 => "1 more working copy".into(),
+                        count => format!("{count} more working copies"),
+                    })
+                    .child(&list)
+                    .build();
+                graph.projects.append(&more);
+            } else {
+                for copy in &copies {
+                    (graph.projects).append(&self.project_row(copy, &copy.repository.name));
+                }
+            }
             graph
                 .projects
                 .append(&gtk::Separator::new(gtk::Orientation::Horizontal));
@@ -720,6 +716,62 @@ impl Pane {
         }
     }
 
+    fn project_row(
+        self: &Rc<Self>,
+        item: &kajo::repositories::ProjectRepository,
+        name: &str,
+    ) -> gtk::Box {
+        let repo = &item.repository;
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        row.set_margin_top(5);
+        row.set_margin_bottom(5);
+        let labels = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        labels.set_hexpand(true);
+        let open = gtk::Button::with_label(&plain(name));
+        open.set_halign(gtk::Align::Start);
+        open.add_css_class("flat");
+        open.set_tooltip_text(Some("Show Git Graph"));
+        let path = repo.root.clone();
+        open.connect_clicked(with_pane(self, move |pane| {
+            pane.pick_repository(path.clone(), false)
+        }));
+        labels.append(&open);
+        let detail = gtk::Label::builder()
+            .label(plain(&format!(
+                "{} · {}",
+                repo.branch.as_deref().unwrap_or("No branch"),
+                repo.root
+            )))
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::Middle)
+            .tooltip_text(plain(&repo.root))
+            .build();
+        detail.add_css_class("dim-label");
+        labels.append(&detail);
+        let marks = match (item.attention, item.live_agent) {
+            (true, true) => "Needs attention · Live agent",
+            (true, false) => "Needs attention",
+            (false, true) => "Live agent",
+            (false, false) => "",
+        };
+        if !marks.is_empty() {
+            labels.append(&gtk::Label::builder().label(marks).xalign(0.0).build());
+        }
+        row.append(&labels);
+        let review = gtk::Button::with_label("Review");
+        review.set_valign(gtk::Align::Center);
+        review.update_property(&[gtk::accessible::Property::Label(&format!(
+            "Review {}",
+            plain(name)
+        ))]);
+        let path = repo.root.clone();
+        review.connect_clicked(with_pane(self, move |pane| {
+            pane.pick_repository(path.clone(), true)
+        }));
+        row.append(&review);
+        row
+    }
+
     fn open_first_project(self: &Rc<Self>, review: bool) {
         let Some(graph) = self
             .graph
@@ -730,10 +782,15 @@ impl Pane {
         };
         let query = graph.search.text().trim().to_lowercase();
         let root = graph.results.borrow().as_ref().and_then(|projects| {
-            projects
-                .repositories
-                .iter()
-                .find(|item| matches_project(&item.repository, &query))
+            (projects.repositories.iter())
+                .find_map(|item| {
+                    if item.project.to_lowercase().contains(&query) {
+                        return Some(item);
+                    }
+                    std::iter::once(item)
+                        .chain(&item.copies)
+                        .find(|row| matches_project(&row.repository, &query))
+                })
                 .map(|item| item.repository.root.clone())
         });
         if let Some(root) = root {
@@ -828,12 +885,40 @@ impl Pane {
                     pane.clear_view();
                     pane.run(pane.root.0.clone(), pane.root.1.clone(), Mode::Follow);
                 }
+                // Someone who is choosing goes on choosing.
+                None if changed && graph.scope.get() != Scope::Projects => pane.show_last(),
                 None if changed => pane.show_projects(),
                 _ if graph.scope.get() == Scope::Projects && (directory_changed || requested) => {
                     pane.show_projects();
                 }
                 _ => {}
             }
+        });
+    }
+
+    /// Outside a repository: what is there stays, or the graph of last time comes back.
+    fn show_last(self: &Rc<Self>) {
+        let Some(graph) = &self.graph else {
+            return;
+        };
+        if self.worktree.borrow().is_some() {
+            graph.scope.set(Scope::Last);
+            return self.render_scope();
+        }
+        let (data, revision) = (graph.source.data.clone(), self.revision.get());
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let root = gio::spawn_blocking(move || kajo::repositories::last_graph(&data)).await;
+            let Some(pane) = (weak.upgrade()).filter(|pane| pane.revision.get() == revision) else {
+                return;
+            };
+            let (Some(graph), Ok(Some(root))) = (&pane.graph, root) else {
+                return pane.show_projects();
+            };
+            graph.scope.set(Scope::Last);
+            pane.worktree.replace(Some(root));
+            pane.render_scope();
+            pane.run(pane.root.0.clone(), pane.root.1.clone(), Mode::Follow);
         });
     }
 
@@ -848,6 +933,7 @@ impl Pane {
         self.buttons.set_sensitive(false);
         let worktree = self.worktree.borrow().clone();
         let provider = self.provider.clone();
+        let data = self.graph.as_ref().map(|graph| graph.source.data.clone());
         let original = self.pages.borrow().first().cloned();
         let weak: Weak<Self> = Rc::downgrade(self);
         glib::spawn_future_local(async move {
@@ -860,6 +946,13 @@ impl Pane {
                     command.confirm,
                     &job,
                 )?;
+                // It opened, so it can be opened again. Not being able to keep that is no
+                // reason to hide the graph.
+                if let (Some(data), Some(root), Mode::Root | Mode::Follow) =
+                    (&data, &worktree, mode)
+                {
+                    let _ = kajo::repositories::remember_graph(data, root);
+                }
                 let (command, input) = match (mode, original) {
                     (Mode::Updated, Some(page)) => (page.command, page.input),
                     _ => (command, input),

@@ -5,16 +5,19 @@
 //! a declared workspace and show local activity and attention.
 
 use crate::{
-    core::{git_command, resolve_worktree_by},
-    navigation, process, Workspace,
+    core::{git_command, resolve_worktree_by, save_json},
+    navigation,
+    paths::read_optional,
+    process, Result, Workspace,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// Keep chooser discovery bounded.
@@ -22,6 +25,7 @@ const CANDIDATE_LIMIT: usize = 64;
 const RESULT_LIMIT: usize = 40;
 const WORKSPACE_ENTRIES: usize = 512;
 const WORKERS: usize = 8;
+const LAST_GRAPH: &str = "graph.json";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,6 +66,25 @@ pub struct ProjectRepository {
     pub repository: Repository,
     pub live_agent: bool,
     pub attention: bool,
+    /// The name of the repository's main checkout, also when this is another copy of it.
+    pub project: String,
+    /// Other known working copies of the same repository. Git Graph draws the branches of
+    /// all of them together, so they need no row of their own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub copies: Vec<ProjectRepository>,
+}
+
+impl Projects {
+    /// Every working copy in a row of its own, those of one repository together.
+    pub fn flat(mut self) -> Self {
+        self.repositories = (self.repositories.into_iter())
+            .flat_map(|mut row| {
+                let copies = std::mem::take(&mut row.copies);
+                std::iter::once(row).chain(copies)
+            })
+            .collect();
+        self
+    }
 }
 
 /// Projects uses the sources of the repository chooser, plus immediate
@@ -104,7 +127,15 @@ pub fn projects(
             }
             Err(_) => inventory_partial = true,
         }
-        children.sort_unstable();
+        // Only so many are looked at, so those of recent work come first, and a main
+        // checkout before its copies.
+        let mut seen = HashMap::new();
+        children.sort_by_cached_key(|path| {
+            let common = common_dir(path);
+            let copy = !path.join(".git").is_dir();
+            let worked = *(seen.entry(common)).or_insert_with_key(|common| last_work(common));
+            (Reverse(worked), copy, path.clone())
+        });
     }
 
     let attention = crate::context::attention_roots(data);
@@ -129,21 +160,102 @@ pub fn projects(
         .map(|(root, _)| root)
         .collect();
     let (found, sources_partial) = gather_from(data, live, children, CANDIDATE_LIMIT);
-    let mut repositories: Vec<_> = found
-        .into_iter()
-        .map(|repository| ProjectRepository {
+    let mut groups: Vec<(PathBuf, Vec<ProjectRepository>)> = Vec::new();
+    for repository in found {
+        let common = common_dir(Path::new(&repository.root));
+        let main = common.parent().filter(|_| common.ends_with(".git"));
+        let project = (main.and_then(Path::file_name)).map_or_else(
+            || repository.name.clone(),
+            |name| name.to_string_lossy().into(),
+        );
+        let row = ProjectRepository {
             live_agent: agents.contains(&repository.root),
             attention: attention.contains(&repository.root),
+            project,
+            copies: Vec::new(),
             repository,
+        };
+        match groups.iter_mut().find(|(known, _)| *known == common) {
+            Some((_, rows)) => rows.push(row),
+            None => groups.push((common, vec![row])),
+        }
+    }
+    // What asks for the person comes first, then agents, open shells and the latest work.
+    let mut repositories: Vec<_> = (groups.into_iter())
+        .map(|(common, mut rows)| {
+            // Keep the source ordering within each priority band.
+            rows.sort_by_key(|row| (!row.attention, !row.live_agent));
+            let quiet = !rows[0].attention;
+            let alone = !rows.iter().any(|row| row.live_agent);
+            let closed = !(rows.iter()).any(|row| row.repository.source == Source::Live);
+            let mut first = rows.remove(0);
+            first.copies = rows;
+            ((quiet, alone, closed, Reverse(last_work(&common))), first)
         })
         .collect();
-    // Keep the source ordering within each priority band.
-    repositories.sort_by_key(|row| (!row.attention, !row.live_agent));
+    repositories.sort_by_key(|(order, _)| *order);
+    let repositories = repositories.into_iter().map(|(_, row)| row).collect();
     Projects {
         repositories,
         attention_partial,
         inventory_partial: inventory_partial || sources_partial,
     }
+}
+
+/// The Git folder that all working copies of a repository share, read without starting Git.
+/// A checkout that says none is a repository of its own.
+fn common_dir(root: &Path) -> PathBuf {
+    let text = |path: &Path| {
+        let small = fs::metadata(path).is_ok_and(|info| info.is_file() && info.len() <= 8192);
+        small.then(|| fs::read_to_string(path).ok()).flatten()
+    };
+    let dot = root.join(".git");
+    let common = if dot.is_dir() {
+        Some(dot.clone())
+    } else {
+        text(&dot).and_then(|link| {
+            let own = root.join(link.strip_prefix("gitdir: ")?.trim_end_matches('\n'));
+            let common = text(&own.join("commondir"));
+            Some(common.map_or(own.clone(), |path| own.join(path.trim_end_matches('\n'))))
+        })
+    };
+    common
+        .and_then(|path| path.canonicalize().ok())
+        .unwrap_or(dot)
+}
+
+/// When someone last committed, switched branches or the like in any working copy of a
+/// repository, also in one that is not listed. Git writes these moments to its logs.
+fn last_work(common: &Path) -> Option<SystemTime> {
+    let moved = |dir: &Path| {
+        let time = |name: &str| fs::metadata(dir.join(name)).ok()?.modified().ok();
+        time("logs/HEAD").or_else(|| time("HEAD"))
+    };
+    let copies = fs::read_dir(common.join("worktrees"));
+    (copies.into_iter().flatten().take(WORKSPACE_ENTRIES))
+        .filter_map(|copy| moved(&copy.ok()?.path()))
+        .chain(moved(common))
+        .max()
+}
+
+#[derive(Serialize, Deserialize)]
+struct LastGraph {
+    root: String,
+}
+
+/// Keep the checkout that Git Graph shows, for when the shell is not in one.
+pub fn remember_graph(data: &Path, root: &str) -> Result<()> {
+    save_json(&data.join(LAST_GRAPH), &LastGraph { root: root.into() })
+}
+
+/// The checkout that Git Graph showed last, if it is still one.
+pub fn last_graph(data: &Path) -> Option<String> {
+    let bytes = read_optional(&data.join(LAST_GRAPH), 8192).ok()??;
+    let last: LastGraph = serde_json::from_slice(&bytes).ok()?;
+    let root = Path::new(&last.root);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    (root.is_absolute() && resolve_worktree_by(root, deadline).ok()? == last.root)
+        .then_some(last.root)
 }
 
 /// Repositories in order of relevance: live shells first (in the order given,
@@ -372,6 +484,82 @@ mod tests {
     }
 
     #[test]
+    fn projects_has_one_row_for_a_repository_and_the_latest_work_first() {
+        let fixture = Fixture::new();
+        let data = fixture.data();
+        fs::create_dir(fixture.0.join(".toimija")).unwrap();
+        fs::write(fixture.0.join(".toimija/workspace.yaml"), "").unwrap();
+        let old = fixture.repository("a-old", true);
+        let main = fixture.repository("b-main", true);
+        let fresh = fixture.repository("c-fresh", true);
+        let add = |path: &Path| {
+            let status = Command::new("/usr/bin/git")
+                .args(["-C", &main, "worktree", "add", "-q", "--detach"])
+                .arg(path)
+                .status();
+            assert!(status.unwrap().success());
+            path.to_string_lossy().into_owned()
+        };
+        let copy = add(&fixture.0.join(".b-copy"));
+        // Nobody lists this one, but work in it counts for its repository.
+        let hidden = add(&fixture.0.join("elsewhere/deep"));
+        let worked = |log: String, seconds: u64| {
+            let log = fs::File::options().append(true).open(log).unwrap();
+            let time = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+            log.set_modified(time).unwrap();
+        };
+        worked(format!("{old}/.git/logs/HEAD"), 10);
+        worked(format!("{main}/.git/logs/HEAD"), 20);
+        let link = fs::read_to_string(format!("{copy}/.git")).unwrap();
+        let own = link.trim_end().strip_prefix("gitdir: ").unwrap();
+        worked(format!("{own}/logs/HEAD"), 20);
+        worked(format!("{main}/.git/worktrees/deep/logs/HEAD"), 40);
+        worked(format!("{fresh}/.git/logs/HEAD"), 30);
+        let rows = |report: &Projects| -> Vec<_> {
+            let row = |row: &ProjectRepository| {
+                let copies = row.copies.iter().map(|copy| copy.repository.root.clone());
+                (
+                    row.project.clone(),
+                    row.repository.root.clone(),
+                    copies.collect::<Vec<_>>(),
+                )
+            };
+            report.repositories.iter().map(row).collect()
+        };
+
+        let report = projects(&data, Some(&fixture.0), &[], &[]);
+        let fresh_row = ("c-fresh".to_owned(), fresh.clone(), vec![]);
+        let old_row = ("a-old".to_owned(), old.clone(), vec![]);
+        let main_row = ("b-main".to_owned(), main.clone(), vec![copy.clone()]);
+        assert_eq!(
+            rows(&report),
+            [main_row, fresh_row.clone(), old_row.clone()]
+        );
+        let flat = report.flat();
+        let roots: Vec<_> = (flat.repositories.iter())
+            .map(|row| &row.repository.root)
+            .collect();
+        assert_eq!(roots, [&main, &copy, &fresh, &old]);
+
+        // A shell in a copy, or an agent, brings that copy to the front under the same name.
+        let report = projects(
+            &data,
+            Some(&fixture.0),
+            &[old, copy.clone()],
+            std::slice::from_ref(&copy),
+        );
+        let copy_row = ("b-main".to_owned(), copy, vec![main.clone()]);
+        assert_eq!(rows(&report), [copy_row, old_row, fresh_row]);
+
+        // The last graph is kept while its checkout is there.
+        assert_eq!(last_graph(&data), None);
+        remember_graph(&data, &hidden).unwrap();
+        assert_eq!(last_graph(&data).as_ref(), Some(&hidden));
+        fs::remove_dir_all(&hidden).unwrap();
+        assert_eq!(last_graph(&data), None);
+    }
+
+    #[test]
     fn projects_keeps_a_checkout_distinct_from_its_newline_prefix() {
         let fixture = Fixture::new();
         let data = fixture.data();
@@ -381,7 +569,7 @@ mod tests {
         fs::write(fixture.0.join(".toimija/workspace.yaml"), "").unwrap();
 
         let report = projects(&data, Some(&fixture.0), &[], &[]);
-        let targets: Vec<_> = report
+        let mut targets: Vec<_> = report
             .repositories
             .iter()
             .map(|row| {
@@ -391,6 +579,7 @@ mod tests {
                 )
             })
             .collect();
+        targets.sort_unstable();
         assert_eq!(
             targets,
             [

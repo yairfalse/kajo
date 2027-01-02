@@ -180,7 +180,7 @@ extension KajoApp {
         try await waitFor("shell focus after the ordinary chooser") { window.firstResponder === origin.surface }
         model.probeOpenGitGraph()
         try await waitFor("Projects") {
-            model.graph?.mode == .projects && model.graphProjects?.repositories.map(\.repository.root) == [alpha, beta]
+            model.graph?.mode == .projects && model.graphProjects.map { Set($0.repositories.map(\.repository.root)) } == [alpha, beta]
         }
         guard !model.paletteVisible, window.firstResponder === origin.surface else {
             throw KajoError("Projects took the keyboard from the workspace shell.")

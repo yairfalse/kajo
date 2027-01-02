@@ -934,12 +934,16 @@ pub(crate) fn dispatch(call: Call) -> Result<Value> {
             &live,
         ))?,
         Call::Projects { path, live, agents } => {
-            serde_json::to_value(crate::repositories::projects(
-                &crate::Locations::resolve()?.data,
-                path.as_deref().map(Path::new),
-                &live,
-                &agents,
-            ))?
+            // The Mac draws a row for each checkout still.
+            serde_json::to_value(
+                crate::repositories::projects(
+                    &crate::Locations::resolve()?.data,
+                    path.as_deref().map(Path::new),
+                    &live,
+                    &agents,
+                )
+                .flat(),
+            )?
         }
         Call::Plugins {} => {
             // The desktop keeps each plugin's revision and runs its commands

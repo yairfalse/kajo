@@ -32,11 +32,17 @@ While a local directory is outside Git, the graph retries periodically
 so initializing a checkout works without changing directories.
 Automatic following applies only to the shipped History command.
 
-Outside a checkout, open **Projects** in place. It searches live shells,
+Outside a checkout, Git Graph on Linux keeps the graph it showed last, also the next time
+Kajo starts. The line above it names the repository. It follows the shell again once that
+enters a checkout. If there is no last graph, and always on macOS, **Projects** opens in
+place; its button is above every graph. It searches live shells,
 saved and recent workspaces, and Workshop registrations. In a Toimija
 workspace it also includes immediate Git checkout folders (no recursive
 scan or Toimija executable required). Local outstanding attention and
-agents started by Kajo appear first; these marks don't claim to cover
+agents started by Kajo appear first, then repositories with an open shell, then those
+someone worked in last, as Git's own logs tell. Work in any working copy of a repository
+counts. On Linux a repository has one row, and its other known working copies are folded
+under it, as one graph shows the branches of all. The marks don't claim to cover
 GitHub reviews or agents started elsewhere. Projects shows when it sampled
 that activity. **Refresh** checks the shell's checkout again and updates the
 snapshot if Projects stays open. Choosing a graph or a worktree
