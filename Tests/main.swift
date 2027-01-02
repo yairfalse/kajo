@@ -251,7 +251,9 @@ func verifyDeckModel(in dir: URL) throws {
     let closed = try DeckModel.close(owner)
     try require(closed.view.tabs.first?.owner == split && closed.view.tabs.first?.name == "Release",
                 "Closing the first pane did not promote the split in place")
-    view = try DeckModel.finished(third)
+    let stays = try DeckModel.ended(third, code: nil, ran: 60)
+    view = stays.view
+    try require(!stays.result, "A pane that a signal ended was to close")
     try require(view.panes.first { $0.id == third }?.finished == true, "A finished pane was not marked")
     print("PASS deck model: opening, splitting, naming, attention, focus, layouts and closing come from the core")
 }

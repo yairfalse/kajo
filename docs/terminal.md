@@ -35,7 +35,7 @@ A dash means it is missing.
 | Select more than one screen | Yes | Yes, but not in a hosted shell | Yes | Yes | Yes |
 | Find | Yes | Yes | Yes | Yes | Yes |
 | Scroll bar | Yes | Yes, but not in a hosted shell | — | Yes | Yes |
-| After the shell ends: scroll, search, select, copy | Yes | Yes, but a hosted shell keeps only its last screen | Yes | Yes | Only its last screen |
+| After the shell ends, in a tab that stays: scroll, search, select, copy | Yes | Yes, but a hosted shell keeps only its last screen | Yes | Yes | Only its last screen |
 | Open a web address | — | Yes, but not in a hosted shell | — | Yes | — |
 | Mouse in programs | Yes | Yes | Yes | Yes | Yes |
 | Option or Alt as Meta | Yes | Yes, except where Option types an ASCII character | Yes | Yes | Yes |
@@ -413,9 +413,9 @@ The Ghostty build also has **New Lasting Shell**. Its program keeps running
 when you close the tab or Kajo, and when Kajo crashes. **Open Lasting Shell**
 lists the ones still there and opens one with its screen as it is now. Kajo
 says when it starts if any are waiting. Closing Kajo does not ask about them,
-because it does not end them. To end one, exit its shell; the tab keeps the
-last screen and Kajo clears the rest away. `kajo terminal stop HANDLE` ends one
-from outside.
+because it does not end them. To end one, exit its shell: its tab closes, and Kajo
+clears the rest away. `kajo terminal stop HANDLE` ends one from outside. One that
+ended while no tab showed it is still in the list, to read its last screen.
 
 `kajo-host` beside the app owns these shells, one process each, in the same
 catalogue as `kajo terminal`: every profile sees the same list. They do not

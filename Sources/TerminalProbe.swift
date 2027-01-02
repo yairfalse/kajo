@@ -376,7 +376,7 @@ extension KajoApp {
                 deck.stopAll()
                 exit(1)
             }
-            second.terminal.send(txt: "exit\r")
+            second.terminal.send(txt: "kill -9 $$\r")
             guard await waitFor({ second.finished }), pressCommand("w", code: 13),
                   model.terminals.sessions.count == 1, model.terminals.active === session,
                   await waitFor({ window.firstResponder === view }) else {
@@ -490,7 +490,7 @@ extension KajoApp {
             let survivingPID = surviving.terminal.process.shellPid
             deck.focusOtherPane()
             view.send(txt: "exit\r")
-            guard await waitFor({ session.finished }), pressCommand("w", code: 13),
+            guard await waitFor({ session.finished }),
                   await waitFor({ window.firstResponder === surviving.terminal }),
                   deck.tabs.first === surviving, deck.tabs.last === last,
                   deck.customTabName(for: surviving) == "Release notes",

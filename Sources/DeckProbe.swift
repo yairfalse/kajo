@@ -5,9 +5,9 @@ import SwiftTerm
 
 /// `kajo --deck-probe`: what the window does with the core's deck that the
 /// other probes do not cover. Find closes and its match clears when a new
-/// pane, a split or Next Attention moves focus; a pane that sets a title and
-/// exits stays ended; a saved layout leaves ended panes out and keeps a live
-/// split; Return names each pane's place in a split; the workspace picker
+/// pane, a split or Next Attention moves focus; leaving a shell closes its
+/// pane, and one that sets a title and is killed stays ended; a saved layout
+/// leaves ended panes out and keeps a live split; Return names each pane's place in a split; the workspace picker
 /// lists live workspaces most recent first; a hidden tab gives back its
 /// drawing buffers; the Dock icon counts the tabs that wait; a large window
 /// gives its shell the whole grid. Never activates Kajo: it posts the notifications AppKit sends when you leave and return.
@@ -98,9 +98,22 @@ extension KajoApp {
             guard let session = deck.active else { throw KajoError("The new shell did not become active.") }
             return session
         }
+        /// A signal ends the shell, so its pane stays.
         func end(_ session: TerminalSession) async throws {
-            session.probeType("exit\r")
-            try await waitFor("a shell to end") { session.finished }
+            session.probeType("kill -9 $$\r")
+            try await waitFor("a shell to end") {
+                deck.view.panes.first { $0.id == session.paneID }?.finished == true
+            }
+        }
+        /// `exit` after a command that failed, so the shell passes on that command's code.
+        func leave(_ session: TerminalSession) async throws {
+            try await waitFor("the shell to be past its start") {
+                session.processStartedAt.map { Date().timeIntervalSince($0) > 2.1 } == true
+            }
+            session.probeType("false\rexit\r")
+            try await waitFor("the pane of a shell you left to close") {
+                !deck.view.panes.contains { $0.id == session.paneID }
+            }
         }
 
         func dockCount(_ expected: String?, _ when: String) throws {
@@ -276,7 +289,46 @@ extension KajoApp {
         window.orderFrontRegardless()
         print("PASS Kajo.app: the Dock icon counts the tabs that wait, the open one too while another app is in front or the window is minimized.")
 
-        // A pane that sets a title and exits stays ended, whichever news arrives last.
+        // Leaving a shell closes its pane. The keyboard moves only if that pane had it.
+        let base = deck.sessions.count
+        let stays = try openShell(try folder("leave/stays"), workspace: try folder("leave"))
+        try await started(stays)
+        let side = try openShell(try folder("leave/side"), workspace: stays.workspaceKey, split: true)
+        try await started(side)
+        try await waitFor("the split to have the keyboard") { window.firstResponder === side.surface }
+        try await leave(side)
+        guard deck.active === stays, deck.visiblePanes.count == 1 else {
+            throw KajoError("Leaving the shell of a split did not give the tab to the other pane.")
+        }
+        try await waitFor("the other pane to take the keyboard") { window.firstResponder === stays.surface }
+        let hidden = try openShell(try folder("leave/hidden"), workspace: stays.workspaceKey)
+        try await started(hidden)
+        hidden.probeType("sleep 3; exit\r")
+        deck.activate(stays)
+        deck.focus()
+        try await waitFor("a tab out of sight to close") { !deck.sessions.contains { $0 === hidden } }
+        guard deck.active === stays, window.firstResponder === stays.surface, deck.sessions.count == base + 1 else {
+            throw KajoError("A tab that closed out of sight moved the focus.")
+        }
+        // Someone typing in the palette goes on typing there when the tab behind it closes.
+        let front = try openShell(try folder("leave/front"), workspace: stays.workspaceKey)
+        try await started(front)
+        front.probeType("sleep 3; exit\r")
+        try press("k", code: 40)
+        try await waitFor("the palette to have the keyboard") { window.firstResponder is NSTextView }
+        try await waitFor("the tab behind the palette to close") { !deck.sessions.contains { $0 === front } }
+        try await waitFor("the next tab to be in the window") { stays.surface.window === window }
+        try await Task.sleep(for: .milliseconds(300))
+        guard deck.active === stays, model.paletteVisible, window.firstResponder is NSTextView else {
+            throw KajoError("A tab that closed behind the palette took the keyboard from it.")
+        }
+        model.paletteVisible = false
+        try await waitFor("the shell to have the keyboard after the palette") { window.firstResponder === stays.surface }
+        try await leave(stays)
+        guard deck.sessions.count == base else { throw KajoError("Shells you left are still open.") }
+        print("PASS Kajo.app: leaving a shell closes its tab or split, and takes the keyboard from nothing else.")
+
+        // A pane whose shell a signal ends stays ended, whichever news arrives last.
         let ending = try openShell(try folder("ending"), workspace: try folder("ending"))
         try await started(ending)
         ending.probeType("printf '\\033]2;live title\\007'\r")
@@ -284,7 +336,7 @@ extension KajoApp {
         guard let running = deck.view.panes.first(where: { $0.id == ending.paneID }), !running.finished else {
             throw KajoError("The deck did not report the new pane as running.")
         }
-        ending.probeType("printf '\\033]0;bye\\007'; exit\r")
+        ending.probeType("printf '\\033]0;bye\\007'; kill -9 $$\r")
         try await waitFor("the titled shell to end") { ending.finished }
         // A view sent before the deck heard of the exit still says running.
         ending.update(from: running)
@@ -299,7 +351,7 @@ extension KajoApp {
         guard deck.view.panes.first(where: { $0.id == ending.paneID })?.finished == true else {
             throw KajoError("The deck did not record the ended pane.")
         }
-        print("PASS Kajo.app: a pane that sets a title and exits stays ended.")
+        print("PASS Kajo.app: a pane that sets a title and is killed stays, as ended.")
 
         // A saved layout leaves ended panes out; a tab whose first pane ended keeps its live split.
         let root = try folder("workspace")

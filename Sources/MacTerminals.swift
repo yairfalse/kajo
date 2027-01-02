@@ -209,8 +209,8 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     var onTitle: ((String) -> Void)?
     /// The terminal bell rang.
     var onBell: (() -> Void)?
-    /// The process ended or never started.
-    var onFinished: (() -> Void)?
+    /// The process ended, with this code unless a signal ended it, or never started.
+    var onFinished: ((UInt8?) -> Void)?
     @Published var failure: String?
     @Published private(set) var hasOutput = false
     /// SwiftTerm records the first parse; the native launch probe records
@@ -398,15 +398,14 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
         finished = true
         pending = nil
         attentionReceipt = nil
-        onFinished?()
-        if observed && !explicitlyStopped {
-            onNaturalExit?(workspaceKey, exitCode.flatMap { UInt8(exactly: $0) })
-        }
+        let code = exitCode.flatMap { UInt8(exactly: $0) }
+        onFinished?(code)
+        if observed && !explicitlyStopped { onNaturalExit?(workspaceKey, code) }
     }
     func processFailedToStart(source: TerminalView, error: LocalProcessError) {
         failure = "Could not start terminal process: \(error)"
         finished = true
-        onFinished?()
+        onFinished?(nil)
     }
 }
 
@@ -441,6 +440,9 @@ final class TerminalDeck: ObservableObject {
         }
     }
     private var selectedFindMatch = false
+    /// The pane in sight only because another one ended while you typed outside the
+    /// terminals, as in the palette. It leaves the keyboard there until you go to it.
+    private weak var uninvited: TerminalSession?
     var onNaturalExit: ((String, UInt8?) -> Void)?
 
     /// Every pane, tab by tab: each tab's first pane, then its split.
@@ -573,14 +575,16 @@ final class TerminalDeck: ObservableObject {
                 if let view = self.deck({ try DeckModel.bell(session.paneID) }) { self.show(view) }
             }
         }
-        session.onFinished = { [weak self, weak session] in
+        session.onFinished = { [weak self, weak session] code in
+            let ran = session?.processStartedAt.map { Date().timeIntervalSince($0) } ?? 0
             DispatchQueue.main.async {
-                guard let self, let session, self.byPane[session.paneID] === session else { return }
-                if let view = self.deck({ try DeckModel.finished(session.paneID) }) { self.show(view) }
+                guard let self, let session, self.byPane[session.paneID] === session,
+                      let ended = self.deck({ try DeckModel.ended(session.paneID, code: code, ran: ran) }) else { return }
+                if ended.result { self.closeEnded(session) } else { self.show(ended.view) }
             }
         }
         let shouldFocus = { [weak self, weak session] in
-            self?.active === session
+            self?.active === session && self?.uninvited !== session
         }
         let clicked = { [weak self, weak session] in
             guard let self, let session else { return }
@@ -614,6 +618,7 @@ final class TerminalDeck: ObservableObject {
     }
 
     func activate(_ session: TerminalSession) {
+        uninvited = nil
         guard active !== session, byPane[session.paneID] === session else { return }
         dismissFind(restoreFocus: false)
         if let view = deck({ try DeckModel.activate(session.paneID) }) { show(view) }
@@ -853,7 +858,10 @@ final class TerminalDeck: ObservableObject {
         focus()
     }
 
-    func focus() { if let view = active?.surface { view.window?.makeFirstResponder(view) } }
+    func focus() {
+        uninvited = nil
+        if let view = active?.surface { view.window?.makeFirstResponder(view) }
+    }
 
     func zoom(_ step: Int?) {
 #if KAJO_NATIVE
@@ -920,6 +928,16 @@ final class TerminalDeck: ObservableObject {
         session.stop()
         byPane.removeValue(forKey: session.paneID)
         show(closed.view)
+    }
+
+    /// Close a pane whose program ended. The next pane takes the keyboard only from it.
+    private func closeEnded(_ session: TerminalSession) {
+        let window = session.surface.window ?? active?.surface.window
+        let keys = window?.firstResponder
+        let finding = findVisible && active === session
+        let here = finding || keys == nil || keys === window || byPane.values.contains { $0.surface === keys }
+        close(session)
+        if here { focus() } else { uninvited = active }
     }
 
     func stopAll() {

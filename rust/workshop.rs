@@ -14,7 +14,7 @@ use crate::return_pane;
 use crate::terminal::Deck;
 use crate::terminal_find::FindBar;
 use crate::terminal_settings;
-use crate::ui::{choose_path, mark_active_pane, safe, style_window, Instrument};
+use crate::ui::{choose_path, mark_active_pane, offer_new_shell, safe, style_window, Instrument};
 use crate::workshop_panel::{refresh_projects, refresh_worktrees, Panel};
 use crate::workspace_navigation::Navigator;
 use crate::workspace_state::State;
@@ -144,6 +144,7 @@ fn chrome(
     surface.set_child(Some(&deck.widget));
     let find_bar = FindBar::install(&surface, &deck.widget);
     let pane_bar = mark_active_pane(&surface, &deck);
+    offer_new_shell(&surface, &deck.widget);
     panel.layout.set_visible(false);
     root.append(&panel.beside(&surface));
     let header = gtk::HeaderBar::new();

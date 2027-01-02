@@ -22,6 +22,44 @@ pub(crate) fn style_window(
     Rc::new(look)
 }
 
+/// When the last tab closes, a button that opens one takes its place, and the keyboard
+/// unless that was outside the terminals.
+pub(crate) fn offer_new_shell(surface: &gtk::Overlay, tabs: &gtk::Notebook) {
+    let button = gtk::Button::with_label("New Shell");
+    button.add_css_class("kajo-action");
+    button.set_halign(gtk::Align::Center);
+    button.set_valign(gtk::Align::Center);
+    button.set_action_name(Some("win.builtin.new-shell"));
+    button.set_visible(false);
+    surface.add_overlay(&button);
+    tabs.connect_page_added({
+        let button = button.downgrade();
+        move |_, _, _| {
+            if let Some(button) = button.upgrade() {
+                button.set_visible(false);
+            }
+        }
+    });
+    let (surface, button) = (surface.downgrade(), button.downgrade());
+    tabs.connect_page_removed(move |tabs, _, _| {
+        let (Some(surface), Some(button)) = (surface.upgrade(), button.upgrade()) else {
+            return;
+        };
+        if tabs.n_pages() > 0 {
+            return;
+        }
+        button.set_visible(true);
+        let focus = tabs
+            .root()
+            .and_downcast::<gtk::Window>()
+            .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window));
+        // A VTE terminal that just left the window can still be its focus.
+        if focus.is_none_or(|focus| focus.root().is_none() || focus.is_ancestor(&surface)) {
+            button.grab_focus();
+        }
+    });
+}
+
 /// When a tab is split, a 2px focus bar marks the active pane. The bar is
 /// an overlay, so it never changes a terminal's grid.
 pub(crate) fn mark_active_pane(surface: &gtk::Overlay, deck: &Deck) -> Rc<dyn Fn()> {

@@ -357,8 +357,12 @@ pub(crate) enum DeckCall {
         pane: PaneId,
     },
     CloseAll {},
-    Finished {
+    /// The pane's program is gone. The result says whether the app closes the pane.
+    Ended {
         pane: PaneId,
+        /// None after a signal, or when nobody saw how it ended.
+        code: Option<u8>,
+        ran_ms: u64,
     },
     Cycle {
         forward: bool,
@@ -687,9 +691,8 @@ fn drive(call: DeckCall) -> Result<Value> {
             deck.close_all();
             Value::Null
         }
-        DeckCall::Finished { pane } => {
-            deck.finished(pane);
-            Value::Null
+        DeckCall::Ended { pane, code, ran_ms } => {
+            json!(deck.ended(pane, code, Duration::from_millis(ran_ms)))
         }
         DeckCall::Cycle { forward } => json!(deck.cycle(forward)),
         DeckCall::MoveTab { offset } => json!(deck.move_tab(offset)),

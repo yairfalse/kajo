@@ -40,6 +40,11 @@ On macOS, click the pane you want to close, then click **Close Pane** in the
 title bar. On Linux, click the close button beside that pane’s title.
 Choose **Split Terminal Below** in the palette for stacked panes.
 
+Leaving a shell, with `exit` or **Ctrl+D**, closes its pane too, and with its last pane
+the tab. An agent's pane closes when the agent ends without an error. A pane stays,
+marked as ended, when what it shows may say why: an agent ended with an error, a signal
+ended the program, or the shell failed within two seconds of its start.
+
 The palette also opens a shell in a folder of your choice, switches to
 registered worktrees, opens **Terminal Settings**, and shows **Return**
 for the active workspace. [Return](return.md) uses the original workspace
