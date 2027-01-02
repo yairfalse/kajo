@@ -1906,7 +1906,7 @@ fn a_ghostty_shell_takes_keys_beside_a_vte_tab_and_reports_its_directory_title_a
     keys(&["key", "ctrl+0"]);
     assert_eq!(grid("grid-reset"), before);
 
-    // Its exit is recorded, and closing it then needs no confirmation.
+    // Its exit is recorded, and its tab closes by itself.
     send("exit 7");
     wait_for("the recorded exit", || {
         kajo::context::snapshot(&data, home.to_str().unwrap())
@@ -1916,7 +1916,7 @@ fn a_ghostty_shell_takes_keys_beside_a_vte_tab_and_reports_its_directory_title_a
             .any(|record| record.kind == kajo::context::RecordKind::TerminalExit)
             .then_some(())
     });
-    keys(&["key", "ctrl+shift+w"]);
+    // The tab beside it has the keyboard.
     await_answer(&fixture.0, "ctrl+g");
     assert_ne!(engine("last"), "ghostty truecolor Kajo 32");
 }

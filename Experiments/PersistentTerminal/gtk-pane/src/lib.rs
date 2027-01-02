@@ -4366,13 +4366,15 @@ fn check_links() {
     let heard = events.clone();
     let words = Rc::new(RefCell::new(Vec::new()));
     let asked = words.clone();
-    let pane = Pane::open(Source::Shell(cmd), Look::default(), move |event| {
-        match event {
+    let pane = Pane::open(
+        Source::Shell(cmd),
+        Look::default(),
+        move |event| match event {
             Event::Open(target) => heard.borrow_mut().push(target),
             Event::Word(word) => asked.borrow_mut().push(word),
             _ => (),
-        }
-    })
+        },
+    )
     .unwrap();
     let window = gtk::Window::builder()
         .title("KajoLinks")
@@ -4473,7 +4475,9 @@ fn check_links() {
     assert_eq!(told().as_deref(), Some("/home/see.txt"));
     assert_eq!(link().unwrap().at, [(0, 0), (0, 2)]);
     pointer("click 1");
-    pump("no file opened", &|| events.borrow().last().unwrap() == "/home/see.txt");
+    pump("no file opened", &|| {
+        events.borrow().last().unwrap() == "/home/see.txt"
+    });
     events.borrow_mut().pop();
     pointer("keyup ctrl");
     pump("the file stays", &|| link().is_none());

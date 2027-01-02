@@ -20,7 +20,7 @@ use std::{
     env,
     path::{Path, PathBuf},
     rc::Rc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use vte::prelude::*;
 
@@ -37,6 +37,9 @@ pub struct Deck {
     on_appearance: Appearance,
     preferences: Rc<RefCell<Preferences>>,
     notices: Rc<RefCell<Notices>>,
+    /// A pane comes into sight only because another one ended, while you type outside the
+    /// terminals, as in the side panel: it leaves the keyboard there.
+    quiet: Rc<Cell<bool>>,
 }
 
 /// What the status line says about one pane, for as long as that is the open one. What others
@@ -160,6 +163,8 @@ struct Run {
     child_pid: Rc<Cell<Option<i32>>>,
     launcher: Rc<Cell<Option<(i32, u64)>>>,
     status: glib::WeakRef<gtk::Label>,
+    /// When its program was started.
+    since: Instant,
 }
 
 /// A saved workspace resolved off the GTK thread: the shared layout, and
@@ -243,6 +248,7 @@ impl Deck {
             on_appearance: Rc::default(),
             preferences: Rc::new(RefCell::new(preferences)),
             notices: Rc::default(),
+            quiet: Rc::default(),
         };
         // Showing a tab focuses the pane last focused in it, once it is drawn.
         deck.widget.connect_switch_page({
@@ -312,6 +318,7 @@ impl Deck {
             on_appearance: Rc::downgrade(&self.on_appearance),
             preferences: Rc::downgrade(&self.preferences),
             notices: Rc::downgrade(&self.notices),
+            quiet: Rc::downgrade(&self.quiet),
         }
     }
 
@@ -683,6 +690,7 @@ impl Deck {
             child_pid: Rc::default(),
             launcher: Rc::default(),
             status: status.downgrade(),
+            since: Instant::now(),
         };
         let (child_pid, launcher) = (run.child_pid.clone(), run.launcher.clone());
         #[cfg(feature = "ghostty-pane")]
@@ -901,6 +909,7 @@ impl Deck {
             child_pid,
             launcher,
             status,
+            since,
         } = run;
         terminal.connect_window_title_changed({
             let deck = self.downgrade();
@@ -926,7 +935,7 @@ impl Deck {
                     let code = libc::WIFEXITED(status)
                         .then(|| libc::WEXITSTATUS(status))
                         .and_then(|code| u8::try_from(code).ok());
-                    deck.exited(id, &workspace, code);
+                    deck.exited(id, &workspace, code, since);
                 }
             }
         });
@@ -1087,7 +1096,7 @@ impl Deck {
                 }
                 Event::Title(title) => deck.titled(id, &title),
                 Event::Bell => deck.rang(id),
-                Event::Exited(code) => deck.exited(id, &run.workspace, code),
+                Event::Exited(code) => deck.exited(id, &run.workspace, code, run.since),
                 Event::Finished => {
                     let started = run.child_pid.get().is_some();
                     let live = deck
@@ -1096,7 +1105,7 @@ impl Deck {
                         .pane(id)
                         .is_some_and(|pane| !pane.finished);
                     if live && started {
-                        deck.exited(id, &run.workspace, None);
+                        deck.exited(id, &run.workspace, None, run.since);
                     } else if live {
                         deck.model.borrow_mut().failed(id);
                         deck.render();
@@ -1144,7 +1153,8 @@ impl Deck {
         use kajo_gtk_pane::{Event, Pane, Source};
         let deck = self.downgrade();
         let id = run.id;
-        let connected = Cell::new(false);
+        // When its screen was first here.
+        let joined = Cell::new(None);
         let source = Source::Attached(handle.clone());
         let look = terminal_settings::look(&self.preferences.borrow());
         let pane = Pane::open(source, look, move |event| {
@@ -1160,11 +1170,11 @@ impl Deck {
             };
             match event {
                 Event::Hosted => {
-                    connected.set(true);
+                    joined.set(joined.get().or_else(|| Some(Instant::now())));
                     notice("");
                 }
                 Event::ReadOnly => {
-                    connected.set(true);
+                    joined.set(joined.get().or_else(|| Some(Instant::now())));
                     notice("Another device or window has control. Press Enter twice to take over.");
                 }
                 Event::Again => notice("Press Enter once more to take over."),
@@ -1173,10 +1183,12 @@ impl Deck {
                     "Your last input may have arrived only in part. Check the line, then press Enter twice to go on.",
                 ),
                 Event::Ended => {
-                    connected.set(true);
                     notice("");
-                    deck.exited(id, &run.workspace, None);
-                    // The tab keeps the last screen, so the host need not.
+                    // One that had ended before was opened to read its last screen.
+                    let since = joined.get().unwrap_or_else(Instant::now);
+                    joined.set(Some(since));
+                    deck.exited(id, &run.workspace, None, since);
+                    // The tab closes, or keeps the last screen: the host need not.
                     let handle = handle.clone();
                     std::thread::spawn(move || {
                         let _ = kajo::lasting::host()
@@ -1199,7 +1211,7 @@ impl Deck {
                         deck.model.borrow_mut().failed(id);
                         deck.render();
                         if let Some(status) = run.status.upgrade() {
-                            status.set_text(if connected.get() {
+                            status.set_text(if joined.get().is_some() {
                                 "Lost the lasting shell. It may still be running: try Open Lasting Shell."
                             } else {
                                 "Could not open the lasting shell."
@@ -1300,7 +1312,8 @@ impl Deck {
         }
     }
 
-    fn exited(&self, id: PaneId, workspace: &str, code: Option<u8>) {
+    /// A program ended that started at `since`. The model decides whether its pane closes.
+    fn exited(&self, id: PaneId, workspace: &str, code: Option<u8>, since: Instant) {
         let observed = self
             .model
             .borrow()
@@ -1310,8 +1323,18 @@ impl Deck {
             pane.launcher.set(None);
             pane.child_pid.set(None);
         }
-        self.model.borrow_mut().finished(id);
-        self.render();
+        let closes = self.model.borrow_mut().ended(id, code, since.elapsed());
+        if closes {
+            // A pane must not be dropped inside its own callback.
+            let deck = self.downgrade();
+            glib::idle_add_local_once(move || {
+                if let Some(deck) = deck.upgrade() {
+                    deck.close_ended(id);
+                }
+            });
+        } else {
+            self.render();
+        }
         if observed {
             if let Some(report) = self.on_exit.borrow().as_ref() {
                 report(workspace, code);
@@ -1326,6 +1349,24 @@ impl Deck {
             .find(|pane| pane.id == id)?
             .close
             .upgrade()
+    }
+
+    /// Close a pane whose program ended. The next pane takes the keyboard only from it.
+    fn close_ended(&self, id: PaneId) {
+        let window = self.widget.root().and_downcast::<gtk::Window>();
+        let focus = window.and_then(|window| gtk::prelude::GtkWindowExt::focus(&window));
+        let here = focus.is_none_or(|focus| {
+            // The find bar lies over the panes, beside the notebook, and goes with its pane.
+            let over = self.active_id() == Some(id)
+                && (self.widget.parent()).is_none_or(|panes| focus.is_ancestor(&panes));
+            // The other half of a split can lose the keyboard when it moves over.
+            over || self.pane_around(&focus).is_some()
+        });
+        self.quiet.set(!here);
+        self.close_pane(id);
+        // After the switch to the next tab, which offers it the keyboard when idle.
+        let quiet = self.quiet.clone();
+        glib::idle_add_local_once(move || quiet.set(false));
     }
 
     /// Remove a pane: the model decides which pane takes focus, and the
@@ -1537,10 +1578,13 @@ impl Deck {
         };
         self.model.borrow_mut().activate(id);
         self.widget.set_current_page(Some(index));
-        if let Some(window) = self.widget.root().and_downcast::<gtk::Window>() {
-            gtk::prelude::GtkWindowExt::set_focus(&window, Some(&screen::focus_target(terminal)));
+        if !self.quiet.get() {
+            if let Some(window) = self.widget.root().and_downcast::<gtk::Window>() {
+                let target = screen::focus_target(terminal);
+                gtk::prelude::GtkWindowExt::set_focus(&window, Some(&target));
+            }
+            screen::focus_target(terminal).grab_focus();
         }
-        screen::focus_target(terminal).grab_focus();
         self.render();
         true
     }
@@ -1594,7 +1638,7 @@ impl Deck {
     /// The pane gets the keyboard, unless the palette has it.
     fn offer_keyboard(&self, terminal: &gtk::Widget) {
         let window = self.widget.root().and_downcast::<gtk::Window>();
-        if !window.is_some_and(|window| palette_has_focus(&window)) {
+        if !self.quiet.get() && !window.is_some_and(|window| palette_has_focus(&window)) {
             screen::focus_target(terminal).grab_focus();
         }
     }
@@ -1902,6 +1946,7 @@ struct WeakDeck {
     on_appearance: std::rc::Weak<Slot<AppearanceFn>>,
     preferences: std::rc::Weak<RefCell<Preferences>>,
     notices: std::rc::Weak<RefCell<Notices>>,
+    quiet: std::rc::Weak<Cell<bool>>,
 }
 
 impl WeakDeck {
@@ -1918,6 +1963,7 @@ impl WeakDeck {
             on_appearance: self.on_appearance.upgrade()?,
             preferences: self.preferences.upgrade()?,
             notices: self.notices.upgrade()?,
+            quiet: self.quiet.upgrade()?,
         })
     }
 }
@@ -2266,7 +2312,8 @@ mod tests {
                 &window,
                 open,
                 &gtk::Label::new(None),
-                vec!["/bin/sh".into(), "-c".into(), "exit 0".into()],
+                // A failed start, so the pane stays.
+                vec!["/bin/sh".into(), "-c".into(), "exit 1".into()],
                 None,
             )
             .unwrap();
@@ -2605,6 +2652,202 @@ mod tests {
             if let Some((_, id)) = tabs.get(1) {
                 deck.widget.set_current_page(Some(1));
                 wait("the second mark to clear", &|| !mark(*id).0);
+            }
+            window.close();
+            std::fs::remove_dir_all(&fixture).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_shell_that_ends_takes_its_pane_along_and_the_keyboard_only_from_itself() {
+        gtk::test_synced(|| {
+            let deck = Deck::new(&gtk::Label::new(None), Preferences::default());
+            // As in the window: the terminals lie in an overlay, a field beside them.
+            let (sides, panes) = (gtk::Box::default(), gtk::Overlay::new());
+            let field = gtk::Entry::new();
+            panes.set_child(Some(&deck.widget));
+            crate::ui::offer_new_shell(&panes, &deck.widget);
+            let find = crate::terminal_find::FindBar::install(&panes, &deck.widget);
+            sides.append(&panes);
+            sides.append(&field);
+            let window = gtk::ApplicationWindow::builder().child(&sides).build();
+            window.add_action(&gio::SimpleAction::new("builtin.new-shell", None));
+            window.present();
+            let fixture = std::env::temp_dir().join(format!("kajo-exit-{}", std::process::id()));
+            std::fs::create_dir(&fixture).unwrap();
+            let context = glib::MainContext::default();
+            let wait = |what: &str, done: &dyn Fn() -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !done() {
+                    assert!(Instant::now() < deadline, "Timed out: {what}");
+                    while context.pending() {
+                        context.iteration(false);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            // Whatever is still to happen, such as an offer of the keyboard, has happened.
+            let settle = || {
+                let until = Instant::now() + Duration::from_millis(150);
+                wait("a moment", &|| Instant::now() > until);
+            };
+            // Each shell runs until a file named after it appears, and then `last`.
+            let start = |engine: Engine, name: &str, last: &str, page: Option<gtk::Paned>| {
+                let open = Open {
+                    directory: fixture.to_str().unwrap().into(),
+                    split: page.is_some().then_some(Split::Beside),
+                    ..Open::default()
+                };
+                let script = format!("until [ -e {name} ]; do sleep .02; done; {last}");
+                let argv = vec!["/bin/sh".into(), "-c".into(), script];
+                deck.start_in(engine, &window, open, &gtk::Label::new(None), argv, page)
+                    .unwrap();
+                deck.model.borrow().active_id().unwrap()
+            };
+            let end = |name: &str| std::fs::write(fixture.join(name), "").unwrap();
+            let gone = |id: PaneId| {
+                deck.model.borrow().pane(id).is_none() && deck.terminal_of(id).is_none()
+            };
+            let keys = || gtk::prelude::GtkWindowExt::focus(&window);
+            let typing_in =
+                |id: PaneId| keys() == Some(screen::focus_target(&deck.terminal_of(id).unwrap()));
+
+            let engines = [
+                ("vte", (|| Engine::Vte) as fn() -> Engine),
+                #[cfg(feature = "ghostty-pane")]
+                ("ghostty", || Engine::Ghostty),
+            ];
+            for (engine, kind) in engines {
+                let start = |name: &str, last: &str, page| {
+                    start(kind(), &format!("{engine}-{name}"), last, page)
+                };
+                let end = |name: &str| end(&format!("{engine}-{name}"));
+                let hidden = start("hidden", "exit 0", None);
+                let stays = start("stays", "exit 0", None);
+                let front = start("front", "exit 0", None);
+                wait("the keyboard", &|| typing_in(front));
+
+                // The tab in front goes, and the one beside it takes over.
+                end("front");
+                wait("the tab in front to close", &|| gone(front));
+                wait("the next one to take the keyboard", &|| typing_in(stays));
+                assert_eq!(deck.widget.n_pages(), 2, "{engine}");
+
+                // One out of sight goes without a trace.
+                end("hidden");
+                wait("the tab out of sight to close", &|| gone(hidden));
+                settle();
+                assert!(typing_in(stays) && deck.widget.n_pages() == 1, "{engine}");
+
+                // Half of a split leaves the other half its tab.
+                let split = start("split", "exit 0", deck.page_of(stays));
+                wait("the split to have the keyboard", &|| typing_in(split));
+                end("split");
+                wait("the split to close", &|| gone(split));
+                wait("the other half to take the keyboard", &|| typing_in(stays));
+                assert_eq!(deck.widget.n_pages(), 1, "{engine}");
+
+                // The other half moves over when the first goes, and keeps the keyboard.
+                let first = start("first", "exit 0", None);
+                let second = start("second", "exit 0", deck.page_of(first));
+                settle();
+                assert!(typing_in(second), "{engine}");
+                end("first");
+                wait("the first half to close", &|| gone(first));
+                settle();
+                assert!(typing_in(second), "{engine}");
+                end("second");
+                wait("the second half to close", &|| gone(second));
+                wait("the next one to take the keyboard", &|| typing_in(stays));
+
+                // Find goes on in the one half when the other goes.
+                let other = start("other", "exit 0", deck.page_of(stays));
+                settle();
+                let searched = deck.terminal_of(stays).unwrap();
+                assert!(deck.activate(&searched));
+                settle();
+                find.open(&searched, deck.searcher(&searched));
+                let typing = keys();
+                assert!(find.is_open() && !typing_in(stays), "{engine}");
+                end("other");
+                wait("the other half to close", &|| gone(other));
+                settle();
+                assert!(find.is_open() && keys() == typing, "{engine}");
+                deck.focus();
+
+                // It closes with the pane it searches, and the next one takes the keyboard.
+                let own = start("own", "exit 0", None);
+                settle();
+                let searched = deck.terminal_of(own).unwrap();
+                find.open(&searched, deck.searcher(&searched));
+                assert!(find.is_open() && !typing_in(own), "{engine}");
+                end("own");
+                wait("the searched tab to close", &|| gone(own));
+                wait("the next one to take the keyboard", &|| typing_in(stays));
+                assert!(!find.is_open(), "{engine}");
+
+                // It also closes when the keyboard was elsewhere by then, and stays there.
+                let own = start("half", "exit 0", deck.page_of(stays));
+                settle();
+                let searched = deck.terminal_of(own).unwrap();
+                find.open(&searched, deck.searcher(&searched));
+                assert!(field.grab_focus());
+                let typing = keys();
+                end("half");
+                wait("the searched half to close", &|| gone(own));
+                settle();
+                assert!(!find.is_open() && keys() == typing, "{engine}");
+                deck.focus();
+
+                // What a signal ended stays to be read.
+                let killed = start("killed", "kill -9 $$", None);
+                end("killed");
+                wait("the end by a signal", &|| {
+                    deck.model.borrow().pane(killed).unwrap().finished
+                });
+                settle();
+                let title = deck.model.borrow().pane(killed).unwrap().status_title();
+                assert!(title.ends_with("(ended)") && !gone(killed), "{title}");
+                deck.close_pane(killed);
+
+                // Who types beside the terminals goes on typing there.
+                let front = start("aside", "exit 0", None);
+                settle();
+                assert!(field.grab_focus());
+                let typing = keys();
+                assert!(typing.as_ref().is_some_and(|keys| keys.is_ancestor(&field)));
+                end("aside");
+                wait("the tab in front to close", &|| gone(front));
+                settle();
+                assert_eq!(keys(), typing, "{engine} took the keyboard");
+                assert_eq!(deck.active_id(), Some(stays));
+                // Going there takes it as before.
+                deck.focus();
+                assert!(typing_in(stays), "{engine}");
+
+                // The last one leaves the window empty, ready for a new one.
+                let searched = deck.terminal_of(stays).unwrap();
+                find.open(&searched, deck.searcher(&searched));
+                end("stays");
+                wait("the last tab to close", &|| gone(stays));
+                assert_eq!(deck.widget.n_pages(), 0, "{engine}");
+                assert!(deck.active_id().is_none() && !deck.has_live_sessions());
+                settle();
+                assert!(!find.is_open(), "{engine}");
+                let button = keys().and_downcast::<gtk::Button>().unwrap();
+                assert_eq!(button.label().as_deref(), Some("New Shell"), "{engine}");
+                let again = start("again", "exit 0", None);
+                wait("the keyboard again", &|| typing_in(again));
+                assert!(!button.is_visible(), "{engine}");
+
+                // Nor does the button take it from who types elsewhere.
+                settle();
+                assert!(field.grab_focus());
+                let typing = keys();
+                end("again");
+                wait("the last tab to close again", &|| gone(again));
+                settle();
+                assert!(button.is_visible() && keys() == typing, "{engine}");
             }
             window.close();
             std::fs::remove_dir_all(&fixture).unwrap();

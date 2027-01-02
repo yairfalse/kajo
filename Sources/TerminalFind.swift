@@ -33,6 +33,8 @@ struct TerminalFind: View {
         .padding(.top, 9).padding(.trailing, 14)
         .onAppear { entryFocused = true }
         .onChange(of: deck.findFocus) { entryFocused = true }
+        .onChange(of: entryFocused) { deck.findHasKeyboard = entryFocused }
+        .onDisappear { deck.findHasKeyboard = false }
         .onExitCommand { deck.dismissFind() }
     }
 

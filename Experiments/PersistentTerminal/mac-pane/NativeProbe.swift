@@ -1507,7 +1507,8 @@ extension KajoApp {
         try await checkStartupHandoff(origin)
         let room = pane.frame.height
         // Programs leave such modes on when they die.
-        pane.text("printf '\\033[?1002h\\033]22;pointer\\007'; seq -f 'end-%.0f' 1 200; printf 'exit-%d\\n' 42; exit 7\r")
+        // A signal ends the shell, so the window keeps its pane.
+        pane.text("printf '\\033[?1002h\\033]22;pointer\\007'; seq -f 'end-%.0f' 1 200; printf 'exit-%d\\n' 42; kill -9 $$\r")
         try await wait("last rows and direct child cleanup") {
             pane.worker.finished && origin.finished && pane.content.contains("exit-42")
         }

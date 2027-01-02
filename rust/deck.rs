@@ -16,10 +16,12 @@ use crate::{
     Error, Result,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, path::Path, time::Duration};
 
 pub const PANE_LIMIT: usize = 12;
 const TITLE_LIMIT: usize = 80;
+/// A shell that is gone before this did not start well, and what it printed says why.
+const FAILED_START: Duration = Duration::from_secs(2);
 
 pub type PaneId = u64;
 
@@ -626,8 +628,26 @@ impl Deck {
         true
     }
 
-    /// The pane's process has exited. It stays visible until closed.
-    pub fn finished(&mut self, id: PaneId) {
+    /// The pane's process has exited, with `code` unless a signal ended it or nobody
+    /// saw how, after it `ran` this long. Returns whether the desktop closes the pane
+    /// now. One that may have left something to read stays until you close it.
+    pub fn ended(&mut self, id: PaneId, code: Option<u8>, ran: Duration) -> bool {
+        let closes = self
+            .pane(id)
+            .filter(|pane| !pane.finished)
+            .is_some_and(|pane| match code {
+                Some(0) => true,
+                // `exit` in a shell passes on the code of the last command, so the code
+                // says nothing about the shell, unless it was gone before you could type.
+                Some(_) => pane.agent.is_none() && ran >= FAILED_START,
+                // A host tells that its shell ended, not with which code.
+                None => pane.lasting && ran >= FAILED_START,
+            });
+        self.finished(id);
+        closes
+    }
+
+    fn finished(&mut self, id: PaneId) {
         if let Some(pane) = self.pane_mut(id) {
             pane.finished = true;
             pane.pending = None;
@@ -1135,6 +1155,54 @@ mod tests {
             Some("/repo/.worktrees/feat"),
             "opening the workspace as a worktree does not move its checkout"
         );
+    }
+
+    #[test]
+    fn a_shell_closes_when_it_ends_and_stays_when_it_may_say_why() {
+        let (soon, later) = (Duration::from_millis(1999), Duration::from_secs(2));
+        let mut deck = Deck::default();
+        let mut ends = |agent: Option<&str>, lasting, code, ran| {
+            let open = Open {
+                agent: agent.map(str::to_owned),
+                lasting,
+                ..shell("/tmp/a")
+            };
+            let id = deck.open(open).unwrap();
+            let closes = deck.ended(id, code, ran);
+            let pane = deck.pane(id).unwrap();
+            assert!(pane.finished && !pane.failed);
+            // The desktop closes it. Ending twice closes nothing twice.
+            assert!(!deck.ended(id, Some(0), later));
+            deck.close(id);
+            closes
+        };
+        // `exit` after a command that failed passes on its code.
+        for code in [0, 1, 127, 130] {
+            assert!(ends(None, false, Some(code), later), "code {code}");
+        }
+        assert!(ends(None, false, Some(0), Duration::ZERO));
+        assert!(!ends(None, false, Some(1), soon), "a failed start");
+        assert!(!ends(None, false, None, later), "a signal");
+
+        let agent = Some("Codex");
+        assert!(ends(agent, false, Some(0), soon));
+        assert!(!ends(agent, false, Some(1), later), "an agent's error");
+        assert!(!ends(agent, false, None, later));
+
+        // A host does not say how its shell ended.
+        assert!(ends(None, true, None, later));
+        assert!(!ends(None, true, None, soon));
+
+        assert!(!deck.ended(99, Some(0), later), "no such pane");
+    }
+
+    #[test]
+    fn a_pane_that_could_not_start_stays() {
+        let mut deck = Deck::default();
+        let id = deck.open(shell("/tmp/a")).unwrap();
+        deck.failed(id);
+        assert!(!deck.ended(id, Some(0), Duration::from_secs(9)));
+        assert!(deck.pane(id).unwrap().failed);
     }
 
     #[test]

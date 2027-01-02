@@ -605,6 +605,8 @@ enum DeckModel {
         var entry: NavigationEntry? = nil
         var child_directory: String? = nil
         var away: Bool? = nil
+        var code: UInt8? = nil
+        var ran_ms: UInt64? = nil
     }
 
     private static func send<Result: Decodable>(_ request: Call) throws -> Reply<Result> {
@@ -618,8 +620,9 @@ enum DeckModel {
     }
     static func close(_ pane: UInt64) throws -> Reply<UInt64?> { try send(Call(action: "close", pane: pane)) }
     static func closeAll() throws -> View { try (send(Call(action: "close_all")) as Reply<Nothing?>).view }
-    static func finished(_ pane: UInt64) throws -> View {
-        try (send(Call(action: "finished", pane: pane)) as Reply<Nothing?>).view
+    /// The pane's program is gone; `code` is nil after a signal. The result says whether to close the pane.
+    static func ended(_ pane: UInt64, code: UInt8?, ran: TimeInterval) throws -> Reply<Bool> {
+        try send(Call(action: "ended", pane: pane, code: code, ran_ms: UInt64(max(0, ran) * 1000)))
     }
     static func cycle(forward: Bool) throws -> UInt64? {
         try (send(Call(action: "cycle", forward: forward)) as Reply<UInt64?>).result
