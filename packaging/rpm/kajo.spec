@@ -72,7 +72,9 @@ make install KAJO_ENGINE=ghostty KAJO_VT_LIB_DIR=%{_builddir}/kajo-%{version}/en
 - Mark a tab when its terminal bell rings while another is showing.
 - Show the end of piped build output with kajo view log.
 - Lasting shells keep running when Kajo closes; open them again from the palette.
-- Open a web address with Ctrl and a click; copy and paste with a right click.
+- Open a web address, file, folder or commit with Ctrl and a click.
+- Copy and paste with a right click.
+- Name a tab with a double click or a right click on it.
 - Show on one page what runs on this machine and on others.
 - A new icon.
 
