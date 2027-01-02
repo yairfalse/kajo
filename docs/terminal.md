@@ -415,7 +415,8 @@ lists the ones still there and opens one with its screen as it is now. Kajo
 says when it starts if any are waiting. Closing Kajo does not ask about them,
 because it does not end them. To end one, exit its shell: its tab closes, and Kajo
 clears the rest away. `kajo terminal stop HANDLE` ends one from outside. One that
-ended while no tab showed it is still in the list, to read its last screen.
+ended while no tab showed it is still in the list, to read its last screen. A tab whose
+shell ends within two seconds of opening it stays for the same reason.
 
 `kajo-host` beside the app owns these shells, one process each, in the same
 catalogue as `kajo terminal`: every profile sees the same list. They do not

@@ -81,6 +81,25 @@ impl FindBar {
                 bar.close(false);
             }
         });
+        // A pane can close under the bar. One that only moves within its tab is back by then.
+        let handle = Rc::downgrade(&bar);
+        let moved = move || {
+            let handle = handle.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(bar) = handle.upgrade() {
+                    let gone = |terminal: &gtk::Widget| terminal.root().is_none();
+                    if bar.terminal.borrow().as_ref().is_some_and(gone) {
+                        bar.close(false);
+                    }
+                }
+            });
+        };
+        notebook.connect_page_added(move |_, page, _| {
+            for half in ["start-child", "end-child"] {
+                let moved = moved.clone();
+                page.connect_notify_local(Some(half), move |_, _| moved());
+            }
+        });
         let handle = Rc::downgrade(&bar);
         bar.entry.connect_changed(move |_| {
             if let Some(bar) = handle.upgrade() {

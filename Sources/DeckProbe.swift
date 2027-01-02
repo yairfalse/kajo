@@ -301,12 +301,26 @@ extension KajoApp {
             throw KajoError("Leaving the shell of a split did not give the tab to the other pane.")
         }
         try await waitFor("the other pane to take the keyboard") { window.firstResponder === stays.surface }
+        // The other half keeps the keyboard when the first one goes.
+        let firstHalf = try openShell(try folder("leave/first"), workspace: stays.workspaceKey)
+        try await started(firstHalf)
+        firstHalf.probeType("sleep 2; exit\r")
+        let secondHalf = try openShell(try folder("leave/second"), workspace: stays.workspaceKey, split: true)
+        try await started(secondHalf)
+        try await waitFor("the first half to close") { !deck.sessions.contains { $0 === firstHalf } }
+        try await Task.sleep(for: .milliseconds(300))
+        guard deck.active === secondHalf, window.firstResponder === secondHalf.surface else {
+            throw KajoError("The second half of a split lost the keyboard when the first one closed.")
+        }
+        try await leave(secondHalf)
+
         // Find closes with the pane it searches, and the next pane takes the keyboard.
         let searched = try openShell(try folder("leave/searched"), workspace: stays.workspaceKey)
         try await started(searched)
+        try await waitFor("the searched tab to have the keyboard") { window.firstResponder === searched.surface }
         searched.probeType("sleep 2; exit\r")
         deck.showFind()
-        try await waitFor("Find to have the keyboard") { window.firstResponder is NSTextView }
+        try await waitFor("Find to have the keyboard over its tab") { window.firstResponder is NSTextView }
         try await waitFor("the searched tab to close") { !deck.sessions.contains { $0 === searched } }
         try await waitFor("the next tab to have the keyboard after Find") { window.firstResponder === stays.surface }
         guard !deck.findVisible, deck.active === stays else { throw KajoError("Find outlived the pane it searched.") }
@@ -336,9 +350,15 @@ extension KajoApp {
         // Someone typing in the palette goes on typing there when the tab behind it closes.
         let covered = try openShell(try folder("leave/covered"), workspace: stays.workspaceKey)
         try await started(covered)
+        try await waitFor("the covered tab to have the keyboard") { window.firstResponder === covered.surface }
         covered.probeType("sleep 3; exit\r")
+        // Also with Find open below it, which has the keyboard no longer.
+        deck.showFind()
+        try await waitFor("Find to have the keyboard under the palette") { deck.findHasKeyboard }
         try press("k", code: 40)
-        try await waitFor("the palette to have the keyboard") { window.firstResponder is NSTextView }
+        try await waitFor("the palette to have the keyboard") {
+            model.paletteVisible && !deck.findHasKeyboard && window.firstResponder is NSTextView
+        }
         try await waitFor("the tab behind the palette to close") { !deck.sessions.contains { $0 === covered } }
         try await waitFor("the next tab to be in the window") { stays.surface.window === window }
         try await Task.sleep(for: .milliseconds(300))

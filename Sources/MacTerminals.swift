@@ -430,6 +430,8 @@ final class TerminalDeck: ObservableObject {
     @Published var status = ""
     @Published private(set) var findVisible = false
     @Published private(set) var findFocus = 0
+    /// Not while the palette is open over Find.
+    var findHasKeyboard = false
     @Published private(set) var findStatus = ""
     @Published var findQuery = "" {
         didSet {
@@ -934,7 +936,7 @@ final class TerminalDeck: ObservableObject {
     private func closeEnded(_ session: TerminalSession) {
         let window = session.surface.window ?? active?.surface.window
         let keys = window?.firstResponder
-        let finding = findVisible && active === session
+        let finding = findHasKeyboard && active === session
         let here = finding || keys == nil || keys === window || byPane.values.contains { $0.surface === keys }
         close(session)
         if here { focus() } else { uninvited = active }

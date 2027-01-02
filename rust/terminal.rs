@@ -1353,16 +1353,16 @@ impl Deck {
 
     /// Close a pane whose program ended. The next pane takes the keyboard only from it.
     fn close_ended(&self, id: PaneId) {
-        let active = self.active_id() == Some(id);
-        let focus = self
-            .widget
-            .root()
-            .and_downcast::<gtk::Window>()
-            .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window));
-        // The find bar lies over the panes, beside the notebook.
-        let panes = self.widget.parent();
-        let here = focus.is_none_or(|focus| panes.is_none_or(|panes| focus.is_ancestor(&panes)));
-        self.quiet.set(!(active && here));
+        let window = self.widget.root().and_downcast::<gtk::Window>();
+        let focus = window.and_then(|window| gtk::prelude::GtkWindowExt::focus(&window));
+        let here = focus.is_none_or(|focus| {
+            // The find bar lies over the panes, beside the notebook, and goes with its pane.
+            let over = self.active_id() == Some(id)
+                && (self.widget.parent()).is_none_or(|panes| focus.is_ancestor(&panes));
+            // The other half of a split can lose the keyboard when it moves over.
+            over || self.pane_around(&focus).is_some()
+        });
+        self.quiet.set(!here);
         self.close_pane(id);
         // After the switch to the next tab, which offers it the keyboard when idle.
         let quiet = self.quiet.clone();
@@ -2747,6 +2747,19 @@ mod tests {
                 wait("the other half to take the keyboard", &|| typing_in(stays));
                 assert_eq!(deck.widget.n_pages(), 1, "{engine}");
 
+                // The other half moves over when the first goes, and keeps the keyboard.
+                let first = start("first", "exit 0", None);
+                let second = start("second", "exit 0", deck.page_of(first));
+                settle();
+                assert!(typing_in(second), "{engine}");
+                end("first");
+                wait("the first half to close", &|| gone(first));
+                settle();
+                assert!(typing_in(second), "{engine}");
+                end("second");
+                wait("the second half to close", &|| gone(second));
+                wait("the next one to take the keyboard", &|| typing_in(stays));
+
                 // Find goes on in the one half when the other goes.
                 let other = start("other", "exit 0", deck.page_of(stays));
                 settle();
@@ -2772,6 +2785,19 @@ mod tests {
                 wait("the searched tab to close", &|| gone(own));
                 wait("the next one to take the keyboard", &|| typing_in(stays));
                 assert!(!find.is_open(), "{engine}");
+
+                // It also closes when the keyboard was elsewhere by then, and stays there.
+                let own = start("half", "exit 0", deck.page_of(stays));
+                settle();
+                let searched = deck.terminal_of(own).unwrap();
+                find.open(&searched, deck.searcher(&searched));
+                assert!(field.grab_focus());
+                let typing = keys();
+                end("half");
+                wait("the searched half to close", &|| gone(own));
+                settle();
+                assert!(!find.is_open() && keys() == typing, "{engine}");
+                deck.focus();
 
                 // What a signal ended stays to be read.
                 let killed = start("killed", "kill -9 $$", None);
@@ -2800,11 +2826,14 @@ mod tests {
                 assert!(typing_in(stays), "{engine}");
 
                 // The last one leaves the window empty, ready for a new one.
+                let searched = deck.terminal_of(stays).unwrap();
+                find.open(&searched, deck.searcher(&searched));
                 end("stays");
                 wait("the last tab to close", &|| gone(stays));
                 assert_eq!(deck.widget.n_pages(), 0, "{engine}");
                 assert!(deck.active_id().is_none() && !deck.has_live_sessions());
                 settle();
+                assert!(!find.is_open(), "{engine}");
                 let button = keys().and_downcast::<gtk::Button>().unwrap();
                 assert_eq!(button.label().as_deref(), Some("New Shell"), "{engine}");
                 let again = start("again", "exit 0", None);
